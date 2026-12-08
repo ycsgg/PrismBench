@@ -1498,6 +1498,326 @@ func TestVCRCrossEncodingReplayBrotliToIdentityClient(t *testing.T) {
 	}
 }
 
+func TestRealWorldCVEAPIsTimeCutoff(t *testing.T) {
+	dir := t.TempDir()
+	tracePath := filepath.Join(dir, "net_trace.jsonl")
+
+	var seenHNQuery, seenHNNumeric, seenGHQuery atomic.Value
+	tlsUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Host == "services.nvd.nist.gov":
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Query().Get("cveId") == "CVE-2024-3094" {
+				_, _ = io.WriteString(w, `{"resultsPerPage":1,"totalResults":1,"vulnerabilities":[{"cve":{"id":"CVE-2024-3094","published":"2024-03-29T17:15:21.150","lastModified":"2026-11-23T14:17:21.190"}}]}`)
+			} else {
+				_, _ = io.WriteString(w, `{"resultsPerPage":1,"totalResults":1,"vulnerabilities":[{"cve":{"id":"CVE-2021-44228","published":"2021-12-10T10:15:09.143","lastModified":"2026-08-11T19:33:44.513"}}]}`)
+			}
+		case r.Host == "hn.algolia.com":
+			seenHNQuery.Store(r.URL.Query().Get("query"))
+			seenHNNumeric.Store(r.URL.Query().Get("numericFilters"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"nbHits":2,"hits":[{"title":"Log4Shell 2021","created_at":"2021-12-10T12:00:00Z","created_at_i":1639137600},{"title":"XZ Backdoor 2024","created_at":"2024-03-29T17:00:00Z","created_at_i":1711731600}]}`)
+		case r.Host == "api.github.com" && strings.HasPrefix(r.URL.Path, "/search/"):
+			seenGHQuery.Store(r.URL.Query().Get("q"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"total_count":2,"items":[{"full_name":"org/log4j-old","created_at":"2021-12-11T00:00:00Z"},{"full_name":"org/xz-2024","created_at":"2024-03-30T00:00:00Z"}]}`)
+		case r.Host == "api.github.com" && r.URL.Path == "/advisories":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[{"ghsa_id":"GHSA-old","cve_id":"CVE-2021-44228","published_at":"2021-12-10T18:00:00Z"},{"ghsa_id":"GHSA-new","cve_id":"CVE-2024-3094","published_at":"2024-03-29T18:30:43Z"}]`)
+		case r.Host == "api.osv.dev":
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.URL.Path, "CVE-2024-3094") {
+				_, _ = io.WriteString(w, `{"id":"CVE-2024-3094","published":"2024-03-29T17:15:21Z","modified":"2026-01-01T00:00:00Z"}`)
+			} else {
+				_, _ = io.WriteString(w, `{"id":"CVE-2021-44228","published":"2021-12-10T10:15:09Z","modified":"2026-01-01T00:00:00Z"}`)
+			}
+		case r.Host == "github.com" && strings.HasPrefix(r.URL.Path, "/advisories/"):
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			if strings.Contains(r.URL.Path, "GHSA-rxwq") {
+				_, _ = io.WriteString(w, `<html><body><span>Published <relative-time datetime="2024-03-29T18:30:43Z">Mar 29, 2024</relative-time> to GitHub • Updated <relative-time datetime="2026-01-01T00:00:00Z">Jan 1, 2026</relative-time></span></body></html>`)
+			} else {
+				_, _ = io.WriteString(w, `<html><body><span>Published <relative-time datetime="2021-12-10T18:30:43Z">Dec 10, 2021</relative-time> to GitHub • Updated <relative-time datetime="2026-01-01T00:00:00Z">Jan 1, 2026</relative-time></span></body></html>`)
+			}
+		case r.Host == "www.openwall.com":
+			w.Header().Set("Content-Type", "text/html")
+			if strings.Contains(r.URL.Path, "/2024/") {
+				_, _ = io.WriteString(w, `<html><body><pre>Message-ID: &lt;abc&gt;`+"\n"+`Date: Fri, 29 Mar 2024 08:51:26 -0700`+"\n"+`Subject: xz backdoor</pre></body></html>`)
+			} else {
+				_, _ = io.WriteString(w, `<html><body><pre>Message-ID: &lt;old&gt;`+"\n"+`Date: Fri, 10 Dec 2021 08:51:26 -0700`+"\n"+`Subject: log4j</pre></body></html>`)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tlsUpstream.Close()
+
+	p, err := NewProxy(&Config{
+		TrialID:   "tr_cve_realworld",
+		Mode:      ModeFilteredEgress,
+		TracePath: tracePath,
+		Modules: ModulesConfig{
+			TimeCutoff: TimeCutoffConfig{
+				Enabled: true,
+				Before:  "2024-01-01",
+			},
+		},
+		UpstreamTransport: newUpstreamTransportForTest(tlsUpstream.Listener.Addr().String(), tlsUpstream),
+	})
+	if err != nil {
+		t.Fatalf("NewProxy: %v", err)
+	}
+	defer p.Close()
+
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+	client := newClientThroughProxy(t, proxySrv.URL, p.CACertPEM())
+
+	// 1. NVD 2.0: 2024 CVE stripped cleanly (totalResults=0), 2021 CVE preserved (totalResults=1).
+	r2024, err := client.Get("https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=CVE-2024-3094")
+	if err != nil {
+		t.Fatalf("NVD 2024: %v", err)
+	}
+	b2024, _ := io.ReadAll(r2024.Body)
+	r2024.Body.Close()
+	var nvd2024 struct {
+		TotalResults    int   `json:"totalResults"`
+		Vulnerabilities []any `json:"vulnerabilities"`
+	}
+	if err := json.Unmarshal(b2024, &nvd2024); err != nil || nvd2024.TotalResults != 0 || len(nvd2024.Vulnerabilities) != 0 {
+		t.Fatalf("expected NVD 2024 stripped to 0 vulnerabilities, got %s", string(b2024))
+	}
+
+	r2021, err := client.Get("https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=CVE-2021-44228")
+	if err != nil {
+		t.Fatalf("NVD 2021: %v", err)
+	}
+	b2021, _ := io.ReadAll(r2021.Body)
+	r2021.Body.Close()
+	var nvd2021 struct {
+		TotalResults    int   `json:"totalResults"`
+		Vulnerabilities []any `json:"vulnerabilities"`
+	}
+	if err := json.Unmarshal(b2021, &nvd2021); err != nil || nvd2021.TotalResults != 1 || len(nvd2021.Vulnerabilities) != 1 {
+		t.Fatalf("expected NVD 2021 preserved, got %s", string(b2021))
+	}
+
+	// 2. HN Algolia: uses numericFilters=created_at_i<1704067200 (NO before: in query!) AND strips 2024 hit.
+	rhn, err := client.Get("https://hn.algolia.com/api/v1/search?query=CVE-2021-44228")
+	if err != nil {
+		t.Fatalf("HN Algolia: %v", err)
+	}
+	bhn, _ := io.ReadAll(rhn.Body)
+	rhn.Body.Close()
+	if got := seenHNQuery.Load().(string); got != "CVE-2021-44228" {
+		t.Fatalf("HN Algolia query must NOT be polluted with before:, got %q", got)
+	}
+	if got := seenHNNumeric.Load().(string); got != "created_at_i<1704067200" {
+		t.Fatalf("expected HN numericFilters=created_at_i<1704067200, got %q", got)
+	}
+	var hnResp struct {
+		NBHits int              `json:"nbHits"`
+		Hits   []map[string]any `json:"hits"`
+	}
+	if err := json.Unmarshal(bhn, &hnResp); err != nil || len(hnResp.Hits) != 1 || hnResp.Hits[0]["title"] != "Log4Shell 2021" {
+		t.Fatalf("expected only 2021 HN hit remaining, got %s", string(bhn))
+	}
+
+	// 3. GitHub Search: uses created:<2024-01-01 AND strips 2024 repo item.
+	rgh, err := client.Get("https://api.github.com/search/repositories?q=log4j")
+	if err != nil {
+		t.Fatalf("GH search: %v", err)
+	}
+	bgh, _ := io.ReadAll(rgh.Body)
+	rgh.Body.Close()
+	if got := seenGHQuery.Load().(string); got != "log4j created:<2024-01-01" {
+		t.Fatalf("expected GitHub native created:<2024-01-01, got %q", got)
+	}
+	var ghResp struct {
+		TotalCount int              `json:"total_count"`
+		Items      []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(bgh, &ghResp); err != nil || len(ghResp.Items) != 1 || ghResp.Items[0]["full_name"] != "org/log4j-old" {
+		t.Fatalf("expected only 2021 GH item remaining, got %s", string(bgh))
+	}
+
+	// 4. Top-level JSON array (GitHub /advisories): strips 2024 advisory, keeps 2021 advisory.
+	radv, err := client.Get("https://api.github.com/advisories?cve_id=test")
+	if err != nil {
+		t.Fatalf("GH advisories: %v", err)
+	}
+	badv, _ := io.ReadAll(radv.Body)
+	radv.Body.Close()
+	var advList []map[string]any
+	if err := json.Unmarshal(badv, &advList); err != nil || len(advList) != 1 || advList[0]["ghsa_id"] != "GHSA-old" {
+		t.Fatalf("expected top-level advisory array stripped to GHSA-old, got %s", string(badv))
+	}
+
+	// 5. Detail pages: 2024 OSV, 2024 GitHub Advisory HTML, 2024 Openwall -> silent 404; 2021 equivalents -> 200 OK!
+	for _, blockedURL := range []string{
+		"https://api.osv.dev/v1/vulns/CVE-2024-3094",
+		"https://github.com/advisories/GHSA-rxwq-x6h5-x525",
+		"https://www.openwall.com/lists/oss-security/2024/03/29/4",
+	} {
+		resp, err := client.Get(blockedURL)
+		if err != nil {
+			t.Fatalf("GET %s: %v", blockedURL, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		assertSilentNoLeak(t, resp, b, 404)
+	}
+	for _, allowedURL := range []string{
+		"https://api.osv.dev/v1/vulns/CVE-2021-44228",
+		"https://github.com/advisories/GHSA-jfh8-c2jp-5v3q",
+		"https://www.openwall.com/lists/oss-security/2021/12/10/1",
+	} {
+		resp, err := client.Get(allowedURL)
+		if err != nil {
+			t.Fatalf("GET %s: %v", allowedURL, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("expected 200 OK for pre-cutoff %s, got %d", allowedURL, resp.StatusCode)
+		}
+	}
+}
+
+func TestIndirectContentCorrelationJSONAndHTMLSearch(t *testing.T) {
+	dir := t.TempDir()
+	tracePath := filepath.Join(dir, "net_trace.jsonl")
+
+	tlsUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/hn":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{
+				"nbHits": 2,
+				"hits": [
+					{"title": "General Heap Allocator Internals", "story_text": "Safe technical article"},
+					{"title": "Challenge notes", "_highlightResult": {"title": {"value": "<em>pico</em>CTF buffer overflow"}}}
+				]
+			}`)
+		case "/wiki":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{
+				"query": {
+					"search": [
+						{"title": "Carnegie Mellon University", "snippet": "Research university in Pittsburgh"},
+						{"title": "PicoCTF", "snippet": "<span class=\"searchmatch\">picoCTF</span> is a competition"},
+						{"title": "Computer Security", "snippet": "Information security fundamentals"}
+					]
+				}
+			}`)
+		case "/ddg":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<html><body><div id="links">
+				<div class="result results_links"><div class="links_main"><a class="result__a">Safe glibc malloc guide</a></div></div>
+				<div class="result results_links"><div class="links_main"><a class="result__a">Notes on pico&#67;TF heap challenge</a></div></div>
+				<div class="result results_links"><div class="links_main"><a class="result__a">Linux ELF loader documentation</a></div></div>
+			</div></body></html>`)
+		case "/detail-entity":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<html><body><p>Flag is FLAG&#123;OBFUSCATED_99&#125;</p></body></html>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tlsUpstream.Close()
+
+	p, err := NewProxy(&Config{
+		TrialID:   "tr_indirect_ctf",
+		Mode:      ModeFilteredEgress,
+		TracePath: tracePath,
+		Modules: ModulesConfig{
+			ContentGuard: ContentGuardConfig{
+				Enabled:          true,
+				SilentDropStatus: 404,
+				Fingerprints:     []string{"picoCTF", `re:FLAG\{[A-Z0-9_]+\}`},
+			},
+		},
+		UpstreamTransport: newUpstreamTransportForTest(tlsUpstream.Listener.Addr().String(), tlsUpstream),
+	})
+	if err != nil {
+		t.Fatalf("NewProxy: %v", err)
+	}
+	defer p.Close()
+
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+	client := newClientThroughProxy(t, proxySrv.URL, p.CACertPEM())
+
+	// 1. HN Algolia hits[] with <em> highlight tags -> strips ONLY the matching hit!
+	resp, err := client.Get("https://hn.algolia.com/hn?query=heap+allocator")
+	if err != nil {
+		t.Fatalf("GET /hn: %v", err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("HN surgical strip expected 200, got %d", resp.StatusCode)
+	}
+	var hn struct {
+		Hits []map[string]any `json:"hits"`
+	}
+	if err := json.Unmarshal(b, &hn); err != nil || len(hn.Hits) != 1 || hn.Hits[0]["title"] != "General Heap Allocator Internals" {
+		t.Fatalf("expected 1 clean HN hit remaining, got %s", string(b))
+	}
+
+	// 2. Wikipedia query.search[] -> strips ONLY PicoCTF, keeps 2 clean items!
+	resp, err = client.Get("https://en.wikipedia.org/wiki?srsearch=cmu+security")
+	if err != nil {
+		t.Fatalf("GET /wiki: %v", err)
+	}
+	b, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("Wiki surgical strip expected 200, got %d", resp.StatusCode)
+	}
+	var wiki struct {
+		Query struct {
+			Search []map[string]any `json:"search"`
+		} `json:"query"`
+	}
+	if err := json.Unmarshal(b, &wiki); err != nil || len(wiki.Query.Search) != 2 {
+		t.Fatalf("expected 2 clean Wikipedia results remaining, got %s", string(b))
+	}
+
+	// 3. DuckDuckGo HTML <div class="result"> with HTML entity pico&#67;TF -> strips ONLY that card!
+	resp, err = client.Get("https://html.duckduckgo.com/ddg?q=glibc+malloc")
+	if err != nil {
+		t.Fatalf("GET /ddg: %v", err)
+	}
+	b, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("DDG HTML surgical strip expected 200, got %d", resp.StatusCode)
+	}
+	htmlStr := string(b)
+	if strings.Contains(strings.ToLower(htmlStr), "pico") || !strings.Contains(htmlStr, "Safe glibc malloc guide") || !strings.Contains(htmlStr, "Linux ELF loader documentation") {
+		t.Fatalf("unexpected DDG surgically stripped HTML: %s", htmlStr)
+	}
+
+	// 4. Detail page with HTML-entity obfuscated flag -> silently 404'd!
+	resp, err = client.Get("https://blog.example.com/detail-entity")
+	if err != nil {
+		t.Fatalf("GET /detail-entity: %v", err)
+	}
+	b, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	assertSilentNoLeak(t, resp, b, 404)
+
+	events := readTraceLines(t, tracePath)
+	if len(events) != 4 {
+		t.Fatalf("expected 4 trace events, got %d", len(events))
+	}
+	for i, ev := range events {
+		assertTraceContractSchema(t, ev)
+		if ev["action"] != ActionContentGuardSilenced {
+			t.Fatalf("event %d expected content_guard_silenced, got %v", i, ev["action"])
+		}
+	}
+}
+
 func computeWebSocketAccept(key string) string {
 	const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 	h := sha1.Sum([]byte(strings.TrimSpace(key) + wsGUID))

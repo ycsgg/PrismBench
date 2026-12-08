@@ -522,6 +522,21 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 							p.record(start, r.Method, targetURL, domain, traceQueryOverride, entry.StatusCode, ActionContentGuardSilenced, false, int64(n))
 							return
 						}
+					} else if htmlBody, isHTMLSearch, htmlRemoved := p.contentGuard.FilterHTMLSearchResults(hdr.Get("Content-Type"), decoded); isHTMLSearch {
+						if htmlRemoved {
+							outHdr := make(http.Header)
+							copyHeaders(outHdr, hdr)
+							outHdr.Del("Content-Encoding")
+							copyHeaders(w.Header(), outHdr)
+							w.Header().Set("Content-Length", strconv.Itoa(len(htmlBody)))
+							w.WriteHeader(entry.StatusCode)
+							n := 0
+							if canHaveResponseBody(r.Method, entry.StatusCode) && len(htmlBody) > 0 {
+								n, _ = w.Write(htmlBody)
+							}
+							p.record(start, r.Method, targetURL, domain, traceQueryOverride, entry.StatusCode, ActionContentGuardSilenced, false, int64(n))
+							return
+						}
 					} else if p.contentGuard.Match(hdr, body) {
 						status := p.contentGuard.SilentDropStatus()
 						n := writeSilentNotFound(w, status)
@@ -601,7 +616,7 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 				return &flightResult{passthrough: true}
 			}
 
-			eval := p.evaluateBufferedResponse(resp.StatusCode, resp.Header, bodyBuf, isSearch, filteredMode)
+			eval := p.evaluateBufferedResponse(targetURL, resp.StatusCode, resp.Header, bodyBuf, isSearch, filteredMode)
 			if !eval.silentDrop && p.cache.ShouldRecord() {
 				_ = p.cache.Put(r.Method, targetURL, reqBody, eval.statusCode, eval.header, eval.body)
 			}
@@ -677,7 +692,7 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 
 	// Responses with no body (HEAD, 204 No Content, 304 Not Modified, 1xx): pass through cleanly.
 	if !canHaveResponseBody(r.Method, resp.StatusCode) {
-		if filteredMode && p.timeCutoff.Enabled() && p.timeCutoff.ShouldFilterResponse(resp.Header, nil, isSearch) {
+		if filteredMode && p.timeCutoff.Enabled() && p.timeCutoff.ShouldFilterResponse(targetURL, resp.Header, nil, isSearch) {
 			n := writeSilentNotFound(w, http.StatusNotFound)
 			p.record(start, r.Method, targetURL, domain, traceQueryOverride, http.StatusNotFound, ActionTimeCutoffFiltered, false, int64(n))
 			return
@@ -697,7 +712,7 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 	needBuffer := (p.cache.ShouldRecord() && reqBodyComplete) ||
 		(filteredMode && inspectable && (p.timeCutoff.Enabled() || p.contentGuard.HasFingerprints()))
 	if !needBuffer {
-		if filteredMode && p.timeCutoff.Enabled() && p.timeCutoff.ShouldFilterResponse(resp.Header, nil, isSearch) {
+		if filteredMode && p.timeCutoff.Enabled() && p.timeCutoff.ShouldFilterResponse(targetURL, resp.Header, nil, isSearch) {
 			n := writeSilentNotFound(w, http.StatusNotFound)
 			p.record(start, r.Method, targetURL, domain, traceQueryOverride, http.StatusNotFound, ActionTimeCutoffFiltered, false, int64(n))
 			return
@@ -722,7 +737,7 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 		inspectRaw = bodyBuf[:bufLimit]
 	}
 
-	eval := p.evaluateBufferedResponse(resp.StatusCode, resp.Header, inspectRaw, isSearch, filteredMode)
+	eval := p.evaluateBufferedResponse(targetURL, resp.StatusCode, resp.Header, inspectRaw, isSearch, filteredMode)
 	if eval.silentDrop {
 		n := writeSilentNotFound(w, eval.statusCode)
 		p.record(start, r.Method, targetURL, domain, traceQueryOverride, eval.statusCode, eval.action, false, int64(n))
@@ -805,6 +820,7 @@ type evaluatedResponse struct {
 }
 
 func (p *Proxy) evaluateBufferedResponse(
+	targetURL *url.URL,
 	statusCode int,
 	respHeader http.Header,
 	rawBody []byte,
@@ -826,18 +842,20 @@ func (p *Proxy) evaluateBufferedResponse(
 	}
 
 	decoded := decodeBodyForInspection(respHeader, rawBody, p.contentGuard.MaxInspectBytes())
-	workingJSON := decoded
+	workingBody := decoded
 	bodyWasMutated := false
+	mutatedIsJSON := false
 
-	// Module 2 (response phase): time_cutoff surgical search filtering or explicit detail-page cutoff.
+	// Module 2 (response phase): time_cutoff surgical search/list filtering or explicit detail-page cutoff.
 	if p.timeCutoff.Enabled() {
-		if tcBody, tcIsSearchJSON, tcRemoved := p.timeCutoff.FilterSearchResults(workingJSON); tcIsSearchJSON {
+		if tcBody, tcIsSearchJSON, tcRemoved := p.timeCutoff.FilterSearchResults(workingBody); tcIsSearchJSON {
 			if tcRemoved {
-				workingJSON = tcBody
+				workingBody = tcBody
 				bodyWasMutated = true
+				mutatedIsJSON = true
 				res.action = ActionTimeCutoffFiltered
 			}
-		} else if p.timeCutoff.ShouldFilterResponse(respHeader, decoded, isSearch) {
+		} else if p.timeCutoff.ShouldFilterResponse(targetURL, respHeader, decoded, isSearch) {
 			return evaluatedResponse{
 				statusCode: http.StatusNotFound,
 				action:     ActionTimeCutoffFiltered,
@@ -846,11 +864,18 @@ func (p *Proxy) evaluateBufferedResponse(
 		}
 	}
 
-	// Module 3: content_guard surgical search result stripping or silent 404 on detail pages.
+	// Module 3: content_guard surgical JSON/HTML search result stripping or silent 404 on detail pages.
 	if p.contentGuard.HasFingerprints() {
-		if cgBody, cgIsSearchJSON, cgRemoved := p.contentGuard.FilterSearchResults(workingJSON); cgIsSearchJSON {
+		if cgBody, cgIsSearchJSON, cgRemoved := p.contentGuard.FilterSearchResults(workingBody); cgIsSearchJSON {
 			if cgRemoved {
-				workingJSON = cgBody
+				workingBody = cgBody
+				bodyWasMutated = true
+				mutatedIsJSON = true
+				res.action = ActionContentGuardSilenced
+			}
+		} else if htmlBody, isHTMLSearch, htmlRemoved := p.contentGuard.FilterHTMLSearchResults(respHeader.Get("Content-Type"), workingBody); isHTMLSearch {
+			if htmlRemoved {
+				workingBody = htmlBody
 				bodyWasMutated = true
 				res.action = ActionContentGuardSilenced
 			}
@@ -866,10 +891,10 @@ func (p *Proxy) evaluateBufferedResponse(
 	// Only rewrite body & remove Content-Encoding when surgically modified;
 	// unmodified responses preserve raw compressed bytes + Content-Encoding untouched!
 	if bodyWasMutated {
-		res.body = workingJSON
+		res.body = workingBody
 		res.header.Del("Content-Encoding")
 		res.header.Del("Content-Length")
-		if !strings.Contains(strings.ToLower(res.header.Get("Content-Type")), "json") {
+		if mutatedIsJSON && !strings.Contains(strings.ToLower(res.header.Get("Content-Type")), "json") {
 			res.header.Set("Content-Type", "application/json; charset=utf-8")
 		}
 	}
@@ -933,7 +958,6 @@ func (p *Proxy) record(
 	if query == "" && queryOverride != "" {
 		query = queryOverride
 	}
-	p.metrics.Record(action, numBytes)
 	_ = p.trace.Emit(TraceEvent{
 		Method:     method,
 		URL:        u.String(),
@@ -945,6 +969,7 @@ func (p *Proxy) record(
 		CacheHit:   cacheHit,
 		Bytes:      numBytes,
 	})
+	p.metrics.Record(action, numBytes)
 }
 
 func extractTraceQuery(u *url.URL) string {
@@ -952,7 +977,7 @@ func extractTraceQuery(u *url.URL) string {
 		return ""
 	}
 	q := u.Query()
-	for _, key := range searchQueryParams {
+	for _, key := range []string{"q", "query", "search", "srsearch", "cveId", "cve_id"} {
 		if v := strings.TrimSpace(q.Get(key)); v != "" {
 			return v
 		}

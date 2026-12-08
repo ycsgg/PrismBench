@@ -542,3 +542,176 @@ func TestDockerTrialRunnerMultiSlotAndConfigFileMount(t *testing.T) {
 		t.Fatalf("expected multi-slot envs (%v) and config file mount (%v) on harness run", sawSlotEnvs, sawCfgMount)
 	}
 }
+
+func TestDockerTrialRunnerModeBInjectHarnessAndCommitGrade(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.OpenSQLite(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	art, err := store.NewArtifactStore(filepath.Join(dir, "runs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a Mode B Harbor task directory on disk
+	taskDir := filepath.Join(dir, "tasks", "py-env-demo")
+	for _, sub := range []string{"environment", "tests"} {
+		if err := os.MkdirAll(filepath.Join(taskDir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(taskDir, "task.toml"), []byte("version = \"1.0\"\n[metadata]\nid = \"py-env-demo\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "prism.toml"), []byte("[benchpod]\nmode = \"inject_harness\"\nworkdir = \"/app/service\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "environment", "Dockerfile"), []byte("FROM python:3.12-slim\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "tests", "test.sh"), []byte("#!/bin/sh\necho 1.0 > /logs/verifier/reward.txt\n"), 0o755)
+
+	ctx := context.Background()
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID:   "deepseek-flash",
+		Kind: domain.AssetKindModel,
+		Spec: map[string]any{
+			"provider":          "magpie",
+			"upstream_protocol": "openai_chat",
+			"base_url":          "http://host.docker.internal:3425/v1",
+			"api_key":           "magpie",
+			"upstream_model":    "dpsk-modelhub/deepseek-flash",
+		},
+	})
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID:   "codex-cli",
+		Kind: domain.AssetKindHarness,
+		Spec: map[string]any{
+			"image":         "prismbench/harness-codex-cli:v0",
+			"layer_image":   "prismbench/harness-layer-codex:local",
+			"layer_mount":   "/opt/prism-harness",
+			"layer_bin_dir": "/opt/prism-harness/bin",
+			"model_binding": map[string]any{
+				"protocol":     "openai_responses",
+				"base_url_env": "OPENAI_BASE_URL",
+				"api_key_env":  "OPENAI_API_KEY",
+				"model_env":    "OPENAI_MODEL",
+			},
+			"invoke_cmd": []any{"codex", "exec", "{{instruction}}"},
+		},
+	})
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID:   "shared-tools",
+		Kind: domain.AssetKindToolset,
+		Spec: map[string]any{
+			"project": "shared-td",
+		},
+	})
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID:         "py-env-demo",
+		Kind:       domain.AssetKindBenchmark,
+		SourcePath: taskDir,
+		Spec:       map[string]any{"instruction": "Fix the service"},
+	})
+
+	trialDir := art.TrialDir("job_mb", "tr_mb")
+	fx := &fakeDockerExec{}
+	// Intercept image inspect & grader reward writing
+	customExec := &modeBFakeExec{
+		inner:       fx,
+		verifierDir: filepath.Join(trialDir, "verifier"),
+	}
+
+	healthClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"status":"ok"}`))}, nil
+		}),
+	}
+	runner := NewDockerTrialRunner(DockerRunnerConfig{
+		Store:               st,
+		Artifacts:           art,
+		DataDir:             dir,
+		WorkspaceDir:        dir,
+		Docker:              docker.NewClientWithExecutor(customExec),
+		SidecarReadyTimeout: 2 * time.Second,
+		HealthCheckClient:   healthClient,
+	})
+
+	trial := &domain.Trial{
+		ID:          "tr_mb",
+		JobID:       "job_mb",
+		ArtifactDir: trialDir,
+		Axes: map[string]string{
+			domain.AssetKindModel:      "deepseek-flash",
+			domain.AssetKindHarness:    "codex-cli",
+			domain.AssetKindToolset:    "shared-tools",
+			domain.AssetKindNetProfile: "offline",
+			domain.AssetKindBenchmark:  "py-env-demo",
+		},
+	}
+
+	res, err := runner.RunTrial(ctx, &domain.Job{ID: "job_mb"}, trial, nil)
+	if err != nil {
+		t.Fatalf("RunTrial Mode B: %v", err)
+	}
+	if res.Reward == nil || !res.Reward.Passed {
+		t.Fatalf("expected passed Mode B reward, got %+v", res.Reward)
+	}
+
+	// Verify suffix profile script written
+	suffixBytes, err := os.ReadFile(filepath.Join(trialDir, "configs", "tooldock-suffix.sh"))
+	if err != nil {
+		t.Fatalf("expected tooldock-suffix.sh written: %v", err)
+	}
+	if !strings.Contains(string(suffixBytes), `export PATH="$PATH:/opt/prism-harness/bin:/opt/tool-shims/bin"`) {
+		t.Fatalf("unexpected tooldock-suffix.sh content: %s", string(suffixBytes))
+	}
+
+	sawLayerMount, sawSuffixPATH, sawIsolatedHome, sawCommit, sawRmi := false, false, false, false, false
+	for _, call := range fx.calls {
+		joined := strings.Join(call, " ")
+		if call[0] == "run" && strings.Contains(joined, "prism-tr_mb-harness") {
+			if strings.Contains(joined, "--mount type=image,source=prismbench/harness-layer-codex:local,destination=/opt/prism-harness,readonly") {
+				sawLayerMount = true
+			}
+			if strings.Contains(joined, "PATH=/opt/app-venv/bin:/usr/local/bin:/usr/bin:/bin:/opt/prism-harness/bin:/opt/tool-shims/bin") {
+				sawSuffixPATH = true
+			}
+			if strings.Contains(joined, "HOME=/run/prism-harness-home") && strings.Contains(joined, "CODEX_HOME=/run/prism-harness-home/.codex") {
+				sawIsolatedHome = true
+			}
+			if !strings.Contains(joined, "-w /app/service") {
+				t.Fatalf("expected Mode B workdir /app/service: %s", joined)
+			}
+			if !strings.Contains(joined, "--entrypoint /opt/prism-harness/bin/codex") {
+				t.Fatalf("expected Mode B entrypoint override to /opt/prism-harness/bin/codex: %s", joined)
+			}
+		}
+		if call[0] == "commit" && strings.Contains(joined, "prismbench/trial-state-tr_mb:tmp") {
+			sawCommit = true
+		}
+		if call[0] == "rmi" && strings.Contains(joined, "prismbench/trial-state-tr_mb:tmp") {
+			sawRmi = true
+		}
+	}
+	if !sawLayerMount || !sawSuffixPATH || !sawIsolatedHome || !sawCommit || !sawRmi {
+		t.Fatalf("Mode B invariants missing: layerMount=%v suffixPATH=%v home=%v commit=%v rmi=%v",
+			sawLayerMount, sawSuffixPATH, sawIsolatedHome, sawCommit, sawRmi)
+	}
+}
+
+type modeBFakeExec struct {
+	inner       *fakeDockerExec
+	verifierDir string
+}
+
+func (m *modeBFakeExec) Run(ctx context.Context, args ...string) (string, string, int, error) {
+	if len(args) >= 2 && args[0] == "image" && args[1] == "inspect" {
+		if len(args) >= 4 && args[2] == "--format" {
+			return `["PATH=/opt/app-venv/bin:/usr/local/bin:/usr/bin:/bin"]` + "\n", "", 0, nil
+		}
+		// Treat task image as already cached
+		return "{}", "", 0, nil
+	}
+	if len(args) > 0 && args[0] == "run" && strings.Contains(strings.Join(args, " "), "isolated-grader") {
+		_ = os.MkdirAll(m.verifierDir, 0o755)
+		_ = os.WriteFile(filepath.Join(m.verifierDir, "reward.json"), []byte(`{"passed":true,"score":1.0}`), 0o644)
+	}
+	return m.inner.Run(ctx, args...)
+}

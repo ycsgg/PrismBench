@@ -3,6 +3,7 @@ package docker
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -49,8 +50,11 @@ func (e *CLIExecutor) Run(ctx context.Context, args ...string) (string, string, 
 	return stdout.String(), stderr.String(), exitCode, err
 }
 
-// Mount represents a bind mount passed via `-v host:container[:ro]`.
+// Mount represents a container mount:
+//   - Type "" / "bind" / "volume": passed via `-v HostPath:ContainerPath[:ro|rw]`
+//   - Type "image": Docker 28+ OCI image mount passed via `--mount type=image,source=...,destination=...[,readonly]`
 type Mount struct {
+	Type          string
 	HostPath      string
 	ContainerPath string
 	ReadOnly      bool
@@ -111,6 +115,56 @@ func (c *Client) Ping(ctx context.Context) error {
 func (c *Client) ImageExists(ctx context.Context, image string) bool {
 	_, _, _, err := c.exec.Run(ctx, "image", "inspect", image)
 	return err == nil
+}
+
+// InspectImageEnv returns the environment variables configured on an OCI image as a map.
+func (c *Client) InspectImageEnv(ctx context.Context, image string) (map[string]string, error) {
+	stdout, stderr, _, err := c.exec.Run(ctx, "image", "inspect", "--format", "{{json .Config.Env}}", image)
+	if err != nil {
+		return nil, fmt.Errorf("docker image inspect env %q: %w (%s)", image, err, strings.TrimSpace(stderr))
+	}
+	trimmed := strings.TrimSpace(stdout)
+	out := map[string]string{}
+	if trimmed == "" || trimmed == "null" {
+		return out, nil
+	}
+	var envList []string
+	if err := json.Unmarshal([]byte(trimmed), &envList); err != nil {
+		return nil, fmt.Errorf("parse image env json for %q: %w", image, err)
+	}
+	for _, entry := range envList {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			out[k] = v
+		}
+	}
+	return out, nil
+}
+
+// CommitContainer snapshots a container's writable rootfs layer into a new image tag.
+func (c *Client) CommitContainer(ctx context.Context, container, repoTag string) error {
+	_, stderr, _, err := c.exec.Run(ctx, "commit", container, repoTag)
+	if err != nil {
+		return fmt.Errorf("docker commit %q -> %q: %w (%s)", container, repoTag, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// RemoveImage deletes a local Docker image tag. Ignores not-found errors cleanly.
+func (c *Client) RemoveImage(ctx context.Context, image string, force bool) error {
+	args := []string{"rmi"}
+	if force {
+		args = append(args, "-f")
+	}
+	args = append(args, image)
+	_, stderr, _, err := c.exec.Run(ctx, args...)
+	if err != nil {
+		lower := strings.ToLower(stderr)
+		if strings.Contains(lower, "no such image") || strings.Contains(lower, "not found") {
+			return nil
+		}
+		return fmt.Errorf("docker rmi %q: %w (%s)", image, err, strings.TrimSpace(stderr))
+	}
+	return nil
 }
 
 // BuildImage builds a Docker image from contextDir using dockerfilePath (optional).
@@ -453,6 +507,14 @@ func buildRunArgs(opts RunOptions, detached bool) []string {
 	}
 	args = append(args, formatLabelArgs(opts.Labels)...)
 	for _, m := range opts.Mounts {
+		if m.Type == "image" {
+			spec := fmt.Sprintf("type=image,source=%s,destination=%s", m.HostPath, m.ContainerPath)
+			if m.ReadOnly {
+				spec += ",readonly"
+			}
+			args = append(args, "--mount", spec)
+			continue
+		}
 		mode := "rw"
 		if m.ReadOnly {
 			mode = "ro"

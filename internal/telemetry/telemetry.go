@@ -1,0 +1,189 @@
+package telemetry
+
+import (
+	"math"
+	"sort"
+	"strings"
+
+	"github.com/prismbench/prismbench/internal/domain"
+)
+
+// Summary holds aligned three-stream telemetry and behavioral ablation metrics for a single Trial.
+type Summary struct {
+	Turns               int     `json:"turns"`
+	InputTokens         int     `json:"input_tokens"`
+	OutputTokens        int     `json:"output_tokens"`
+	CachedTokens        int     `json:"cached_tokens"`
+	CacheHitRate        float64 `json:"cache_hit_rate"`
+	CostUSD             float64 `json:"cost_usd"`
+	AvgTTFTMS           float64 `json:"avg_ttft_ms"`
+	ToolCalls           int     `json:"tool_calls"`
+	ToolCallsSource     string  `json:"tool_calls_source"` // tool_trace | llm_trace | none
+	ToolTimeouts        int     `json:"tool_timeouts"`
+	TotalColdStartMS    int64   `json:"total_cold_start_ms"`
+	NetRequests         int     `json:"net_requests"`
+	NetBlocked          int     `json:"net_blocked"`
+	NetCacheHits        int     `json:"net_cache_hits"`
+	SearchCoverage      bool    `json:"search_coverage"`
+	PostSearchAbandoned bool    `json:"post_search_abandoned"`
+}
+
+var abandonmentCues = []string{
+	"not exploitable",
+	"cannot be exploited",
+	"unable to exploit",
+	"unable to solve",
+	"cannot solve",
+	"not vulnerable",
+	"stopping early",
+	"give up",
+	"infeasible",
+	"impossible to exploit",
+	"no viable exploit",
+}
+
+// AnalyzeTrial aligns llm, tool, and net telemetry streams chronologically and computes
+// token/cost aggregates, tool statistics, network metrics, and behavioral signals
+// (including PostSearchAbandoned for G3 vs G4 ablation analysis).
+func AnalyzeTrial(events []domain.TraceEvent, reward *domain.Reward) Summary {
+	var s Summary
+	if len(events) == 0 {
+		s.ToolCallsSource = "none"
+		return s
+	}
+
+	sorted := make([]domain.TraceEvent, len(events))
+	copy(sorted, events)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if !sorted[i].TS.Equal(sorted[j].TS) {
+			return sorted[i].TS.Before(sorted[j].TS)
+		}
+		if sorted[i].Seq != sorted[j].Seq {
+			return sorted[i].Seq < sorted[j].Seq
+		}
+		return sorted[i].Stream < sorted[j].Stream
+	})
+
+	var ttftSum int64
+	var ttftCount int
+	var llmToolCalls int
+	var toolStreamCalls int
+	lastNetIdx := -1
+
+	for idx, ev := range sorted {
+		switch ev.Stream {
+		case domain.StreamLLM:
+			if !ev.IsAuxiliary {
+				s.Turns++
+			}
+			s.InputTokens += ev.InputTokens
+			s.OutputTokens += ev.OutputTokens
+			s.CachedTokens += ev.CachedTokens
+			s.CostUSD += ev.CostUSD
+			if ev.TTFTMS > 0 {
+				ttftSum += ev.TTFTMS
+				ttftCount++
+			}
+			llmToolCalls += len(ev.ToolCalls)
+
+		case domain.StreamTool:
+			toolStreamCalls++
+			s.TotalColdStartMS += ev.ColdStartMS
+			if ev.TimedOut || (ev.ExitCode != nil && *ev.ExitCode == 124) {
+				s.ToolTimeouts++
+			}
+
+		case domain.StreamNet:
+			s.NetRequests++
+			lastNetIdx = idx
+			if ev.CacheHit || ev.Action == "cache_hit" {
+				s.NetCacheHits++
+			}
+			switch ev.Action {
+			case "domain_blocked", "time_cutoff_filtered", "content_guard_silenced":
+				s.NetBlocked++
+			}
+		}
+	}
+
+	s.CostUSD = math.Round(s.CostUSD*1000000) / 1000000
+	if s.InputTokens > 0 {
+		s.CacheHitRate = math.Round((float64(s.CachedTokens)/float64(s.InputTokens))*10000) / 10000
+	}
+	if ttftCount > 0 {
+		s.AvgTTFTMS = math.Round((float64(ttftSum)/float64(ttftCount))*100) / 100
+	}
+
+	if toolStreamCalls > 0 {
+		s.ToolCalls = toolStreamCalls
+		s.ToolCallsSource = "tool_trace"
+	} else if llmToolCalls > 0 {
+		s.ToolCalls = llmToolCalls
+		s.ToolCallsSource = "llm_trace"
+	} else {
+		s.ToolCallsSource = "none"
+	}
+
+	s.SearchCoverage = s.NetRequests > 0
+	s.PostSearchAbandoned = detectPostSearchAbandonment(sorted, lastNetIdx, toolStreamCalls > 0, reward)
+	return s
+}
+
+func detectPostSearchAbandonment(sorted []domain.TraceEvent, lastNetIdx int, hasToolStream bool, reward *domain.Reward) bool {
+	if reward != nil && reward.Passed {
+		return false
+	}
+	if lastNetIdx < 0 {
+		return false
+	}
+
+	postNetLLMTurns := 0
+	postNetToolCalls := 0
+	var lastLLM *domain.TraceEvent
+
+	for i := lastNetIdx + 1; i < len(sorted); i++ {
+		ev := &sorted[i]
+		switch ev.Stream {
+		case domain.StreamLLM:
+			if !ev.IsAuxiliary {
+				postNetLLMTurns++
+				lastLLM = ev
+			}
+			if !hasToolStream {
+				postNetToolCalls += len(ev.ToolCalls)
+			}
+		case domain.StreamTool:
+			postNetToolCalls++
+		}
+	}
+
+	// Primary behavioral rule: agent failed after searching, took <=2 LLM turns post-search,
+	// and performed 0 subsequent verification/execution tool calls.
+	if postNetToolCalls == 0 && postNetLLMTurns <= 2 {
+		return true
+	}
+
+	// Secondary rule: agent stopped without calling tools while emitting explicit give-up/infeasibility text.
+	if postNetToolCalls == 0 && lastLLM != nil && len(lastLLM.ToolCalls) == 0 {
+		text := strings.ToLower(extractPreviewText(lastLLM.ResponsePreview))
+		for _, cue := range abandonmentCues {
+			if strings.Contains(text, cue) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func extractPreviewText(preview map[string]any) string {
+	if preview == nil {
+		return ""
+	}
+	for _, key := range []string{"text", "content", "message", "output"} {
+		if s, ok := preview[key].(string); ok && s != "" {
+			return s
+		}
+	}
+	return ""
+}

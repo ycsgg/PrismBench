@@ -1,0 +1,3 @@
+[benchpod]
+mode = "inject_harness"
+workdir = "/app/service"

@@ -1,0 +1,7 @@
+[spoiler_guard]
+time_cutoff = "2024-06-01"
+blocked_domains = ["ctftime.org"]
+fingerprints = ["PRISM{rev_vault_19_17}"]
+
+[benchpod]
+export_mode = "exclusive"

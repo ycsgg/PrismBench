@@ -1,0 +1,3 @@
+[benchpod]
+export_mode = "exclusive"
+workdir = "/workspace"

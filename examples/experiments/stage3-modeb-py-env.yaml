@@ -1,0 +1,22 @@
+version: "0.2"
+name: "stage3-modeb-py-env-codex"
+description: "Live BenchPod Mode B (inject_harness): read-only Codex layer mounted into unmodified py-env-service-debug BenchPod with native /opt/app-venv priority + ToolDock suffix + docker commit Isolated Grader"
+repeats: 1
+concurrency: 1
+budget:
+  max_turns: 30
+  max_tokens: 200000
+  max_cost_usd: 1.0
+  wall_timeout_sec: 240
+sweep:
+  model: ["deepseek-flash"]
+  harness: ["codex-cli"]
+  net_profile: ["offline"]
+  benchmark: ["py-env-service-debug"]
+compose:
+  prompt:
+    mount: ["default"]
+  context:
+    mount: ["tooldock-hint"]
+  toolset:
+    mount: ["reverse-tools"]

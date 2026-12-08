@@ -1,0 +1,20 @@
+version = "1.0"
+
+[metadata]
+id = "py-env-service-debug"
+name = "Custom-Environment Python Service Debugging"
+description = "Diagnose and fix configuration precedence, route canonicalization, and multi-tenant cache isolation bugs in a Python service running from a custom virtualenv."
+tags = ["python", "debugging", "caching", "routing", "benchpod-mode-b", "harbor-v1"]
+difficulty = "medium"
+author = "PrismBench"
+
+[agent]
+timeout_sec = 600
+
+[verifier]
+timeout_sec = 120
+
+[environment]
+build_timeout_sec = 300
+cpus = 2
+memory_mb = 2048

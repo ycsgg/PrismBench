@@ -163,3 +163,53 @@ func TestWaitForHTTPHealthAndFile(t *testing.T) {
 		t.Fatalf("WaitForFile: %v", err)
 	}
 }
+
+func TestImageMountInspectEnvCommitAndRemoveImage(t *testing.T) {
+	fx := &fakeExecutor{
+		fn: func(args []string) (string, string, int, error) {
+			if len(args) >= 2 && args[0] == "image" && args[1] == "inspect" {
+				return `["PATH=/opt/app-venv/bin:/usr/local/bin:/usr/bin:/bin","PYTHON_VERSION=3.12"]` + "\n", "", 0, nil
+			}
+			if len(args) > 0 && args[0] == "run" {
+				return "cid_modeb\n", "", 0, nil
+			}
+			return "", "", 0, nil
+		},
+	}
+	cli := NewClientWithExecutor(fx)
+	ctx := context.Background()
+
+	env, err := cli.InspectImageEnv(ctx, "prismbench/task-py:abc")
+	if err != nil {
+		t.Fatalf("InspectImageEnv: %v", err)
+	}
+	if env["PATH"] != "/opt/app-venv/bin:/usr/local/bin:/usr/bin:/bin" {
+		t.Fatalf("unexpected image PATH: %q", env["PATH"])
+	}
+
+	_, err = cli.RunDetached(ctx, RunOptions{
+		Name:  "prism-tr-modeb",
+		Image: "prismbench/task-py:abc",
+		Mounts: []Mount{
+			{Type: "image", HostPath: "prismbench/harness-layer-codex:local", ContainerPath: "/opt/prism-harness", ReadOnly: true},
+			{HostPath: "/tmp/ws", ContainerPath: "/workspace", ReadOnly: false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunDetached: %v", err)
+	}
+	runLine := strings.Join(fx.calls[1].args, " ")
+	if !strings.Contains(runLine, "--mount type=image,source=prismbench/harness-layer-codex:local,destination=/opt/prism-harness,readonly") {
+		t.Fatalf("expected type=image readonly mount in docker run args: %s", runLine)
+	}
+	if !strings.Contains(runLine, "-v /tmp/ws:/workspace:rw") {
+		t.Fatalf("expected workspace bind mount in docker run args: %s", runLine)
+	}
+
+	if err := cli.CommitContainer(ctx, "prism-tr-modeb", "prismbench/trial-state-tr:tmp"); err != nil {
+		t.Fatalf("CommitContainer: %v", err)
+	}
+	if err := cli.RemoveImage(ctx, "prismbench/trial-state-tr:tmp", true); err != nil {
+		t.Fatalf("RemoveImage: %v", err)
+	}
+}

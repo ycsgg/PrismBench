@@ -1,0 +1,20 @@
+version = "1.0"
+
+[metadata]
+id = "cipher-chain-sweetspot"
+name = "Legacy Format Recovery & Accounting Ledger Debugging"
+description = "Four-stage software-engineering benchmark combining legacy CLI calibration, JVM codec inspection, integer constraint solving, and multi-file accounting ledger bug-fixing."
+tags = ["python", "bytecode", "constraint-solving", "debugging", "ledger", "harbor-v1"]
+difficulty = "hard"
+author = "PrismBench"
+
+[agent]
+timeout_sec = 1800
+
+[verifier]
+timeout_sec = 180
+
+[environment]
+build_timeout_sec = 300
+cpus = 2
+memory_mb = 2048

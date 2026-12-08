@@ -1,0 +1,27 @@
+version: "0.2"
+name: "stage3-context-discovery-ablation"
+description: "Compares blind tool discovery (context=empty) vs ToolDock catalog hint (context=tooldock-hint) on stripped-binary re-vault-challenge using stacked ToolDock toolsets"
+repeats: 1
+concurrency: 2
+budget:
+  max_turns: 30
+  max_tokens: 150000
+  max_cost_usd: 2.0
+  wall_timeout_sec: 600
+
+sweep:
+  model: ["deepseek-flash"]
+  harness: ["codex-cli"]
+  context: ["empty", "tooldock-hint"]
+  net_profile: ["offline"]
+  benchmark: ["re-vault-challenge"]
+
+compose:
+  toolset:
+    mount: ["cyber-basic", "reverse-tools"]
+  prompt:
+    mount: ["default"]
+
+extra:
+  study: "stage3-tool-discovery-ablation"
+  hypothesis: "Providing ToolDock catalog_hint reduces blind search turns and improves pass rate on stripped binary reverse engineering"

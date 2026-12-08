@@ -153,3 +153,58 @@ func TestRunOracleIsolatesSolveFromTestsAndGrades(t *testing.T) {
 		t.Fatalf("missing lifecycle stages: build=%v seed=%v solve=%v grader=%v", sawBuild, sawSeed, sawSolve, sawGrader)
 	}
 }
+
+func TestModeBRunOracleCommitGradeAndCleanup(t *testing.T) {
+	taskDir := filepath.Join(t.TempDir(), "py-service")
+	for _, sub := range []string{"environment", "tests", "solution"} {
+		if err := os.MkdirAll(filepath.Join(taskDir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(taskDir, "task.toml"), []byte("version = \"1.0\"\n[metadata]\nid = \"py-service\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "prism.toml"), []byte("[benchpod]\nmode = \"inject_harness\"\nworkdir = \"/app/service\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "environment", "Dockerfile"), []byte("FROM python:3.12-slim\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "solution", "solve.sh"), []byte("#!/bin/sh\necho fixed > /app/service/ok\n"), 0o755)
+	_ = os.WriteFile(filepath.Join(taskDir, "tests", "test.sh"), []byte("#!/bin/sh\necho 1.0 > /logs/verifier/reward.txt\n"), 0o755)
+
+	fx := &fakeDockerExec{
+		onGraderRun: func(verifierDir string) {
+			_ = os.WriteFile(filepath.Join(verifierDir, "reward.json"), []byte(`{"passed":true,"score":1.0}`), 0o644)
+		},
+	}
+
+	mgr := NewManager(docker.NewClientWithExecutor(fx), "")
+	handle, err := mgr.ResolveTask(taskDir)
+	if err != nil {
+		t.Fatalf("ResolveTask: %v", err)
+	}
+	if handle.BenchPodMode != BenchPodModeInjectHarness || handle.BenchPodWorkDir != "/app/service" {
+		t.Fatalf("unexpected benchpod mode/workdir: %q / %q", handle.BenchPodMode, handle.BenchPodWorkDir)
+	}
+
+	res, err := mgr.RunOracle(context.Background(), taskDir)
+	if err != nil {
+		t.Fatalf("RunOracle Mode B: %v", err)
+	}
+	if !res.Passed || res.Score != 1.0 {
+		t.Fatalf("expected passed Mode B oracle, got %+v", res)
+	}
+
+	// Verify commit -> rm solve container -> grader from committed snapshot -> rmi snapshot
+	commitIdx, graderIdx, rmiIdx := -1, -1, -1
+	for i, call := range fx.calls {
+		joined := strings.Join(call, " ")
+		if call[0] == "commit" && strings.Contains(joined, "prismbench/trial-state-") {
+			commitIdx = i
+		}
+		if call[0] == "run" && strings.Contains(joined, "isolated-grader") && strings.Contains(joined, "prismbench/trial-state-") {
+			graderIdx = i
+		}
+		if call[0] == "rmi" && strings.Contains(joined, "prismbench/trial-state-") {
+			rmiIdx = i
+		}
+	}
+	if commitIdx < 0 || graderIdx < 0 || rmiIdx < 0 || !(commitIdx < graderIdx && graderIdx < rmiIdx) {
+		t.Fatalf("expected commit < grader(on snapshot) < rmi, got commit=%d grader=%d rmi=%d", commitIdx, graderIdx, rmiIdx)
+	}
+}

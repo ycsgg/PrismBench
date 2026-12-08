@@ -1,0 +1,10 @@
+id: skill-tooldock
+kind: context
+name: ToolDock Operational Skill
+description: Full ToolDock tool discovery + mounts a practical SKILL.md guide teaching toolrun --list, pod-targeted execution, and shim workflows.
+tags: ["discovery", "skill", "tooldock"]
+spec:
+  discovery: skill
+  include_tooldock_skill: true
+  instructions: |
+    Before writing manual parsers or assuming a CLI tool is missing, inspect mounted ToolDock capabilities with `toolrun --list`.

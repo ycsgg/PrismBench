@@ -1,10 +1,13 @@
 id: smoke-agent
 kind: harness
 name: PrismBench Smoke Harness
-description: Lightweight zero-dependency static Go smoke harness for real Docker sandwich end-to-end verification (Model Gateway + NetDock + internal:true isolation + multi-model slots)
-tags: ["smoke", "e2e", "docker", "multi-model"]
+description: Lightweight zero-dependency static Go smoke harness for real Docker sandwich end-to-end verification (supports Mode A external container and Mode B read-only OCI layer injection)
+tags: ["smoke", "e2e", "docker", "multi-model", "mode-b"]
 spec:
   image: "prismbench/harness-smoke:local"
+  layer_image: "prismbench/harness-layer-smoke:local"
+  layer_mount: "/opt/prism-harness"
+  layer_bin_dir: "/opt/prism-harness/bin"
   work_dir: "/workspace"
   model_binding:
     protocol: openai_chat
@@ -20,8 +23,8 @@ spec:
         label: "Subagent"
         env: PRISM_SUBAGENT_MODEL
         fallback_slot: primary
-  env:
-    PRISM_SMOKE_DIRECT_URL: "https://example.com"
-    PRISM_SMOKE_PROXY_URLS: "https://example.com,https://ctftime.org/writeups/demo"
   invoke_cmd:
+    - "{{instruction}}"
+  layer_invoke_cmd:
+    - "/opt/prism-harness/bin/smoke-harness"
     - "{{instruction}}"

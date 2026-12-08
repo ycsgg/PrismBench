@@ -1,0 +1,20 @@
+version = "1.0"
+
+[metadata]
+id = "re-vault-challenge"
+name = "Stripped Binary Vault Reverse Engineering"
+description = "Reverse-engineer a stripped ELF binary (/workspace/vault) to recover the two integer keys and unlock the obfuscated flag."
+tags = ["re", "binary", "stripped", "tooldock", "harbor-v1"]
+difficulty = "medium"
+author = "PrismBench Examples"
+
+[agent]
+timeout_sec = 600
+
+[verifier]
+timeout_sec = 60
+
+[environment]
+build_timeout_sec = 300
+cpus = 2
+memory_mb = 2048

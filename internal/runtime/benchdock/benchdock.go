@@ -18,9 +18,11 @@ import (
 )
 
 const (
-	DefaultFallbackImage   = "debian:bookworm-slim"
-	DefaultVerifierTimeout = 120 * time.Second
-	DefaultSolveTimeout    = 300 * time.Second
+	DefaultFallbackImage      = "debian:bookworm-slim"
+	DefaultVerifierTimeout    = 120 * time.Second
+	DefaultSolveTimeout       = 300 * time.Second
+	BenchPodModeExternal      = "external"
+	BenchPodModeInjectHarness = "inject_harness"
 )
 
 // TaskHandle holds parsed Harbor metadata, resolved paths, and image tag for a benchmark task.
@@ -33,6 +35,8 @@ type TaskHandle struct {
 	HasSolveScript  bool
 	VerifierTimeout time.Duration
 	SolveTimeout    time.Duration
+	BenchPodMode    string // "external" (Mode A default) | "inject_harness" (Mode B)
+	BenchPodWorkDir string // Working directory inside BenchPod (default "/workspace")
 	TargetCmd       []string
 	TargetPort      int
 }
@@ -115,10 +119,23 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 		}
 	}
 
+	benchPodMode := BenchPodModeExternal
+	benchPodWorkDir := "/workspace"
 	var targetCmd []string
 	targetPort := 0
 	if ht.PrismConfig != nil {
 		if bp, ok := ht.PrismConfig["benchpod"].(map[string]any); ok {
+			if modeStr, ok := bp["mode"].(string); ok && strings.TrimSpace(modeStr) != "" {
+				switch strings.ToLower(strings.TrimSpace(modeStr)) {
+				case BenchPodModeInjectHarness:
+					benchPodMode = BenchPodModeInjectHarness
+				default:
+					benchPodMode = BenchPodModeExternal
+				}
+			}
+			if wd, ok := bp["workdir"].(string); ok && strings.TrimSpace(wd) != "" {
+				benchPodWorkDir = strings.TrimSpace(wd)
+			}
 			targetCmd = toStringSlice(bp["target_cmd"])
 			targetPort = toInt(bp["target_port"])
 		}
@@ -136,6 +153,8 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 		HasSolveScript:  fileExists(solveScriptPath),
 		VerifierTimeout: verifierTimeout,
 		SolveTimeout:    solveTimeout,
+		BenchPodMode:    benchPodMode,
+		BenchPodWorkDir: benchPodWorkDir,
 		TargetCmd:       targetCmd,
 		TargetPort:      targetPort,
 	}, nil
@@ -335,6 +354,49 @@ func (m *Manager) Grade(ctx context.Context, handle *TaskHandle, opts GradeOptio
 	return reward, nil
 }
 
+// CommitAndGrade implements Mode B (`inject_harness`) isolated grading for tasks where
+// edits occur anywhere inside the BenchPod rootfs (e.g. `/app/service/`, `/etc/...`).
+// It stops & commits the BenchPod container into a temporary snapshot image, immediately
+// removes the BenchPod container, runs the Isolated Grader (`tests/test.sh` mounted `:ro`)
+// on that committed snapshot, and removes the temporary image in `defer`.
+func (m *Manager) CommitAndGrade(
+	ctx context.Context,
+	handle *TaskHandle,
+	containerName string,
+	opts GradeOptions,
+) (*domain.Reward, error) {
+	if handle == nil {
+		return nil, fmt.Errorf("task handle is nil")
+	}
+	slug := sanitizeImageName(opts.TrialID)
+	if slug == "" {
+		slug = strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
+	}
+	tmpTag := fmt.Sprintf("prismbench/trial-state-%s:tmp", slug)
+
+	// Ensure container is stopped cleanly before committing
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = m.docker.StopContainer(stopCtx, containerName, 2)
+	stopCancel()
+
+	if err := m.docker.CommitContainer(ctx, containerName, tmpTag); err != nil {
+		_ = m.docker.RemoveContainer(context.Background(), containerName, true)
+		return nil, fmt.Errorf("commit benchpod container %q: %w", containerName, err)
+	}
+	// Remove the BenchPod container immediately after commit so only the Isolated Grader runs next.
+	_ = m.docker.RemoveContainer(context.Background(), containerName, true)
+
+	defer func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = m.docker.RemoveImage(cleanCtx, tmpTag, true)
+	}()
+
+	snapshotHandle := *handle
+	snapshotHandle.ImageTag = tmpTag
+	return m.Grade(ctx, &snapshotHandle, opts)
+}
+
 // RunOracle validates task solvability end-to-end by seeding a clean workspace from the
 // task image, running `solution/solve.sh` inside the task container, and grading with
 // the Isolated Grader (`tests/test.sh`).
@@ -411,13 +473,18 @@ func (m *Manager) RunOracle(ctx context.Context, taskDir string) (*OracleResult,
 	solveCtx, solveCancel := context.WithTimeout(ctx, handle.SolveTimeout)
 	defer solveCancel()
 
+	workDir := handle.BenchPodWorkDir
+	if workDir == "" {
+		workDir = "/workspace"
+	}
+
 	solveLabels := cloneMap(labels)
 	solveLabels["prismbench.role"] = "oracle-solve"
 	if _, err := m.docker.RunDetached(solveCtx, docker.RunOptions{
 		Name:       solveName,
 		Image:      imageTag,
 		Network:    netName,
-		WorkDir:    "/workspace",
+		WorkDir:    workDir,
 		Entrypoint: []string{"sh"},
 		Cmd:        []string{"/solution/solve.sh"},
 		Mounts: []docker.Mount{
@@ -432,21 +499,30 @@ func (m *Manager) RunOracle(ctx context.Context, taskDir string) (*OracleResult,
 	solveExit, solveWaitErr := m.docker.WaitContainer(solveCtx, solveName)
 	logCtx, logCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	solveLogs, _ := m.docker.Logs(logCtx, solveName)
-	_ = m.docker.RemoveContainer(logCtx, solveName, true)
 	logCancel()
 
 	if solveWaitErr != nil && solveExit < 0 {
+		_ = m.docker.RemoveContainer(context.Background(), solveName, true)
 		return nil, fmt.Errorf("oracle solve wait failed: %w", solveWaitErr)
 	}
 
-	// Grade via post-trial Isolated Grader (`tests/test.sh`)
-	reward, err := m.Grade(ctx, handle, GradeOptions{
+	gradeOpts := GradeOptions{
 		TrialID:      oracleTrialID,
 		NetworkName:  netName,
 		WorkspaceDir: workspaceDir,
 		VerifierDir:  verifierDir,
 		Labels:       labels,
-	})
+	}
+
+	var reward *domain.Reward
+	if handle.BenchPodMode == BenchPodModeInjectHarness {
+		// Mode B: commit rootfs edits (e.g. /app/service/...) into temp image, then run Isolated Grader!
+		reward, err = m.CommitAndGrade(ctx, handle, solveName, gradeOpts)
+	} else {
+		// Mode A: remove solve container immediately, grade from base task image + /workspace
+		_ = m.docker.RemoveContainer(context.Background(), solveName, true)
+		reward, err = m.Grade(ctx, handle, gradeOpts)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("oracle grading failed: %w", err)
 	}

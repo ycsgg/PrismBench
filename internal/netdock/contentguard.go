@@ -17,21 +17,13 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-var (
-	// Recognizes HTML search result card opening tags (e.g. DuckDuckGo HTML `<div class="result results_links ...">`).
-	reHTMLResultDivOpen = regexp.MustCompile(`(?is)<div\b[^>]*\bclass\s*=\s*["'](?:[^"']*\s)?(?:result|web-result)(?:\s[^"']*)?["'][^>]*>`)
-	reHTMLDivTag        = regexp.MustCompile(`(?is)</?div\b[^>]*>`)
-	// Strips inline highlight tags (e.g. <em>, <b>, <mark>, <span class="searchmatch">) when matching fingerprints.
-	reInlineHighlightTag = regexp.MustCompile(`(?is)</?(?:em|b|strong|mark|span)\b[^>]*>`)
-)
+// Strips inline highlight tags (e.g. <em>, <b>, <mark>, <span>) when matching fingerprints.
+var reInlineHighlightTag = regexp.MustCompile(`(?is)</?(?:em|b|strong|mark|span)\b[^>]*>`)
 
-// ContentGuard implements the independent content_guard module.
+// ContentGuard implements the independent deterministic content_guard module.
 // On fingerprint match:
-//   - For JSON search result responses (results, organic, items, hits, vulnerabilities,
-//     web.results, query.search, top-level JSON object arrays), silently removes ONLY
-//     the matching item(s) and returns 200 OK with clean items.
-//   - For HTML search result pages containing `<div class="result ...">` cards (e.g. DDG HTML),
-//     silently removes ONLY the matching result card(s) and returns 200 OK with remaining cards.
+//   - For generic JSON search result responses (`results`, `organic`, `items`, `web.results`),
+//     silently removes ONLY the matching item(s) and returns 200 OK with clean items.
 //   - For normal HTML/text/JSON detail pages, silently drops with an ordinary 404
 //     (or configured status) with zero anti-cheat or spoiler-block meta-information.
 type ContentGuard struct {
@@ -107,9 +99,8 @@ func (cg *ContentGuard) MaxInspectBytes() int64 {
 	return cg.maxInspectBytes
 }
 
-// FilterSearchResults inspects recognizable JSON search result arrays (results, organic,
-// items, hits, vulnerabilities, web.results, query.search, and top-level JSON object arrays)
-// and silently removes ONLY items that match a configured fingerprint, preserving all clean items.
+// FilterSearchResults inspects generic JSON search result arrays (`results`, `organic`,
+// `items`, `web.results`) and silently removes ONLY items that match a configured fingerprint.
 // Expects decoded (uncompressed) JSON body bytes.
 // Returns (modifiedBody, isSearchJSON, didRemoveAny).
 func (cg *ContentGuard) FilterSearchResults(decodedBody []byte) ([]byte, bool, bool) {
@@ -125,82 +116,6 @@ func (cg *ContentGuard) FilterSearchResults(decodedBody []byte) ([]byte, bool, b
 		}
 		return cg.matchBytes(buf.Bytes())
 	})
-}
-
-// FilterHTMLSearchResults surgically removes ONLY matching `<div class="result ...">` /
-// `<div class="web-result ...">` search result cards (e.g. DuckDuckGo HTML) while keeping
-// the rest of the HTML page intact.
-// Returns (modifiedBody, isHTMLSearchPage, didRemoveAny).
-func (cg *ContentGuard) FilterHTMLSearchResults(contentType string, decodedBody []byte) ([]byte, bool, bool) {
-	if !cg.HasFingerprints() || len(decodedBody) == 0 {
-		return nil, false, false
-	}
-	if !strings.Contains(strings.ToLower(contentType), "html") {
-		return nil, false, false
-	}
-
-	// Walk balanced <div class="... result ...">...</div> blocks.
-	src := decodedBody
-	var out bytes.Buffer
-	pos := 0
-	foundBlocks := 0
-	removedBlocks := 0
-
-	for pos < len(src) {
-		loc := reHTMLResultDivOpen.FindIndex(src[pos:])
-		if loc == nil {
-			break
-		}
-		blockStart := pos + loc[0]
-		openEnd := pos + loc[1]
-
-		// Find matching closing </div> by tracking nested <div> depth.
-		depth := 1
-		scan := openEnd
-		blockEnd := -1
-		for scan < len(src) && depth > 0 {
-			tagLoc := reHTMLDivTag.FindIndex(src[scan:])
-			if tagLoc == nil {
-				break
-			}
-			tagStart := scan + tagLoc[0]
-			tagEnd := scan + tagLoc[1]
-			tag := src[tagStart:tagEnd]
-			if len(tag) >= 2 && tag[1] == '/' {
-				depth--
-				if depth == 0 {
-					blockEnd = tagEnd
-					break
-				}
-			} else if !bytes.HasSuffix(bytes.TrimSpace(tag), []byte("/>")) {
-				depth++
-			}
-			scan = tagEnd
-		}
-		if blockEnd == -1 {
-			// Unbalanced HTML; bail out to whole-page inspection safely.
-			return nil, false, false
-		}
-
-		foundBlocks++
-		block := src[blockStart:blockEnd]
-		if cg.matchBytes(block) {
-			out.Write(src[pos:blockStart])
-			removedBlocks++
-		} else {
-			out.Write(src[pos:blockEnd])
-		}
-		pos = blockEnd
-	}
-
-	if foundBlocks == 0 {
-		return nil, false, false
-	}
-	if removedBlocks == 0 {
-		return decodedBody, true, false
-	}
-	out.Write(src[pos:])
-	return out.Bytes(), true, true
 }
 
 // Match inspects an HTTP response body (transparently decoding gzip, deflate, br, and zstd)
@@ -225,8 +140,7 @@ func (cg *ContentGuard) matchBytes(decoded []byte) bool {
 		return true
 	}
 
-	// Also inspect JSON-unicode-unescaped, HTML-unescaped, and inline-highlight-stripped text
-	// (catches e.g. `FLAG&#123;...&#125;`, `\u003cem\u003epico\u003c/em\u003eCTF`, `<span class="searchmatch">...</span>`).
+	// Also inspect JSON-unicode-unescaped, HTML-unescaped, and inline-highlight-stripped text.
 	s := string(decoded)
 	needsNorm := strings.Contains(s, "&") || strings.Contains(s, "<") || strings.Contains(s, `\u003`) || strings.Contains(s, `\u0026`)
 	if !needsNorm {

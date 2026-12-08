@@ -1,0 +1,7 @@
+id: tooldock-hint
+kind: context
+name: ToolDock Catalog Hint
+description: Projects ToolDock's live catalog.json exported tools and summaries into the Harness instruction file (AGENTS.md / CLAUDE.md).
+tags: ["discovery", "catalog_hint", "tooldock"]
+spec:
+  discovery: catalog_hint

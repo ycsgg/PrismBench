@@ -68,11 +68,23 @@ type ToolbusAttach struct {
 	ProfileHook string `yaml:"profile_hook,omitempty" json:"profile_hook,omitempty"`
 }
 
+const (
+	DefaultLayerMount = "/opt/prism-harness"
+	// Use /run/prism-harness-home rather than /tmp: Codex CLI explicitly refuses to
+	// create helper binaries (e.g. apply_patch) when CODEX_HOME is inside /tmp.
+	DefaultIsolatedHomeDir = "/run/prism-harness-home"
+	DefaultBasePATH        = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+)
+
 // AdapterSpec mirrors the declarative `spec:` block of adapters/harnesses/*.yaml.
 type AdapterSpec struct {
 	Image             string            `yaml:"image" json:"image"`
 	WorkDir           string            `yaml:"work_dir,omitempty" json:"work_dir,omitempty"`
 	Entrypoint        []string          `yaml:"entrypoint,omitempty" json:"entrypoint,omitempty"`
+	LayerImage        string            `yaml:"layer_image,omitempty" json:"layer_image,omitempty"`
+	LayerMount        string            `yaml:"layer_mount,omitempty" json:"layer_mount,omitempty"`
+	LayerBinDir       string            `yaml:"layer_bin_dir,omitempty" json:"layer_bin_dir,omitempty"`
+	LayerInvokeCmd    []string          `yaml:"layer_invoke_cmd,omitempty" json:"layer_invoke_cmd,omitempty"`
 	ModelBinding      ModelBinding      `yaml:"model_binding" json:"model_binding"`
 	ContextProjection ContextProjection `yaml:"context_projection,omitempty" json:"context_projection,omitempty"`
 	ToolbusAttach     ToolbusAttach     `yaml:"toolbus_attach,omitempty" json:"toolbus_attach,omitempty"`
@@ -86,6 +98,12 @@ type Adapter struct {
 	ID   string
 	Name string
 	Spec AdapterSpec
+}
+
+// SupportsLayerInjection reports whether this harness declares a read-only OCI layer image
+// for Mode B (`inject_harness`) execution inside unmodified BenchPod containers.
+func (a *Adapter) SupportsLayerInjection() bool {
+	return a != nil && strings.TrimSpace(a.Spec.LayerImage) != ""
 }
 
 // LoadFile loads a Harness Adapter directly from a YAML file.
@@ -117,6 +135,14 @@ func FromAsset(asset *domain.Asset) (*Adapter, error) {
 	if spec.WorkDir == "" {
 		spec.WorkDir = "/workspace"
 	}
+	if spec.LayerImage != "" {
+		if spec.LayerMount == "" {
+			spec.LayerMount = DefaultLayerMount
+		}
+		if spec.LayerBinDir == "" {
+			spec.LayerBinDir = strings.TrimRight(spec.LayerMount, "/") + "/bin"
+		}
+	}
 	return &Adapter{
 		ID:   asset.ID,
 		Name: asset.Name,
@@ -136,6 +162,12 @@ type RenderContext struct {
 	ProxyURL            string // Empty when offline; "http://netdock-proxy:8081" when NetDock active
 	CACertContainerPath string // e.g. "/etc/prismbench/netdock-ca.crt" when NetDock MITM CA exists
 	ExtraEnv            map[string]string
+
+	// Mode B (`inject_harness`) fields: inject read-only Harness layer into unmodified BenchPod.
+	InjectLayer     bool
+	NativePath      string // BenchPod's native PATH (kept FIRST!)
+	ToolDockEnabled bool   // Appends /opt/tool-shims/bin LAST when true in Mode B
+	IsolatedHomeDir string // Default "/tmp/prism-harness-home"
 }
 
 // RenderedConfigFile represents an optional rendered multi-model config file to bind-mount into the Harness.
@@ -146,13 +178,16 @@ type RenderedConfigFile struct {
 
 // RenderedInvocation is the concrete Docker container specification produced by Adapter.Render.
 type RenderedInvocation struct {
-	Image      string
-	WorkDir    string
-	Entrypoint []string
-	Cmd        []string
-	Env        []string
-	EnvMap     map[string]string
-	ConfigFile *RenderedConfigFile
+	Image       string
+	LayerImage  string
+	LayerMount  string
+	LayerBinDir string
+	WorkDir     string
+	Entrypoint  []string
+	Cmd         []string
+	Env         []string
+	EnvMap      map[string]string
+	ConfigFile  *RenderedConfigFile
 }
 
 // Render resolves env vars, model slots (with fallback_slot inheritance), optional config_template,
@@ -161,7 +196,11 @@ func (a *Adapter) Render(rctx RenderContext) (*RenderedInvocation, error) {
 	if a == nil {
 		return nil, fmt.Errorf("adapter is nil")
 	}
-	if strings.TrimSpace(a.Spec.Image) == "" {
+	if rctx.InjectLayer {
+		if strings.TrimSpace(a.Spec.LayerImage) == "" {
+			return nil, fmt.Errorf("harness %q does not define spec.layer_image for Mode B inject_harness", a.ID)
+		}
+	} else if strings.TrimSpace(a.Spec.Image) == "" {
 		return nil, fmt.Errorf("harness %q has empty spec.image", a.ID)
 	}
 
@@ -272,20 +311,52 @@ func (a *Adapter) Render(rctx RenderContext) (*RenderedInvocation, error) {
 		envMap["CURL_CA_BUNDLE"] = rctx.CACertContainerPath
 	}
 
-	// Caller-supplied extra env (e.g. smoke harness test URLs)
+	// Caller-supplied extra env (e.g. smoke harness test URLs, ToolDock env)
 	for k, v := range rctx.ExtraEnv {
+		if rctx.InjectLayer && k == "PATH" {
+			// In Mode B, never allow ToolDock's default prefix PATH to clobber BenchPod native PATH!
+			continue
+		}
 		envMap[k] = v
 	}
 
-	// Render invoke_cmd placeholders
+	// Mode B (`inject_harness`): isolate HOME/CODEX_HOME & build BenchPod-first suffix PATH.
+	layerMount := a.Spec.LayerMount
+	layerBinDir := a.Spec.LayerBinDir
+	if rctx.InjectLayer {
+		if layerMount == "" {
+			layerMount = DefaultLayerMount
+		}
+		if layerBinDir == "" {
+			layerBinDir = strings.TrimRight(layerMount, "/") + "/bin"
+		}
+		homeDir := rctx.IsolatedHomeDir
+		if homeDir == "" {
+			homeDir = DefaultIsolatedHomeDir
+		}
+		envMap["HOME"] = homeDir
+		if strings.Contains(strings.ToLower(a.ID), "codex") || strings.Contains(a.Spec.ContextProjection.MCPConfigPath, ".codex") {
+			envMap["CODEX_HOME"] = strings.TrimRight(homeDir, "/") + "/.codex"
+		}
+		if strings.Contains(strings.ToLower(a.ID), "claude") {
+			envMap["XDG_CONFIG_HOME"] = strings.TrimRight(homeDir, "/") + "/.config"
+		}
+		envMap["PATH"] = BuildModeBSuffixPATH(rctx.NativePath, layerBinDir, rctx.ToolDockEnabled)
+	}
+
+	// Render invoke_cmd (or layer_invoke_cmd in Mode B) placeholders
 	replacer := strings.NewReplacer(
 		"{{instruction}}", rctx.Instruction,
 		"{{model}}", primaryModelValue,
 		"{{trial_id}}", rctx.TrialID,
 		"{{workspace}}", wsDir,
 	)
-	cmd := make([]string, 0, len(a.Spec.InvokeCmd))
-	for _, arg := range a.Spec.InvokeCmd {
+	rawCmd := a.Spec.InvokeCmd
+	if rctx.InjectLayer && len(a.Spec.LayerInvokeCmd) > 0 {
+		rawCmd = a.Spec.LayerInvokeCmd
+	}
+	cmd := make([]string, 0, len(rawCmd))
+	for _, arg := range rawCmd {
 		cmd = append(cmd, replacer.Replace(arg))
 	}
 
@@ -300,14 +371,44 @@ func (a *Adapter) Render(rctx RenderContext) (*RenderedInvocation, error) {
 	}
 
 	return &RenderedInvocation{
-		Image:      a.Spec.Image,
-		WorkDir:    wsDir,
-		Entrypoint: a.Spec.Entrypoint,
-		Cmd:        cmd,
-		Env:        envSlice,
-		EnvMap:     envMap,
-		ConfigFile: configFile,
+		Image:       a.Spec.Image,
+		LayerImage:  a.Spec.LayerImage,
+		LayerMount:  layerMount,
+		LayerBinDir: layerBinDir,
+		WorkDir:     wsDir,
+		Entrypoint:  a.Spec.Entrypoint,
+		Cmd:         cmd,
+		Env:         envSlice,
+		EnvMap:      envMap,
+		ConfigFile:  configFile,
 	}, nil
+}
+
+// BuildModeBSuffixPATH constructs `PATH` for Mode B (`inject_harness`) preserving strict
+// BenchPod precedence: `<benchpod_native_PATH>:<layer_bin_dir>[:/opt/tool-shims/bin]`.
+func BuildModeBSuffixPATH(nativePath, layerBinDir string, toolDockEnabled bool) string {
+	base := strings.TrimSpace(nativePath)
+	if base == "" {
+		base = DefaultBasePATH
+	}
+	var segments []string
+	seen := map[string]bool{}
+	add := func(raw string) {
+		for _, part := range strings.Split(raw, ":") {
+			p := strings.TrimSpace(part)
+			if p == "" || seen[p] {
+				continue
+			}
+			seen[p] = true
+			segments = append(segments, p)
+		}
+	}
+	add(base)
+	add(layerBinDir)
+	if toolDockEnabled {
+		add("/opt/tool-shims/bin")
+	}
+	return strings.Join(segments, ":")
 }
 
 func resolveSlotAlias(slotName string, specs map[string]ModelSlotSpec, aliases map[string]string, fallbackModel string) string {

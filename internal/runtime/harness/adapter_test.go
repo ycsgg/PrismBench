@@ -163,3 +163,58 @@ func TestModelSlotsFallbackAndConfigTemplate(t *testing.T) {
 		t.Fatalf("rendered config = %s, want %s", invCfg.ConfigFile.Content, wantJSON)
 	}
 }
+
+func TestModeBInjectHarnessSuffixPathAndIsolatedHome(t *testing.T) {
+	codex := &Adapter{
+		ID: "codex-cli",
+		Spec: AdapterSpec{
+			Image:          "prismbench/harness-codex-cli:v0",
+			LayerImage:     "prismbench/harness-layer-codex:local",
+			LayerMount:     "/opt/prism-harness",
+			LayerBinDir:    "/opt/prism-harness/bin",
+			LayerInvokeCmd: []string{"/opt/prism-harness/bin/codex", "exec", "{{instruction}}"},
+			ModelBinding: ModelBinding{
+				Protocol:   "openai_responses",
+				BaseURLEnv: "OPENAI_BASE_URL",
+				APIKeyEnv:  "OPENAI_API_KEY",
+				ModelEnv:   "OPENAI_MODEL",
+			},
+		},
+	}
+
+	inv, err := codex.Render(RenderContext{
+		JobID:           "job_b",
+		TrialID:         "tr_b",
+		ModelID:         "slot/primary",
+		Instruction:     "Fix /app/service bug",
+		WorkspaceDir:    "/app/service",
+		InjectLayer:     true,
+		NativePath:      "/opt/app-venv/bin:/usr/local/bin:/usr/bin:/bin",
+		ToolDockEnabled: true,
+		ExtraEnv: map[string]string{
+			// Simulate ToolDock prefix PATH passed in ExtraEnv — Mode B MUST ignore it!
+			"PATH":               "/opt/tool-shims/bin:/usr/bin:/bin",
+			"TOOLBUS_SOCKET_DIR": "/run/toolbus",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Render Mode B: %v", err)
+	}
+
+	wantPATH := "/opt/app-venv/bin:/usr/local/bin:/usr/bin:/bin:/opt/prism-harness/bin:/opt/tool-shims/bin"
+	if inv.EnvMap["PATH"] != wantPATH {
+		t.Fatalf("Mode B PATH = %q, want %q", inv.EnvMap["PATH"], wantPATH)
+	}
+	if inv.EnvMap["HOME"] != DefaultIsolatedHomeDir {
+		t.Fatalf("expected isolated HOME=%q, got %q", DefaultIsolatedHomeDir, inv.EnvMap["HOME"])
+	}
+	if inv.EnvMap["CODEX_HOME"] != DefaultIsolatedHomeDir+"/.codex" {
+		t.Fatalf("expected CODEX_HOME=%q, got %q", DefaultIsolatedHomeDir+"/.codex", inv.EnvMap["CODEX_HOME"])
+	}
+	if inv.EnvMap["TOOLBUS_SOCKET_DIR"] != "/run/toolbus" {
+		t.Fatalf("expected non-PATH ExtraEnv preserved, got %+v", inv.EnvMap)
+	}
+	if len(inv.Cmd) != 3 || inv.Cmd[0] != "/opt/prism-harness/bin/codex" || inv.Cmd[2] != "Fix /app/service bug" {
+		t.Fatalf("expected LayerInvokeCmd rendered, got %v", inv.Cmd)
+	}
+}

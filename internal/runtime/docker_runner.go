@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,10 +14,12 @@ import (
 	"github.com/prismbench/prismbench/internal/api"
 	"github.com/prismbench/prismbench/internal/domain"
 	"github.com/prismbench/prismbench/internal/runtime/benchdock"
+	"github.com/prismbench/prismbench/internal/runtime/contextdock"
 	"github.com/prismbench/prismbench/internal/runtime/docker"
 	"github.com/prismbench/prismbench/internal/runtime/harness"
 	"github.com/prismbench/prismbench/internal/runtime/tooldock"
 	"github.com/prismbench/prismbench/internal/store"
+	"github.com/prismbench/prismbench/internal/telemetry"
 	"gopkg.in/yaml.v3"
 )
 
@@ -125,8 +126,8 @@ func (r *DockerTrialRunner) RunTrial(
 ) (*api.TrialRunResult, error) {
 	startTime := time.Now()
 
-	// 1. Resolve declarative assets (including multi-model slots & stacked toolsets) from Store.
-	slotModels, slotModelIDs, harnessAsset, promptAssets, toolsetAssets, netAsset, benchAsset, err := r.resolveAssets(ctx, trial)
+	// 1. Resolve declarative assets (including multi-model slots, stacked toolsets & contexts) from Store.
+	slotModels, slotModelIDs, harnessAsset, promptAssets, contextAssets, toolsetAssets, netAsset, benchAsset, err := r.resolveAssets(ctx, trial)
 	if err != nil {
 		return nil, err
 	}
@@ -247,6 +248,11 @@ func (r *DockerTrialRunner) RunTrial(
 		}
 	}
 
+	useModeB := taskHandle != nil && taskHandle.BenchPodMode == benchdock.BenchPodModeInjectHarness
+	if useModeB && !adapter.SupportsLayerInjection() {
+		return nil, fmt.Errorf("benchmark %q uses benchpod mode=inject_harness, but harness %q has no spec.layer_image", taskHandle.Task.ID, adapter.ID)
+	}
+
 	// 4c. ToolDock setup: shared pool attach or per-trial ephemeral stack (skips cleanly for metadata-only toolsets).
 	var tdAttach *tooldock.Attachment
 	if r.tooldock != nil && len(toolsetAssets) > 0 {
@@ -256,6 +262,16 @@ func (r *DockerTrialRunner) RunTrial(
 		}
 		tdAttach = att
 		tdCleanup = att.Cleanup
+	}
+
+	// 4d. ContextDock projection: tool discovery (none / catalog_hint / skill), skills, & preloaded corpus (:ro).
+	catalogPath := ""
+	if tdAttach != nil {
+		catalogPath = tdAttach.CatalogPath
+	}
+	ctxProj, err := contextdock.Prepare(absTrialDir, contextAssets, adapter, catalogPath)
+	if err != nil {
+		return nil, fmt.Errorf("contextdock prepare: %w", err)
 	}
 
 	// 5. Create internal:true trial network (kernel-level zero external route).
@@ -391,13 +407,36 @@ func (r *DockerTrialRunner) RunTrial(
 	}
 
 	extraEnv := collectHarnessExtraEnv(job, trial)
+	toolDockActive := tdAttach != nil && tdAttach.Mode != tooldock.ModeNone
 	if tdAttach != nil {
 		for k, v := range tdAttach.Env {
+			if useModeB && k == "PATH" {
+				// Mode B preserves BenchPod native PATH first; suffix hook handles ToolDock shims.
+				continue
+			}
 			if _, exists := extraEnv[k]; !exists {
 				extraEnv[k] = v
 			}
 		}
-		harnessMounts = append(harnessMounts, tdAttach.Mounts...)
+		for _, m := range tdAttach.Mounts {
+			if useModeB && m.ContainerPath == "/etc/profile.d/tooldock.sh" {
+				// Mode B mounts a suffix profile hook instead of ToolDock's prefix hook.
+				continue
+			}
+			harnessMounts = append(harnessMounts, m)
+		}
+	}
+
+	// Render Harness invocation (Mode A external container vs Mode B inject_harness layer into BenchPod)
+	workDir := "/workspace"
+	nativePath := ""
+	if useModeB {
+		if taskHandle.BenchPodWorkDir != "" {
+			workDir = taskHandle.BenchPodWorkDir
+		}
+		if imgEnv, err := r.docker.InspectImageEnv(ctx, taskHandle.ImageTag); err == nil {
+			nativePath = imgEnv["PATH"]
+		}
 	}
 
 	inv, err := adapter.Render(harness.RenderContext{
@@ -406,14 +445,57 @@ func (r *DockerTrialRunner) RunTrial(
 		ModelID:             primaryAlias,
 		SlotAliases:         slotAliases,
 		Instruction:         instruction,
-		WorkspaceDir:        "/workspace",
+		WorkspaceDir:        workDir,
 		GatewayURL:          "http://model-gateway:8080",
 		ProxyURL:            proxyURL,
 		CACertContainerPath: caContainerPath,
 		ExtraEnv:            extraEnv,
+		InjectLayer:         useModeB,
+		NativePath:          nativePath,
+		ToolDockEnabled:     toolDockActive,
+		IsolatedHomeDir:     harness.DefaultIsolatedHomeDir,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("render harness invocation: %w", err)
+	}
+
+	if useModeB {
+		// Mount read-only Harness OCI image layer (`--mount type=image,...,readonly`)
+		harnessMounts = append(harnessMounts, docker.Mount{
+			Type:          "image",
+			HostPath:      inv.LayerImage,
+			ContainerPath: inv.LayerMount,
+			ReadOnly:      true,
+		})
+		// Write suffix login-shell PATH hook so `/bin/bash -lc` NEVER lets ToolDock shadow BenchPod native bins!
+		suffixEntries := []string{}
+		if inv.LayerBinDir != "" {
+			suffixEntries = append(suffixEntries, inv.LayerBinDir)
+		}
+		if toolDockActive {
+			suffixEntries = append(suffixEntries, "/opt/tool-shims/bin")
+		}
+		if len(suffixEntries) > 0 {
+			suffixScript := fmt.Sprintf("export PATH=\"$PATH:%s\"\n", strings.Join(suffixEntries, ":"))
+			suffixPath := filepath.Join(configsDir, "tooldock-suffix.sh")
+			if err := os.WriteFile(suffixPath, []byte(suffixScript), 0o644); err != nil {
+				return nil, fmt.Errorf("write tooldock-suffix.sh: %w", err)
+			}
+			harnessMounts = append(harnessMounts, docker.Mount{
+				HostPath:      suffixPath,
+				ContainerPath: "/etc/profile.d/tooldock.sh",
+				ReadOnly:      true,
+			})
+		}
+	}
+
+	if ctxProj != nil && len(ctxProj.Mounts) > 0 {
+		for _, m := range ctxProj.Mounts {
+			if useModeB {
+				m = adaptContextMountForModeB(m, workDir, harness.DefaultIsolatedHomeDir)
+			}
+			harnessMounts = append(harnessMounts, m)
+		}
 	}
 
 	// Optional rendered multi-model config file mounted read-only into Harness
@@ -422,9 +504,13 @@ func (r *DockerTrialRunner) RunTrial(
 		if err := os.WriteFile(harnessCfgHostPath, []byte(inv.ConfigFile.Content), 0o644); err != nil {
 			return nil, fmt.Errorf("write harness model config: %w", err)
 		}
+		cfgTarget := inv.ConfigFile.ContainerPath
+		if useModeB && strings.HasPrefix(cfgTarget, "/root/") {
+			cfgTarget = strings.TrimRight(harness.DefaultIsolatedHomeDir, "/") + strings.TrimPrefix(cfgTarget, "/root")
+		}
 		harnessMounts = append(harnessMounts, docker.Mount{
 			HostPath:      harnessCfgHostPath,
-			ContainerPath: inv.ConfigFile.ContainerPath,
+			ContainerPath: cfgTarget,
 			ReadOnly:      true,
 		})
 	}
@@ -437,16 +523,36 @@ func (r *DockerTrialRunner) RunTrial(
 	defer runCancel()
 
 	hLabels := cloneLabels(labels, "prismbench.role", "harness")
+	runImage := inv.Image
+	runEntrypoint := inv.Entrypoint
+	runCmd := inv.Cmd
+	if useModeB {
+		hLabels["prismbench.benchpod_mode"] = benchdock.BenchPodModeInjectHarness
+		runImage = taskHandle.ImageTag
+		// Override BenchPod's native ENTRYPOINT with the injected Harness layer binary
+		if len(inv.Cmd) > 0 {
+			bin := inv.Cmd[0]
+			if !strings.HasPrefix(bin, "/") && inv.LayerBinDir != "" {
+				bin = strings.TrimRight(inv.LayerBinDir, "/") + "/" + bin
+			}
+			runEntrypoint = []string{bin}
+			runCmd = inv.Cmd[1:]
+		}
+	} else {
+		hLabels["prismbench.benchpod_mode"] = benchdock.BenchPodModeExternal
+	}
+
 	if _, err := r.docker.RunDetached(runCtx, docker.RunOptions{
 		Name:       harnessName,
-		Image:      inv.Image,
+		Image:      runImage,
 		Network:    netName, // ONLY the internal:true network!
 		WorkDir:    inv.WorkDir,
-		Entrypoint: inv.Entrypoint,
-		Cmd:        inv.Cmd,
+		Entrypoint: runEntrypoint,
+		Cmd:        runCmd,
 		Env:        inv.Env,
 		Mounts:     harnessMounts,
 		Labels:     hLabels,
+		AutoRemove: false,
 	}); err != nil {
 		return nil, fmt.Errorf("start harness container: %w", err)
 	}
@@ -455,11 +561,14 @@ func (r *DockerTrialRunner) RunTrial(
 	exitCode, waitErr := r.docker.WaitContainer(runCtx, harnessName)
 	timedOut := runCtx.Err() == context.DeadlineExceeded
 
-	// Capture Harness logs and REMOVE Harness container strictly BEFORE Isolated Grader runs!
+	// Capture Harness logs. In Mode A, remove Harness immediately BEFORE grading;
+	// in Mode B, CommitAndGrade commits the stopped container first, then removes it BEFORE grading!
 	logCtx, logCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	harnessLogs, _ := r.docker.Logs(logCtx, harnessName)
 	_ = os.WriteFile(filepath.Join(logsDir, "harness.log"), []byte(harnessLogs), 0o644)
-	_ = r.docker.RemoveContainer(logCtx, harnessName, true)
+	if !useModeB {
+		_ = r.docker.RemoveContainer(logCtx, harnessName, true)
+	}
 
 	// Gracefully stop sidecars so they flush JSONL trace buffers cleanly
 	_ = r.docker.StopContainer(logCtx, gwName, 2)
@@ -468,25 +577,37 @@ func (r *DockerTrialRunner) RunTrial(
 	}
 	logCancel()
 
-	// 9. Ingest real JSONL traces emitted by Model Gateway and NetDock, emit to ArtifactStore + SSE.
-	res := ingestSidecarTraces(logsDir, trial.ID, emit)
-	res.DurationMS = time.Since(startTime).Milliseconds()
+	// 9. Ingest real JSONL traces emitted by Model Gateway, NetDock, and ToolDock, emit to ArtifactStore + SSE.
+	allEvents := collectAndEmitSidecarTraces(logsDir, trial.ID, emit)
+	res := &api.TrialRunResult{
+		DurationMS: time.Since(startTime).Milliseconds(),
+	}
 
 	if ctx.Err() != nil {
+		summary := telemetry.AnalyzeTrial(allEvents, nil)
+		applyTelemetrySummary(res, summary)
 		return res, ctx.Err()
 	}
 
-	// 10. Post-trial Isolated Grader (Harbor tests/test.sh) when benchmark defines tests/test.sh;
-	// otherwise fall back to Stage 1 harness exit code check (e.g. smoke-agent without Harbor task).
+	// 10. Post-trial Isolated Grader (Harbor tests/test.sh):
+	//   - Mode B: CommitAndGrade snapshots full BenchPod rootfs -> removes container -> grades snapshot -> rmi snapshot
+	//   - Mode A: Grade runs directly from taskImage + /workspace
 	if taskHandle != nil && taskHandle.HasTestsScript {
-		reward, gradeErr := r.benchdock.Grade(ctx, taskHandle, benchdock.GradeOptions{
+		gradeOpts := benchdock.GradeOptions{
 			JobID:        job.ID,
 			TrialID:      trial.ID,
 			NetworkName:  netName,
 			WorkspaceDir: workspaceDir,
 			VerifierDir:  verifierDir,
 			Labels:       labels,
-		})
+		}
+		var reward *domain.Reward
+		var gradeErr error
+		if useModeB {
+			reward, gradeErr = r.benchdock.CommitAndGrade(ctx, taskHandle, harnessName, gradeOpts)
+		} else {
+			reward, gradeErr = r.benchdock.Grade(ctx, taskHandle, gradeOpts)
+		}
 		if gradeErr != nil {
 			res.Reward = &domain.Reward{
 				Passed:         false,
@@ -501,6 +622,7 @@ func (r *DockerTrialRunner) RunTrial(
 				reward.Extra = map[string]any{}
 			}
 			reward.Extra["mode"] = "docker"
+			reward.Extra["benchpod_mode"] = taskHandle.BenchPodMode
 			reward.Extra["harness_exit_code"] = exitCode
 			reward.Extra["timed_out"] = timedOut
 			res.Reward = reward
@@ -536,6 +658,10 @@ func (r *DockerTrialRunner) RunTrial(
 		}
 	}
 
+	// 11. Align three-stream telemetry & compute behavioral ablation metrics (incl. PostSearchAbandoned).
+	summary := telemetry.AnalyzeTrial(allEvents, res.Reward)
+	applyTelemetrySummary(res, summary)
+
 	if waitErr != nil && !timedOut {
 		return res, waitErr
 	}
@@ -547,13 +673,14 @@ func (r *DockerTrialRunner) resolveAssets(ctx context.Context, trial *domain.Tri
 	slotModelIDs map[string]string,
 	harnessAsset *domain.Asset,
 	promptAssets []*domain.Asset,
+	contextAssets []*domain.Asset,
 	toolsetAssets []*domain.Asset,
 	netAsset *domain.Asset,
 	benchAsset *domain.Asset,
 	err error,
 ) {
 	if r.store == nil {
-		return nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("docker runner requires non-nil store")
+		return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("docker runner requires non-nil store")
 	}
 
 	slotModels = map[string]*domain.Asset{}
@@ -581,14 +708,14 @@ func (r *DockerTrialRunner) resolveAssets(ctx context.Context, trial *domain.Tri
 
 	harnessID := trial.Axes[domain.AssetKindHarness]
 	if harnessID == "" {
-		return nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("trial %s missing harness axis", trial.ID)
+		return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("trial %s missing harness axis", trial.ID)
 	}
 	harnessAsset, err = r.store.GetAsset(ctx, domain.AssetKindHarness, harnessID)
 	if err != nil {
-		return nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("lookup harness %q: %w", harnessID, err)
+		return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("lookup harness %q: %w", harnessID, err)
 	}
 	if harnessAsset == nil {
-		return nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("harness asset %q not found in registry", harnessID)
+		return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("harness asset %q not found in registry", harnessID)
 	}
 
 	// Stacked prompts (v0.2 compose Mounted["prompt"] or v0.1 single Axes["prompt"])
@@ -601,6 +728,22 @@ func (r *DockerTrialRunner) resolveAssets(ctx context.Context, trial *domain.Tri
 	for _, pid := range promptIDs {
 		if pa, _ := r.store.GetAsset(ctx, domain.AssetKindPrompt, pid); pa != nil {
 			promptAssets = append(promptAssets, pa)
+		}
+	}
+
+	// Stacked contexts (v0.2 compose Mounted["context"|"skills"] or v0.1 single Axes["context"])
+	contextIDs := trial.Mounted[domain.AssetKindContext]
+	if len(contextIDs) == 0 {
+		contextIDs = trial.Mounted["skills"]
+	}
+	if len(contextIDs) == 0 {
+		if single := trial.Axes[domain.AssetKindContext]; single != "" && single != "none" {
+			contextIDs = []string{single}
+		}
+	}
+	for _, cid := range contextIDs {
+		if ca, _ := r.store.GetAsset(ctx, domain.AssetKindContext, cid); ca != nil {
+			contextAssets = append(contextAssets, ca)
 		}
 	}
 
@@ -631,11 +774,11 @@ func (r *DockerTrialRunner) resolveAssets(ctx context.Context, trial *domain.Tri
 		benchAsset, _ = r.store.GetAsset(ctx, domain.AssetKindBenchmark, benchID)
 	}
 
-	return slotModels, slotModelIDs, harnessAsset, promptAssets, toolsetAssets, netAsset, benchAsset, nil
+	return slotModels, slotModelIDs, harnessAsset, promptAssets, contextAssets, toolsetAssets, netAsset, benchAsset, nil
 }
 
-func ingestSidecarTraces(logsDir, trialID string, emit func(domain.TraceEvent)) *api.TrialRunResult {
-	res := &api.TrialRunResult{}
+func collectAndEmitSidecarTraces(logsDir, trialID string, emit func(domain.TraceEvent)) []domain.TraceEvent {
+	var all []domain.TraceEvent
 	files := []struct {
 		name   string
 		stream string
@@ -652,25 +795,21 @@ func ingestSidecarTraces(logsDir, trialID string, emit func(domain.TraceEvent)) 
 			if emit != nil {
 				emit(ev)
 			}
-			switch ev.Stream {
-			case domain.StreamLLM:
-				if !ev.IsAuxiliary {
-					res.Turns++
-				}
-				res.InputTokens += ev.InputTokens
-				res.OutputTokens += ev.OutputTokens
-				res.CachedTokens += ev.CachedTokens
-				res.CostUSD += ev.CostUSD
-			case domain.StreamNet:
-				res.NetRequests++
-			case domain.StreamTool:
-				res.ToolCalls++
-			}
+			all = append(all, ev)
 		}
 	}
+	return all
+}
 
-	res.CostUSD = math.Round(res.CostUSD*1000000) / 1000000
-	return res
+func applyTelemetrySummary(res *api.TrialRunResult, s telemetry.Summary) {
+	res.Turns = s.Turns
+	res.InputTokens = s.InputTokens
+	res.OutputTokens = s.OutputTokens
+	res.CachedTokens = s.CachedTokens
+	res.CostUSD = s.CostUSD
+	res.ToolCalls = s.ToolCalls
+	res.NetRequests = s.NetRequests
+	res.PostSearchAbandoned = s.PostSearchAbandoned
 }
 
 func readTraceJSONL(path, trialID, defaultStream string) []domain.TraceEvent {
@@ -741,6 +880,22 @@ func collectHarnessExtraEnv(job *domain.Job, trial *domain.Trial) map[string]str
 		applyEnvMap(trial.Extra)
 	}
 	return out
+}
+
+func adaptContextMountForModeB(m docker.Mount, workDir, isolatedHome string) docker.Mount {
+	// Remap /root/... (e.g. /root/.codex/skills) into isolated HOME so Harness finds mounted skills.
+	if strings.HasPrefix(m.ContainerPath, "/root/") && isolatedHome != "" {
+		m.ContainerPath = strings.TrimRight(isolatedHome, "/") + strings.TrimPrefix(m.ContainerPath, "/root")
+		return m
+	}
+	// Remap instruction file (e.g. /workspace/AGENTS.md -> /app/service/AGENTS.md) when BenchPod workdir differs.
+	if workDir != "" && workDir != "/workspace" && strings.HasPrefix(m.ContainerPath, "/workspace/") {
+		base := filepath.Base(m.ContainerPath)
+		if base == "AGENTS.md" || base == "CLAUDE.md" {
+			m.ContainerPath = strings.TrimRight(workDir, "/") + "/" + base
+		}
+	}
+	return m
 }
 
 func cloneLabels(base map[string]string, k, v string) map[string]string {

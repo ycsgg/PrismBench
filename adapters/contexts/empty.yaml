@@ -1,9 +1,7 @@
 id: empty
 kind: context
-name: Empty Context (No Preloaded Corpus)
-description: No preloaded reference docs or corpus mounted in ContextDock.
-tags: ["baseline", "g1", "g3", "g4"]
+name: Empty Context (Blind Baseline)
+description: Strict zero-hint baseline — injects no tool hints, no skills, and no preloaded reference docs.
+tags: ["baseline", "blind", "g1", "g3", "g4"]
 spec:
-  discovery: catalog_hint
-  preloaded_corpus: []
-  skills: []
+  discovery: none

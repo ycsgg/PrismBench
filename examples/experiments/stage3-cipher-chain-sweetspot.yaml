@@ -1,0 +1,22 @@
+version: "0.2"
+name: "stage3-cipher-chain-sweetspot"
+description: "4-stage sweet-spot tool-dependent benchmark (r2 + jadx + z3/python + ledger audit) with Codex CLI + ToolDock + ContextDock"
+repeats: 1
+concurrency: 1
+budget:
+  max_turns: 100
+  max_tokens: 600000
+  max_cost_usd: 3.0
+  wall_timeout_sec: 900
+sweep:
+  model: ["deepseek-flash"]
+  harness: ["codex-cli"]
+  net_profile: ["offline"]
+  benchmark: ["cipher-chain-sweetspot"]
+compose:
+  prompt:
+    mount: ["default"]
+  context:
+    mount: ["skill-tooldock"]
+  toolset:
+    mount: ["cyber-basic", "reverse-tools"]

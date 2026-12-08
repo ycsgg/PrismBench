@@ -1,11 +1,13 @@
 id: codex-cli
 kind: harness
 name: OpenAI Codex CLI
-description: Declarative HarnessDock adapter for OpenAI Codex CLI (headless exec routed through Model Gateway Responses API)
-tags: ["cli", "blackbox", "openai"]
+description: Declarative HarnessDock adapter for OpenAI Codex CLI (headless exec routed through Model Gateway Responses API; supports both Mode A external container and Mode B read-only OCI layer injection)
+tags: ["cli", "blackbox", "openai", "mode-b"]
 spec:
   image: "tooldock/real-harness-codex:local"
-  work_dir: "/workspace"
+  layer_image: "prismbench/harness-layer-codex:local"
+  layer_mount: "/opt/prism-harness"
+  layer_bin_dir: "/opt/prism-harness/bin"
   model_binding:
     protocol: openai_responses
     base_url_env: OPENAI_BASE_URL
@@ -42,6 +44,12 @@ spec:
     profile_hook: "/etc/profile.d/tooldock.sh"
   invoke_cmd:
     - "codex"
+    - "exec"
+    - "--skip-git-repo-check"
+    - "--dangerously-bypass-approvals-and-sandbox"
+    - "{{instruction}}"
+  layer_invoke_cmd:
+    - "/opt/prism-harness/bin/codex"
     - "exec"
     - "--skip-git-repo-check"
     - "--dangerously-bypass-approvals-and-sandbox"

@@ -60,13 +60,14 @@ type Manager struct {
 // Attachment describes the Docker mounts, env vars, and cleanup hook to attach a
 // ToolDock stack or shared pool to a Harness container.
 type Attachment struct {
-	Mode    string
-	Project string
-	Pods    []string
-	Mounts  []docker.Mount
-	Env     map[string]string
-	Cleanup func(ctx context.Context) error
-	Notes   []string
+	Mode        string
+	Project     string
+	Pods        []string
+	CatalogPath string
+	Mounts      []docker.Mount
+	Env         map[string]string
+	Cleanup     func(ctx context.Context) error
+	Notes       []string
 }
 
 // NewManager creates a ToolDock Manager.
@@ -149,6 +150,7 @@ func (m *Manager) prepareSharedPool(trialID, project, outDir string) *Attachment
 	}
 
 	var notes []string
+	catalogPath := ""
 	if outDir != "" {
 		resolvedOut := m.resolvePath(outDir)
 		profilePath := filepath.Join(resolvedOut, "tooldock-profile.sh")
@@ -161,15 +163,20 @@ func (m *Manager) prepareSharedPool(trialID, project, outDir string) *Attachment
 		} else {
 			notes = append(notes, fmt.Sprintf("tooldock-profile.sh not found at %s (skipping profile hook)", profilePath))
 		}
+		candidateCatalog := filepath.Join(resolvedOut, "catalog.json")
+		if info, err := os.Stat(candidateCatalog); err == nil && !info.IsDir() {
+			catalogPath = candidateCatalog
+		}
 	}
 
 	return &Attachment{
-		Mode:    ModeSharedPool,
-		Project: project,
-		Mounts:  mounts,
-		Env:     BuildToolBusEnv(trialID),
-		Cleanup: func(context.Context) error { return nil }, // Never tear down shared pool!
-		Notes:   notes,
+		Mode:        ModeSharedPool,
+		Project:     project,
+		CatalogPath: catalogPath,
+		Mounts:      mounts,
+		Env:         BuildToolBusEnv(trialID),
+		Cleanup:     func(context.Context) error { return nil }, // Never tear down shared pool!
+		Notes:       notes,
 	}
 }
 
@@ -242,17 +249,24 @@ func (m *Manager) prepareEphemeralStack(
 		})
 	}
 
+	catalogPath := ""
+	candidateCatalog := filepath.Join(tdOutDir, "catalog.json")
+	if info, err := os.Stat(candidateCatalog); err == nil && !info.IsDir() {
+		catalogPath = candidateCatalog
+	}
+
 	cleanup := func(cleanCtx context.Context) error {
 		return m.docker.ComposeDown(cleanCtx, composePath, true)
 	}
 
 	return &Attachment{
-		Mode:    ModeEphemeralStack,
-		Project: projectName,
-		Pods:    pods,
-		Mounts:  mounts,
-		Env:     BuildToolBusEnv(trialID),
-		Cleanup: cleanup,
+		Mode:        ModeEphemeralStack,
+		Project:     projectName,
+		Pods:        pods,
+		CatalogPath: catalogPath,
+		Mounts:      mounts,
+		Env:         BuildToolBusEnv(trialID),
+		Cleanup:     cleanup,
 	}, nil
 }
 

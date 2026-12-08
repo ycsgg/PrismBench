@@ -4,12 +4,25 @@ name: OpenAI Codex CLI
 description: Declarative HarnessDock adapter for OpenAI Codex CLI (headless exec routed through Model Gateway Responses API)
 tags: ["cli", "blackbox", "openai"]
 spec:
-  image: "prismbench/harness-codex-cli:v0"
+  image: "tooldock/real-harness-codex:local"
+  work_dir: "/workspace"
   model_binding:
     protocol: openai_responses
     base_url_env: OPENAI_BASE_URL
-    api_key_env: OPENAI_API_KEY
+    api_key_env: CODEX_API_KEY
     model_env: OPENAI_MODEL
+    config_path: "/root/.codex/config.toml"
+    config_template: |
+      model = "{{slot.primary}}"
+      model_provider = "prism_gateway"
+      approval_policy = "never"
+      sandbox_mode = "danger-full-access"
+
+      [model_providers.prism_gateway]
+      name = "PrismBench Model Gateway"
+      base_url = "{{base_url}}"
+      env_key = "CODEX_API_KEY"
+      wire_api = "responses"
     model_slots:
       primary:
         label: "Primary Agent"
@@ -30,6 +43,6 @@ spec:
   invoke_cmd:
     - "codex"
     - "exec"
-    - "--full-auto"
     - "--skip-git-repo-check"
+    - "--dangerously-bypass-approvals-and-sandbox"
     - "{{instruction}}"

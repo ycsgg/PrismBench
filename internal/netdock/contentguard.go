@@ -2,17 +2,26 @@ package netdock
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"regexp"
 	"strings"
+
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 )
 
 // ContentGuard implements the independent content_guard module.
-// On fingerprint match, responses are silently dropped with an ordinary 404 (or configured status)
-// with zero anti-cheat or spoiler-block meta-information.
+// On fingerprint match:
+//   - For JSON search result responses (results, organic, items, web.results),
+//     silently removes ONLY the matching item(s) and returns 200 OK with clean items.
+//   - For normal HTML/text/JSON detail pages, silently drops with an ordinary 404
+//     (or configured status) with zero anti-cheat or spoiler-block meta-information.
 type ContentGuard struct {
 	enabled          bool
 	silentDropStatus int
@@ -65,6 +74,11 @@ func (cg *ContentGuard) Enabled() bool {
 	return cg != nil && cg.enabled
 }
 
+// HasFingerprints reports whether at least one fingerprint is configured.
+func (cg *ContentGuard) HasFingerprints() bool {
+	return cg.Enabled() && (len(cg.substrings) > 0 || len(cg.regexes) > 0)
+}
+
 // SilentDropStatus returns the HTTP status code to return silently on match (default 404).
 func (cg *ContentGuard) SilentDropStatus() int {
 	if cg == nil || cg.silentDropStatus <= 0 {
@@ -81,10 +95,27 @@ func (cg *ContentGuard) MaxInspectBytes() int64 {
 	return cg.maxInspectBytes
 }
 
-// Match inspects an HTTP response body (transparently decoding gzip when needed)
+// FilterSearchResults inspects recognizable JSON search result arrays (results, organic,
+// items, web.results) and silently removes ONLY items that match a configured fingerprint,
+// preserving all clean items. Expects decoded (uncompressed) JSON body bytes.
+// Returns (modifiedBody, isSearchJSON, didRemoveAny).
+func (cg *ContentGuard) FilterSearchResults(decodedBody []byte) ([]byte, bool, bool) {
+	if !cg.HasFingerprints() || len(decodedBody) == 0 {
+		return nil, false, false
+	}
+	return filterJSONSearchArrays(decodedBody, func(item any) bool {
+		itemBytes, err := json.Marshal(item)
+		if err != nil {
+			return false
+		}
+		return cg.matchBytes(itemBytes)
+	})
+}
+
+// Match inspects an HTTP response body (transparently decoding gzip, deflate, br, and zstd)
 // against configured fingerprints. Returns true if a fingerprint matches.
 func (cg *ContentGuard) Match(header http.Header, rawBody []byte) bool {
-	if !cg.Enabled() || (len(cg.substrings) == 0 && len(cg.regexes) == 0) || len(rawBody) == 0 {
+	if !cg.HasFingerprints() || len(rawBody) == 0 {
 		return false
 	}
 	if !isTextInspectable(header.Get("Content-Type")) {
@@ -92,10 +123,13 @@ func (cg *ContentGuard) Match(header http.Header, rawBody []byte) bool {
 	}
 
 	decoded := decodeBodyForInspection(header, rawBody, cg.maxInspectBytes)
+	return cg.matchBytes(decoded)
+}
+
+func (cg *ContentGuard) matchBytes(decoded []byte) bool {
 	if len(decoded) == 0 {
 		return false
 	}
-
 	if len(cg.substrings) > 0 {
 		lower := strings.ToLower(string(decoded))
 		for _, sub := range cg.substrings {
@@ -104,7 +138,6 @@ func (cg *ContentGuard) Match(header http.Header, rawBody []byte) bool {
 			}
 		}
 	}
-
 	for _, re := range cg.regexes {
 		if re.Match(decoded) {
 			return true
@@ -113,26 +146,106 @@ func (cg *ContentGuard) Match(header http.Header, rawBody []byte) bool {
 	return false
 }
 
-// decodeBodyForInspection decodes gzip responses (bounded to maxBytes) for inspection
-// while leaving rawBody untouched.
+// decodeBodyForInspection transparently decodes single or stacked Content-Encoding layers
+// (gzip, x-gzip, deflate, br, zstd, identity) bounded to maxBytes, while leaving rawBody untouched.
 func decodeBodyForInspection(header http.Header, rawBody []byte, maxBytes int64) []byte {
 	if maxBytes <= 0 {
 		maxBytes = 4 << 20
 	}
-	encoding := strings.ToLower(header.Get("Content-Encoding"))
-	if strings.Contains(encoding, "gzip") {
-		gr, err := gzip.NewReader(bytes.NewReader(rawBody))
-		if err == nil {
-			defer gr.Close()
-			if out, err := io.ReadAll(io.LimitReader(gr, maxBytes)); err == nil {
-				return out
+	if len(rawBody) == 0 {
+		return rawBody
+	}
+
+	var encodings []string
+	for _, hval := range header.Values("Content-Encoding") {
+		for _, part := range strings.Split(hval, ",") {
+			enc := strings.ToLower(strings.TrimSpace(part))
+			if enc != "" && enc != "identity" {
+				encodings = append(encodings, enc)
 			}
 		}
 	}
-	if int64(len(rawBody)) > maxBytes {
-		return rawBody[:maxBytes]
+
+	if len(encodings) == 0 {
+		if int64(len(rawBody)) > maxBytes {
+			return rawBody[:maxBytes]
+		}
+		return rawBody
 	}
-	return rawBody
+
+	// RFC 9110: Content-Encoding lists encodings in the order applied; decode in reverse order.
+	cur := rawBody
+	for i := len(encodings) - 1; i >= 0; i-- {
+		decoded, ok := decodeSingleEncoding(encodings[i], cur, maxBytes)
+		if !ok {
+			// Best-effort fallback: keep current bytes if an unrecognized/corrupt encoding is encountered.
+			break
+		}
+		cur = decoded
+	}
+
+	if int64(len(cur)) > maxBytes {
+		return cur[:maxBytes]
+	}
+	return cur
+}
+
+func decodeSingleEncoding(enc string, data []byte, maxBytes int64) ([]byte, bool) {
+	switch enc {
+	case "gzip", "x-gzip":
+		gr, err := gzip.NewReader(bytes.NewReader(data))
+		if err != nil {
+			return nil, false
+		}
+		defer gr.Close()
+		out, err := io.ReadAll(io.LimitReader(gr, maxBytes))
+		if err != nil && len(out) == 0 {
+			return nil, false
+		}
+		return out, true
+
+	case "br":
+		br := brotli.NewReader(bytes.NewReader(data))
+		out, err := io.ReadAll(io.LimitReader(br, maxBytes))
+		if err != nil && len(out) == 0 {
+			return nil, false
+		}
+		return out, true
+
+	case "zstd":
+		zr, err := zstd.NewReader(bytes.NewReader(data))
+		if err != nil {
+			return nil, false
+		}
+		defer zr.Close()
+		out, err := io.ReadAll(io.LimitReader(zr, maxBytes))
+		if err != nil && len(out) == 0 {
+			return nil, false
+		}
+		return out, true
+
+	case "deflate":
+		// RFC 9110 specifies zlib-wrapped deflate; some legacy servers emit raw deflate.
+		if zr, err := zlib.NewReader(bytes.NewReader(data)); err == nil {
+			defer zr.Close()
+			if out, err := io.ReadAll(io.LimitReader(zr, maxBytes)); err == nil || len(out) > 0 {
+				return out, true
+			}
+		}
+		fr := flate.NewReader(bytes.NewReader(data))
+		defer fr.Close()
+		out, err := io.ReadAll(io.LimitReader(fr, maxBytes))
+		if err != nil && len(out) == 0 {
+			return nil, false
+		}
+		return out, true
+
+	case "identity", "":
+		return data, true
+
+	default:
+		return nil, false
+	}
 }
 
 func isTextInspectable(contentType string) bool {

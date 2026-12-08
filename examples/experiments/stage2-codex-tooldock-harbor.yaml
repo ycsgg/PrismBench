@@ -1,0 +1,20 @@
+version: "0.2"
+name: "stage2-codex-tooldock-harbor-e2e"
+description: "Real blackbox Codex CLI + stacked ToolDock pods (crypto + re) + Model Gateway (DeepSeek Flash via magpie) + Harbor cve-2024-demo-01 + Isolated Grader"
+repeats: 1
+concurrency: 1
+budget:
+  max_turns: 25
+  max_tokens: 150000
+  max_cost_usd: 1.0
+  wall_timeout_sec: 240
+sweep:
+  model: ["deepseek-flash"]
+  harness: ["codex-cli"]
+  net_profile: ["offline"]
+  benchmark: ["cve-2024-demo-01"]
+compose:
+  prompt:
+    mount: ["default"]
+  toolset:
+    mount: ["cyber-basic", "reverse-tools"]

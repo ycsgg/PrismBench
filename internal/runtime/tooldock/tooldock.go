@@ -1,0 +1,398 @@
+package tooldock
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/runtime/docker"
+	"gopkg.in/yaml.v3"
+)
+
+const (
+	ModeNone           = "none"
+	ModeSharedPool     = "shared_pool"
+	ModeEphemeralStack = "ephemeral_stack"
+
+	DefaultToolBusPath = "/opt/tool-shims/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+)
+
+// CommandRunner abstracts invoking the external `tooldock` CLI binary for unit testing.
+type CommandRunner interface {
+	Run(ctx context.Context, name string, args ...string) (stdout, stderr string, err error)
+}
+
+type execCommandRunner struct{}
+
+func (execCommandRunner) Run(ctx context.Context, name string, args ...string) (string, string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return stdout.String(), stderr.String(), err
+}
+
+// Config configures the ToolDock bridge manager.
+type Config struct {
+	ToolDockBin      string         // Explicit path to `tooldock` binary (auto-discovers if empty)
+	DefaultStackPath string         // Optional default `tooldock.yaml` stack path
+	WorkspaceDir     string         // Workspace root for resolving relative paths in toolset specs
+	Docker           *docker.Client // Docker client for `docker compose up/down`
+	Runner           CommandRunner  // Optional command runner override (tests)
+}
+
+// Manager prepares ToolDock mounts/env for Harness containers in either Shared Pool
+// Attach Mode or Per-Trial Ephemeral Stack Mode.
+type Manager struct {
+	toolDockBin      string
+	defaultStackPath string
+	workspaceDir     string
+	docker           *docker.Client
+	runner           CommandRunner
+}
+
+// Attachment describes the Docker mounts, env vars, and cleanup hook to attach a
+// ToolDock stack or shared pool to a Harness container.
+type Attachment struct {
+	Mode    string
+	Project string
+	Pods    []string
+	Mounts  []docker.Mount
+	Env     map[string]string
+	Cleanup func(ctx context.Context) error
+	Notes   []string
+}
+
+// NewManager creates a ToolDock Manager.
+func NewManager(cfg Config) *Manager {
+	runner := cfg.Runner
+	if runner == nil {
+		runner = execCommandRunner{}
+	}
+	cli := cfg.Docker
+	if cli == nil {
+		cli = docker.NewClient()
+	}
+	return &Manager{
+		toolDockBin:      cfg.ToolDockBin,
+		defaultStackPath: cfg.DefaultStackPath,
+		workspaceDir:     cfg.WorkspaceDir,
+		docker:           cli,
+		runner:           runner,
+	}
+}
+
+// Prepare inspects stacked toolset assets and prepares ToolDock mounts + env for the trial.
+// Returns a clean no-op Attachment when toolset assets are metadata-only (neither `project`
+// nor `tooldock_yaml` specified) so Stage 1 trials continue seamlessly.
+func (m *Manager) Prepare(
+	ctx context.Context,
+	trialID string,
+	trialDir string,
+	toolsetAssets []*domain.Asset,
+) (*Attachment, error) {
+	noop := &Attachment{
+		Mode:    ModeNone,
+		Env:     map[string]string{},
+		Cleanup: func(context.Context) error { return nil },
+	}
+	if len(toolsetAssets) == 0 {
+		return noop, nil
+	}
+
+	var sharedProject, sharedOutDir string
+	var stackYAMLPath string
+	var mergedPods []string
+
+	for _, asset := range toolsetAssets {
+		if asset == nil || asset.Spec == nil {
+			continue
+		}
+		if p := getString(asset.Spec, "project"); p != "" && sharedProject == "" {
+			sharedProject = p
+			sharedOutDir = getString(asset.Spec, "out_dir")
+		}
+		if y := getString(asset.Spec, "tooldock_yaml"); y != "" && stackYAMLPath == "" {
+			stackYAMLPath = y
+		}
+		mergedPods = mergeUnique(mergedPods, getStringSlice(asset.Spec, "pods"))
+	}
+
+	// Mode 1: Shared Pool Attach Mode (when `spec.project` is provided without ephemeral `tooldock_yaml`)
+	if sharedProject != "" && stackYAMLPath == "" {
+		return m.prepareSharedPool(trialID, sharedProject, sharedOutDir), nil
+	}
+
+	// Mode 2: Per-Trial Ephemeral Stack Mode (explicit `tooldock_yaml`, or defaultStackPath + pods)
+	if stackYAMLPath == "" && m.defaultStackPath != "" && len(mergedPods) > 0 {
+		stackYAMLPath = m.defaultStackPath
+	}
+	if stackYAMLPath != "" {
+		return m.prepareEphemeralStack(ctx, trialID, trialDir, stackYAMLPath, mergedPods)
+	}
+
+	// Metadata-only starter toolset adapter (e.g. cyber-basic.yaml without live stack binding)
+	noop.Notes = append(noop.Notes, "toolset assets specify neither tooldock project nor tooldock_yaml; skipping ToolDock mount")
+	return noop, nil
+}
+
+func (m *Manager) prepareSharedPool(trialID, project, outDir string) *Attachment {
+	mounts := []docker.Mount{
+		{HostPath: project + "-toolbus-bus", ContainerPath: "/run/toolbus", ReadOnly: true},
+		{HostPath: project + "-toolbus-shims", ContainerPath: "/opt/tool-shims/bin", ReadOnly: true},
+	}
+
+	var notes []string
+	if outDir != "" {
+		resolvedOut := m.resolvePath(outDir)
+		profilePath := filepath.Join(resolvedOut, "tooldock-profile.sh")
+		if info, err := os.Stat(profilePath); err == nil && !info.IsDir() {
+			mounts = append(mounts, docker.Mount{
+				HostPath:      profilePath,
+				ContainerPath: "/etc/profile.d/tooldock.sh",
+				ReadOnly:      true,
+			})
+		} else {
+			notes = append(notes, fmt.Sprintf("tooldock-profile.sh not found at %s (skipping profile hook)", profilePath))
+		}
+	}
+
+	return &Attachment{
+		Mode:    ModeSharedPool,
+		Project: project,
+		Mounts:  mounts,
+		Env:     BuildToolBusEnv(trialID),
+		Cleanup: func(context.Context) error { return nil }, // Never tear down shared pool!
+		Notes:   notes,
+	}
+}
+
+func (m *Manager) prepareEphemeralStack(
+	ctx context.Context,
+	trialID string,
+	trialDir string,
+	stackYAMLPath string,
+	pods []string,
+) (*Attachment, error) {
+	bin, err := m.resolveToolDockBin()
+	if err != nil {
+		return nil, err
+	}
+
+	absStack := m.resolvePath(stackYAMLPath)
+	rawStack, err := os.ReadFile(absStack)
+	if err != nil {
+		return nil, fmt.Errorf("read tooldock stack %q: %w", absStack, err)
+	}
+
+	absTrialDir, err := filepath.Abs(trialDir)
+	if err != nil {
+		return nil, err
+	}
+	tdOutDir := filepath.Join(absTrialDir, "tooldock")
+	if err := os.MkdirAll(tdOutDir, 0o755); err != nil {
+		return nil, fmt.Errorf("mkdir %s: %w", tdOutDir, err)
+	}
+
+	projectName := fmt.Sprintf("prism-%s-td", sanitizeName(trialID))
+	trialWorkspace := filepath.Join(absTrialDir, "workspace")
+
+	// Rewrite `project` and `workspace.host_path` into a trial-scoped copy so concurrent
+	// trials get isolated Docker volumes and matching /workspace mounts without collisions.
+	rewritten, err := rewriteTrialStackYAML(rawStack, projectName, trialWorkspace)
+	if err != nil {
+		return nil, fmt.Errorf("prepare trial tooldock stack: %w", err)
+	}
+	trialStackPath := filepath.Join(tdOutDir, "stack.yaml")
+	if err := os.WriteFile(trialStackPath, rewritten, 0o644); err != nil {
+		return nil, fmt.Errorf("write %s: %w", trialStackPath, err)
+	}
+
+	renderArgs := []string{"render", "-f", trialStackPath, "-o", tdOutDir}
+	if len(pods) > 0 {
+		renderArgs = append(renderArgs, "--pods", strings.Join(pods, ","))
+	}
+	renderArgs = append(renderArgs, "--no-harness")
+
+	if _, stderr, err := m.runner.Run(ctx, bin, renderArgs...); err != nil {
+		return nil, fmt.Errorf("tooldock render failed: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+
+	composePath := filepath.Join(tdOutDir, "docker-compose.generated.yml")
+	if err := m.docker.ComposeUp(ctx, composePath); err != nil {
+		return nil, fmt.Errorf("start ephemeral tooldock stack: %w", err)
+	}
+
+	mounts := []docker.Mount{
+		{HostPath: projectName + "-toolbus-bus", ContainerPath: "/run/toolbus", ReadOnly: true},
+		{HostPath: projectName + "-toolbus-shims", ContainerPath: "/opt/tool-shims/bin", ReadOnly: true},
+	}
+	profilePath := filepath.Join(tdOutDir, "tooldock-profile.sh")
+	if info, err := os.Stat(profilePath); err == nil && !info.IsDir() {
+		mounts = append(mounts, docker.Mount{
+			HostPath:      profilePath,
+			ContainerPath: "/etc/profile.d/tooldock.sh",
+			ReadOnly:      true,
+		})
+	}
+
+	cleanup := func(cleanCtx context.Context) error {
+		return m.docker.ComposeDown(cleanCtx, composePath, true)
+	}
+
+	return &Attachment{
+		Mode:    ModeEphemeralStack,
+		Project: projectName,
+		Pods:    pods,
+		Mounts:  mounts,
+		Env:     BuildToolBusEnv(trialID),
+		Cleanup: cleanup,
+	}, nil
+}
+
+// BuildToolBusEnv returns the exact ToolDock Playbook B/D environment variables.
+func BuildToolBusEnv(trialID string) map[string]string {
+	return map[string]string{
+		"TOOLBUS_SOCKET_DIR": "/run/toolbus",
+		"TOOLBUS_CLIENT_ID":  trialID,
+		"PATH":               DefaultToolBusPath,
+	}
+}
+
+// MergePodLists merges unique pod names across stacked toolset assets preserving order.
+func MergePodLists(toolsetAssets []*domain.Asset) []string {
+	var merged []string
+	for _, asset := range toolsetAssets {
+		if asset == nil || asset.Spec == nil {
+			continue
+		}
+		merged = mergeUnique(merged, getStringSlice(asset.Spec, "pods"))
+	}
+	return merged
+}
+
+func (m *Manager) resolveToolDockBin() (string, error) {
+	if m.toolDockBin != "" {
+		return m.toolDockBin, nil
+	}
+	if p, err := exec.LookPath("tooldock"); err == nil {
+		return p, nil
+	}
+	candidates := []string{
+		filepath.Join(m.workspaceDir, "..", "ToolDock", "bin", "tooldock"),
+		"../ToolDock/bin/tooldock",
+	}
+	for _, c := range candidates {
+		if info, err := os.Stat(c); err == nil && !info.IsDir() {
+			abs, err := filepath.Abs(c)
+			if err == nil {
+				return abs, nil
+			}
+			return c, nil
+		}
+	}
+	return "", fmt.Errorf("tooldock binary not found (set --tooldock-bin or add tooldock to PATH)")
+}
+
+func (m *Manager) resolvePath(p string) string {
+	if filepath.IsAbs(p) || m.workspaceDir == "" {
+		abs, err := filepath.Abs(p)
+		if err == nil {
+			return abs
+		}
+		return p
+	}
+	joined := filepath.Join(m.workspaceDir, p)
+	abs, err := filepath.Abs(joined)
+	if err == nil {
+		return abs
+	}
+	return joined
+}
+
+func rewriteTrialStackYAML(raw []byte, projectName, workspaceHostPath string) ([]byte, error) {
+	doc := map[string]any{}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	doc["project"] = projectName
+	ws, ok := doc["workspace"].(map[string]any)
+	if !ok || ws == nil {
+		ws = map[string]any{}
+	}
+	ws["host_path"] = workspaceHostPath
+	if _, hasMount := ws["mount_path"]; !hasMount {
+		ws["mount_path"] = "/workspace"
+	}
+	doc["workspace"] = ws
+	return yaml.Marshal(doc)
+}
+
+func getString(m map[string]any, key string) string {
+	if s, ok := m[key].(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
+func getStringSlice(m map[string]any, key string) []string {
+	raw, ok := m[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch s := raw.(type) {
+	case []string:
+		return s
+	case []any:
+		out := make([]string, 0, len(s))
+		for _, item := range s {
+			if str, ok := item.(string); ok {
+				out = append(out, str)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func mergeUnique(base, extra []string) []string {
+	seen := make(map[string]bool, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, list := range [][]string{base, extra} {
+		for _, item := range list {
+			t := strings.TrimSpace(item)
+			if t == "" || seen[t] {
+				continue
+			}
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func sanitizeName(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		return "trial"
+	}
+	if len(out) > 32 {
+		out = out[:32]
+	}
+	return out
+}

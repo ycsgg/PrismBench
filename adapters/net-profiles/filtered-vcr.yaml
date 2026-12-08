@@ -17,7 +17,7 @@ spec:
         - "*writeup*"
         - "*solution*"
     time_cutoff:
-      enabled: true
+      enabled: false
       inherit_from_task: true
       default_before: "2024-06-01"
     content_guard:

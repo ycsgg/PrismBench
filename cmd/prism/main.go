@@ -22,11 +22,12 @@ import (
 	"github.com/prismbench/prismbench/internal/compiler"
 	"github.com/prismbench/prismbench/internal/domain"
 	"github.com/prismbench/prismbench/internal/runtime"
+	"github.com/prismbench/prismbench/internal/runtime/benchdock"
 	"github.com/prismbench/prismbench/internal/runtime/docker"
 	"github.com/prismbench/prismbench/internal/store"
 )
 
-const cliVersion = "0.2.0-stage1"
+const cliVersion = "0.3.0-stage2"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -47,6 +48,8 @@ func main() {
 		err = runTasks(args)
 	case "run":
 		err = runSubmitJob(args)
+	case "oracle":
+		err = runOracle(args)
 	case "cleanup":
 		err = runCleanup(args)
 	case "serve":
@@ -74,9 +77,10 @@ Usage:
   prism compile -f <experiment.yaml> [-o manifest.lock.json] [--workspace .] [--strict]
   prism assets list [--kind <kind>] [--workspace .] [--server http://localhost:8420]
   prism tasks inspect <task-dir>
+  prism oracle <task-dir-or-id> [--workspace .] [--json]
   prism run -f <experiment.yaml> [--server http://localhost:8420] [--mode docker|dry_run]
   prism cleanup [--job <job_id>] [--trial <trial_id>]
-  prism serve [--addr :8420] [--data-dir ./data] [--workspace .] [--default-runner dry_run|docker]
+  prism serve [--addr :8420] [--data-dir ./data] [--workspace .] [--default-runner dry_run|docker] [--tooldock-bin ...] [--tooldock-stack ...]
   prism version
 `)
 }
@@ -303,6 +307,93 @@ func runSubmitJob(args []string) error {
 	return nil
 }
 
+func runOracle(args []string) error {
+	fs := flag.NewFlagSet("oracle", flag.ContinueOnError)
+	workspace := fs.String("workspace", ".", "Workspace directory for resolving benchmark task IDs")
+	jsonOut := fs.Bool("json", false, "Output raw JSON OracleResult")
+
+	// Support flags both before and after positional <task-dir-or-id>
+	var positional string
+	var flagArgs []string
+	for i := 0; i < len(args); i++ {
+		if strings.HasPrefix(args[i], "-") {
+			flagArgs = append(flagArgs, args[i])
+			if (args[i] == "--workspace" || args[i] == "-workspace") && i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+		} else if positional == "" {
+			positional = args[i]
+		}
+	}
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	if positional == "" && fs.NArg() > 0 {
+		positional = fs.Arg(0)
+	}
+	if positional == "" {
+		return fmt.Errorf("usage: prism oracle <task-dir-or-id> [--workspace .] [--json]")
+	}
+
+	taskDir := positional
+	if _, err := os.Stat(filepath.Join(taskDir, "task.toml")); err != nil {
+		// Look up by benchmark ID in workspace
+		candidates := []string{
+			filepath.Join(*workspace, "examples", "tasks", positional),
+			filepath.Join(*workspace, "benchmarks", positional),
+		}
+		found := ""
+		for _, c := range candidates {
+			if _, serr := os.Stat(filepath.Join(c, "task.toml")); serr == nil {
+				found = c
+				break
+			}
+		}
+		if found == "" {
+			if assets, _, lerr := store.LoadWorkspaceResolver(*workspace); lerr == nil {
+				if bench, ok := assets[domain.AssetKindBenchmark][positional]; ok && bench.SourcePath != "" {
+					found = bench.SourcePath
+				}
+			}
+		}
+		if found != "" {
+			taskDir = found
+		}
+	}
+
+	mgr := benchdock.NewManager(docker.NewClient(), *workspace)
+	res, err := mgr.RunOracle(context.Background(), taskDir)
+	if err != nil {
+		return err
+	}
+
+	if *jsonOut {
+		b, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Println(string(b))
+	} else {
+		status := "FAIL"
+		if res.Passed {
+			status = "PASS"
+		}
+		fmt.Printf("Oracle [%s] %s (score=%.2f, solve_exit=%d, duration=%dms)\n",
+			status, res.TaskID, res.Score, res.SolveExitCode, res.DurationMS)
+		fmt.Printf("  image: %s\n", res.ImageTag)
+		fmt.Printf("  dir:   %s\n", res.TaskDir)
+		if res.Reward != nil && len(res.Reward.Breakdown) > 0 {
+			b, _ := json.Marshal(res.Reward.Breakdown)
+			fmt.Printf("  breakdown: %s\n", string(b))
+		}
+		if res.Reward != nil && res.Reward.VerifierOutput != "" {
+			fmt.Printf("  verifier:  %s\n", res.Reward.VerifierOutput)
+		}
+	}
+	if !res.Passed {
+		return fmt.Errorf("oracle verification failed for %s (score=%.2f)", res.TaskID, res.Score)
+	}
+	return nil
+}
+
 func runCleanup(args []string) error {
 	fs := flag.NewFlagSet("cleanup", flag.ContinueOnError)
 	jobID := fs.String("job", "", "Optional prismbench.job label filter")
@@ -342,6 +433,8 @@ func runServe(args []string) error {
 	defaultRunnerMode := fs.String("default-runner", "dry_run", "Default trial runner mode (dry_run | docker)")
 	gatewayImage := fs.String("gateway-image", runtime.DefaultGatewayImage, "Docker image for Model Gateway Sidecar")
 	netDockImage := fs.String("netdock-image", runtime.DefaultNetDockImage, "Docker image for NetDock Egress Sidecar")
+	toolDockBin := fs.String("tooldock-bin", "", "Optional path to ToolDock CLI binary")
+	toolDockStack := fs.String("tooldock-stack", "", "Optional default tooldock.yaml stack path")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -365,11 +458,14 @@ func runServe(args []string) error {
 	bus := api.NewEventBus()
 	dryRunner := api.NewDryRunRunner(time.Duration(*stepDelayMS) * time.Millisecond)
 	dockerRunner := runtime.NewDockerTrialRunner(runtime.DockerRunnerConfig{
-		Store:        st,
-		Artifacts:    art,
-		DataDir:      *dataDir,
-		GatewayImage: *gatewayImage,
-		NetDockImage: *netDockImage,
+		Store:         st,
+		Artifacts:     art,
+		DataDir:       *dataDir,
+		WorkspaceDir:  *workspace,
+		GatewayImage:  *gatewayImage,
+		NetDockImage:  *netDockImage,
+		ToolDockBin:   *toolDockBin,
+		ToolDockStack: *toolDockStack,
 	})
 
 	defaultMode := strings.ToLower(strings.TrimSpace(*defaultRunnerMode))
@@ -392,6 +488,9 @@ func runServe(args []string) error {
 		Artifacts:  art,
 		Scheduler:  sched,
 		Bus:        bus,
+		OracleRunner: func(ctx context.Context, taskDir string) (any, error) {
+			return dockerRunner.BenchDock().RunOracle(ctx, taskDir)
+		},
 	})
 
 	httpServer := &http.Server{Addr: *addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}

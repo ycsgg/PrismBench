@@ -16,12 +16,23 @@ import (
 	"time"
 )
 
+const maxCacheReqBodyBytes = 1 << 20 // 1 MiB
+
+// Volatile headers stripped before recording to VCR cache and when replaying.
+var volatileCacheHeaders = map[string]struct{}{
+	"Set-Cookie": {},
+	"Date":       {},
+	"Alt-Svc":    {},
+	"Cf-Ray":     {},
+}
+
 // CacheEntry is persisted as <cache_dir>/<namespace>/<sha256>.json.
 type CacheEntry struct {
 	Key        string              `json:"key"`
 	Namespace  string              `json:"namespace"`
 	Method     string              `json:"method"`
 	URL        string              `json:"url"`
+	BodySHA256 string              `json:"body_sha256,omitempty"`
 	StatusCode int                 `json:"status_code"`
 	Header     map[string][]string `json:"header"`
 	BodyBase64 string              `json:"body_base64"`
@@ -36,7 +47,25 @@ func (e *CacheEntry) BodyBytes() ([]byte, error) {
 	return base64.StdEncoding.DecodeString(e.BodyBase64)
 }
 
-// SnapshotCache implements the independent snapshot_cache (VCR) module.
+// flightResult holds a deduplicated upstream fetch outcome shared across concurrent waiters.
+type flightResult struct {
+	statusCode  int
+	header      http.Header
+	body        []byte
+	action      string
+	silentDrop  bool
+	passthrough bool // true for SSE or oversized responses that must not be shared
+	err         error
+}
+
+type flightCall struct {
+	done chan struct{}
+	res  *flightResult
+}
+
+// SnapshotCache implements the independent snapshot_cache (VCR) module
+// with canonicalized request body hashing, volatile header stripping, and
+// per-key singleflight deduplication.
 type SnapshotCache struct {
 	enabled      bool
 	mode         CacheMode
@@ -44,6 +73,9 @@ type SnapshotCache struct {
 	dir          string
 	maxBodyBytes int64
 	mu           sync.RWMutex
+
+	sfMu     sync.Mutex
+	inFlight map[string]*flightCall
 }
 
 // NewSnapshotCache initializes a SnapshotCache backed by cache_dir/<namespace>/.
@@ -53,6 +85,7 @@ func NewSnapshotCache(cacheDir string, cfg SnapshotCacheConfig) (*SnapshotCache,
 		mode:         cfg.Mode,
 		namespace:    sanitizeNamespace(cfg.CacheNamespace),
 		maxBodyBytes: cfg.MaxBodyBytes,
+		inFlight:     make(map[string]*flightCall),
 	}
 	if sc.maxBodyBytes <= 0 {
 		sc.maxBodyBytes = 16 << 20
@@ -95,20 +128,66 @@ func (sc *SnapshotCache) ReplayOnly() bool {
 	return sc.Enabled() && sc.mode == CacheModeReplayOnly
 }
 
-// CacheKey computes the deterministic SHA-256 key over (namespace, method, normalized_url).
-func (sc *SnapshotCache) CacheKey(method string, u *url.URL) string {
+// Do executes fn at most once concurrently per cache key. Concurrent callers for the
+// same key wait for the leader and receive (result, shared=true).
+func (sc *SnapshotCache) Do(key string, fn func() *flightResult) (*flightResult, bool) {
+	sc.sfMu.Lock()
+	if call, ok := sc.inFlight[key]; ok {
+		sc.sfMu.Unlock()
+		<-call.done
+		return call.res, true
+	}
+	call := &flightCall{done: make(chan struct{})}
+	sc.inFlight[key] = call
+	sc.sfMu.Unlock()
+
+	defer func() {
+		sc.sfMu.Lock()
+		delete(sc.inFlight, key)
+		sc.sfMu.Unlock()
+		close(call.done)
+	}()
+
+	call.res = fn()
+	return call.res, false
+}
+
+// CacheKey computes the deterministic SHA-256 key over (namespace, method, normalized_url[, canonical_body_sha256]).
+func (sc *SnapshotCache) CacheKey(method string, u *url.URL, reqBody []byte) string {
 	norm := NormalizeCacheURL(u)
 	raw := sc.namespace + "\n" + strings.ToUpper(method) + "\n" + norm
+	if bodyHash := CanonicalBodySHA256(reqBody); bodyHash != "" {
+		raw += "\n" + bodyHash
+	}
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])
 }
 
-// Get fetches a cached response entry if present.
-func (sc *SnapshotCache) Get(method string, u *url.URL) (*CacheEntry, bool, error) {
+// CanonicalBodySHA256 returns the hex SHA-256 of the canonicalized request body
+// (sorting JSON keys & stripping whitespace when body is valid JSON), or "" if empty.
+func CanonicalBodySHA256(reqBody []byte) string {
+	if len(reqBody) == 0 {
+		return ""
+	}
+	canon := reqBody
+	if json.Valid(reqBody) {
+		var parsed any
+		if err := json.Unmarshal(reqBody, &parsed); err == nil {
+			if remarshed, err := json.Marshal(parsed); err == nil {
+				canon = remarshed
+			}
+		}
+	}
+	sum := sha256.Sum256(canon)
+	return hex.EncodeToString(sum[:])
+}
+
+// Get fetches a cached response entry if present, stripping any volatile headers before replay.
+func (sc *SnapshotCache) Get(method string, u *url.URL, reqBody []byte) (*CacheEntry, bool, error) {
 	if !sc.Enabled() {
 		return nil, false, nil
 	}
-	key := sc.CacheKey(method, u)
+	key := sc.CacheKey(method, u, reqBody)
 	path := filepath.Join(sc.dir, key+".json")
 
 	sc.mu.RLock()
@@ -125,34 +204,33 @@ func (sc *SnapshotCache) Get(method string, u *url.URL) (*CacheEntry, bool, erro
 	if err := json.Unmarshal(data, &entry); err != nil {
 		return nil, false, fmt.Errorf("decode cache entry %q: %w", path, err)
 	}
+	if entry.Header != nil {
+		entry.Header = sanitizeCacheHeaders(http.Header(entry.Header))
+	}
 	return &entry, true, nil
 }
 
-// Put atomically writes a response snapshot to disk.
-func (sc *SnapshotCache) Put(method string, u *url.URL, statusCode int, header http.Header, body []byte) error {
+// Put atomically writes a response snapshot to disk after stripping volatile & hop-by-hop headers.
+func (sc *SnapshotCache) Put(method string, u *url.URL, reqBody []byte, statusCode int, header http.Header, body []byte) error {
 	if !sc.Enabled() {
 		return nil
 	}
 	if int64(len(body)) > sc.maxBodyBytes {
 		return nil
 	}
-	key := sc.CacheKey(method, u)
+	key := sc.CacheKey(method, u, reqBody)
 	path := filepath.Join(sc.dir, key+".json")
 
-	hdrCopy := make(map[string][]string, len(header))
-	for k, vals := range header {
-		cp := make([]string, len(vals))
-		copy(cp, vals)
-		hdrCopy[k] = cp
-	}
+	cleanHdr := sanitizeCacheHeaders(header)
 
 	entry := CacheEntry{
 		Key:        key,
 		Namespace:  sc.namespace,
 		Method:     strings.ToUpper(method),
 		URL:        NormalizeCacheURL(u),
+		BodySHA256: CanonicalBodySHA256(reqBody),
 		StatusCode: statusCode,
-		Header:     hdrCopy,
+		Header:     cleanHdr,
 		BodyBase64: base64.StdEncoding.EncodeToString(body),
 		RecordedAt: time.Now().UTC(),
 	}
@@ -183,6 +261,22 @@ func (sc *SnapshotCache) Put(method string, u *url.URL, statusCode int, header h
 		return fmt.Errorf("rename cache file: %w", err)
 	}
 	return nil
+}
+
+// sanitizeCacheHeaders removes hop-by-hop and volatile headers (Set-Cookie, Date, Alt-Svc, CF-Ray).
+func sanitizeCacheHeaders(src http.Header) map[string][]string {
+	dst := make(http.Header)
+	copyHeaders(dst, src)
+	for k := range volatileCacheHeaders {
+		dst.Del(k)
+	}
+	out := make(map[string][]string, len(dst))
+	for k, vals := range dst {
+		cp := make([]string, len(vals))
+		copy(cp, vals)
+		out[k] = cp
+	}
+	return out
 }
 
 // NormalizeCacheURL canonicalizes scheme, host, default port, sorted query parameters, and strips fragment.

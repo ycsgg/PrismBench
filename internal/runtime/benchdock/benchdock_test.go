@@ -1,0 +1,155 @@
+package benchdock
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/prismbench/prismbench/internal/runtime/docker"
+)
+
+func TestParseRewardPriorityAndFallbacks(t *testing.T) {
+	// 1. reward.json preferred
+	d1 := t.TempDir()
+	_ = os.WriteFile(filepath.Join(d1, "reward.json"), []byte(`{"passed":true,"score":1.0,"breakdown":{"a":1.0}}`), 0o644)
+	_ = os.WriteFile(filepath.Join(d1, "reward.txt"), []byte("0.0\n"), 0o644)
+	rw1 := ParseReward(d1, 0, "all checks ok")
+	if !rw1.Passed || rw1.Score != 1.0 || rw1.Extra["source"] != "reward.json" {
+		t.Fatalf("expected reward.json to take priority, got %+v", rw1)
+	}
+
+	// 2. reward.txt float parsing (partial score < 1.0 => passed=false)
+	d2 := t.TempDir()
+	_ = os.WriteFile(filepath.Join(d2, "reward.txt"), []byte("0.5\n"), 0o644)
+	rw2 := ParseReward(d2, 0, "partial")
+	if rw2.Passed || rw2.Score != 0.5 || rw2.Extra["source"] != "reward.txt" {
+		t.Fatalf("expected reward.txt 0.5 => passed=false, got %+v", rw2)
+	}
+
+	// 3. reward.txt 1.0 => passed=true
+	d3 := t.TempDir()
+	_ = os.WriteFile(filepath.Join(d3, "reward.txt"), []byte("1\n"), 0o644)
+	rw3 := ParseReward(d3, 0, "ok")
+	if !rw3.Passed || rw3.Score != 1.0 {
+		t.Fatalf("expected reward.txt 1 => passed=true, got %+v", rw3)
+	}
+
+	// 4. Exit code fallback when neither file exists
+	d4 := t.TempDir()
+	rw4 := ParseReward(d4, 1, "failed test")
+	if rw4.Passed || rw4.Score != 0.0 || rw4.Extra["source"] != "exit_code" {
+		t.Fatalf("expected exit_code fallback fail, got %+v", rw4)
+	}
+}
+
+type fakeDockerExec struct {
+	mu           sync.Mutex
+	calls        [][]string
+	imageCached  bool
+	onGraderRun  func(verifierDir string)
+}
+
+func (f *fakeDockerExec) Run(_ context.Context, args ...string) (string, string, int, error) {
+	f.mu.Lock()
+	cp := make([]string, len(args))
+	copy(cp, args)
+	f.calls = append(f.calls, cp)
+	cached := f.imageCached
+	onGrade := f.onGraderRun
+	f.mu.Unlock()
+
+	if len(args) == 0 {
+		return "", "", 0, nil
+	}
+	switch args[0] {
+	case "image":
+		if cached {
+			return "{}", "", 0, nil
+		}
+		return "", "no such image", 1, os.ErrNotExist
+	case "run":
+		// Detect grader container and write reward.json into mounted /logs/verifier
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "isolated-grader") && onGrade != nil {
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "-v" && strings.Contains(args[i+1], ":/logs/verifier:") {
+					hostDir := strings.Split(args[i+1], ":/logs/verifier:")[0]
+					onGrade(hostDir)
+				}
+			}
+		}
+		return "cid_fake\n", "", 0, nil
+	case "wait":
+		return "0\n", "", 0, nil
+	case "logs":
+		return "ok\n", "", 0, nil
+	}
+	return "", "", 0, nil
+}
+
+func TestRunOracleIsolatesSolveFromTestsAndGrades(t *testing.T) {
+	taskDir := filepath.Join(t.TempDir(), "demo-task")
+	for _, sub := range []string{"environment", "tests", "solution"} {
+		if err := os.MkdirAll(filepath.Join(taskDir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(taskDir, "task.toml"), []byte("version = \"1.0\"\n[metadata]\nid = \"demo-task\"\n[verifier]\ntimeout_sec = 60\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "environment", "Dockerfile"), []byte("FROM python:3.12-slim\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "solution", "solve.sh"), []byte("#!/bin/sh\necho ok > /workspace/out.txt\n"), 0o755)
+	_ = os.WriteFile(filepath.Join(taskDir, "tests", "test.sh"), []byte("#!/bin/sh\necho 1.0 > /logs/verifier/reward.txt\n"), 0o755)
+
+	fx := &fakeDockerExec{
+		onGraderRun: func(verifierDir string) {
+			_ = os.WriteFile(filepath.Join(verifierDir, "reward.json"), []byte(`{"passed":true,"score":1.0,"status":"pass"}`), 0o644)
+		},
+	}
+
+	mgr := NewManager(docker.NewClientWithExecutor(fx), "")
+	res, err := mgr.RunOracle(context.Background(), taskDir)
+	if err != nil {
+		t.Fatalf("RunOracle: %v", err)
+	}
+	if !res.Passed || res.Score != 1.0 || res.SolveExitCode != 0 {
+		t.Fatalf("unexpected oracle result: %+v", res)
+	}
+	if !strings.HasPrefix(res.ImageTag, "prismbench/task-demo-task:") {
+		t.Fatalf("unexpected image tag: %q", res.ImageTag)
+	}
+
+	// Verify isolation invariant: solve container NEVER mounts /tests, and grader container NEVER mounts /solution!
+	sawBuild := false
+	sawSeed := false
+	sawSolve := false
+	sawGrader := false
+	for _, call := range fx.calls {
+		joined := strings.Join(call, " ")
+		if call[0] == "build" {
+			sawBuild = true
+		}
+		if call[0] == "run" && strings.Contains(joined, "workspace-seeder") {
+			sawSeed = true
+		}
+		if call[0] == "run" && strings.Contains(joined, "oracle-solve") {
+			sawSolve = true
+			if strings.Contains(joined, ":/tests") {
+				t.Fatalf("ISOLATION VIOLATION: solve container mounted /tests: %s", joined)
+			}
+		}
+		if call[0] == "run" && strings.Contains(joined, "isolated-grader") {
+			sawGrader = true
+			if strings.Contains(joined, ":/solution") {
+				t.Fatalf("ISOLATION VIOLATION: grader container mounted /solution: %s", joined)
+			}
+			if !strings.Contains(joined, ":/tests:ro") || !strings.Contains(joined, ":/logs/verifier:rw") {
+				t.Fatalf("grader missing expected mounts: %s", joined)
+			}
+		}
+	}
+	if !sawBuild || !sawSeed || !sawSolve || !sawGrader {
+		t.Fatalf("missing lifecycle stages: build=%v seed=%v solve=%v grader=%v", sawBuild, sawSeed, sawSolve, sawGrader)
+	}
+}

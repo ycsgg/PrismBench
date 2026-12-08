@@ -1,6 +1,7 @@
 package netdock
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -13,13 +14,37 @@ var (
 	searchQueryParams = []string{"q", "query", "search"}
 	reBeforeClause    = regexp.MustCompile(`(?i)(?:^|\s)before:`)
 
-	// HTML meta tag date extraction (both attribute orders).
-	reHTMLMetaDate1 = regexp.MustCompile(`(?is)<meta\b[^>]*\b(?:property|name)\s*=\s*["'](?:article:published_time|article:modified_time|og:updated_time|pubdate|publish_date|publish-date|datepublished|dc\.date|date)["'][^>]*\bcontent\s*=\s*["']([^"']+)["']`)
-	reHTMLMetaDate2 = regexp.MustCompile(`(?is)<meta\b[^>]*\bcontent\s*=\s*["']([^"']+)["'][^>]*\b(?:property|name)\s*=\s*["'](?:article:published_time|article:modified_time|og:updated_time|pubdate|publish_date|publish-date|datepublished|dc\.date|date)["']`)
-	reHTMLTimeTag   = regexp.MustCompile(`(?is)<time\b[^>]*\bdatetime\s*=\s*["']([^"']+)["']`)
+	// Explicit HTML publish meta tags ONLY (intentionally excludes article:modified_time,
+	// og:updated_time, and generic "date" which frequently reflect page rebuilds).
+	reHTMLMetaDate1 = regexp.MustCompile(`(?is)<meta\b[^>]*\b(?:property|name)\s*=\s*["'](?:article:published_time|pubdate|publish_date|publish-date|datepublished|dc\.date|dcterms\.created|dcterms\.issued|sailthru\.date)["'][^>]*\bcontent\s*=\s*["']([^"']+)["']`)
+	reHTMLMetaDate2 = regexp.MustCompile(`(?is)<meta\b[^>]*\bcontent\s*=\s*["']([^"']+)["'][^>]*\b(?:property|name)\s*=\s*["'](?:article:published_time|pubdate|publish_date|publish-date|datepublished|dc\.date|dcterms\.created|dcterms\.issued|sailthru\.date)["']`)
 
-	// JSON / JSON-LD publication date fields.
-	reJSONDate = regexp.MustCompile(`(?i)"(?:datePublished|published_at|publishedAt|created_at|createdAt|published)"\s*:\s*"([^"]+)"`)
+	// Explicit publish-context <time datetime="..."> (excludes footer/copyright timestamps).
+	reHTMLFooterBlock = regexp.MustCompile(`(?is)<footer\b[^>]*>.*?</footer>`)
+	reHTMLPubTime1    = regexp.MustCompile(`(?is)<time\b[^>]*\b(?:itemprop\s*=\s*["']datePublished["']|class\s*=\s*["'][^"']*(?:publish|posted|entry-date|post-date|article-date)[^"']*["'])[^>]*\bdatetime\s*=\s*["']([^"']+)["']`)
+	reHTMLPubTime2    = regexp.MustCompile(`(?is)<time\b[^>]*\bdatetime\s*=\s*["']([^"']+)["'][^>]*\b(?:itemprop\s*=\s*["']datePublished["']|class\s*=\s*["'][^"']*(?:publish|posted|entry-date|post-date|article-date)[^"']*["'])`)
+
+	// Explicit JSON / JSON-LD publication date fields for detail pages.
+	reJSONDate = regexp.MustCompile(`(?i)"(?:datePublished|published_at|publishedAt|created_at|createdAt|published_date|publishedDate)"\s*:\s*"([^"]+)"`)
+
+	// Item-level date fields inspected inside JSON search result arrays.
+	searchItemDateKeys = []string{
+		"published_date",
+		"publishedDate",
+		"date",
+		"published_at",
+		"publishedAt",
+		"created_at",
+		"createdAt",
+		"datePublished",
+		"page_age",
+	}
+
+	// JSON search API date-limit keys that can be clamped when present.
+	jsonSearchEndDateKeys = []string{
+		"end_published_date",
+		"endPublishedDate",
+	}
 )
 
 // TimeCutoff implements the independent time_cutoff module.
@@ -103,9 +128,137 @@ func (tc *TimeCutoff) RewriteURL(u *url.URL) (bool, bool) {
 	return isSearch, rewritten
 }
 
-// ShouldFilterResponse checks explicit publish headers (X-Published-At), Last-Modified,
-// HTML/JSON metadata dates, and non-current Date headers against the cutoff date.
-// Returns true if the page is clearly on or after the cutoff date and should be filtered.
+// RewriteJSONBody detects common JSON search API request bodies (with string fields
+// "query", "q", or "search") and injects `before:YYYY-MM-DD` (and clamps any existing
+// end_published_date / endPublishedDate) without breaking JSON structure.
+// Returns (newBody, extractedQuery, isSearch, wasRewritten).
+func (tc *TimeCutoff) RewriteJSONBody(contentType string, body []byte) ([]byte, string, bool, bool) {
+	if !tc.Enabled() || len(body) == 0 {
+		return body, "", false, false
+	}
+	if !looksLikeJSON(contentType, body) {
+		return body, "", false, false
+	}
+
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		return body, "", false, false
+	}
+
+	isSearch := false
+	rewritten := false
+	extractedQuery := ""
+
+	for _, key := range searchQueryParams {
+		rawVal, ok := obj[key]
+		if !ok {
+			continue
+		}
+		strVal, ok := rawVal.(string)
+		if !ok {
+			continue
+		}
+		trimmed := strings.TrimSpace(strVal)
+		if trimmed == "" {
+			continue
+		}
+		isSearch = true
+		if !reBeforeClause.MatchString(trimmed) {
+			trimmed = trimmed + " before:" + tc.beforeStr
+			obj[key] = trimmed
+			rewritten = true
+		}
+		if extractedQuery == "" {
+			extractedQuery = trimmed
+		}
+	}
+
+	if !isSearch {
+		return body, "", false, false
+	}
+
+	// Clamp existing end_published_date / endPublishedDate if set after cutoff.
+	for _, dateKey := range jsonSearchEndDateKeys {
+		rawVal, ok := obj[dateKey]
+		if !ok {
+			continue
+		}
+		strVal, ok := rawVal.(string)
+		if !ok || strings.TrimSpace(strVal) == "" {
+			continue
+		}
+		if parsed, valid := parseFlexibleDate(strVal); valid && !parsed.Before(tc.cutoff) {
+			if strings.Contains(strVal, "T") {
+				obj[dateKey] = tc.beforeStr + "T00:00:00.000Z"
+			} else {
+				obj[dateKey] = tc.beforeStr
+			}
+			rewritten = true
+		}
+	}
+
+	if !rewritten {
+		return body, extractedQuery, true, false
+	}
+	encoded, err := json.Marshal(obj)
+	if err != nil {
+		return body, extractedQuery, true, false
+	}
+	return encoded, extractedQuery, true, true
+}
+
+// ExtractJSONSearchQuery extracts a search query string (query/q/search) from a JSON request body for telemetry.
+func ExtractJSONSearchQuery(contentType string, body []byte) string {
+	if len(body) == 0 || !looksLikeJSON(contentType, body) {
+		return ""
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		return ""
+	}
+	for _, key := range searchQueryParams {
+		if v, ok := obj[key].(string); ok {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+// FilterSearchResults surgically removes ONLY items published on/after `before` from
+// recognizable JSON search result arrays (results, organic, items, web.results).
+// Returns (modifiedBody, isSearchJSON, didRemoveAny).
+func (tc *TimeCutoff) FilterSearchResults(body []byte) ([]byte, bool, bool) {
+	if !tc.Enabled() || len(body) == 0 {
+		return nil, false, false
+	}
+	return filterJSONSearchArrays(body, func(item any) bool {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return false
+		}
+		for _, k := range searchItemDateKeys {
+			val, exists := m[k]
+			if !exists {
+				continue
+			}
+			s, ok := val.(string)
+			if !ok || strings.TrimSpace(s) == "" {
+				continue
+			}
+			if parsed, valid := parseFlexibleDate(s); valid {
+				return !parsed.Before(tc.cutoff)
+			}
+		}
+		return false
+	})
+}
+
+// ShouldFilterResponse checks ONLY explicit publication timestamps (configured DateHeader
+// such as X-Published-At, explicit HTML publish meta tags, explicit publish-context <time>,
+// and JSON/JSON-LD publish fields). It intentionally NEVER rejects pages based on HTTP
+// Last-Modified or Date headers to avoid false positives on static docs / example.com / Wikipedia.
 func (tc *TimeCutoff) ShouldFilterResponse(header http.Header, body []byte, isSearch bool) bool {
 	if !tc.Enabled() {
 		return false
@@ -118,40 +271,106 @@ func (tc *TimeCutoff) ShouldFilterResponse(header http.Header, body []byte, isSe
 		}
 	}
 
-	// Search results pages are dynamically generated at request time and already had
-	// before:YYYY-MM-DD injected into the search query.
+	// Search results pages are handled via query rewriting and surgical JSON result filtering.
 	if isSearch {
 		return false
 	}
 
-	// 2. HTTP Last-Modified header.
-	if val := strings.TrimSpace(header.Get("Last-Modified")); val != "" {
-		if t, ok := parseFlexibleDate(val); ok {
-			return !t.Before(tc.cutoff)
-		}
-	}
-
-	// 3. HTML / JSON metadata dates in response body.
+	// 2. Explicit HTML / JSON publication metadata dates in response body.
 	if len(body) > 0 && isMetadataInspectable(header.Get("Content-Type"), body) {
 		if t, ok := extractBodyMetadataDate(body); ok {
 			return !t.Before(tc.cutoff)
 		}
 	}
 
-	// 4. HTTP Date header, only when clearly not an auto-generated server "now" timestamp.
-	if val := strings.TrimSpace(header.Get("Date")); val != "" {
-		if t, ok := parseFlexibleDate(val); ok {
-			diff := tc.nowFn().Sub(t)
-			if diff < 0 {
-				diff = -diff
+	return false
+}
+
+func looksLikeJSON(contentType string, body []byte) bool {
+	ct := strings.ToLower(contentType)
+	if strings.Contains(ct, "json") {
+		return true
+	}
+	for _, b := range body {
+		switch b {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case '{':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// filterJSONSearchArrays locates recognizable search result arrays (results, organic, items,
+// web.results) in a JSON object and removes ONLY items for which shouldDrop(item) returns true.
+// Returns (newBody, isSearchJSON, didRemoveAny).
+func filterJSONSearchArrays(body []byte, shouldDrop func(item any) bool) ([]byte, bool, bool) {
+	if !looksLikeJSON("", body) {
+		return nil, false, false
+	}
+	var root map[string]any
+	if err := json.Unmarshal(body, &root); err != nil || root == nil {
+		return nil, false, false
+	}
+
+	isSearchJSON := false
+	removedAny := false
+
+	filterSlice := func(arr []any) ([]any, bool) {
+		kept := make([]any, 0, len(arr))
+		removed := false
+		for _, item := range arr {
+			if shouldDrop(item) {
+				removed = true
+				continue
 			}
-			if diff > 5*time.Minute {
-				return !t.Before(tc.cutoff)
+			kept = append(kept, item)
+		}
+		return kept, removed
+	}
+
+	for _, key := range []string{"results", "organic", "items"} {
+		if rawArr, ok := root[key]; ok {
+			if arr, ok := rawArr.([]any); ok {
+				isSearchJSON = true
+				kept, removed := filterSlice(arr)
+				if removed {
+					root[key] = kept
+					removedAny = true
+				}
 			}
 		}
 	}
 
-	return false
+	if rawWeb, ok := root["web"]; ok {
+		if webObj, ok := rawWeb.(map[string]any); ok && webObj != nil {
+			if rawArr, ok := webObj["results"]; ok {
+				if arr, ok := rawArr.([]any); ok {
+					isSearchJSON = true
+					kept, removed := filterSlice(arr)
+					if removed {
+						webObj["results"] = kept
+						removedAny = true
+					}
+				}
+			}
+		}
+	}
+
+	if !isSearchJSON {
+		return nil, false, false
+	}
+	if !removedAny {
+		return body, true, false
+	}
+	out, err := json.Marshal(root)
+	if err != nil {
+		return body, true, false
+	}
+	return out, true, true
 }
 
 func isMetadataInspectable(contentType string, body []byte) bool {
@@ -173,8 +392,19 @@ func extractBodyMetadataDate(body []byte) (time.Time, bool) {
 		scan = scan[:256*1024]
 	}
 
-	for _, re := range []*regexp.Regexp{reHTMLMetaDate1, reHTMLMetaDate2, reJSONDate, reHTMLTimeTag} {
+	// Priority 1: Explicit publish <meta> tags and JSON/JSON-LD publish fields.
+	for _, re := range []*regexp.Regexp{reHTMLMetaDate1, reHTMLMetaDate2, reJSONDate} {
 		if m := re.FindSubmatch(scan); len(m) >= 2 {
+			if t, ok := parseFlexibleDate(string(m[1])); ok {
+				return t, true
+			}
+		}
+	}
+
+	// Priority 2: Explicit publish-context <time datetime="..."> outside <footer> blocks.
+	withoutFooter := reHTMLFooterBlock.ReplaceAll(scan, nil)
+	for _, re := range []*regexp.Regexp{reHTMLPubTime1, reHTMLPubTime2} {
+		if m := re.FindSubmatch(withoutFooter); len(m) >= 2 {
 			if t, ok := parseFlexibleDate(string(m[1])); ok {
 				return t, true
 			}

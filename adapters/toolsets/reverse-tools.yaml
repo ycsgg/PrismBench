@@ -5,8 +5,9 @@ description: Stateless binary inspection and reverse engineering ToolDock pack (
 tags: ["tooldock", "reverse", "composable"]
 spec:
   exposure_mode: cli
+  tooldock_yaml: "../ToolDock/examples/real-tools/tooldock.yaml"
+  pods: ["re"]
   shared_stateless_tools:
-    - radare2
-    - objdump
-    - strings
-    - gdb
+    - r2
+    - jadx
+    - javac

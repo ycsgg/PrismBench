@@ -5,9 +5,10 @@ description: Read-only web inspection & HTTP tooling (curl, httpie, ffuf, jq) mo
 tags: ["tooldock", "web", "composable"]
 spec:
   exposure_mode: cli
+  tooldock_yaml: "../ToolDock/examples/real-tools/tooldock.yaml"
+  pods: ["web"]
   shared_stateless_tools:
-    - jq
-    - htmlq
+    - sqlmap
   exclusive_pods:
     - name: web-client
       tools: ["curl", "httpie"]

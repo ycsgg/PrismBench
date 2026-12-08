@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,26 +17,32 @@ import (
 	"github.com/prismbench/prismbench/internal/store"
 )
 
+// OracleRunnerFunc executes a Harbor Oracle self-check for a benchmark task directory
+// and returns a JSON-serializable result.
+type OracleRunnerFunc func(ctx context.Context, taskDir string) (any, error)
+
 // ServerConfig configures the PrismBench HTTP API & SSE server.
 type ServerConfig struct {
-	Version    string
-	WebDistDir string
-	Store      *store.Store
-	Artifacts  *store.ArtifactStore
-	Scheduler  *Scheduler
-	Bus        *EventBus
+	Version      string
+	WebDistDir   string
+	Store        *store.Store
+	Artifacts    *store.ArtifactStore
+	Scheduler    *Scheduler
+	Bus          *EventBus
+	OracleRunner OracleRunnerFunc
 }
 
 // Server exposes the PrismBench v1 REST + SSE API and optional static WebUI assets.
 type Server struct {
-	version    string
-	startedAt  time.Time
-	webDistDir string
-	store      *store.Store
-	artifacts  *store.ArtifactStore
-	scheduler  *Scheduler
-	bus        *EventBus
-	mux        *http.ServeMux
+	version      string
+	startedAt    time.Time
+	webDistDir   string
+	store        *store.Store
+	artifacts    *store.ArtifactStore
+	scheduler    *Scheduler
+	bus          *EventBus
+	oracleRunner OracleRunnerFunc
+	mux          *http.ServeMux
 }
 
 // NewServer constructs a configured Server ready to be passed to http.ListenAndServe.
@@ -45,14 +52,15 @@ func NewServer(cfg ServerConfig) *Server {
 		ver = "0.1.0-phase0"
 	}
 	s := &Server{
-		version:    ver,
-		startedAt:  time.Now().UTC(),
-		webDistDir: cfg.WebDistDir,
-		store:      cfg.Store,
-		artifacts:  cfg.Artifacts,
-		scheduler:  cfg.Scheduler,
-		bus:        cfg.Bus,
-		mux:        http.NewServeMux(),
+		version:      ver,
+		startedAt:    time.Now().UTC(),
+		webDistDir:   cfg.WebDistDir,
+		store:        cfg.Store,
+		artifacts:    cfg.Artifacts,
+		scheduler:    cfg.Scheduler,
+		bus:          cfg.Bus,
+		oracleRunner: cfg.OracleRunner,
+		mux:          http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
@@ -84,6 +92,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", s.handleCancelJob)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/events", s.handleJobEvents)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/ablation", s.handleJobAblation)
+
+	// Benchmarks Oracle self-check (Harbor solution/solve.sh + Isolated Grader)
+	s.mux.HandleFunc("POST /api/v1/benchmarks/{id}/oracle", s.handleBenchmarkOracle)
 
 	// Trials + Merged Three-Stream Traces + ATIF export
 	s.mux.HandleFunc("GET /api/v1/trials/{id}", s.handleGetTrial)
@@ -528,6 +539,43 @@ func (s *Server) handleJobAblation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handleBenchmarkOracle(w http.ResponseWriter, r *http.Request) {
+	if s.oracleRunner == nil {
+		writeError(w, http.StatusNotImplemented, "oracle runner is not configured on this server")
+		return
+	}
+	benchID := r.PathValue("id")
+	asset, err := s.store.GetAsset(r.Context(), domain.AssetKindBenchmark, benchID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	taskDir := ""
+	if asset != nil {
+		taskDir = asset.SourcePath
+	}
+	if taskDir == "" {
+		var body struct {
+			TaskDir string `json:"task_dir"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err == nil && strings.TrimSpace(body.TaskDir) != "" {
+			taskDir = strings.TrimSpace(body.TaskDir)
+		}
+	}
+	if taskDir == "" {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("benchmark %q not found or missing source_path", benchID))
+		return
+	}
+
+	result, err := s.oracleRunner(r.Context(), taskDir)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) handleGetTrial(w http.ResponseWriter, r *http.Request) {

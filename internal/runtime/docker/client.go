@@ -107,6 +107,59 @@ func (c *Client) Ping(ctx context.Context) error {
 	return nil
 }
 
+// ImageExists reports whether a local Docker image tag exists.
+func (c *Client) ImageExists(ctx context.Context, image string) bool {
+	_, _, _, err := c.exec.Run(ctx, "image", "inspect", image)
+	return err == nil
+}
+
+// BuildImage builds a Docker image from contextDir using dockerfilePath (optional).
+func (c *Client) BuildImage(ctx context.Context, tag, contextDir, dockerfilePath string) error {
+	args := []string{"build", "-t", tag}
+	if dockerfilePath != "" {
+		args = append(args, "-f", dockerfilePath)
+	}
+	args = append(args, contextDir)
+	_, stderr, _, err := c.exec.Run(ctx, args...)
+	if err != nil {
+		return fmt.Errorf("docker build %q: %w (%s)", tag, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// RunOneShot executes a short-lived synchronous `docker run --rm` command.
+func (c *Client) RunOneShot(ctx context.Context, opts RunOptions) (string, string, int, error) {
+	opts.AutoRemove = true
+	args := buildRunArgs(opts, false)
+	stdout, stderr, code, err := c.exec.Run(ctx, args...)
+	if err != nil {
+		return stdout, stderr, code, fmt.Errorf("docker run --rm (%s): %w (%s)", opts.Image, err, strings.TrimSpace(stderr))
+	}
+	return stdout, stderr, code, nil
+}
+
+// ComposeUp starts services defined in a docker-compose file in detached mode.
+func (c *Client) ComposeUp(ctx context.Context, composeFile string) error {
+	_, stderr, _, err := c.exec.Run(ctx, "compose", "-f", composeFile, "up", "-d")
+	if err != nil {
+		return fmt.Errorf("docker compose up %q: %w (%s)", composeFile, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// ComposeDown stops and removes services (and optionally volumes) for a docker-compose file.
+func (c *Client) ComposeDown(ctx context.Context, composeFile string, removeVolumes bool) error {
+	args := []string{"compose", "-f", composeFile, "down"}
+	if removeVolumes {
+		args = append(args, "-v")
+	}
+	_, stderr, _, err := c.exec.Run(ctx, args...)
+	if err != nil {
+		return fmt.Errorf("docker compose down %q: %w (%s)", composeFile, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
 // CreateInternalNetwork creates a Docker bridge network with `--internal` (kernel-level zero external route).
 func (c *Client) CreateInternalNetwork(ctx context.Context, name string, labels map[string]string) error {
 	args := []string{"network", "create", "--driver", "bridge", "--internal"}

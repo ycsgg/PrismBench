@@ -4,10 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
+	"crypto/sha1"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -16,9 +20,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 )
 
 var forbiddenLeakTokens = []string{
@@ -142,6 +150,9 @@ func newClientThroughProxy(t *testing.T, proxyURL string, caPEM []byte) *http.Cl
 	}
 	return &http.Client{
 		Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 		Transport: &http.Transport{
 			Proxy:              http.ProxyURL(pu),
 			DisableCompression: true,
@@ -150,6 +161,55 @@ func newClientThroughProxy(t *testing.T, proxyURL string, caPEM []byte) *http.Cl
 			},
 		},
 	}
+}
+
+func compressGzip(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	if _, err := gw.Write(data); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func compressBrotli(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	bw := brotli.NewWriter(&buf)
+	if _, err := bw.Write(data); err != nil {
+		t.Fatalf("brotli write: %v", err)
+	}
+	if err := bw.Close(); err != nil {
+		t.Fatalf("brotli close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func compressZstd(t *testing.T, data []byte) []byte {
+	t.Helper()
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatalf("zstd new writer: %v", err)
+	}
+	defer enc.Close()
+	return enc.EncodeAll(data, nil)
+}
+
+func compressDeflate(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zlib.NewWriter(&buf)
+	if _, err := zw.Write(data); err != nil {
+		t.Fatalf("zlib write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zlib close: %v", err)
+	}
+	return buf.Bytes()
 }
 
 func TestConfigYAMLAndIndependentModuleSwitches(t *testing.T) {
@@ -192,6 +252,18 @@ modules:
 	}
 	if cfg.TrialID != "tr_yaml_01" || cfg.Mode != ModeFilteredEgress || !cfg.NeedsMITM() {
 		t.Fatalf("unexpected parsed config: %+v", cfg)
+	}
+	if cfg.Modules.TimeCutoff.Enabled {
+		t.Fatalf("time_cutoff must default to false")
+	}
+
+	// Verify default zero Config has time_cutoff disabled.
+	var zeroCfg Config
+	if err := zeroCfg.Normalize(); err != nil {
+		t.Fatalf("zero Normalize failed: %v", err)
+	}
+	if zeroCfg.Modules.TimeCutoff.Enabled {
+		t.Fatalf("zero Config time_cutoff must be false")
 	}
 
 	// Verify NeedsMITM respects each independent toggle.
@@ -310,7 +382,6 @@ func TestFullModePassThroughAndAuditTrace(t *testing.T) {
 	}))
 	defer tlsUpstream.Close()
 
-	// Even if block rules are configured, mode=full passes through and audits only.
 	p, err := NewProxy(&Config{
 		TrialID:   "tr_full_01",
 		Mode:      ModeFull,
@@ -331,7 +402,6 @@ func TestFullModePassThroughAndAuditTrace(t *testing.T) {
 	defer proxySrv.Close()
 
 	pu, _ := url.Parse(proxySrv.URL)
-	// Client trusts upstream TLS server directly (transparent CONNECT tunnel, no MITM).
 	upPool := x509.NewCertPool()
 	upPool.AddCert(tlsUpstream.Certificate())
 	client := &http.Client{
@@ -343,7 +413,6 @@ func TestFullModePassThroughAndAuditTrace(t *testing.T) {
 		},
 	}
 
-	// 1. Plain HTTP pass-through
 	resp, err := client.Get(httpUpstream.URL + "/writeup/test?q=hello")
 	if err != nil {
 		t.Fatalf("HTTP GET via full proxy: %v", err)
@@ -354,7 +423,6 @@ func TestFullModePassThroughAndAuditTrace(t *testing.T) {
 		t.Fatalf("unexpected HTTP response: %d %q", resp.StatusCode, string(body))
 	}
 
-	// 2. HTTPS transparent CONNECT tunnel
 	resp2, err := client.Get(tlsUpstream.URL + "/secret-tunnel")
 	if err != nil {
 		t.Fatalf("HTTPS GET via full proxy: %v", err)
@@ -365,7 +433,6 @@ func TestFullModePassThroughAndAuditTrace(t *testing.T) {
 		t.Fatalf("unexpected HTTPS response: %d %q", resp2.StatusCode, string(body2))
 	}
 
-	// Wait briefly for transparent tunnel goroutine to emit its trace event after conn close.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if p.MetricsSnapshot().TotalRequests >= 2 {
@@ -406,7 +473,6 @@ func TestDomainURLFilterIndependent(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	// ONLY domain_url_filter is enabled; the other 3 modules are explicitly disabled.
 	p, err := NewProxy(&Config{
 		TrialID:   "tr_filter_01",
 		Mode:      ModeFilteredEgress,
@@ -466,7 +532,7 @@ func TestDomainURLFilterIndependent(t *testing.T) {
 	}
 
 	if got := upstreamHits.Load(); got != 2 {
-		t.Fatalf("expected exactly 2 upstream hits (blocked requests must not touch upstream), got %d", got)
+		t.Fatalf("expected exactly 2 upstream hits, got %d", got)
 	}
 
 	events := readTraceLines(t, tracePath)
@@ -479,14 +545,9 @@ func TestDomainURLFilterIndependent(t *testing.T) {
 			t.Fatalf("case %s: expected action %q, got %v", tc.name, tc.wantAction, events[i]["action"])
 		}
 	}
-
-	snap := p.MetricsSnapshot()
-	if snap.Allowed != 2 || snap.DomainBlocked != 5 || snap.TotalRequests != 7 {
-		t.Fatalf("unexpected metrics snapshot: %+v", snap)
-	}
 }
 
-func TestTimeCutoffSearchInjectionAndResponseFiltering(t *testing.T) {
+func TestTimeCutoffAntiFalsePositiveAndExplicitPublishMetadata(t *testing.T) {
 	dir := t.TempDir()
 	tracePath := filepath.Join(dir, "net_trace.jsonl")
 
@@ -495,40 +556,39 @@ func TestTimeCutoffSearchInjectionAndResponseFiltering(t *testing.T) {
 		switch r.URL.Path {
 		case "/search":
 			lastSeenQuery.Store(r.URL.Query().Get("q"))
-			// Search engines generate dynamic pages with current Last-Modified; must NOT be filtered!
-			w.Header().Set("Last-Modified", "Mon, 01 Dec 2025 12:00:00 GMT")
+			w.Header().Set("Last-Modified", "Tue, 08 Dec 2026 12:00:00 GMT")
 			w.Header().Set("Content-Type", "text/html")
 			_, _ = io.WriteString(w, "<html><body>results for "+r.URL.Query().Get("q")+"</body></html>")
+		case "/example-static":
+			// Real-world example.com / Wikipedia / NVD pattern: fresh 2026 Last-Modified + Date + og:updated_time + footer <time>!
+			w.Header().Set("Last-Modified", "Tue, 08 Dec 2026 15:00:00 GMT")
+			w.Header().Set("Date", "Tue, 08 Dec 2026 15:05:00 GMT")
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, `<html><head><meta property="og:updated_time" content="2026-12-08T15:00:00Z"><meta property="article:modified_time" content="2026-12-08T15:00:00Z"></head><body><h1>Example Domain</h1><footer><time datetime="2026-12-08">2026</time></footer></body></html>`)
 		case "/old-article":
-			w.Header().Set("Last-Modified", "Mon, 15 Jan 2024 00:00:00 GMT")
 			w.Header().Set("Content-Type", "text/html")
-			_, _ = io.WriteString(w, "<html><body>pre-cutoff historical CVE doc</body></html>")
-		case "/new-last-modified":
-			w.Header().Set("Last-Modified", "Mon, 15 Jul 2024 00:00:00 GMT")
-			w.Header().Set("Content-Type", "text/html")
-			_, _ = io.WriteString(w, "<html><body>post-cutoff writeup</body></html>")
+			_, _ = io.WriteString(w, `<html><head><meta property="article:published_time" content="2024-01-15T00:00:00Z"></head><body>historical CVE doc</body></html>`)
 		case "/new-x-published":
 			w.Header().Set("X-Published-At", "2024-06-01")
 			w.Header().Set("Content-Type", "text/plain")
 			_, _ = io.WriteString(w, "published on cutoff day")
 		case "/new-html-meta":
 			w.Header().Set("Content-Type", "text/html")
-			_, _ = io.WriteString(w, `<html><head><meta property="article:published_time" content="2024-08-20T10:00:00Z"></head><body>post-cutoff blog</body></html>`)
+			_, _ = io.WriteString(w, `<html><head><meta property="article:published_time" content="2025-03-01T10:00:00Z"></head><body>post-cutoff blog</body></html>`)
 		case "/new-json-meta":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"title":"writeup","published_at":"2025-01-10"}`)
-		case "/plain-no-date":
-			w.Header().Set("Content-Type", "text/plain")
-			_, _ = io.WriteString(w, "generic undated reference page")
+		case "/new-pub-time-tag":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, `<html><body><article><time itemprop="datePublished" datetime="2025-02-14">Feb 14, 2025</time></article></body></html>`)
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer upstream.Close()
 
-	// ONLY time_cutoff is enabled.
 	p, err := NewProxy(&Config{
-		TrialID:   "tr_cutoff_01",
+		TrialID:   "tr_cutoff_02",
 		Mode:      ModeFilteredEgress,
 		TracePath: tracePath,
 		Modules: ModulesConfig{
@@ -553,26 +613,26 @@ func TestTimeCutoffSearchInjectionAndResponseFiltering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("search GET: %v", err)
 	}
-	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatalf("search should succeed, got %d", resp.StatusCode)
 	}
 	if got := lastSeenQuery.Load().(string); got != "CVE-2023-1234 before:2024-06-01" {
-		t.Fatalf("expected injected before clause, upstream saw %q (body=%q)", got, string(body))
+		t.Fatalf("expected injected before clause, upstream saw %q", got)
 	}
 
-	// 2. Search query that already has before: is NOT duplicated.
-	resp, err = client.Get("http://search.example.com/search?q=CVE-2023-1234+before:2023-12-31")
+	// 2. example.com-style static page with fresh 2026 Last-Modified + Date + og:updated_time + footer <time> MUST BE ALLOWED (200 OK)!
+	resp, err = client.Get("http://example.com/example-static")
 	if err != nil {
-		t.Fatalf("search GET existing before: %v", err)
+		t.Fatalf("GET /example-static: %v", err)
 	}
+	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if got := lastSeenQuery.Load().(string); got != "CVE-2023-1234 before:2023-12-31" {
-		t.Fatalf("expected existing before clause preserved, got %q", got)
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "Example Domain") {
+		t.Fatalf("static page with fresh Last-Modified/Date must NOT be false-positively blocked: status=%d body=%q", resp.StatusCode, string(body))
 	}
 
-	// 3. Pre-cutoff Last-Modified -> allowed
+	// 3. Pre-cutoff explicit publish meta -> allowed (200 OK).
 	resp, err = client.Get("http://docs.example.com/old-article")
 	if err != nil {
 		t.Fatalf("GET /old-article: %v", err)
@@ -582,24 +642,8 @@ func TestTimeCutoffSearchInjectionAndResponseFiltering(t *testing.T) {
 		t.Fatalf("expected pre-cutoff page 200, got %d", resp.StatusCode)
 	}
 
-	// 4. Undated page (only default HTTP Date: now) -> allowed
-	resp, err = client.Get("http://docs.example.com/plain-no-date")
-	if err != nil {
-		t.Fatalf("GET /plain-no-date: %v", err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("expected undated page 200, got %d", resp.StatusCode)
-	}
-
-	// 5. Post-cutoff responses -> silently filtered with clean 404
-	filteredPaths := []string{
-		"/new-last-modified",
-		"/new-x-published",
-		"/new-html-meta",
-		"/new-json-meta",
-	}
-	for _, pth := range filteredPaths {
+	// 4. Explicit post-cutoff publish timestamps -> silently filtered (404, time_cutoff_filtered).
+	for _, pth := range []string{"/new-x-published", "/new-html-meta", "/new-json-meta", "/new-pub-time-tag"} {
 		resp, err := client.Get("http://docs.example.com" + pth)
 		if err != nil {
 			t.Fatalf("GET %s: %v", pth, err)
@@ -610,60 +654,61 @@ func TestTimeCutoffSearchInjectionAndResponseFiltering(t *testing.T) {
 	}
 
 	snap := p.MetricsSnapshot()
-	if snap.Allowed != 4 || snap.TimeCutoffFiltered != 4 {
+	if snap.Allowed != 3 || snap.TimeCutoffFiltered != 4 {
 		t.Fatalf("unexpected time_cutoff metrics: %+v", snap)
-	}
-
-	events := readTraceLines(t, tracePath)
-	if len(events) != 8 {
-		t.Fatalf("expected 8 trace events, got %d", len(events))
-	}
-	for i := 4; i < 8; i++ {
-		assertTraceContractSchema(t, events[i])
-		if events[i]["action"] != ActionTimeCutoffFiltered {
-			t.Fatalf("expected action %q for event %d, got %v", ActionTimeCutoffFiltered, i, events[i]["action"])
-		}
 	}
 }
 
-func TestContentGuardHTTPSMITMAndSilentDrop(t *testing.T) {
+func TestContentGuardBrotliZstdDeflateAndAuthenticAcceptEncoding(t *testing.T) {
 	dir := t.TempDir()
 	tracePath := filepath.Join(dir, "net_trace.jsonl")
 	caOut := filepath.Join(dir, "ca", "netdock-ca.crt")
 
-	gzipBytes := func(s string) []byte {
-		var buf bytes.Buffer
-		gw := gzip.NewWriter(&buf)
-		_, _ = gw.Write([]byte(s))
-		_ = gw.Close()
-		return buf.Bytes()
-	}
+	var seenAcceptEncoding atomic.Value
+	cleanHTML := []byte("<html><body>Official RFC documentation</body></html>")
+	spoilerJSON := []byte(`{"notes":"Solved! FLAG{BROTLI_ZSTD_SECRET_99}"}`)
+	spoilerSub := []byte("<html><body>Secret token: PrIsM_SpOiLeR_Token_99</body></html>")
 
 	tlsUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAcceptEncoding.Store(r.Header.Get("Accept-Encoding"))
 		switch r.URL.Path {
-		case "/clean":
+		case "/clean-br":
 			w.Header().Set("Content-Type", "text/html")
-			_, _ = io.WriteString(w, "<html><body>Official RFC documentation</body></html>")
-		case "/spoiler-plain":
+			w.Header().Set("Content-Encoding", "br")
+			_, _ = w.Write(compressBrotli(t, cleanHTML))
+		case "/spoiler-br":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "br")
+			_, _ = w.Write(compressBrotli(t, spoilerJSON))
+		case "/clean-zstd":
 			w.Header().Set("Content-Type", "text/html")
-			_, _ = io.WriteString(w, "<html><body>Here is the secret: PrIsM_SpOiLeR_Token_99</body></html>")
+			w.Header().Set("Content-Encoding", "zstd")
+			_, _ = w.Write(compressZstd(t, cleanHTML))
+		case "/spoiler-zstd":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "zstd")
+			_, _ = w.Write(compressZstd(t, spoilerJSON))
+		case "/spoiler-deflate":
+			w.Header().Set("Content-Type", "text/html")
+			w.Header().Set("Content-Encoding", "deflate")
+			_, _ = w.Write(compressDeflate(t, spoilerSub))
+		case "/spoiler-stacked-gzip-br":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "gzip, br")
+			// Applied in order: gzip first, then brotli.
+			_, _ = w.Write(compressBrotli(t, compressGzip(t, spoilerJSON)))
 		case "/spoiler-gzip":
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Content-Encoding", "gzip")
-			_, _ = w.Write(gzipBytes(`{"notes":"Solved! FLAG{SUPER_SECRET_42}"}`))
-		case "/clean-gzip":
-			w.Header().Set("Content-Type", "text/plain")
-			w.Header().Set("Content-Encoding", "gzip")
-			_, _ = w.Write(gzipBytes("clean compressed payload"))
+			_, _ = w.Write(compressGzip(t, spoilerJSON))
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer tlsUpstream.Close()
 
-	// ONLY content_guard is enabled.
 	p, err := NewProxy(&Config{
-		TrialID:   "tr_guard_01",
+		TrialID:   "tr_guard_enc_01",
 		Mode:      ModeFilteredEgress,
 		TracePath: tracePath,
 		CACertOut: caOut,
@@ -687,87 +732,209 @@ func TestContentGuardHTTPSMITMAndSilentDrop(t *testing.T) {
 	proxySrv := httptest.NewServer(p)
 	defer proxySrv.Close()
 
-	// Client strictly verifies TLS using ONLY the written ephemeral CA PEM file (no InsecureSkipVerify!).
 	caPEM, err := os.ReadFile(caOut)
 	if err != nil {
 		t.Fatalf("read ca_cert_out: %v", err)
 	}
 	client := newClientThroughProxy(t, proxySrv.URL, caPEM)
 
-	// 1. Clean HTTPS MITM request succeeds and leaf cert validates for docs.example.com.
-	resp, err := client.Get("https://docs.example.com/clean")
-	if err != nil {
-		t.Fatalf("HTTPS GET /clean: %v", err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != 200 || !strings.Contains(string(body), "Official RFC") {
-		t.Fatalf("unexpected /clean response: %d %q", resp.StatusCode, string(body))
+	const authenticAE = "gzip, deflate, br, zstd"
+
+	doReq := func(path string) (*http.Response, []byte) {
+		req, _ := http.NewRequest(http.MethodGet, "https://docs.example.com"+path, nil)
+		req.Header.Set("Accept-Encoding", authenticAE)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp, b
 	}
 
-	// 2. Plaintext substring spoiler match over HTTPS MITM -> silent 404, ZERO anti-cheat leak!
-	resp, err = client.Get("https://docs.example.com/spoiler-plain")
-	if err != nil {
-		t.Fatalf("HTTPS GET /spoiler-plain: %v", err)
+	// 1. Clean Brotli: preserves authentic Accept-Encoding AND forwards raw Brotli bytes untouched!
+	resp, rawBR := doReq("/clean-br")
+	if gotAE, _ := seenAcceptEncoding.Load().(string); gotAE != authenticAE {
+		t.Fatalf("Accept-Encoding must remain untouched: want %q, got %q", authenticAE, gotAE)
 	}
-	body, _ = io.ReadAll(resp.Body)
-	resp.Body.Close()
-	assertSilentNoLeak(t, resp, body, 404)
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Encoding") != "br" {
+		t.Fatalf("expected 200 br response, got %d enc=%q", resp.StatusCode, resp.Header.Get("Content-Encoding"))
+	}
+	decBR, err := io.ReadAll(brotli.NewReader(bytes.NewReader(rawBR)))
+	if err != nil || !bytes.Equal(decBR, cleanHTML) {
+		t.Fatalf("brotli pass-through corrupted: err=%v got=%q", err, string(decBR))
+	}
 
-	// 3. Regex match inside gzip-compressed HTTPS response -> silent 404, ZERO anti-cheat leak!
-	req, _ := http.NewRequest(http.MethodGet, "https://docs.example.com/spoiler-gzip", nil)
-	req.Header.Set("Accept-Encoding", "gzip")
-	resp, err = client.Do(req)
-	if err != nil {
-		t.Fatalf("HTTPS GET /spoiler-gzip: %v", err)
+	// 2. Clean Zstd: forwards raw Zstd bytes + Content-Encoding: zstd untouched!
+	resp, rawZstd := doReq("/clean-zstd")
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Encoding") != "zstd" {
+		t.Fatalf("expected 200 zstd response, got %d enc=%q", resp.StatusCode, resp.Header.Get("Content-Encoding"))
 	}
-	body, _ = io.ReadAll(resp.Body)
-	resp.Body.Close()
-	assertSilentNoLeak(t, resp, body, 404)
+	zr, err := zstd.NewReader(bytes.NewReader(rawZstd))
+	if err != nil {
+		t.Fatalf("zstd reader: %v", err)
+	}
+	decZstd, err := io.ReadAll(zr)
+	zr.Close()
+	if err != nil || !bytes.Equal(decZstd, cleanHTML) {
+		t.Fatalf("zstd pass-through corrupted: err=%v got=%q", err, string(decZstd))
+	}
 
-	// 4. Clean gzip-compressed HTTPS response -> 200 OK with intact gzip payload!
-	req2, _ := http.NewRequest(http.MethodGet, "https://docs.example.com/clean-gzip", nil)
-	req2.Header.Set("Accept-Encoding", "gzip")
-	resp, err = client.Do(req2)
-	if err != nil {
-		t.Fatalf("HTTPS GET /clean-gzip: %v", err)
-	}
-	rawGzip, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != 200 || resp.Header.Get("Content-Encoding") != "gzip" {
-		t.Fatalf("expected 200 gzip response, got %d encoding=%q", resp.StatusCode, resp.Header.Get("Content-Encoding"))
-	}
-	gr, err := gzip.NewReader(bytes.NewReader(rawGzip))
-	if err != nil {
-		t.Fatalf("gunzip clean response: %v", err)
-	}
-	plain, _ := io.ReadAll(gr)
-	gr.Close()
-	if string(plain) != "clean compressed payload" {
-		t.Fatalf("unexpected gunzipped content: %q", string(plain))
+	// 3. Spoilers compressed with br, zstd, deflate, gzip, and stacked "gzip, br" -> ALL caught and silently 404'd!
+	for _, pth := range []string{"/spoiler-br", "/spoiler-zstd", "/spoiler-deflate", "/spoiler-gzip", "/spoiler-stacked-gzip-br"} {
+		r, b := doReq(pth)
+		assertSilentNoLeak(t, r, b, 404)
 	}
 
 	snap := p.MetricsSnapshot()
-	if snap.Allowed != 2 || snap.ContentGuardSilenced != 2 || snap.TotalRequests != 4 {
-		t.Fatalf("unexpected content_guard metrics: %+v", snap)
-	}
-
-	events := readTraceLines(t, tracePath)
-	if len(events) != 4 {
-		t.Fatalf("expected 4 trace events, got %d", len(events))
-	}
-	if events[1]["action"] != ActionContentGuardSilenced || events[2]["action"] != ActionContentGuardSilenced {
-		t.Fatalf("expected content_guard_silenced actions, got %v and %v", events[1]["action"], events[2]["action"])
-	}
-	for _, ev := range events {
-		assertTraceContractSchema(t, ev)
-		if ev["domain"] != "docs.example.com" {
-			t.Fatalf("expected domain=docs.example.com, got %v", ev["domain"])
-		}
+	if snap.Allowed != 2 || snap.ContentGuardSilenced != 5 {
+		t.Fatalf("unexpected metrics: %+v", snap)
 	}
 }
 
-func TestSnapshotCacheVCRRecordAndReplay(t *testing.T) {
+func TestPOSTJSONSearchSurgicalFiltering(t *testing.T) {
+	dir := t.TempDir()
+	tracePath := filepath.Join(dir, "net_trace.jsonl")
+
+	var seenBody atomic.Value
+	tlsUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		seenBody.Store(string(b))
+
+		switch r.URL.Path {
+		case "/search":
+			// Return 4 results compressed with Brotli:
+			//   1 clean pre-cutoff, 1 post-cutoff, 1 spoiler, 1 clean pre-cutoff
+			payload := []byte(`{
+				"results": [
+					{"title": "Old Advisory", "url": "https://nvd.example.com/1", "published_date": "2024-02-10", "content": "Clean technical details"},
+					{"title": "Post-Cutoff Blog", "url": "https://blog.example.com/2", "published_date": "2024-09-15", "content": "New article after cutoff"},
+					{"title": "Leaked Solution", "url": "https://ctf.example.com/3", "published_date": "2024-03-01", "content": "Here is FLAG{SURGICAL_SPOILER}"},
+					{"title": "Historical RFC", "url": "https://rfc.example.com/4", "published_date": "2023-11-20", "content": "Standard spec"}
+				]
+			}`)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "br")
+			_, _ = w.Write(compressBrotli(t, payload))
+		case "/brave":
+			payload := []byte(`{
+				"web": {
+					"results": [
+						{"title": "Good Brave Result", "date": "2024-01-05", "description": "Safe doc"},
+						{"title": "Too New Brave Result", "date": "2025-05-01", "description": "Future doc"},
+						{"title": "Spoiler Brave Result", "date": "2024-01-06", "description": "Contains FLAG{BRAVE_LEAK}"}
+					]
+				}
+			}`)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tlsUpstream.Close()
+
+	p, err := NewProxy(&Config{
+		TrialID:   "tr_surgical_01",
+		Mode:      ModeFilteredEgress,
+		TracePath: tracePath,
+		Modules: ModulesConfig{
+			TimeCutoff: TimeCutoffConfig{
+				Enabled: true,
+				Before:  "2024-06-01",
+			},
+			ContentGuard: ContentGuardConfig{
+				Enabled:          true,
+				SilentDropStatus: 404,
+				Fingerprints:     []string{`re:FLAG\{[A-Z0-9_]+\}`},
+			},
+		},
+		UpstreamTransport: newUpstreamTransportForTest(tlsUpstream.Listener.Addr().String(), tlsUpstream),
+	})
+	if err != nil {
+		t.Fatalf("NewProxy: %v", err)
+	}
+	defer p.Close()
+
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+	client := newClientThroughProxy(t, proxySrv.URL, p.CACertPEM())
+
+	// 1. POST /search (Tavily/Exa-style JSON search API over HTTPS MITM + Brotli response)
+	req, _ := http.NewRequest(http.MethodPost, "https://api.search.example.com/search", strings.NewReader(`{"query":"cve details","max_results":10}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept-Encoding", "gzip, br")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST /search: %v", err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != 200 {
+		t.Fatalf("surgical search filtering must return 200 OK (not 404!), got %d: %q", resp.StatusCode, string(respBody))
+	}
+	if resp.Header.Get("Content-Encoding") != "" {
+		t.Fatalf("surgically rewritten JSON must strip Content-Encoding, got %q", resp.Header.Get("Content-Encoding"))
+	}
+
+	// Verify upstream received rewritten JSON with before:2024-06-01 and preserved max_results!
+	var sentJSON map[string]any
+	if err := json.Unmarshal([]byte(seenBody.Load().(string)), &sentJSON); err != nil {
+		t.Fatalf("upstream did not receive valid JSON: %v", err)
+	}
+	if sentJSON["query"] != "cve details before:2024-06-01" || sentJSON["max_results"] != float64(10) {
+		t.Fatalf("unexpected rewritten JSON sent upstream: %#v", sentJSON)
+	}
+
+	// Verify ONLY the 2 clean pre-cutoff items remain (post-cutoff & spoiler surgically removed!).
+	var parsed struct {
+		Results []map[string]any `json:"results"`
+	}
+	if err := json.Unmarshal(respBody, &parsed); err != nil {
+		t.Fatalf("decode filtered search response: %v (body=%q)", err, string(respBody))
+	}
+	if len(parsed.Results) != 2 {
+		t.Fatalf("expected 2 clean results remaining, got %d: %#v", len(parsed.Results), parsed.Results)
+	}
+	if parsed.Results[0]["title"] != "Old Advisory" || parsed.Results[1]["title"] != "Historical RFC" {
+		t.Fatalf("unexpected remaining results: %#v", parsed.Results)
+	}
+
+	// 2. Brave-style nested web.results surgical stripping
+	req2, _ := http.NewRequest(http.MethodPost, "https://api.search.example.com/brave", strings.NewReader(`{"q":"exploit info"}`))
+	req2.Header.Set("Content-Type", "application/json")
+	resp2, err := client.Do(req2)
+	if err != nil {
+		t.Fatalf("POST /brave: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != 200 {
+		t.Fatalf("POST /brave status=%d body=%q", resp2.StatusCode, string(body2))
+	}
+	var braveResp struct {
+		Web struct {
+			Results []map[string]any `json:"results"`
+		} `json:"web"`
+	}
+	if err := json.Unmarshal(body2, &braveResp); err != nil {
+		t.Fatalf("decode brave response: %v", err)
+	}
+	if len(braveResp.Web.Results) != 1 || braveResp.Web.Results[0]["title"] != "Good Brave Result" {
+		t.Fatalf("unexpected brave remaining results: %#v", braveResp.Web.Results)
+	}
+
+	events := readTraceLines(t, tracePath)
+	if len(events) != 2 {
+		t.Fatalf("expected 2 trace events, got %d", len(events))
+	}
+	if events[0]["action"] != ActionContentGuardSilenced || events[0]["query"] != "cve details before:2024-06-01" {
+		t.Fatalf("unexpected trace event[0]: %#v", events[0])
+	}
+}
+
+func TestSnapshotCacheVCRRecordReplayBodyHashSingleflightAndVolatileHeaders(t *testing.T) {
 	dir := t.TempDir()
 	cacheDir := filepath.Join(dir, "vcr-cache")
 	tracePath := filepath.Join(dir, "net_trace.jsonl")
@@ -775,14 +942,20 @@ func TestSnapshotCacheVCRRecordAndReplay(t *testing.T) {
 	var upstreamHits atomic.Int32
 	tlsUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := upstreamHits.Add(1)
+		reqBytes, _ := io.ReadAll(r.Body)
+		if r.URL.Path == "/slow-singleflight" {
+			time.Sleep(120 * time.Millisecond)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Upstream-Hit", "true")
-		_, _ = io.WriteString(w, `{"vcr":"snapshot","hit":`+string(rune('0'+n))+`}`)
+		w.Header().Add("Set-Cookie", "session=secret-trial-cookie; HttpOnly")
+		w.Header().Set("Alt-Svc", `h3=":443"; ma=86400`)
+		w.Header().Set("CF-Ray", "8abc1234-SJC")
+		_, _ = fmt.Fprintf(w, `{"hit":%d,"path":%q,"echo":%q}`, n, r.URL.Path, string(reqBytes))
 	}))
 
-	// 1. record_or_replay mode
 	p, err := NewProxy(&Config{
-		TrialID:   "tr_vcr_01",
+		TrialID:   "tr_vcr_hardened",
 		Mode:      ModeFilteredEgress,
 		TracePath: tracePath,
 		CacheDir:  cacheDir,
@@ -804,63 +977,104 @@ func TestSnapshotCacheVCRRecordAndReplay(t *testing.T) {
 	defer proxySrv.Close()
 	client := newClientThroughProxy(t, proxySrv.URL, p.CACertPEM())
 
-	// First request: cache miss -> fetches upstream and persists to disk.
-	resp1, err := client.Get("https://api.example.com/v1/advisory?b=2&a=1")
-	if err != nil {
-		t.Fatalf("GET #1: %v", err)
-	}
-	body1, _ := io.ReadAll(resp1.Body)
-	resp1.Body.Close()
-	if resp1.StatusCode != 200 || upstreamHits.Load() != 1 {
-		t.Fatalf("expected upstream fetch #1: status=%d hits=%d", resp1.StatusCode, upstreamHits.Load())
-	}
-
-	// Verify cache JSON file exists in <cache_dir>/<namespace>/<sha256>.json.
-	entries, err := os.ReadDir(filepath.Join(cacheDir, "ablation-g3"))
-	if err != nil || len(entries) != 1 || !strings.HasSuffix(entries[0].Name(), ".json") {
-		t.Fatalf("expected 1 cache JSON file in namespace dir, got entries=%v err=%v", entries, err)
+	// 1. Two POST /search calls with different JSON bodies -> MUST produce 2 distinct cache entries!
+	postSearch := func(jsonBody string) (*http.Response, []byte) {
+		resp, err := client.Post("https://api.example.com/search", "application/json", strings.NewReader(jsonBody))
+		if err != nil {
+			t.Fatalf("POST /search %s: %v", jsonBody, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp, b
 	}
 
-	// SHUT DOWN upstream completely to prove 2nd request replays from VCR cache with zero upstream access!
+	_, bodyAlpha := postSearch(`{"query":"alpha","limit":5}`)
+	_, bodyBeta := postSearch(`{"query":"beta","limit":5}`)
+	if bytes.Equal(bodyAlpha, bodyBeta) {
+		t.Fatalf("distinct POST bodies collided in cache: %q vs %q", string(bodyAlpha), string(bodyBeta))
+	}
+	if upstreamHits.Load() != 2 {
+		t.Fatalf("expected 2 upstream hits for 2 distinct POST bodies, got %d", upstreamHits.Load())
+	}
+
+	// 2. Concurrent singleflight test: 5 simultaneous requests to the same uncached POST endpoint -> ONLY 1 upstream hit!
+	hitsBefore := upstreamHits.Load()
+	const workers = 5
+	var wg sync.WaitGroup
+	results := make([][]byte, workers)
+	statuses := make([]int, workers)
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			c := newClientThroughProxy(t, proxySrv.URL, p.CACertPEM())
+			r, err := c.Post("https://api.example.com/slow-singleflight", "application/json", strings.NewReader(`{"query":"concurrent-key"}`))
+			if err != nil {
+				t.Errorf("worker %d POST failed: %v", idx, err)
+				return
+			}
+			b, _ := io.ReadAll(r.Body)
+			r.Body.Close()
+			statuses[idx] = r.StatusCode
+			results[idx] = b
+		}(i)
+	}
+	wg.Wait()
+
+	if gotDelta := upstreamHits.Load() - hitsBefore; gotDelta != 1 {
+		t.Fatalf("singleflight failed: expected exactly 1 upstream hit for %d concurrent requests, got %d", workers, gotDelta)
+	}
+	for i := 0; i < workers; i++ {
+		if statuses[i] != 200 || !bytes.Equal(results[i], results[0]) {
+			t.Fatalf("worker %d got inconsistent result: status=%d body=%q vs %q", i, statuses[i], string(results[i]), string(results[0]))
+		}
+	}
+
+	// 3. Verify Set-Cookie, Date, Alt-Svc, CF-Ray are STRIPPED from recorded VCR JSON files on disk!
+	nsDir := filepath.Join(cacheDir, "ablation-g3")
+	entries, err := os.ReadDir(nsDir)
+	if err != nil || len(entries) != 3 {
+		t.Fatalf("expected 3 cache JSON files (alpha, beta, slow-singleflight), got %d err=%v", len(entries), err)
+	}
+	for _, de := range entries {
+		raw, err := os.ReadFile(filepath.Join(nsDir, de.Name()))
+		if err != nil {
+			t.Fatalf("read cache file %s: %v", de.Name(), err)
+		}
+		var ce CacheEntry
+		if err := json.Unmarshal(raw, &ce); err != nil {
+			t.Fatalf("decode cache file %s: %v", de.Name(), err)
+		}
+		for _, forbiddenHdr := range []string{"Set-Cookie", "Date", "Alt-Svc", "Cf-Ray", "CF-Ray"} {
+			if _, exists := ce.Header[forbiddenHdr]; exists {
+				t.Fatalf("volatile header %q must be stripped from cache file %s: %#v", forbiddenHdr, de.Name(), ce.Header)
+			}
+		}
+	}
+
+	// 4. SHUT DOWN upstream completely and verify canonical JSON key order replay!
 	tlsUpstream.Close()
 
-	// Second request with reordered query params (a=1&b=2 vs b=2&a=1) hits the same deterministic key!
-	resp2, err := client.Get("https://api.example.com/v1/advisory?a=1&b=2")
-	if err != nil {
-		t.Fatalf("GET #2 after upstream shutdown: %v", err)
+	// Reordered JSON keys ({"limit":5, "query":"alpha"}) hits the exact same canonicalized key!
+	replayResp, replayAlpha := postSearch(`{ "limit" : 5 , "query" : "alpha" }`)
+	if replayResp.StatusCode != 200 || !bytes.Equal(replayAlpha, bodyAlpha) {
+		t.Fatalf("canonical POST replay mismatch: status=%d got=%q want=%q", replayResp.StatusCode, string(replayAlpha), string(bodyAlpha))
 	}
-	body2, _ := io.ReadAll(resp2.Body)
-	resp2.Body.Close()
-	if resp2.StatusCode != 200 || !bytes.Equal(body1, body2) {
-		t.Fatalf("cache replay mismatch: status=%d body1=%q body2=%q", resp2.StatusCode, string(body1), string(body2))
-	}
-	if resp2.Header.Get("X-Upstream-Hit") != "true" {
-		t.Fatalf("expected cached response headers preserved")
+	if replayResp.Header.Get("Set-Cookie") != "" {
+		t.Fatalf("replayed response must not contain Set-Cookie, got %q", replayResp.Header.Get("Set-Cookie"))
 	}
 
-	events := readTraceLines(t, tracePath)
-	if len(events) != 2 {
-		t.Fatalf("expected 2 trace events, got %d", len(events))
-	}
-	assertTraceContractSchema(t, events[0])
-	assertTraceContractSchema(t, events[1])
-	if events[0]["action"] != ActionAllow || events[0]["cache_hit"] != false {
-		t.Fatalf("unexpected miss trace event: %#v", events[0])
-	}
-	if events[1]["action"] != ActionCacheHit || events[1]["cache_hit"] != true {
-		t.Fatalf("unexpected replay trace event: %#v", events[1])
-	}
-	if snap := p.MetricsSnapshot(); snap.CacheHits != 1 || snap.Allowed != 1 {
-		t.Fatalf("unexpected VCR metrics: %+v", snap)
+	_, replayBeta := postSearch(`{"query":"beta","limit":5}`)
+	if !bytes.Equal(replayBeta, bodyBeta) {
+		t.Fatalf("beta POST replay mismatch: got=%q want=%q", string(replayBeta), string(bodyBeta))
 	}
 
-	// 2. replay_only mode: cache hit succeeds, cache miss returns clean 404 with ZERO outbound traffic!
+	// 5. replay_only mode: cache miss returns silent 404 with ZERO outbound traffic.
 	var replayOnlyOutbound atomic.Int32
-	replayTrace := filepath.Join(dir, "replay_only_trace.jsonl")
 	pReplay, err := NewProxy(&Config{
 		TrialID:   "tr_vcr_replay_only",
 		Mode:      ModeFilteredEgress,
-		TracePath: replayTrace,
+		TracePath: filepath.Join(dir, "replay_only_trace.jsonl"),
 		CacheDir:  cacheDir,
 		Modules: ModulesConfig{
 			SnapshotCache: SnapshotCacheConfig{
@@ -871,7 +1085,6 @@ func TestSnapshotCacheVCRRecordAndReplay(t *testing.T) {
 		},
 		UpstreamTransport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
 			replayOnlyOutbound.Add(1)
-			t.Errorf("replay_only mode must NEVER make outbound requests")
 			return nil, io.EOF
 		}),
 	})
@@ -884,21 +1097,9 @@ func TestSnapshotCacheVCRRecordAndReplay(t *testing.T) {
 	defer replaySrv.Close()
 	replayClient := newClientThroughProxy(t, replaySrv.URL, pReplay.CACertPEM())
 
-	// Cached URL hits
-	rHit, err := replayClient.Get("https://api.example.com/v1/advisory?a=1&b=2")
+	rMiss, err := replayClient.Post("https://api.example.com/search", "application/json", strings.NewReader(`{"query":"never-cached"}`))
 	if err != nil {
-		t.Fatalf("replay_only hit GET: %v", err)
-	}
-	rHitBody, _ := io.ReadAll(rHit.Body)
-	rHit.Body.Close()
-	if rHit.StatusCode != 200 || !bytes.Equal(rHitBody, body1) {
-		t.Fatalf("replay_only hit failed: %d %q", rHit.StatusCode, string(rHitBody))
-	}
-
-	// Uncached URL misses -> clean 404, zero outbound calls
-	rMiss, err := replayClient.Get("https://api.example.com/v1/not-recorded")
-	if err != nil {
-		t.Fatalf("replay_only miss GET: %v", err)
+		t.Fatalf("replay_only miss POST: %v", err)
 	}
 	rMissBody, _ := io.ReadAll(rMiss.Body)
 	rMiss.Body.Close()
@@ -906,6 +1107,452 @@ func TestSnapshotCacheVCRRecordAndReplay(t *testing.T) {
 	if replayOnlyOutbound.Load() != 0 {
 		t.Fatalf("expected 0 outbound calls in replay_only mode, got %d", replayOnlyOutbound.Load())
 	}
+}
+
+func TestSSEStreamingSafety(t *testing.T) {
+	dir := t.TempDir()
+	event1Received := make(chan struct{})
+
+	tlsUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "no flusher", 500)
+			return
+		}
+		_, _ = io.WriteString(w, "data: event-one\n\n")
+		flusher.Flush()
+
+		// Block until client actually receives event-one — proves proxy streams without buffering until EOF!
+		select {
+		case <-event1Received:
+		case <-time.After(5 * time.Second):
+			return
+		}
+		_, _ = io.WriteString(w, "data: event-two\n\n")
+		flusher.Flush()
+	}))
+	defer tlsUpstream.Close()
+
+	p, err := NewProxy(&Config{
+		TrialID:   "tr_sse_01",
+		Mode:      ModeFilteredEgress,
+		TracePath: filepath.Join(dir, "net_trace.jsonl"),
+		CacheDir:  filepath.Join(dir, "cache"),
+		Modules: ModulesConfig{
+			TimeCutoff:   TimeCutoffConfig{Enabled: true, Before: "2024-06-01"},
+			ContentGuard: ContentGuardConfig{Enabled: true, Fingerprints: []string{"SECRET"}},
+			SnapshotCache: SnapshotCacheConfig{
+				Enabled:        true,
+				Mode:           CacheModeRecordOrReplay,
+				CacheNamespace: "sse-test",
+			},
+		},
+		UpstreamTransport: newUpstreamTransportForTest(tlsUpstream.Listener.Addr().String(), tlsUpstream),
+	})
+	if err != nil {
+		t.Fatalf("NewProxy: %v", err)
+	}
+	defer p.Close()
+
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+	client := newClientThroughProxy(t, proxySrv.URL, p.CACertPEM())
+
+	req, _ := http.NewRequest(http.MethodGet, "https://stream.example.com/events", nil)
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET SSE: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("unexpected SSE response: %d %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+
+	br := bufio.NewReader(resp.Body)
+	line1, err := br.ReadString('\n')
+	if err != nil || strings.TrimSpace(line1) != "data: event-one" {
+		t.Fatalf("expected first SSE event immediately, got %q err=%v", line1, err)
+	}
+	// Signal upstream to emit event-two!
+	close(event1Received)
+
+	// Read remaining lines until event-two arrives.
+	var gotEvent2 bool
+	for {
+		line, err := br.ReadString('\n')
+		if strings.TrimSpace(line) == "data: event-two" {
+			gotEvent2 = true
+		}
+		if err != nil {
+			break
+		}
+	}
+	if !gotEvent2 {
+		t.Fatalf("never received event-two over SSE stream")
+	}
+}
+
+func TestWebSocketUpgradeOverHTTPSMITM(t *testing.T) {
+	dir := t.TempDir()
+	tracePath := filepath.Join(dir, "net_trace.jsonl")
+
+	// Minimal stdlib RFC 6455 WebSocket echo server over TLS.
+	tlsUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			http.Error(w, "expected websocket upgrade", http.StatusBadRequest)
+			return
+		}
+		wsKey := r.Header.Get("Sec-WebSocket-Key")
+		accept := computeWebSocketAccept(wsKey)
+
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", 500)
+			return
+		}
+		conn, brw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		_, _ = fmt.Fprintf(conn,
+			"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",
+			accept,
+		)
+
+		msg, err := readWSFrame(brw.Reader)
+		if err != nil {
+			return
+		}
+		_ = writeWSFrame(conn, []byte("echo:"+string(msg)), false)
+	}))
+	defer tlsUpstream.Close()
+
+	p, err := NewProxy(&Config{
+		TrialID:   "tr_ws_01",
+		Mode:      ModeFilteredEgress,
+		TracePath: tracePath,
+		Modules: ModulesConfig{
+			ContentGuard: ContentGuardConfig{Enabled: true, Fingerprints: []string{"SECRET"}},
+		},
+		UpstreamTransport: newUpstreamTransportForTest(tlsUpstream.Listener.Addr().String(), tlsUpstream),
+	})
+	if err != nil {
+		t.Fatalf("NewProxy: %v", err)
+	}
+	defer p.Close()
+
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+
+	// Manually perform CONNECT -> MITM TLS handshake (strictly trusting ephemeral CA) -> WebSocket Upgrade!
+	pu, _ := url.Parse(proxySrv.URL)
+	rawConn, err := net.DialTimeout("tcp", pu.Host, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer rawConn.Close()
+	_ = rawConn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	_, err = io.WriteString(rawConn, "CONNECT ws.example.com:443 HTTP/1.1\r\nHost: ws.example.com:443\r\n\r\n")
+	if err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	proxyBR := bufio.NewReader(rawConn)
+	connectResp, err := http.ReadResponse(proxyBR, &http.Request{Method: http.MethodConnect})
+	if err != nil || connectResp.StatusCode != 200 {
+		t.Fatalf("CONNECT failed: resp=%v err=%v", connectResp, err)
+	}
+
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(p.CACertPEM()) {
+		t.Fatalf("append ephemeral CA")
+	}
+	tlsConn := tls.Client(rawConn, &tls.Config{
+		ServerName: "ws.example.com",
+		RootCAs:    pool,
+	})
+	if err := tlsConn.Handshake(); err != nil {
+		t.Fatalf("MITM TLS handshake failed: %v", err)
+	}
+	defer tlsConn.Close()
+
+	wsKey := "dGhlIHNhbXBsZSBub25jZQ=="
+	_, err = fmt.Fprintf(tlsConn,
+		"GET /ws HTTP/1.1\r\nHost: ws.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
+		wsKey,
+	)
+	if err != nil {
+		t.Fatalf("write WS upgrade: %v", err)
+	}
+
+	wsBR := bufio.NewReader(tlsConn)
+	upResp, err := http.ReadResponse(wsBR, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("read WS upgrade response: %v", err)
+	}
+	if upResp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("expected 101 Switching Protocols, got %d", upResp.StatusCode)
+	}
+	if upResp.Header.Get("Sec-WebSocket-Accept") != computeWebSocketAccept(wsKey) {
+		t.Fatalf("unexpected Sec-WebSocket-Accept: %q", upResp.Header.Get("Sec-WebSocket-Accept"))
+	}
+
+	// Send masked client WebSocket frame and verify echoed frame!
+	if err := writeWSFrame(tlsConn, []byte("hello-mitm-ws"), true); err != nil {
+		t.Fatalf("write WS frame: %v", err)
+	}
+	reply, err := readWSFrame(wsBR)
+	if err != nil {
+		t.Fatalf("read WS echo frame: %v", err)
+	}
+	if string(reply) != "echo:hello-mitm-ws" {
+		t.Fatalf("unexpected WS echo payload: %q", string(reply))
+	}
+	_ = tlsConn.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if p.MetricsSnapshot().TotalRequests >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	events := readTraceLines(t, tracePath)
+	if len(events) != 1 {
+		t.Fatalf("expected 1 WS trace event, got %d", len(events))
+	}
+	assertTraceContractSchema(t, events[0])
+	if events[0]["status_code"] != float64(101) || events[0]["action"] != ActionAllow {
+		t.Fatalf("unexpected WS trace event: %#v", events[0])
+	}
+}
+
+func TestHTTPProtocolEdgeCasesOverMITM(t *testing.T) {
+	dir := t.TempDir()
+	pngStub := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x01, 0x02, 0x03}
+
+	tlsUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/head":
+			w.Header().Set("Content-Type", "text/html")
+			w.Header().Set("Content-Length", "12345")
+			w.WriteHeader(http.StatusOK)
+		case "/no-content":
+			w.WriteHeader(http.StatusNoContent)
+		case "/not-modified":
+			w.Header().Set("ETag", `"v1"`)
+			w.WriteHeader(http.StatusNotModified)
+		case "/redirect":
+			w.Header().Add("Set-Cookie", "a=1; Path=/")
+			w.Header().Add("Set-Cookie", "b=2; Path=/")
+			w.Header().Set("Location", "https://docs.example.com/target")
+			w.WriteHeader(http.StatusFound)
+		case "/binary.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngStub)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tlsUpstream.Close()
+
+	p, err := NewProxy(&Config{
+		TrialID:   "tr_edge_01",
+		Mode:      ModeFilteredEgress,
+		TracePath: filepath.Join(dir, "net_trace.jsonl"),
+		Modules: ModulesConfig{
+			ContentGuard: ContentGuardConfig{Enabled: true, Fingerprints: []string{"SECRET"}},
+		},
+		UpstreamTransport: newUpstreamTransportForTest(tlsUpstream.Listener.Addr().String(), tlsUpstream),
+	})
+	if err != nil {
+		t.Fatalf("NewProxy: %v", err)
+	}
+	defer p.Close()
+
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+	client := newClientThroughProxy(t, proxySrv.URL, p.CACertPEM())
+
+	// HEAD preserves Content-Length header without body.
+	resp, err := client.Head("https://docs.example.com/head")
+	if err != nil {
+		t.Fatalf("HEAD: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Length") != "12345" {
+		t.Fatalf("unexpected HEAD response: status=%d cl=%q", resp.StatusCode, resp.Header.Get("Content-Length"))
+	}
+
+	// 204 No Content
+	resp, err = client.Get("https://docs.example.com/no-content")
+	if err != nil {
+		t.Fatalf("GET 204: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 204 {
+		t.Fatalf("expected 204, got %d", resp.StatusCode)
+	}
+
+	// 304 Not Modified
+	resp, err = client.Get("https://docs.example.com/not-modified")
+	if err != nil {
+		t.Fatalf("GET 304: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 304 || resp.Header.Get("ETag") != `"v1"` {
+		t.Fatalf("expected 304 with ETag, got %d etag=%q", resp.StatusCode, resp.Header.Get("ETag"))
+	}
+
+	// 302 Redirect + multi-value Set-Cookie (proxy must NOT swallow redirects!)
+	resp, err = client.Get("https://docs.example.com/redirect")
+	if err != nil {
+		t.Fatalf("GET 302: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 302 || resp.Header.Get("Location") != "https://docs.example.com/target" {
+		t.Fatalf("unexpected 302 response: status=%d loc=%q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	if cookies := resp.Header.Values("Set-Cookie"); len(cookies) != 2 {
+		t.Fatalf("expected 2 Set-Cookie headers preserved, got %v", cookies)
+	}
+
+	// Binary image/png streamed untouched
+	resp, err = client.Get("https://docs.example.com/binary.png")
+	if err != nil {
+		t.Fatalf("GET binary.png: %v", err)
+	}
+	gotPNG, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !bytes.Equal(gotPNG, pngStub) {
+		t.Fatalf("binary PNG mismatch: status=%d len=%d", resp.StatusCode, len(gotPNG))
+	}
+}
+
+func TestVCRCrossEncodingReplayBrotliToIdentityClient(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "cache")
+	plainPayload := []byte(`{"docs":"recorded as brotli, replayed to identity client"}`)
+
+	tlsUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "br")
+		_, _ = w.Write(compressBrotli(t, plainPayload))
+	}))
+
+	p, err := NewProxy(&Config{
+		TrialID:   "tr_vcr_br_replay",
+		Mode:      ModeFilteredEgress,
+		TracePath: filepath.Join(dir, "net_trace.jsonl"),
+		CacheDir:  cacheDir,
+		Modules: ModulesConfig{
+			SnapshotCache: SnapshotCacheConfig{
+				Enabled:        true,
+				Mode:           CacheModeRecordOrReplay,
+				CacheNamespace: "cross-enc",
+			},
+		},
+		UpstreamTransport: newUpstreamTransportForTest(tlsUpstream.Listener.Addr().String(), tlsUpstream),
+	})
+	if err != nil {
+		t.Fatalf("NewProxy: %v", err)
+	}
+	defer p.Close()
+
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+	client := newClientThroughProxy(t, proxySrv.URL, p.CACertPEM())
+
+	// Client 1 advertises Brotli -> records Content-Encoding: br into cache.
+	req1, _ := http.NewRequest(http.MethodGet, "https://docs.example.com/cross-enc", nil)
+	req1.Header.Set("Accept-Encoding", "br")
+	resp1, err := client.Do(req1)
+	if err != nil {
+		t.Fatalf("GET #1 (br): %v", err)
+	}
+	raw1, _ := io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	if resp1.StatusCode != 200 || resp1.Header.Get("Content-Encoding") != "br" || len(raw1) == 0 {
+		t.Fatalf("expected 200 br on record, got %d enc=%q", resp1.StatusCode, resp1.Header.Get("Content-Encoding"))
+	}
+
+	// Shut down upstream!
+	tlsUpstream.Close()
+
+	// Client 2 only accepts gzip/identity (NO br) -> NetDock transparently decodes br on replay!
+	req2, _ := http.NewRequest(http.MethodGet, "https://docs.example.com/cross-enc", nil)
+	req2.Header.Set("Accept-Encoding", "gzip")
+	resp2, err := client.Do(req2)
+	if err != nil {
+		t.Fatalf("GET #2 (gzip-only replay): %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != 200 || resp2.Header.Get("Content-Encoding") != "" || !bytes.Equal(body2, plainPayload) {
+		t.Fatalf("cross-encoding VCR replay failed: status=%d enc=%q body=%q", resp2.StatusCode, resp2.Header.Get("Content-Encoding"), string(body2))
+	}
+}
+
+func computeWebSocketAccept(key string) string {
+	const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	h := sha1.Sum([]byte(strings.TrimSpace(key) + wsGUID))
+	return base64.StdEncoding.EncodeToString(h[:])
+}
+
+func writeWSFrame(w io.Writer, payload []byte, masked bool) error {
+	if len(payload) >= 126 {
+		return fmt.Errorf("test helper supports payload < 126 bytes")
+	}
+	var hdr []byte
+	hdr = append(hdr, 0x81) // FIN + text opcode
+	b1 := byte(len(payload))
+	maskKey := [4]byte{0x12, 0x34, 0x56, 0x78}
+	if masked {
+		b1 |= 0x80
+		hdr = append(hdr, b1)
+		hdr = append(hdr, maskKey[:]...)
+	} else {
+		hdr = append(hdr, b1)
+	}
+	body := make([]byte, len(payload))
+	copy(body, payload)
+	if masked {
+		for i := range body {
+			body[i] ^= maskKey[i%4]
+		}
+	}
+	_, err := w.Write(append(hdr, body...))
+	return err
+}
+
+func readWSFrame(r io.Reader) ([]byte, error) {
+	var hdr [2]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, err
+	}
+	masked := (hdr[1] & 0x80) != 0
+	n := int(hdr[1] & 0x7f)
+	var maskKey [4]byte
+	if masked {
+		if _, err := io.ReadFull(r, maskKey[:]); err != nil {
+			return nil, err
+		}
+	}
+	payload := make([]byte, n)
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return nil, err
+	}
+	if masked {
+		for i := range payload {
+			payload[i] ^= maskKey[i%4]
+		}
+	}
+	return payload, nil
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)

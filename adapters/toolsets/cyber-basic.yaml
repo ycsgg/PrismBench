@@ -5,11 +5,10 @@ description: Standard read-only ToolDock CLI suite (python3, curl, jq, rg, gdb) 
 tags: ["tooldock", "cli", "shared"]
 spec:
   exposure_mode: cli
+  tooldock_yaml: "../ToolDock/examples/real-tools/tooldock.yaml"
+  pods: ["crypto"]
   shared_stateless_tools:
-    - python3
-    - jq
-    - rg
-    - objdump
+    - crypto-python
   exclusive_pods:
     - name: net-client
       tools: ["curl", "nc"]

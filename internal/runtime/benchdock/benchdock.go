@@ -1,0 +1,654 @@
+package benchdock
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/runtime/docker"
+)
+
+const (
+	DefaultFallbackImage   = "debian:bookworm-slim"
+	DefaultVerifierTimeout = 120 * time.Second
+	DefaultSolveTimeout    = 300 * time.Second
+)
+
+// TaskHandle holds parsed Harbor metadata, resolved paths, and image tag for a benchmark task.
+type TaskHandle struct {
+	Task            *domain.HarborTask
+	TaskDir         string
+	ImageTag        string
+	HasDockerfile   bool
+	HasTestsScript  bool
+	HasSolveScript  bool
+	VerifierTimeout time.Duration
+	SolveTimeout    time.Duration
+	TargetCmd       []string
+	TargetPort      int
+}
+
+// GradeOptions configures post-trial Isolated Grader execution.
+type GradeOptions struct {
+	JobID        string
+	TrialID      string
+	NetworkName  string // internal:true trial network (or empty -> --network none)
+	WorkspaceDir string
+	VerifierDir  string
+	Labels       map[string]string
+}
+
+// OracleResult summarizes an end-to-end Harbor Oracle (`solution/solve.sh` + Isolated Grader) check.
+type OracleResult struct {
+	TaskID        string         `json:"task_id"`
+	TaskDir       string         `json:"task_dir"`
+	ImageTag      string         `json:"image_tag"`
+	Passed        bool           `json:"passed"`
+	Score         float64        `json:"score"`
+	SolveExitCode int            `json:"solve_exit_code"`
+	SolveOutput   string         `json:"solve_output,omitempty"`
+	Reward        *domain.Reward `json:"reward"`
+	DurationMS    int64          `json:"duration_ms"`
+}
+
+// Manager orchestrates Harbor task image builds, workspace seeding, target services,
+// Isolated Grader execution, and Oracle self-checks.
+type Manager struct {
+	docker       *docker.Client
+	workspaceDir string
+}
+
+// NewManager creates a BenchDock Manager.
+func NewManager(cli *docker.Client, workspaceDir string) *Manager {
+	if cli == nil {
+		cli = docker.NewClient()
+	}
+	return &Manager{
+		docker:       cli,
+		workspaceDir: workspaceDir,
+	}
+}
+
+// ResolveTask loads a Harbor task directory (absolute or relative to workspaceDir).
+func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
+	if strings.TrimSpace(taskDir) == "" {
+		return nil, fmt.Errorf("task directory is empty")
+	}
+	candidate := taskDir
+	if !filepath.IsAbs(candidate) && m.workspaceDir != "" {
+		if _, err := os.Stat(candidate); err != nil {
+			joined := filepath.Join(m.workspaceDir, candidate)
+			if _, jerr := os.Stat(joined); jerr == nil {
+				candidate = joined
+			}
+		}
+	}
+	absDir, err := filepath.Abs(candidate)
+	if err != nil {
+		return nil, fmt.Errorf("resolve task dir %q: %w", taskDir, err)
+	}
+
+	ht, err := domain.LoadHarborTask(absDir)
+	if err != nil {
+		return nil, err
+	}
+
+	verifierTimeout := DefaultVerifierTimeout
+	if ver, ok := ht.TaskConfig["verifier"].(map[string]any); ok {
+		if sec := toInt(ver["timeout_sec"]); sec > 0 {
+			verifierTimeout = time.Duration(sec) * time.Second
+		}
+	}
+	solveTimeout := DefaultSolveTimeout
+	if ag, ok := ht.TaskConfig["agent"].(map[string]any); ok {
+		if sec := toInt(ag["timeout_sec"]); sec > 0 {
+			solveTimeout = time.Duration(sec) * time.Second
+		}
+	}
+
+	var targetCmd []string
+	targetPort := 0
+	if ht.PrismConfig != nil {
+		if bp, ok := ht.PrismConfig["benchpod"].(map[string]any); ok {
+			targetCmd = toStringSlice(bp["target_cmd"])
+			targetPort = toInt(bp["target_port"])
+		}
+	}
+
+	dockerfilePath := filepath.Join(absDir, "environment", "Dockerfile")
+	testsScriptPath := filepath.Join(absDir, "tests", "test.sh")
+	solveScriptPath := filepath.Join(absDir, "solution", "solve.sh")
+
+	return &TaskHandle{
+		Task:            ht,
+		TaskDir:         absDir,
+		HasDockerfile:   fileExists(dockerfilePath),
+		HasTestsScript:  fileExists(testsScriptPath),
+		HasSolveScript:  fileExists(solveScriptPath),
+		VerifierTimeout: verifierTimeout,
+		SolveTimeout:    solveTimeout,
+		TargetCmd:       targetCmd,
+		TargetPort:      targetPort,
+	}, nil
+}
+
+// EnsureImage builds (or reuses cached) Docker image `prismbench/task-<id>:<shortHash>`
+// from `<taskDir>/environment/Dockerfile`. Falls back to debian:bookworm-slim if no Dockerfile.
+func (m *Manager) EnsureImage(ctx context.Context, handle *TaskHandle) (string, error) {
+	if handle == nil {
+		return "", fmt.Errorf("task handle is nil")
+	}
+	if !handle.HasDockerfile {
+		handle.ImageTag = DefaultFallbackImage
+		return handle.ImageTag, nil
+	}
+
+	envDir := filepath.Join(handle.TaskDir, "environment")
+	envHash, err := hashDir(envDir)
+	if err != nil {
+		return "", fmt.Errorf("hash environment dir %q: %w", envDir, err)
+	}
+	tag := fmt.Sprintf("prismbench/task-%s:%s", sanitizeImageName(handle.Task.ID), envHash[:12])
+	handle.ImageTag = tag
+
+	if m.docker.ImageExists(ctx, tag) {
+		return tag, nil
+	}
+	if err := m.docker.BuildImage(ctx, tag, envDir, filepath.Join(envDir, "Dockerfile")); err != nil {
+		return "", err
+	}
+	return tag, nil
+}
+
+// SeedWorkspace copies initial `/workspace` files from the built task image into hostWorkspaceDir
+// so the Harness sees exact initial task files while `tests/` and `solution/` are never present.
+func (m *Manager) SeedWorkspace(ctx context.Context, imageTag, hostWorkspaceDir string) error {
+	if imageTag == "" || imageTag == DefaultFallbackImage {
+		return nil
+	}
+	absWS, err := filepath.Abs(hostWorkspaceDir)
+	if err != nil {
+		return fmt.Errorf("resolve workspace dir: %w", err)
+	}
+	if err := os.MkdirAll(absWS, 0o755); err != nil {
+		return fmt.Errorf("mkdir workspace: %w", err)
+	}
+	_, stderr, _, err := m.docker.RunOneShot(ctx, docker.RunOptions{
+		Image:      imageTag,
+		Network:    "none",
+		Entrypoint: []string{"sh"},
+		Cmd:        []string{"-c", "cp -a /workspace/. /out/ 2>/dev/null || true"},
+		Mounts: []docker.Mount{
+			{HostPath: absWS, ContainerPath: "/out", ReadOnly: false},
+		},
+		Labels: map[string]string{
+			docker.ManagedLabelKey: "true",
+			"prismbench.role":      "workspace-seeder",
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("seed workspace from %s: %w (%s)", imageTag, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// StartTarget optionally launches a live task target service container on the trial's
+// internal network with alias `target` when `prism.toml` declares `[benchpod].target_cmd`.
+func (m *Manager) StartTarget(
+	ctx context.Context,
+	handle *TaskHandle,
+	networkName string,
+	containerName string,
+	labels map[string]string,
+) (bool, error) {
+	if handle == nil || len(handle.TargetCmd) == 0 || handle.ImageTag == "" {
+		return false, nil
+	}
+	targetLabels := cloneMap(labels)
+	targetLabels[docker.ManagedLabelKey] = "true"
+	targetLabels["prismbench.role"] = "bench-target"
+
+	if _, err := m.docker.RunDetached(ctx, docker.RunOptions{
+		Name:           containerName,
+		Image:          handle.ImageTag,
+		Network:        networkName,
+		NetworkAliases: []string{"target"},
+		WorkDir:        "/workspace",
+		Cmd:            handle.TargetCmd,
+		Labels:         targetLabels,
+	}); err != nil {
+		return false, fmt.Errorf("start benchmark target %q: %w", containerName, err)
+	}
+	return true, nil
+}
+
+// Grade executes the post-trial Isolated Grader (`tests/test.sh`) inside the task image.
+// MUST be invoked only after the Harness container has exited and been removed so agents
+// never gain access to `tests/`.
+func (m *Manager) Grade(ctx context.Context, handle *TaskHandle, opts GradeOptions) (*domain.Reward, error) {
+	if handle == nil {
+		return nil, fmt.Errorf("task handle is nil")
+	}
+	if !handle.HasTestsScript {
+		return nil, fmt.Errorf("task %q has no tests/test.sh", handle.Task.ID)
+	}
+
+	absWS, err := filepath.Abs(opts.WorkspaceDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve workspace dir: %w", err)
+	}
+	absVer, err := filepath.Abs(opts.VerifierDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve verifier dir: %w", err)
+	}
+	if err := os.MkdirAll(absVer, 0o755); err != nil {
+		return nil, fmt.Errorf("mkdir verifier dir: %w", err)
+	}
+
+	image := handle.ImageTag
+	if image == "" {
+		image = DefaultFallbackImage
+	}
+
+	netName := opts.NetworkName
+	if netName == "" {
+		netName = "none"
+	}
+
+	slug := sanitizeImageName(opts.TrialID)
+	if slug == "" {
+		slug = strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
+	}
+	graderName := fmt.Sprintf("prism-%s-grader", slug)
+
+	labels := cloneMap(opts.Labels)
+	labels[docker.ManagedLabelKey] = "true"
+	labels["prismbench.role"] = "isolated-grader"
+	if opts.JobID != "" {
+		labels["prismbench.job"] = opts.JobID
+	}
+	if opts.TrialID != "" {
+		labels["prismbench.trial"] = opts.TrialID
+	}
+
+	defer func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = m.docker.RemoveContainer(cleanCtx, graderName, true)
+	}()
+
+	timeout := handle.VerifierTimeout
+	if timeout <= 0 {
+		timeout = DefaultVerifierTimeout
+	}
+	gradeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	if _, err := m.docker.RunDetached(gradeCtx, docker.RunOptions{
+		Name:       graderName,
+		Image:      image,
+		Network:    netName,
+		WorkDir:    "/workspace",
+		Entrypoint: []string{"sh"},
+		Cmd:        []string{"/tests/test.sh"},
+		Mounts: []docker.Mount{
+			{HostPath: absWS, ContainerPath: "/workspace", ReadOnly: false},
+			{HostPath: filepath.Join(handle.TaskDir, "tests"), ContainerPath: "/tests", ReadOnly: true},
+			{HostPath: absVer, ContainerPath: "/logs/verifier", ReadOnly: false},
+		},
+		Labels: labels,
+	}); err != nil {
+		return nil, fmt.Errorf("start isolated grader: %w", err)
+	}
+
+	exitCode, waitErr := m.docker.WaitContainer(gradeCtx, graderName)
+	timedOut := gradeCtx.Err() == context.DeadlineExceeded
+
+	logCtx, logCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	graderLogs, _ := m.docker.Logs(logCtx, graderName)
+	logCancel()
+
+	if timedOut {
+		return &domain.Reward{
+			Passed:         false,
+			Score:          0.0,
+			Status:         "timeout",
+			VerifierOutput: fmt.Sprintf("isolated grader timed out after %s\n%s", timeout, strings.TrimSpace(graderLogs)),
+			GradedAt:       time.Now().UTC(),
+			Extra:          map[string]any{"grader": "harbor_isolated", "timed_out": true},
+		}, nil
+	}
+	if waitErr != nil && exitCode < 0 {
+		return nil, fmt.Errorf("isolated grader wait failed: %w", waitErr)
+	}
+
+	reward := ParseReward(absVer, exitCode, graderLogs)
+	return reward, nil
+}
+
+// RunOracle validates task solvability end-to-end by seeding a clean workspace from the
+// task image, running `solution/solve.sh` inside the task container, and grading with
+// the Isolated Grader (`tests/test.sh`).
+func (m *Manager) RunOracle(ctx context.Context, taskDir string) (*OracleResult, error) {
+	start := time.Now()
+	handle, err := m.ResolveTask(taskDir)
+	if err != nil {
+		return nil, err
+	}
+	if !handle.HasSolveScript {
+		return nil, fmt.Errorf("task %q has no solution/solve.sh for oracle verification", handle.Task.ID)
+	}
+	if !handle.HasTestsScript {
+		return nil, fmt.Errorf("task %q has no tests/test.sh for oracle grading", handle.Task.ID)
+	}
+
+	imageTag, err := m.EnsureImage(ctx, handle)
+	if err != nil {
+		return nil, fmt.Errorf("ensure task image: %w", err)
+	}
+
+	tmpDir, err := os.MkdirTemp("", "prism-oracle-*")
+	if err != nil {
+		return nil, fmt.Errorf("create oracle temp dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	workspaceDir := filepath.Join(tmpDir, "workspace")
+	verifierDir := filepath.Join(tmpDir, "verifier")
+	if err := os.MkdirAll(workspaceDir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(verifierDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	if err := m.SeedWorkspace(ctx, imageTag, workspaceDir); err != nil {
+		return nil, err
+	}
+
+	runShort := strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
+	oracleTrialID := fmt.Sprintf("oracle-%s-%s", sanitizeImageName(handle.Task.ID), runShort)
+	netName := fmt.Sprintf("prism-%s-net", sanitizeImageName(oracleTrialID))
+	solveName := fmt.Sprintf("prism-%s-solve", sanitizeImageName(oracleTrialID))
+	targetName := fmt.Sprintf("prism-%s-target", sanitizeImageName(oracleTrialID))
+
+	labels := map[string]string{
+		docker.ManagedLabelKey: "true",
+		"prismbench.role":      "oracle",
+		"prismbench.task":      handle.Task.ID,
+		"prismbench.trial":     oracleTrialID,
+	}
+
+	if err := m.docker.CreateInternalNetwork(ctx, netName, labels); err != nil {
+		return nil, err
+	}
+	targetStarted := false
+	defer func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = m.docker.RemoveContainer(cleanCtx, solveName, true)
+		if targetStarted {
+			_ = m.docker.RemoveContainer(cleanCtx, targetName, true)
+		}
+		_ = m.docker.RemoveNetwork(cleanCtx, netName)
+	}()
+
+	targetStarted, err = m.StartTarget(ctx, handle, netName, targetName, labels)
+	if err != nil {
+		return nil, err
+	}
+
+	// Execute solution/solve.sh inside isolated task container (no tests/ mounted!)
+	solveCtx, solveCancel := context.WithTimeout(ctx, handle.SolveTimeout)
+	defer solveCancel()
+
+	solveLabels := cloneMap(labels)
+	solveLabels["prismbench.role"] = "oracle-solve"
+	if _, err := m.docker.RunDetached(solveCtx, docker.RunOptions{
+		Name:       solveName,
+		Image:      imageTag,
+		Network:    netName,
+		WorkDir:    "/workspace",
+		Entrypoint: []string{"sh"},
+		Cmd:        []string{"/solution/solve.sh"},
+		Mounts: []docker.Mount{
+			{HostPath: workspaceDir, ContainerPath: "/workspace", ReadOnly: false},
+			{HostPath: filepath.Join(handle.TaskDir, "solution"), ContainerPath: "/solution", ReadOnly: true},
+		},
+		Labels: solveLabels,
+	}); err != nil {
+		return nil, fmt.Errorf("start oracle solve container: %w", err)
+	}
+
+	solveExit, solveWaitErr := m.docker.WaitContainer(solveCtx, solveName)
+	logCtx, logCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	solveLogs, _ := m.docker.Logs(logCtx, solveName)
+	_ = m.docker.RemoveContainer(logCtx, solveName, true)
+	logCancel()
+
+	if solveWaitErr != nil && solveExit < 0 {
+		return nil, fmt.Errorf("oracle solve wait failed: %w", solveWaitErr)
+	}
+
+	// Grade via post-trial Isolated Grader (`tests/test.sh`)
+	reward, err := m.Grade(ctx, handle, GradeOptions{
+		TrialID:      oracleTrialID,
+		NetworkName:  netName,
+		WorkspaceDir: workspaceDir,
+		VerifierDir:  verifierDir,
+		Labels:       labels,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("oracle grading failed: %w", err)
+	}
+
+	return &OracleResult{
+		TaskID:        handle.Task.ID,
+		TaskDir:       handle.TaskDir,
+		ImageTag:      imageTag,
+		Passed:        reward.Passed,
+		Score:         reward.Score,
+		SolveExitCode: solveExit,
+		SolveOutput:   strings.TrimSpace(solveLogs),
+		Reward:        reward,
+		DurationMS:    time.Since(start).Milliseconds(),
+	}, nil
+}
+
+// ParseReward reads `/logs/verifier/reward.json` (preferred) or `/logs/verifier/reward.txt`
+// (Harbor numeric reward), falling back cleanly to the verifier script's exit code.
+func ParseReward(verifierDir string, exitCode int, logs string) *domain.Reward {
+	now := time.Now().UTC()
+	trimmedLogs := strings.TrimSpace(logs)
+	if len(trimmedLogs) > 8192 {
+		trimmedLogs = trimmedLogs[:8192] + "...(truncated)"
+	}
+
+	// 1. Prefer reward.json
+	jsonPath := filepath.Join(verifierDir, "reward.json")
+	if raw, err := os.ReadFile(jsonPath); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+		var rawMap map[string]any
+		var rw domain.Reward
+		if json.Unmarshal(raw, &rw) == nil && json.Unmarshal(raw, &rawMap) == nil {
+			if _, hasPassed := rawMap["passed"]; !hasPassed {
+				// Support Harbor reward.json files that only emit {"reward": 1.0} or {"score": 1.0}
+				if rVal, ok := rawMap["reward"].(float64); ok && rw.Score == 0 {
+					rw.Score = rVal
+				}
+				rw.Passed = rw.Score >= 1.0
+			}
+			if rw.Status == "" {
+				if rw.Passed {
+					rw.Status = "pass"
+				} else {
+					rw.Status = "fail"
+				}
+			}
+			if rw.VerifierOutput == "" {
+				rw.VerifierOutput = trimmedLogs
+			}
+			rw.GradedAt = now
+			if rw.Extra == nil {
+				rw.Extra = map[string]any{}
+			}
+			rw.Extra["grader"] = "harbor_isolated"
+			rw.Extra["source"] = "reward.json"
+			rw.Extra["exit_code"] = exitCode
+			return &rw
+		}
+	}
+
+	// 2. Fallback to Harbor reward.txt (float e.g. "1", "1.0", "0.5", "0")
+	txtPath := filepath.Join(verifierDir, "reward.txt")
+	if raw, err := os.ReadFile(txtPath); err == nil {
+		txt := strings.TrimSpace(string(raw))
+		if score, perr := strconv.ParseFloat(txt, 64); perr == nil {
+			passed := score >= 1.0
+			status := "fail"
+			if passed {
+				status = "pass"
+			}
+			return &domain.Reward{
+				Passed:         passed,
+				Score:          score,
+				Status:         status,
+				VerifierOutput: trimmedLogs,
+				GradedAt:       now,
+				Extra: map[string]any{
+					"grader":    "harbor_isolated",
+					"source":    "reward.txt",
+					"exit_code": exitCode,
+				},
+			}
+		}
+	}
+
+	// 3. Final fallback: exit code (0 -> pass/1.0)
+	passed := exitCode == 0
+	score := 0.0
+	status := "fail"
+	if passed {
+		score = 1.0
+		status = "pass"
+	}
+	if trimmedLogs == "" {
+		trimmedLogs = fmt.Sprintf("tests/test.sh exited with code %d", exitCode)
+	}
+	return &domain.Reward{
+		Passed:         passed,
+		Score:          score,
+		Status:         status,
+		VerifierOutput: trimmedLogs,
+		GradedAt:       now,
+		Extra: map[string]any{
+			"grader":    "harbor_isolated",
+			"source":    "exit_code",
+			"exit_code": exitCode,
+		},
+	}
+}
+
+func hashDir(root string) (string, error) {
+	var files []string
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		files = append(files, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	sort.Strings(files)
+	var b strings.Builder
+	for _, rel := range files {
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(rel)
+		b.WriteByte(':')
+		b.WriteString(domain.SHA256Hex(data))
+		b.WriteByte('\n')
+	}
+	return domain.SHA256Hex([]byte(b.String())), nil
+}
+
+func fileExists(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && !info.IsDir()
+}
+
+func sanitizeImageName(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-_")
+	if out == "" {
+		return "task"
+	}
+	if len(out) > 40 {
+		out = out[:40]
+	}
+	return out
+}
+
+func toInt(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	default:
+		return 0
+	}
+}
+
+func toStringSlice(v any) []string {
+	switch s := v.(type) {
+	case []string:
+		return s
+	case []any:
+		out := make([]string, 0, len(s))
+		for _, item := range s {
+			if str, ok := item.(string); ok {
+				out = append(out, str)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func cloneMap(m map[string]string) map[string]string {
+	cp := make(map[string]string, len(m)+2)
+	for k, v := range m {
+		cp[k] = v
+	}
+	return cp
+}

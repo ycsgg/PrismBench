@@ -14,8 +14,10 @@ import (
 
 	"github.com/prismbench/prismbench/internal/api"
 	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/runtime/benchdock"
 	"github.com/prismbench/prismbench/internal/runtime/docker"
 	"github.com/prismbench/prismbench/internal/runtime/harness"
+	"github.com/prismbench/prismbench/internal/runtime/tooldock"
 	"github.com/prismbench/prismbench/internal/store"
 	"gopkg.in/yaml.v3"
 )
@@ -30,9 +32,12 @@ type DockerRunnerConfig struct {
 	Store               *store.Store
 	Artifacts           *store.ArtifactStore
 	DataDir             string
+	WorkspaceDir        string
 	Docker              *docker.Client
 	GatewayImage        string
 	NetDockImage        string
+	ToolDockBin         string
+	ToolDockStack       string
 	SidecarReadyTimeout time.Duration
 	DefaultWallTimeout  time.Duration
 	HealthCheckClient   *http.Client
@@ -41,13 +46,17 @@ type DockerRunnerConfig struct {
 // DockerTrialRunner executes trials inside real isolated Docker sandboxes following
 // the PrismBench sandwich topology:
 //
-//	[Model Gateway Sidecar (dual-NIC)]  <-- internal:true -->  [Harness Container]
+//	[Model Gateway Sidecar (dual-NIC)]  <-- internal:true -->  [Harness Container] <-- ToolBus --> [ToolDock]
 //	[NetDock Egress Sidecar (dual-NIC)] <-- internal:true -->  [Harness Container]
+//	(post-trial, after Harness removed)                        [Isolated Grader]   --> reward.json
 type DockerTrialRunner struct {
 	store               *store.Store
 	artifacts           *store.ArtifactStore
 	dataDir             string
+	workspaceDir        string
 	docker              *docker.Client
+	tooldock            *tooldock.Manager
+	benchdock           *benchdock.Manager
 	gatewayImage        string
 	netDockImage        string
 	sidecarReadyTimeout time.Duration
@@ -82,16 +91,29 @@ func NewDockerTrialRunner(cfg DockerRunnerConfig) *DockerTrialRunner {
 		dataDir = filepath.Dir(cfg.Artifacts.RootDir())
 	}
 	return &DockerTrialRunner{
-		store:               cfg.Store,
-		artifacts:           cfg.Artifacts,
-		dataDir:             dataDir,
-		docker:              cli,
+		store:        cfg.Store,
+		artifacts:    cfg.Artifacts,
+		dataDir:      dataDir,
+		workspaceDir: cfg.WorkspaceDir,
+		docker:       cli,
+		tooldock: tooldock.NewManager(tooldock.Config{
+			ToolDockBin:      cfg.ToolDockBin,
+			DefaultStackPath: cfg.ToolDockStack,
+			WorkspaceDir:     cfg.WorkspaceDir,
+			Docker:           cli,
+		}),
+		benchdock:           benchdock.NewManager(cli, cfg.WorkspaceDir),
 		gatewayImage:        gwImg,
 		netDockImage:        ndImg,
 		sidecarReadyTimeout: readyTimeout,
 		defaultWallTimeout:  wallTimeout,
 		healthClient:        cfg.HealthCheckClient,
 	}
+}
+
+// BenchDock exposes the underlying Harbor BenchDock manager (e.g. for Oracle runs).
+func (r *DockerTrialRunner) BenchDock() *benchdock.Manager {
+	return r.benchdock
 }
 
 // RunTrial implements api.TrialRunner using real Docker networks and containers.
@@ -103,8 +125,8 @@ func (r *DockerTrialRunner) RunTrial(
 ) (*api.TrialRunResult, error) {
 	startTime := time.Now()
 
-	// 1. Resolve declarative assets (including multi-model slots) from Store.
-	slotModels, slotModelIDs, harnessAsset, promptAssets, netAsset, benchAsset, err := r.resolveAssets(ctx, trial)
+	// 1. Resolve declarative assets (including multi-model slots & stacked toolsets) from Store.
+	slotModels, slotModelIDs, harnessAsset, promptAssets, toolsetAssets, netAsset, benchAsset, err := r.resolveAssets(ctx, trial)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +148,8 @@ func (r *DockerTrialRunner) RunTrial(
 	logsDir := filepath.Join(absTrialDir, "logs")
 	workspaceDir := filepath.Join(absTrialDir, "workspace")
 	caDir := filepath.Join(absTrialDir, "ca")
-	for _, d := range []string{configsDir, logsDir, workspaceDir, caDir} {
+	verifierDir := filepath.Join(absTrialDir, "verifier")
+	for _, d := range []string{configsDir, logsDir, workspaceDir, caDir, verifierDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, fmt.Errorf("mkdir %s: %w", d, err)
 		}
@@ -181,6 +204,7 @@ func (r *DockerTrialRunner) RunTrial(
 	netName := fmt.Sprintf("prism-%s-net", slug)
 	gwName := fmt.Sprintf("prism-%s-gw", slug)
 	ndName := fmt.Sprintf("prism-%s-netdock", slug)
+	targetName := fmt.Sprintf("prism-%s-target", slug)
 	harnessName := fmt.Sprintf("prism-%s-harness", slug)
 
 	labels := map[string]string{
@@ -191,24 +215,65 @@ func (r *DockerTrialRunner) RunTrial(
 
 	var createdContainers []string
 	var networkCreated bool
+	var tdCleanup func(context.Context) error
 
 	defer func() {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		// Remove in reverse order (harness -> sidecars -> internal network)
+		// Remove in reverse order (harness -> target -> sidecars -> tooldock -> internal network)
 		for i := len(createdContainers) - 1; i >= 0; i-- {
 			_ = r.docker.RemoveContainer(cleanCtx, createdContainers[i], true)
+		}
+		if tdCleanup != nil {
+			_ = tdCleanup(cleanCtx)
 		}
 		if networkCreated {
 			_ = r.docker.RemoveNetwork(cleanCtx, netName)
 		}
 	}()
 
+	// 4b. BenchDock Harbor setup: build/cache task image & seed /workspace BEFORE Harness starts.
+	// tests/ and solution/ are NEVER mounted or copied into /workspace.
+	var taskHandle *benchdock.TaskHandle
+	if r.benchdock != nil && benchAsset != nil && benchAsset.SourcePath != "" {
+		if th, resolveErr := r.benchdock.ResolveTask(benchAsset.SourcePath); resolveErr == nil {
+			taskHandle = th
+			if _, err := r.benchdock.EnsureImage(ctx, taskHandle); err != nil {
+				return nil, fmt.Errorf("benchdock ensure image: %w", err)
+			}
+			if err := r.benchdock.SeedWorkspace(ctx, taskHandle.ImageTag, workspaceDir); err != nil {
+				return nil, fmt.Errorf("benchdock seed workspace: %w", err)
+			}
+		}
+	}
+
+	// 4c. ToolDock setup: shared pool attach or per-trial ephemeral stack (skips cleanly for metadata-only toolsets).
+	var tdAttach *tooldock.Attachment
+	if r.tooldock != nil && len(toolsetAssets) > 0 {
+		att, err := r.tooldock.Prepare(ctx, trial.ID, absTrialDir, toolsetAssets)
+		if err != nil {
+			return nil, fmt.Errorf("tooldock prepare: %w", err)
+		}
+		tdAttach = att
+		tdCleanup = att.Cleanup
+	}
+
 	// 5. Create internal:true trial network (kernel-level zero external route).
 	if err := r.docker.CreateInternalNetwork(ctx, netName, labels); err != nil {
 		return nil, err
 	}
 	networkCreated = true
+
+	// 5b. Start optional Harbor target service on internal network (kept alive until AFTER grading).
+	if taskHandle != nil {
+		started, err := r.benchdock.StartTarget(ctx, taskHandle, netName, targetName, labels)
+		if err != nil {
+			return nil, err
+		}
+		if started {
+			createdContainers = append(createdContainers, targetName)
+		}
+	}
 
 	// 6. Launch Model Gateway Sidecar (dual-NIC: external bridge + internal net alias "model-gateway").
 	gwLabels := cloneLabels(labels, "prismbench.role", "model-gateway")
@@ -326,6 +391,15 @@ func (r *DockerTrialRunner) RunTrial(
 	}
 
 	extraEnv := collectHarnessExtraEnv(job, trial)
+	if tdAttach != nil {
+		for k, v := range tdAttach.Env {
+			if _, exists := extraEnv[k]; !exists {
+				extraEnv[k] = v
+			}
+		}
+		harnessMounts = append(harnessMounts, tdAttach.Mounts...)
+	}
+
 	inv, err := adapter.Render(harness.RenderContext{
 		JobID:               job.ID,
 		TrialID:             trial.ID,
@@ -381,10 +455,11 @@ func (r *DockerTrialRunner) RunTrial(
 	exitCode, waitErr := r.docker.WaitContainer(runCtx, harnessName)
 	timedOut := runCtx.Err() == context.DeadlineExceeded
 
-	// Capture Harness + Sidecar logs before teardown
+	// Capture Harness logs and REMOVE Harness container strictly BEFORE Isolated Grader runs!
 	logCtx, logCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	harnessLogs, _ := r.docker.Logs(logCtx, harnessName)
 	_ = os.WriteFile(filepath.Join(logsDir, "harness.log"), []byte(harnessLogs), 0o644)
+	_ = r.docker.RemoveContainer(logCtx, harnessName, true)
 
 	// Gracefully stop sidecars so they flush JSONL trace buffers cleanly
 	_ = r.docker.StopContainer(logCtx, gwName, 2)
@@ -401,34 +476,64 @@ func (r *DockerTrialRunner) RunTrial(
 		return res, ctx.Err()
 	}
 
-	// Stage 1 reward reflects Harness exit code (Stage 2 plugs in Isolated BenchDock Grader).
-	passed := waitErr == nil && exitCode == 0 && !timedOut
-	score := 0.0
-	status := "fail"
-	verifierOut := fmt.Sprintf("harness exited with code %d", exitCode)
-	if timedOut {
-		status = "timeout"
-		verifierOut = fmt.Sprintf("harness exceeded wall_timeout (%s)", wallTimeout)
-	} else if waitErr != nil {
-		verifierOut = fmt.Sprintf("harness wait error: %v", waitErr)
-	} else if passed {
-		score = 1.0
-		status = "pass"
-		verifierOut = "harness exited 0 (stage 1 runtime check)"
-	}
+	// 10. Post-trial Isolated Grader (Harbor tests/test.sh) when benchmark defines tests/test.sh;
+	// otherwise fall back to Stage 1 harness exit code check (e.g. smoke-agent without Harbor task).
+	if taskHandle != nil && taskHandle.HasTestsScript {
+		reward, gradeErr := r.benchdock.Grade(ctx, taskHandle, benchdock.GradeOptions{
+			JobID:        job.ID,
+			TrialID:      trial.ID,
+			NetworkName:  netName,
+			WorkspaceDir: workspaceDir,
+			VerifierDir:  verifierDir,
+			Labels:       labels,
+		})
+		if gradeErr != nil {
+			res.Reward = &domain.Reward{
+				Passed:         false,
+				Score:          0.0,
+				Status:         "grader_error",
+				VerifierOutput: fmt.Sprintf("isolated grader error: %v", gradeErr),
+				GradedAt:       time.Now().UTC(),
+				Extra:          map[string]any{"mode": "docker", "exit_code": exitCode, "timed_out": timedOut},
+			}
+		} else {
+			if reward.Extra == nil {
+				reward.Extra = map[string]any{}
+			}
+			reward.Extra["mode"] = "docker"
+			reward.Extra["harness_exit_code"] = exitCode
+			reward.Extra["timed_out"] = timedOut
+			res.Reward = reward
+		}
+	} else {
+		passed := waitErr == nil && exitCode == 0 && !timedOut
+		score := 0.0
+		status := "fail"
+		verifierOut := fmt.Sprintf("harness exited with code %d", exitCode)
+		if timedOut {
+			status = "timeout"
+			verifierOut = fmt.Sprintf("harness exceeded wall_timeout (%s)", wallTimeout)
+		} else if waitErr != nil {
+			verifierOut = fmt.Sprintf("harness wait error: %v", waitErr)
+		} else if passed {
+			score = 1.0
+			status = "pass"
+			verifierOut = "harness exited 0 (stage 1 runtime check)"
+		}
 
-	res.Reward = &domain.Reward{
-		Passed:         passed,
-		Score:          score,
-		Status:         status,
-		Breakdown:      map[string]float64{"harness_exit_ok": score},
-		VerifierOutput: verifierOut,
-		GradedAt:       time.Now().UTC(),
-		Extra: map[string]any{
-			"mode":      "docker",
-			"exit_code": exitCode,
-			"timed_out": timedOut,
-		},
+		res.Reward = &domain.Reward{
+			Passed:         passed,
+			Score:          score,
+			Status:         status,
+			Breakdown:      map[string]float64{"harness_exit_ok": score},
+			VerifierOutput: verifierOut,
+			GradedAt:       time.Now().UTC(),
+			Extra: map[string]any{
+				"mode":      "docker",
+				"exit_code": exitCode,
+				"timed_out": timedOut,
+			},
+		}
 	}
 
 	if waitErr != nil && !timedOut {
@@ -442,12 +547,13 @@ func (r *DockerTrialRunner) resolveAssets(ctx context.Context, trial *domain.Tri
 	slotModelIDs map[string]string,
 	harnessAsset *domain.Asset,
 	promptAssets []*domain.Asset,
+	toolsetAssets []*domain.Asset,
 	netAsset *domain.Asset,
 	benchAsset *domain.Asset,
 	err error,
 ) {
 	if r.store == nil {
-		return nil, nil, nil, nil, nil, nil, fmt.Errorf("docker runner requires non-nil store")
+		return nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("docker runner requires non-nil store")
 	}
 
 	slotModels = map[string]*domain.Asset{}
@@ -475,14 +581,14 @@ func (r *DockerTrialRunner) resolveAssets(ctx context.Context, trial *domain.Tri
 
 	harnessID := trial.Axes[domain.AssetKindHarness]
 	if harnessID == "" {
-		return nil, nil, nil, nil, nil, nil, fmt.Errorf("trial %s missing harness axis", trial.ID)
+		return nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("trial %s missing harness axis", trial.ID)
 	}
 	harnessAsset, err = r.store.GetAsset(ctx, domain.AssetKindHarness, harnessID)
 	if err != nil {
-		return nil, nil, nil, nil, nil, nil, fmt.Errorf("lookup harness %q: %w", harnessID, err)
+		return nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("lookup harness %q: %w", harnessID, err)
 	}
 	if harnessAsset == nil {
-		return nil, nil, nil, nil, nil, nil, fmt.Errorf("harness asset %q not found in registry", harnessID)
+		return nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("harness asset %q not found in registry", harnessID)
 	}
 
 	// Stacked prompts (v0.2 compose Mounted["prompt"] or v0.1 single Axes["prompt"])
@@ -498,6 +604,26 @@ func (r *DockerTrialRunner) resolveAssets(ctx context.Context, trial *domain.Tri
 		}
 	}
 
+	// Stacked toolsets (v0.2 compose Mounted["toolset"|"tools"] or v0.1 single Axes["toolset"|"tools"])
+	toolsetIDs := trial.Mounted[domain.AssetKindToolset]
+	if len(toolsetIDs) == 0 {
+		toolsetIDs = trial.Mounted["tools"]
+	}
+	if len(toolsetIDs) == 0 {
+		single := trial.Axes[domain.AssetKindToolset]
+		if single == "" {
+			single = trial.Axes["tools"]
+		}
+		if single != "" && single != "none" {
+			toolsetIDs = []string{single}
+		}
+	}
+	for _, tid := range toolsetIDs {
+		if ta, _ := r.store.GetAsset(ctx, domain.AssetKindToolset, tid); ta != nil {
+			toolsetAssets = append(toolsetAssets, ta)
+		}
+	}
+
 	if netID := trial.Axes[domain.AssetKindNetProfile]; netID != "" {
 		netAsset, _ = r.store.GetAsset(ctx, domain.AssetKindNetProfile, netID)
 	}
@@ -505,7 +631,7 @@ func (r *DockerTrialRunner) resolveAssets(ctx context.Context, trial *domain.Tri
 		benchAsset, _ = r.store.GetAsset(ctx, domain.AssetKindBenchmark, benchID)
 	}
 
-	return slotModels, slotModelIDs, harnessAsset, promptAssets, netAsset, benchAsset, nil
+	return slotModels, slotModelIDs, harnessAsset, promptAssets, toolsetAssets, netAsset, benchAsset, nil
 }
 
 func ingestSidecarTraces(logsDir, trialID string, emit func(domain.TraceEvent)) *api.TrialRunResult {

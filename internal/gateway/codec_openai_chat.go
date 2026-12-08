@@ -376,26 +376,50 @@ func buildOpenAIChatRequest(req *Request, upstreamModel string) ([]byte, error) 
 
 	if len(req.Tools) > 0 {
 		var tools []any
-		for _, t := range req.Tools {
-			if t.Type != "" && t.Type != "function" {
-				if len(t.Raw) > 0 {
-					tools = append(tools, t.Raw)
-				}
-				continue
+		appendFunctionTool := func(name, desc string, schema json.RawMessage, strict bool) {
+			if strings.TrimSpace(name) == "" {
+				return
 			}
-			schema := t.Schema
 			if len(schema) == 0 {
 				schema = json.RawMessage(`{"type":"object","properties":{}}`)
 			}
 			fn := map[string]any{
-				"name":        t.Name,
-				"description": t.Description,
+				"name":        name,
+				"description": desc,
 				"parameters":  schema,
 			}
-			if t.Strict {
+			if strict {
 				fn["strict"] = true
 			}
 			tools = append(tools, map[string]any{"type": "function", "function": fn})
+		}
+		for _, t := range req.Tools {
+			if t.Type == "namespace" && len(t.Raw) > 0 {
+				// Flatten OpenAI Responses API namespace tools (used by Codex CLI v0.174+)
+				// into standard OpenAI Chat function tools.
+				var ns struct {
+					Tools []struct {
+						Type        string          `json:"type"`
+						Name        string          `json:"name"`
+						Description string          `json:"description"`
+						Parameters  json.RawMessage `json:"parameters"`
+						Strict      bool            `json:"strict"`
+					} `json:"tools"`
+				}
+				if json.Unmarshal(t.Raw, &ns) == nil {
+					for _, sub := range ns.Tools {
+						if sub.Type == "" || sub.Type == "function" {
+							appendFunctionTool(sub.Name, sub.Description, sub.Parameters, sub.Strict)
+						}
+					}
+				}
+				continue
+			}
+			if t.Type != "" && t.Type != "function" {
+				// OpenAI Chat Completions only accepts type="function"; drop non-function tools safely.
+				continue
+			}
+			appendFunctionTool(t.Name, t.Description, t.Schema, t.Strict)
 		}
 		if len(tools) > 0 {
 			out["tools"] = tools

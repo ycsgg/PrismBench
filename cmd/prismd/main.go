@@ -18,7 +18,7 @@ import (
 	"github.com/prismbench/prismbench/internal/store"
 )
 
-const version = "0.2.0-stage1"
+const version = "0.3.0-stage2"
 
 func main() {
 	addr := flag.String("addr", envOr("PRISM_ADDR", ":8420"), "HTTP listen address")
@@ -29,6 +29,8 @@ func main() {
 	defaultRunnerMode := flag.String("default-runner", envOr("PRISM_DEFAULT_RUNNER", "dry_run"), "Default trial runner mode (dry_run | docker)")
 	gatewayImage := flag.String("gateway-image", envOr("PRISM_GATEWAY_IMAGE", runtime.DefaultGatewayImage), "Docker image for Model Gateway Sidecar")
 	netDockImage := flag.String("netdock-image", envOr("PRISM_NETDOCK_IMAGE", runtime.DefaultNetDockImage), "Docker image for NetDock Egress Sidecar")
+	toolDockBin := flag.String("tooldock-bin", envOr("PRISM_TOOLDOCK_BIN", ""), "Optional path to ToolDock CLI binary")
+	toolDockStack := flag.String("tooldock-stack", envOr("PRISM_TOOLDOCK_STACK", ""), "Optional default tooldock.yaml stack path")
 	flag.Parse()
 
 	dbPath := filepath.Join(*dataDir, "prismbench.db")
@@ -57,11 +59,14 @@ func main() {
 	bus := api.NewEventBus()
 	dryRunner := api.NewDryRunRunner(time.Duration(*stepDelayMS) * time.Millisecond)
 	dockerRunner := runtime.NewDockerTrialRunner(runtime.DockerRunnerConfig{
-		Store:        st,
-		Artifacts:    art,
-		DataDir:      *dataDir,
-		GatewayImage: *gatewayImage,
-		NetDockImage: *netDockImage,
+		Store:         st,
+		Artifacts:     art,
+		DataDir:       *dataDir,
+		WorkspaceDir:  *workspace,
+		GatewayImage:  *gatewayImage,
+		NetDockImage:  *netDockImage,
+		ToolDockBin:   *toolDockBin,
+		ToolDockStack: *toolDockStack,
 	})
 
 	defaultMode := strings.ToLower(strings.TrimSpace(*defaultRunnerMode))
@@ -85,6 +90,9 @@ func main() {
 		Artifacts:  art,
 		Scheduler:  scheduler,
 		Bus:        bus,
+		OracleRunner: func(ctx context.Context, taskDir string) (any, error) {
+			return dockerRunner.BenchDock().RunOracle(ctx, taskDir)
+		},
 	})
 
 	httpServer := &http.Server{

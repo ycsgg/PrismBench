@@ -1,0 +1,23 @@
+# Multi-stage static build for PrismBench Smoke Harness Container
+FROM golang:alpine AS builder
+
+ENV GOTOOLCHAIN=auto
+RUN apk add --no-cache ca-certificates
+
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY cmd/smoke-harness ./cmd/smoke-harness
+
+RUN CGO_ENABLED=0 GOOS=linux go build \
+    -trimpath \
+    -ldflags="-s -w" \
+    -o /out/smoke-harness \
+    ./cmd/smoke-harness
+
+FROM scratch
+
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /out/smoke-harness /usr/local/bin/smoke-harness
+
+WORKDIR /workspace
+ENTRYPOINT ["/usr/local/bin/smoke-harness"]

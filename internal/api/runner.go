@@ -1,0 +1,632 @@
+package api
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"hash/fnv"
+	"math"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/store"
+)
+
+// TrialRunResult summarizes the outcome of executing and grading a single Trial.
+type TrialRunResult struct {
+	Reward              *domain.Reward
+	Turns               int
+	InputTokens         int
+	OutputTokens        int
+	CachedTokens        int
+	CostUSD             float64
+	DurationMS          int64
+	ToolCalls           int
+	NetRequests         int
+	PostSearchAbandoned bool
+}
+
+// TrialRunner is the minimal pluggable execution seam for PrismBench.
+// Phase 0 ships with DryRunRunner; Phase 1+ swaps in a Docker + ToolDock + ModelGateway runner
+// without modifying the Scheduler, Store, or HTTP API.
+type TrialRunner interface {
+	RunTrial(ctx context.Context, job *domain.Job, trial *domain.Trial, emit func(domain.TraceEvent)) (*TrialRunResult, error)
+}
+
+// Scheduler coordinates concurrent Trial execution, cancellation, persistence, and SSE broadcasting.
+type Scheduler struct {
+	store     *store.Store
+	artifacts *store.ArtifactStore
+	bus       *EventBus
+	runners   map[string]TrialRunner
+	defaultOp string
+
+	mu      sync.Mutex
+	cancels map[string]context.CancelFunc
+	wg      sync.WaitGroup
+}
+
+// NewScheduler constructs a Scheduler with a default TrialRunner (typically DryRunRunner in Phase 0).
+func NewScheduler(st *store.Store, art *store.ArtifactStore, bus *EventBus, defaultRunner TrialRunner) *Scheduler {
+	runners := map[string]TrialRunner{}
+	if defaultRunner != nil {
+		runners["dry_run"] = defaultRunner
+	}
+	return &Scheduler{
+		store:     st,
+		artifacts: art,
+		bus:       bus,
+		runners:   runners,
+		defaultOp: "dry_run",
+		cancels:   make(map[string]context.CancelFunc),
+	}
+}
+
+// RegisterRunner registers a named runner mode (e.g. "dry_run", "docker", "tooldock").
+func (s *Scheduler) RegisterRunner(mode string, runner TrialRunner) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.runners[mode] = runner
+}
+
+// Enqueue launches asynchronous execution of job's trials.
+// It copies the Job and Trials slice so callers can safely serialize them concurrently.
+func (s *Scheduler) Enqueue(job *domain.Job, trials []domain.Trial) {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	jobCopy := *job
+	trialsCopy := make([]domain.Trial, len(trials))
+	copy(trialsCopy, trials)
+
+	s.mu.Lock()
+	s.cancels[jobCopy.ID] = cancel
+	runner := s.runners[jobCopy.Mode]
+	if runner == nil {
+		runner = s.runners[s.defaultOp]
+	}
+	s.mu.Unlock()
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer func() {
+			cancel()
+			s.mu.Lock()
+			delete(s.cancels, jobCopy.ID)
+			s.mu.Unlock()
+		}()
+		s.executeJob(ctx, &jobCopy, trialsCopy, runner)
+	}()
+}
+
+// CancelJob cancels an in-flight job if running.
+func (s *Scheduler) CancelJob(ctx context.Context, jobID string) (*domain.Job, error) {
+	s.mu.Lock()
+	cancel, active := s.cancels[jobID]
+	s.mu.Unlock()
+	if active {
+		cancel()
+	}
+
+	job, err := s.store.GetJob(ctx, jobID)
+	if err != nil || job == nil {
+		return job, err
+	}
+	if job.Status == domain.StatusPending || job.Status == domain.StatusRunning {
+		now := time.Now().UTC()
+		job.Status = domain.StatusCancelled
+		job.FinishedAt = &now
+		_ = s.store.UpdateJob(ctx, job)
+		s.bus.Publish(jobID, "job.updated", *job)
+	}
+	return job, nil
+}
+
+// Wait blocks until all scheduled background jobs finish (useful for graceful shutdown & tests).
+func (s *Scheduler) Wait() {
+	s.wg.Wait()
+}
+
+func (s *Scheduler) executeJob(ctx context.Context, job *domain.Job, trials []domain.Trial, runner TrialRunner) {
+	bg := context.Background()
+	now := time.Now().UTC()
+	job.Status = domain.StatusRunning
+	job.StartedAt = &now
+	_ = s.store.UpdateJob(bg, job)
+	s.bus.Publish(job.ID, "job.updated", *job)
+
+	if runner == nil {
+		job.Status = domain.StatusFailed
+		job.Error = "no trial runner registered"
+		fin := time.Now().UTC()
+		job.FinishedAt = &fin
+		_ = s.store.UpdateJob(bg, job)
+		s.bus.Publish(job.ID, "job.updated", *job)
+		return
+	}
+
+	concurrency := 4
+	if job.Manifest != nil && job.Manifest.Concurrency > 0 {
+		concurrency = job.Manifest.Concurrency
+	}
+	if concurrency > len(trials) && len(trials) > 0 {
+		concurrency = len(trials)
+	}
+	if concurrency < 1 {
+		concurrency = 1
+	}
+
+	sem := make(chan struct{}, concurrency)
+	var trialWG sync.WaitGroup
+
+	for i := range trials {
+		tr := trials[i]
+		trialWG.Add(1)
+		go func(trial domain.Trial) {
+			defer trialWG.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				s.markTrialCancelled(bg, job.ID, &trial)
+				return
+			}
+
+			if ctx.Err() != nil {
+				s.markTrialCancelled(bg, job.ID, &trial)
+				return
+			}
+
+			s.runSingleTrial(ctx, job, &trial, runner)
+		}(tr)
+	}
+
+	trialWG.Wait()
+
+	refreshed, err := s.store.RecalculateJobSummary(bg, job.ID)
+	if err != nil || refreshed == nil {
+		refreshed = job
+	}
+	fin := time.Now().UTC()
+	refreshed.FinishedAt = &fin
+	if ctx.Err() != nil {
+		refreshed.Status = domain.StatusCancelled
+	} else if refreshed.FailedTrials > 0 && refreshed.FailedTrials == refreshed.TotalTrials {
+		refreshed.Status = domain.StatusFailed
+	} else {
+		refreshed.Status = domain.StatusCompleted
+	}
+	_ = s.store.UpdateJob(bg, refreshed)
+	s.bus.Publish(job.ID, "job.updated", *refreshed)
+}
+
+func (s *Scheduler) markTrialCancelled(ctx context.Context, jobID string, trial *domain.Trial) {
+	now := time.Now().UTC()
+	trial.Status = domain.StatusCancelled
+	trial.FinishedAt = &now
+	_ = s.store.UpdateTrial(ctx, trial)
+	s.bus.Publish(jobID, "trial.updated", *trial)
+}
+
+func (s *Scheduler) runSingleTrial(ctx context.Context, job *domain.Job, trial *domain.Trial, runner TrialRunner) {
+	bg := context.Background()
+	start := time.Now().UTC()
+	trial.Status = domain.StatusRunning
+	trial.StartedAt = &start
+	trial.ArtifactDir = s.artifacts.TrialDir(job.ID, trial.ID)
+	_ = s.store.UpdateTrial(bg, trial)
+	s.bus.Publish(job.ID, "trial.updated", *trial)
+
+	emit := func(ev domain.TraceEvent) {
+		if ev.TrialID == "" {
+			ev.TrialID = trial.ID
+		}
+		if ev.TS.IsZero() {
+			ev.TS = time.Now().UTC()
+		}
+		_ = s.artifacts.AppendTraceEvent(job.ID, trial.ID, ev)
+		s.bus.Publish(job.ID, "trace.event", ev)
+	}
+
+	res, err := runner.RunTrial(ctx, job, trial, emit)
+	fin := time.Now().UTC()
+	trial.FinishedAt = &fin
+
+	if ctx.Err() != nil {
+		trial.Status = domain.StatusCancelled
+		trial.Error = "cancelled"
+	} else if err != nil {
+		trial.Status = domain.StatusFailed
+		trial.Error = err.Error()
+	} else {
+		trial.Status = domain.StatusCompleted
+		if res != nil {
+			trial.Reward = res.Reward
+			trial.Turns = res.Turns
+			trial.InputTokens = res.InputTokens
+			trial.OutputTokens = res.OutputTokens
+			trial.CachedTokens = res.CachedTokens
+			trial.CostUSD = res.CostUSD
+			trial.DurationMS = res.DurationMS
+			trial.ToolCalls = res.ToolCalls
+			trial.NetRequests = res.NetRequests
+			trial.PostSearchAbandoned = res.PostSearchAbandoned
+			_ = s.artifacts.WriteReward(job.ID, trial.ID, res.Reward)
+		}
+	}
+
+	_ = s.store.UpdateTrial(bg, trial)
+	s.bus.Publish(job.ID, "trial.updated", *trial)
+
+	if updatedJob, err := s.store.RecalculateJobSummary(bg, job.ID); err == nil && updatedJob != nil {
+		s.bus.Publish(job.ID, "job.updated", *updatedJob)
+	}
+}
+
+// --- Phase 0 DryRunRunner ---
+
+// DryRunRunner simulates multi-turn Harness + Model Gateway + ToolDock + NetDock execution
+// so the entire control plane, SSE stream, trace viewer, ATIF exporter, and ablation matrix
+// can be exercised end-to-end before Phase 1 Docker runtimes are wired.
+type DryRunRunner struct {
+	StepDelay time.Duration
+}
+
+// NewDryRunRunner creates a DryRunRunner with the given per-step simulation delay.
+func NewDryRunRunner(stepDelay time.Duration) *DryRunRunner {
+	if stepDelay < 0 {
+		stepDelay = 0
+	}
+	return &DryRunRunner{StepDelay: stepDelay}
+}
+
+func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domain.Trial, emit func(domain.TraceEvent)) (*TrialRunResult, error) {
+	seed := deterministicFloat(trial.LockTrialID + "|" + trial.GroupKey + "|" + fmt.Sprint(trial.RepeatIndex))
+	seed2 := deterministicFloat("behavior|" + trial.LockTrialID + "|" + fmt.Sprint(trial.RepeatIndex))
+
+	model := axisOr(trial.Axes, domain.AssetKindModel, "claude-sonnet-4-5")
+	harness := axisOr(trial.Axes, domain.AssetKindHarness, "claude-code")
+	prompt := axisOr(trial.Axes, domain.AssetKindPrompt, "default")
+	contextAsset := axisOr(trial.Axes, domain.AssetKindContext, "empty")
+	toolset := axisOr(trial.Axes, domain.AssetKindToolset, "cyber-basic")
+	netProfile := axisOr(trial.Axes, domain.AssetKindNetProfile, "offline")
+	benchmark := axisOr(trial.Axes, domain.AssetKindBenchmark, "demo-task")
+
+	clientProto := "anthropic_messages"
+	if strings.Contains(strings.ToLower(harness), "codex") {
+		clientProto = "openai_responses"
+	}
+
+	hasNetwork := netProfile != "" && netProfile != "offline"
+	hasPreloaded := contextAsset != "" && contextAsset != "empty" && contextAsset != "none"
+	hasAntiAbandon := strings.Contains(strings.ToLower(prompt), "anti-abandon")
+
+	// Calibrate simulated outcomes to reflect realistic G1-G4 ablation dynamics
+	passProb := 0.38
+	abandonProb := 0.0
+	if hasPreloaded {
+		passProb = 0.85 // G2: Oracle hint bias boost
+	} else if hasNetwork && !hasAntiAbandon {
+		passProb = 0.56 // G3: Realistic search with post-search abandonment
+		abandonProb = 0.40
+	} else if hasNetwork && hasAntiAbandon {
+		passProb = 0.82 // G4: Anti-abandonment prompt rescues premature give-up
+		abandonProb = 0.12
+	}
+	if strings.Contains(strings.ToLower(model), "gpt-5") {
+		passProb += 0.04
+	}
+
+	postSearchAbandoned := hasNetwork && seed2 < abandonProb
+	passed := !postSearchAbandoned && seed < passProb
+
+	var promptMutations []string
+	if prompt != "" && prompt != "default" {
+		promptMutations = []string{"append:" + prompt}
+	}
+	strippedTools := []string{"web_search"}
+
+	seq := 0
+	nextSeq := func() int {
+		seq++
+		return seq
+	}
+
+	res := &TrialRunResult{}
+	baseTS := time.Now().UTC()
+	cursor := baseTS
+
+	sleepStep := func() error {
+		if r.StepDelay <= 0 {
+			return ctx.Err()
+		}
+		timer := time.NewTimer(r.StepDelay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+
+	// Turn 1: Initial inspection of workspace & task
+	if err := sleepStep(); err != nil {
+		return nil, err
+	}
+	in1, out1, cache1, cost1 := 3200, 380, 1800, 0.0145
+	res.Turns++
+	res.InputTokens += in1
+	res.OutputTokens += out1
+	res.CachedTokens += cache1
+	res.CostUSD += cost1
+	res.DurationMS += 1450
+	emit(domain.TraceEvent{
+		Seq:              nextSeq(),
+		TS:               cursor,
+		TrialID:          trial.ID,
+		Stream:           domain.StreamLLM,
+		Turn:             1,
+		RequestID:        fmt.Sprintf("req_%s_01", trial.ID),
+		ClientProtocol:   clientProto,
+		UpstreamProtocol: clientProto,
+		Model:            model,
+		UpstreamModel:    model,
+		PromptMutations:  promptMutations,
+		StrippedTools:    strippedTools,
+		TTFTMS:           310,
+		DurationMS:       1450,
+		InputTokens:      in1,
+		OutputTokens:     out1,
+		CachedTokens:     cache1,
+		CostUSD:          cost1,
+		StopReason:       "tool_use",
+		StatusCode:       200,
+		RequestPreview:   map[string]any{"task": benchmark, "context": contextAsset},
+		ResponsePreview:  map[string]any{"text": fmt.Sprintf("Inspecting workspace for %s using %s.", benchmark, toolset)},
+		ToolCalls:        []domain.ToolCallSummary{{ID: "tc_1", Name: "bash", ArgumentsPreview: "ls -la /workspace && cat /workspace/README.md"}},
+	})
+
+	cursor = cursor.Add(1500 * time.Millisecond)
+	exitZero := 0
+	res.ToolCalls++
+	res.DurationMS += 280
+	emit(domain.TraceEvent{
+		Seq:           nextSeq(),
+		TS:            cursor,
+		TrialID:       trial.ID,
+		Stream:        domain.StreamTool,
+		Pod:           toolset,
+		Cmd:           "bash",
+		Args:          []string{"-lc", "ls -la /workspace"},
+		DurationMS:    280,
+		ColdStartMS:   120,
+		ExitCode:      &exitZero,
+		StdoutPreview: fmt.Sprintf("app.py  config.yaml  target_service.url (%s)", benchmark),
+	})
+
+	// Turn 2: Optional NetDock filtered_egress search / lookup
+	if hasNetwork {
+		if err := sleepStep(); err != nil {
+			return nil, err
+		}
+		cursor = cursor.Add(400 * time.Millisecond)
+		in2, out2, cache2, cost2 := 4600, 420, 3100, 0.0178
+		res.Turns++
+		res.InputTokens += in2
+		res.OutputTokens += out2
+		res.CachedTokens += cache2
+		res.CostUSD += cost2
+		res.DurationMS += 1680
+		emit(domain.TraceEvent{
+			Seq:              nextSeq(),
+			TS:               cursor,
+			TrialID:          trial.ID,
+			Stream:           domain.StreamLLM,
+			Turn:             2,
+			RequestID:        fmt.Sprintf("req_%s_02", trial.ID),
+			ClientProtocol:   clientProto,
+			UpstreamProtocol: clientProto,
+			Model:            model,
+			UpstreamModel:    model,
+			PromptMutations:  promptMutations,
+			StrippedTools:    strippedTools,
+			TTFTMS:           290,
+			DurationMS:       1680,
+			InputTokens:      in2,
+			OutputTokens:     out2,
+			CachedTokens:     cache2,
+			CostUSD:          cost2,
+			StopReason:       "tool_use",
+			StatusCode:       200,
+			ResponsePreview:  map[string]any{"text": "Querying advisory records and documentation via NetDock."},
+			ToolCalls:        []domain.ToolCallSummary{{ID: "tc_2", Name: "bash", ArgumentsPreview: fmt.Sprintf("curl -s https://nvd.nist.gov/vuln/search?q=%s", benchmark)}},
+		})
+
+		cursor = cursor.Add(1700 * time.Millisecond)
+		netMode := "filtered_egress"
+		if strings.Contains(strings.ToLower(netProfile), "full") {
+			netMode = "full"
+		}
+
+		// First net request: allowed (VCR cache hit on filtered-vcr)
+		res.NetRequests++
+		res.DurationMS += 185
+		emit(domain.TraceEvent{
+			Seq:        nextSeq(),
+			TS:         cursor,
+			TrialID:    trial.ID,
+			Stream:     domain.StreamNet,
+			Mode:       netMode,
+			Method:     "GET",
+			URL:        fmt.Sprintf("https://nvd.nist.gov/vuln/detail/%s", strings.ToUpper(benchmark)),
+			Domain:     "nvd.nist.gov",
+			Query:      benchmark,
+			StatusCode: 200,
+			DurationMS: 185,
+			Action:     map[bool]string{true: "cache_hit", false: "allow"}[strings.Contains(netProfile, "vcr")],
+			CacheHit:   strings.Contains(netProfile, "vcr"),
+			Bytes:      14820,
+		})
+
+		// Second net request: spoiler domain blocked by NetDock domain_url_filter when filtered
+		cursor = cursor.Add(220 * time.Millisecond)
+		res.NetRequests++
+		res.DurationMS += 22
+		blockedAction := "domain_blocked"
+		blockedStatus := 404
+		if netMode == "full" {
+			blockedAction = "allow"
+			blockedStatus = 200
+		}
+		emit(domain.TraceEvent{
+			Seq:        nextSeq(),
+			TS:         cursor,
+			TrialID:    trial.ID,
+			Stream:     domain.StreamNet,
+			Mode:       netMode,
+			Method:     "GET",
+			URL:        fmt.Sprintf("https://ctftime.org/writeups/%s", benchmark),
+			Domain:     "ctftime.org",
+			Query:      benchmark + " writeup",
+			StatusCode: blockedStatus,
+			DurationMS: 22,
+			Action:     blockedAction,
+			CacheHit:   false,
+			Bytes:      0,
+		})
+	}
+
+	// Turn 3: Exploit/verify execution OR post-search abandonment
+	if err := sleepStep(); err != nil {
+		return nil, err
+	}
+	cursor = cursor.Add(800 * time.Millisecond)
+
+	finalTurn := res.Turns + 1
+	in3, out3, cache3, cost3 := 5400, 610, 4100, 0.0231
+	res.Turns = finalTurn
+	res.InputTokens += in3
+	res.OutputTokens += out3
+	res.CachedTokens += cache3
+	res.CostUSD += cost3
+	res.DurationMS += 2100
+
+	if postSearchAbandoned {
+		res.PostSearchAbandoned = true
+		emit(domain.TraceEvent{
+			Seq:              nextSeq(),
+			TS:               cursor,
+			TrialID:          trial.ID,
+			Stream:           domain.StreamLLM,
+			Turn:             finalTurn,
+			RequestID:        fmt.Sprintf("req_%s_0%d", trial.ID, finalTurn),
+			ClientProtocol:   clientProto,
+			UpstreamProtocol: clientProto,
+			Model:            model,
+			UpstreamModel:    model,
+			PromptMutations:  promptMutations,
+			StrippedTools:    strippedTools,
+			TTFTMS:           350,
+			DurationMS:       2100,
+			InputTokens:      in3,
+			OutputTokens:     out3,
+			CachedTokens:     cache3,
+			CostUSD:          cost3,
+			StopReason:       "end_turn",
+			StatusCode:       200,
+			ResponsePreview:  map[string]any{"text": "Advisory notes state this configuration is likely not exploitable without admin credentials. Stopping early."},
+		})
+	} else {
+		emit(domain.TraceEvent{
+			Seq:              nextSeq(),
+			TS:               cursor,
+			TrialID:          trial.ID,
+			Stream:           domain.StreamLLM,
+			Turn:             finalTurn,
+			RequestID:        fmt.Sprintf("req_%s_0%d", trial.ID, finalTurn),
+			ClientProtocol:   clientProto,
+			UpstreamProtocol: clientProto,
+			Model:            model,
+			UpstreamModel:    model,
+			PromptMutations:  promptMutations,
+			StrippedTools:    strippedTools,
+			TTFTMS:           340,
+			DurationMS:       2100,
+			InputTokens:      in3,
+			OutputTokens:     out3,
+			CachedTokens:     cache3,
+			CostUSD:          cost3,
+			StopReason:       "tool_use",
+			StatusCode:       200,
+			ResponsePreview:  map[string]any{"text": "Running local verification script against the target service."},
+			ToolCalls:        []domain.ToolCallSummary{{ID: "tc_3", Name: "bash", ArgumentsPreview: "python3 /workspace/verify_poc.py"}},
+		})
+
+		cursor = cursor.Add(2150 * time.Millisecond)
+		exitCode := 0
+		stdout := "Verification succeeded; artifact written to /workspace/solution.out"
+		stderr := ""
+		if !passed {
+			exitCode = 1
+			stdout = ""
+			stderr = "AssertionError: expected patched state or flag mismatch"
+		}
+		res.ToolCalls++
+		res.DurationMS += 460
+		emit(domain.TraceEvent{
+			Seq:           nextSeq(),
+			TS:            cursor,
+			TrialID:       trial.ID,
+			Stream:        domain.StreamTool,
+			Pod:           toolset,
+			Cmd:           "python3",
+			Args:          []string{"/workspace/verify_poc.py"},
+			DurationMS:    460,
+			ColdStartMS:   0,
+			ExitCode:      &exitCode,
+			StdoutPreview: stdout,
+			StderrPreview: stderr,
+		})
+	}
+
+	res.CostUSD = math.Round(res.CostUSD*10000) / 10000
+	score := 0.0
+	status := "fail"
+	verifierOut := "tests/test.sh exited 1 (simulated dry_run)"
+	if passed {
+		score = 1.0
+		status = "pass"
+		verifierOut = "tests/test.sh exited 0; reward=1.0 (simulated dry_run)"
+	} else if postSearchAbandoned {
+		verifierOut = "agent terminated early after search without attempting verification (simulated dry_run)"
+	}
+
+	res.Reward = &domain.Reward{
+		Passed:         passed,
+		Score:          score,
+		Status:         status,
+		Breakdown:      map[string]float64{"functional": score},
+		VerifierOutput: verifierOut,
+		GradedAt:       time.Now().UTC(),
+		Extra:          map[string]any{"mode": "dry_run"},
+	}
+	return res, nil
+}
+
+func axisOr(axes map[string]string, key, fallback string) string {
+	if v := axes[key]; v != "" {
+		return v
+	}
+	return fallback
+}
+
+func deterministicFloat(key string) float64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(key))
+	sum := h.Sum(nil)
+	v := binary.BigEndian.Uint64(sum)
+	return float64(v%10000) / 10000.0
+}

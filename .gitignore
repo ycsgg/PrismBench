@@ -1,0 +1,25 @@
+# Build artifacts
+bin/
+dist/
+*.exe
+*.out
+
+# Local runtime state & experiment runs
+runs/
+data/
+*.db
+*.db-wal
+*.db-shm
+.prismbench/
+.tooldock/
+
+# Frontend
+web/node_modules/
+web/dist/
+web/.vite/
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
+*.swp

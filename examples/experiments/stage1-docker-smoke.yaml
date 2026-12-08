@@ -1,0 +1,23 @@
+version: "0.2"
+name: "stage1-docker-sandwich-smoke"
+description: "Real Docker Stage 1 E2E test: internal:true isolation + Model Gateway (DeepSeek via local magpie) + NetDock (offline vs filtered-vcr)"
+repeats: 1
+concurrency: 2
+budget:
+  max_turns: 5
+  max_tokens: 20000
+  max_cost_usd: 0.25
+  wall_timeout_sec: 120
+sweep:
+  model: ["deepseek-flash-cyber", "deepseek-flash"]
+  harness: ["smoke-agent"]
+  net_profile: ["offline", "filtered-vcr"]
+  benchmark: ["cve-2024-demo-01"]
+compose:
+  prompt:
+    mount: ["default"]
+exclude:
+  - model: "deepseek-flash-cyber"
+    net_profile: "filtered-vcr"
+  - model: "deepseek-flash"
+    net_profile: "offline"

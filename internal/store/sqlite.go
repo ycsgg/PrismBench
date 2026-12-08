@@ -1,0 +1,830 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/prismbench/prismbench/internal/domain"
+	_ "modernc.org/sqlite"
+)
+
+// Store manages PrismBench metadata (assets, jobs, trials, indexed metrics) in SQLite.
+type Store struct {
+	db     *sql.DB
+	dbPath string
+}
+
+// OpenSQLite opens (or creates) a SQLite database at dbPath in WAL mode and applies schema migrations.
+func OpenSQLite(dbPath string) (*Store, error) {
+	if dbPath != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+			return nil, fmt.Errorf("create sqlite parent dir: %w", err)
+		}
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %q: %w", dbPath, err)
+	}
+	// Single connection eliminates intra-process SQLITE_BUSY write contention in Go.
+	db.SetMaxOpenConns(1)
+
+	pragmas := []string{
+		"PRAGMA journal_mode=WAL;",
+		"PRAGMA foreign_keys=ON;",
+		"PRAGMA synchronous=NORMAL;",
+		"PRAGMA busy_timeout=5000;",
+	}
+	for _, p := range pragmas {
+		if _, err := db.Exec(p); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("apply pragma %q: %w", p, err)
+		}
+	}
+
+	s := &Store{db: db, dbPath: dbPath}
+	if err := s.migrate(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Close closes the underlying SQLite database.
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+// Path returns the filesystem path of the SQLite database.
+func (s *Store) Path() string {
+	return s.dbPath
+}
+
+func (s *Store) migrate() error {
+	ddl := `
+CREATE TABLE IF NOT EXISTS assets (
+	kind        TEXT NOT NULL,
+	id          TEXT NOT NULL,
+	name        TEXT NOT NULL,
+	description TEXT NOT NULL DEFAULT '',
+	tags_json   TEXT NOT NULL DEFAULT '[]',
+	spec_json   TEXT NOT NULL DEFAULT '{}',
+	extra_json  TEXT NOT NULL DEFAULT '{}',
+	source_path TEXT NOT NULL DEFAULT '',
+	sha256      TEXT NOT NULL DEFAULT '',
+	updated_at  TEXT NOT NULL,
+	PRIMARY KEY (kind, id)
+);
+CREATE INDEX IF NOT EXISTS idx_assets_kind ON assets(kind);
+
+CREATE TABLE IF NOT EXISTS jobs (
+	id                  TEXT PRIMARY KEY,
+	name                TEXT NOT NULL,
+	description         TEXT NOT NULL DEFAULT '',
+	status              TEXT NOT NULL,
+	mode                TEXT NOT NULL DEFAULT 'dry_run',
+	manifest_digest     TEXT NOT NULL DEFAULT '',
+	experiment_yaml     TEXT NOT NULL DEFAULT '',
+	manifest_json       TEXT NOT NULL DEFAULT '{}',
+	total_trials        INTEGER NOT NULL DEFAULT 0,
+	completed_trials    INTEGER NOT NULL DEFAULT 0,
+	passed_trials       INTEGER NOT NULL DEFAULT 0,
+	failed_trials       INTEGER NOT NULL DEFAULT 0,
+	total_cost_usd      REAL NOT NULL DEFAULT 0,
+	total_input_tokens  INTEGER NOT NULL DEFAULT 0,
+	total_output_tokens INTEGER NOT NULL DEFAULT 0,
+	created_at          TEXT NOT NULL,
+	started_at          TEXT,
+	finished_at         TEXT,
+	error               TEXT NOT NULL DEFAULT '',
+	extra_json          TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS trials (
+	id                    TEXT PRIMARY KEY,
+	job_id                TEXT NOT NULL,
+	lock_trial_id         TEXT NOT NULL DEFAULT '',
+	group_key             TEXT NOT NULL DEFAULT '',
+	repeat_index          INTEGER NOT NULL DEFAULT 0,
+	status                TEXT NOT NULL,
+	axes_json             TEXT NOT NULL DEFAULT '{}',
+	mounted_json          TEXT NOT NULL DEFAULT '{}',
+	digests_json          TEXT NOT NULL DEFAULT '{}',
+	budget_json           TEXT NOT NULL DEFAULT '{}',
+	reward_json           TEXT,
+	passed                INTEGER NOT NULL DEFAULT 0,
+	score                 REAL NOT NULL DEFAULT 0,
+	turns                 INTEGER NOT NULL DEFAULT 0,
+	input_tokens          INTEGER NOT NULL DEFAULT 0,
+	output_tokens         INTEGER NOT NULL DEFAULT 0,
+	cached_tokens         INTEGER NOT NULL DEFAULT 0,
+	cost_usd              REAL NOT NULL DEFAULT 0,
+	duration_ms           INTEGER NOT NULL DEFAULT 0,
+	tool_calls            INTEGER NOT NULL DEFAULT 0,
+	net_requests          INTEGER NOT NULL DEFAULT 0,
+	post_search_abandoned INTEGER NOT NULL DEFAULT 0,
+	artifact_dir          TEXT NOT NULL DEFAULT '',
+	started_at            TEXT,
+	finished_at           TEXT,
+	error                 TEXT NOT NULL DEFAULT '',
+	extra_json            TEXT NOT NULL DEFAULT '{}',
+	FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_trials_job_id ON trials(job_id);
+CREATE INDEX IF NOT EXISTS idx_trials_group_key ON trials(job_id, group_key);
+`
+	if _, err := s.db.Exec(ddl); err != nil {
+		return fmt.Errorf("migrate sqlite schema: %w", err)
+	}
+	// Backfill mounted_json column on existing Phase 0 databases if upgrading in place.
+	_, _ = s.db.Exec(`ALTER TABLE trials ADD COLUMN mounted_json TEXT NOT NULL DEFAULT '{}'`)
+	return nil
+}
+
+// --- Asset Operations (implements compiler.AssetResolver) ---
+
+func (s *Store) UpsertAsset(ctx context.Context, asset *domain.Asset) error {
+	if asset == nil {
+		return fmt.Errorf("asset is nil")
+	}
+	if strings.TrimSpace(asset.Kind) == "" || strings.TrimSpace(asset.ID) == "" {
+		return fmt.Errorf("asset kind and id are required")
+	}
+	if asset.Name == "" {
+		asset.Name = asset.ID
+	}
+	if asset.UpdatedAt.IsZero() {
+		asset.UpdatedAt = time.Now().UTC()
+	}
+	if asset.SHA256 == "" {
+		d, err := asset.ComputeDigest()
+		if err != nil {
+			return fmt.Errorf("compute asset digest: %w", err)
+		}
+		asset.SHA256 = d
+	}
+
+	tagsJSON := mustJSON(asset.Tags, "[]")
+	specJSON := mustJSON(asset.Spec, "{}")
+	extraJSON := mustJSON(asset.Extra, "{}")
+
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO assets (kind, id, name, description, tags_json, spec_json, extra_json, source_path, sha256, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(kind, id) DO UPDATE SET
+	name        = excluded.name,
+	description = excluded.description,
+	tags_json   = excluded.tags_json,
+	spec_json   = excluded.spec_json,
+	extra_json  = excluded.extra_json,
+	source_path = excluded.source_path,
+	sha256      = excluded.sha256,
+	updated_at  = excluded.updated_at
+`, asset.Kind, asset.ID, asset.Name, asset.Description, tagsJSON, specJSON, extraJSON, asset.SourcePath, asset.SHA256, asset.UpdatedAt.UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+func (s *Store) GetAsset(ctx context.Context, kind, id string) (*domain.Asset, error) {
+	row := s.db.QueryRowContext(ctx, `
+SELECT kind, id, name, description, tags_json, spec_json, extra_json, source_path, sha256, updated_at
+FROM assets WHERE kind = ? AND id = ?
+`, kind, id)
+	a, err := scanAsset(row)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return a, err
+}
+
+func (s *Store) ListAssets(ctx context.Context, kind string) ([]domain.Asset, error) {
+	var rows *sql.Rows
+	var err error
+	if kind != "" {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT kind, id, name, description, tags_json, spec_json, extra_json, source_path, sha256, updated_at
+FROM assets WHERE kind = ? ORDER BY kind ASC, id ASC
+`, kind)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT kind, id, name, description, tags_json, spec_json, extra_json, source_path, sha256, updated_at
+FROM assets ORDER BY kind ASC, id ASC
+`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []domain.Asset{}
+	for rows.Next() {
+		a, err := scanAsset(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteAsset(ctx context.Context, kind, id string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM assets WHERE kind = ? AND id = ?`, kind, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+func (s *Store) CountAssets(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM assets`).Scan(&n)
+	return n, err
+}
+
+// --- Job Operations ---
+
+func (s *Store) CreateJob(ctx context.Context, job *domain.Job, trials []domain.Trial) error {
+	if job == nil || job.ID == "" {
+		return fmt.Errorf("job id is required")
+	}
+	if job.CreatedAt.IsZero() {
+		job.CreatedAt = time.Now().UTC()
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	_, err = tx.ExecContext(ctx, `
+INSERT INTO jobs (
+	id, name, description, status, mode, manifest_digest, experiment_yaml, manifest_json,
+	total_trials, completed_trials, passed_trials, failed_trials,
+	total_cost_usd, total_input_tokens, total_output_tokens,
+	created_at, started_at, finished_at, error, extra_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`,
+		job.ID, job.Name, job.Description, job.Status, job.Mode, job.ManifestDigest, job.ExperimentYAML,
+		mustJSON(job.Manifest, "{}"),
+		job.TotalTrials, job.CompletedTrials, job.PassedTrials, job.FailedTrials,
+		job.TotalCostUSD, job.TotalInputTokens, job.TotalOutputTokens,
+		job.CreatedAt.UTC().Format(time.RFC3339Nano),
+		formatNullableTime(job.StartedAt), formatNullableTime(job.FinishedAt),
+		job.Error, mustJSON(job.Extra, "{}"),
+	)
+	if err != nil {
+		return fmt.Errorf("insert job: %w", err)
+	}
+
+	for i := range trials {
+		tr := &trials[i]
+		if err := insertTrialTx(ctx, tx, tr); err != nil {
+			return fmt.Errorf("insert trial %s: %w", tr.ID, err)
+		}
+	}
+
+	return tx.Commit()
+}
+
+func insertTrialTx(ctx context.Context, tx *sql.Tx, tr *domain.Trial) error {
+	var rewardJSON sql.NullString
+	var passed int
+	var score float64
+	if tr.Reward != nil {
+		rewardJSON = sql.NullString{String: mustJSON(tr.Reward, "{}"), Valid: true}
+		if tr.Reward.Passed {
+			passed = 1
+		}
+		score = tr.Reward.Score
+	}
+	abandoned := 0
+	if tr.PostSearchAbandoned {
+		abandoned = 1
+	}
+
+	_, err := tx.ExecContext(ctx, `
+INSERT INTO trials (
+	id, job_id, lock_trial_id, group_key, repeat_index, status,
+	axes_json, mounted_json, digests_json, budget_json, reward_json,
+	passed, score, turns, input_tokens, output_tokens, cached_tokens,
+	cost_usd, duration_ms, tool_calls, net_requests, post_search_abandoned,
+	artifact_dir, started_at, finished_at, error, extra_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`,
+		tr.ID, tr.JobID, tr.LockTrialID, tr.GroupKey, tr.RepeatIndex, tr.Status,
+		mustJSON(tr.Axes, "{}"), mustJSON(tr.Mounted, "{}"), mustJSON(tr.ResolvedDigests, "{}"), mustJSON(tr.Budget, "{}"), rewardJSON,
+		passed, score, tr.Turns, tr.InputTokens, tr.OutputTokens, tr.CachedTokens,
+		tr.CostUSD, tr.DurationMS, tr.ToolCalls, tr.NetRequests, abandoned,
+		tr.ArtifactDir, formatNullableTime(tr.StartedAt), formatNullableTime(tr.FinishedAt),
+		tr.Error, mustJSON(tr.Extra, "{}"),
+	)
+	return err
+}
+
+func (s *Store) UpdateJob(ctx context.Context, job *domain.Job) error {
+	_, err := s.db.ExecContext(ctx, `
+UPDATE jobs SET
+	status              = ?,
+	total_trials        = ?,
+	completed_trials    = ?,
+	passed_trials       = ?,
+	failed_trials       = ?,
+	total_cost_usd      = ?,
+	total_input_tokens  = ?,
+	total_output_tokens = ?,
+	started_at          = ?,
+	finished_at         = ?,
+	error               = ?,
+	extra_json          = ?
+WHERE id = ?
+`,
+		job.Status, job.TotalTrials, job.CompletedTrials, job.PassedTrials, job.FailedTrials,
+		job.TotalCostUSD, job.TotalInputTokens, job.TotalOutputTokens,
+		formatNullableTime(job.StartedAt), formatNullableTime(job.FinishedAt),
+		job.Error, mustJSON(job.Extra, "{}"), job.ID,
+	)
+	return err
+}
+
+func (s *Store) GetJob(ctx context.Context, id string) (*domain.Job, error) {
+	row := s.db.QueryRowContext(ctx, `
+SELECT id, name, description, status, mode, manifest_digest, experiment_yaml, manifest_json,
+	total_trials, completed_trials, passed_trials, failed_trials,
+	total_cost_usd, total_input_tokens, total_output_tokens,
+	created_at, started_at, finished_at, error, extra_json
+FROM jobs WHERE id = ?
+`, id)
+	j, err := scanJob(row)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return j, err
+}
+
+func (s *Store) ListJobs(ctx context.Context) ([]domain.Job, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, name, description, status, mode, manifest_digest, experiment_yaml, manifest_json,
+	total_trials, completed_trials, passed_trials, failed_trials,
+	total_cost_usd, total_input_tokens, total_output_tokens,
+	created_at, started_at, finished_at, error, extra_json
+FROM jobs ORDER BY created_at DESC
+`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []domain.Job{}
+	for rows.Next() {
+		j, err := scanJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		// Keep list payload lean by omitting full manifest/yaml on list view
+		j.Manifest = nil
+		j.ExperimentYAML = ""
+		out = append(out, *j)
+	}
+	return out, rows.Err()
+}
+
+// --- Trial Operations ---
+
+func (s *Store) UpdateTrial(ctx context.Context, tr *domain.Trial) error {
+	var rewardJSON sql.NullString
+	var passed int
+	var score float64
+	if tr.Reward != nil {
+		rewardJSON = sql.NullString{String: mustJSON(tr.Reward, "{}"), Valid: true}
+		if tr.Reward.Passed {
+			passed = 1
+		}
+		score = tr.Reward.Score
+	}
+	abandoned := 0
+	if tr.PostSearchAbandoned {
+		abandoned = 1
+	}
+
+	_, err := s.db.ExecContext(ctx, `
+UPDATE trials SET
+	status                = ?,
+	reward_json           = ?,
+	passed                = ?,
+	score                 = ?,
+	turns                 = ?,
+	input_tokens          = ?,
+	output_tokens         = ?,
+	cached_tokens         = ?,
+	cost_usd              = ?,
+	duration_ms           = ?,
+	tool_calls            = ?,
+	net_requests          = ?,
+	post_search_abandoned = ?,
+	artifact_dir          = ?,
+	started_at            = ?,
+	finished_at           = ?,
+	error                 = ?,
+	extra_json            = ?
+WHERE id = ?
+`,
+		tr.Status, rewardJSON, passed, score,
+		tr.Turns, tr.InputTokens, tr.OutputTokens, tr.CachedTokens,
+		tr.CostUSD, tr.DurationMS, tr.ToolCalls, tr.NetRequests, abandoned,
+		tr.ArtifactDir, formatNullableTime(tr.StartedAt), formatNullableTime(tr.FinishedAt),
+		tr.Error, mustJSON(tr.Extra, "{}"), tr.ID,
+	)
+	return err
+}
+
+func (s *Store) GetTrial(ctx context.Context, id string) (*domain.Trial, error) {
+	row := s.db.QueryRowContext(ctx, `
+SELECT id, job_id, lock_trial_id, group_key, repeat_index, status,
+	axes_json, mounted_json, digests_json, budget_json, reward_json,
+	turns, input_tokens, output_tokens, cached_tokens,
+	cost_usd, duration_ms, tool_calls, net_requests, post_search_abandoned,
+	artifact_dir, started_at, finished_at, error, extra_json
+FROM trials WHERE id = ?
+`, id)
+	tr, err := scanTrial(row)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return tr, err
+}
+
+func (s *Store) ListTrialsByJob(ctx context.Context, jobID string) ([]domain.Trial, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, job_id, lock_trial_id, group_key, repeat_index, status,
+	axes_json, mounted_json, digests_json, budget_json, reward_json,
+	turns, input_tokens, output_tokens, cached_tokens,
+	cost_usd, duration_ms, tool_calls, net_requests, post_search_abandoned,
+	artifact_dir, started_at, finished_at, error, extra_json
+FROM trials WHERE job_id = ? ORDER BY group_key ASC, repeat_index ASC, id ASC
+`, jobID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []domain.Trial{}
+	for rows.Next() {
+		tr, err := scanTrial(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *tr)
+	}
+	return out, rows.Err()
+}
+
+// RecalculateJobSummary refreshes aggregated counters on the Job row from its Trials.
+func (s *Store) RecalculateJobSummary(ctx context.Context, jobID string) (*domain.Job, error) {
+	job, err := s.GetJob(ctx, jobID)
+	if err != nil || job == nil {
+		return job, err
+	}
+	trials, err := s.ListTrialsByJob(ctx, jobID)
+	if err != nil {
+		return nil, err
+	}
+	var completed, passed, failed, inTok, outTok int
+	var totalCost float64
+	for _, tr := range trials {
+		switch tr.Status {
+		case domain.StatusCompleted:
+			completed++
+			if tr.Reward != nil && tr.Reward.Passed {
+				passed++
+			}
+		case domain.StatusFailed:
+			completed++
+			failed++
+		case domain.StatusCancelled:
+			completed++
+		}
+		totalCost += tr.CostUSD
+		inTok += tr.InputTokens
+		outTok += tr.OutputTokens
+	}
+	job.TotalTrials = len(trials)
+	job.CompletedTrials = completed
+	job.PassedTrials = passed
+	job.FailedTrials = failed
+	job.TotalCostUSD = round4(totalCost)
+	job.TotalInputTokens = inTok
+	job.TotalOutputTokens = outTok
+	if err := s.UpdateJob(ctx, job); err != nil {
+		return nil, err
+	}
+	return job, nil
+}
+
+// ComputeAblation aggregates trial metrics by treatment group (or custom groupByAxes).
+func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes []string) (*domain.AblationReport, error) {
+	job, err := s.GetJob(ctx, jobID)
+	if err != nil || job == nil {
+		return nil, err
+	}
+	trials, err := s.ListTrialsByJob(ctx, jobID)
+	if err != nil {
+		return nil, err
+	}
+
+	var axesOrder []string
+	if job.Manifest != nil && len(job.Manifest.AxesOrder) > 0 {
+		axesOrder = job.Manifest.AxesOrder
+	}
+
+	type acc struct {
+		groupKey        string
+		axes            map[string]string
+		total           int
+		completed       int
+		passed          int
+		scoreSum        float64
+		costSum         float64
+		inTokSum        int
+		outTokSum       int
+		turnsSum        int
+		durSum          int64
+		toolSum         int
+		netSum          int
+		searchTrials    int
+		abandonedTrials int
+	}
+
+	buckets := map[string]*acc{}
+	var overall domain.AblationSummary
+	var overallTurns, overallSearch, overallAbandoned int
+
+	for _, tr := range trials {
+		gKey := tr.GroupKey
+		gAxes := map[string]string{}
+		if len(groupByAxes) > 0 {
+			var parts []string
+			for _, ax := range groupByAxes {
+				v := tr.Axes[ax]
+				gAxes[ax] = v
+				parts = append(parts, ax+"="+v)
+			}
+			gKey = strings.Join(parts, "|")
+		} else {
+			hasNonBenchmark := false
+			for k := range tr.Axes {
+				if k != domain.AssetKindBenchmark {
+					hasNonBenchmark = true
+					break
+				}
+			}
+			for k, v := range tr.Axes {
+				if hasNonBenchmark && k == domain.AssetKindBenchmark {
+					continue
+				}
+				gAxes[k] = v
+			}
+		}
+
+		b, ok := buckets[gKey]
+		if !ok {
+			b = &acc{groupKey: gKey, axes: gAxes}
+			buckets[gKey] = b
+		}
+		b.total++
+		overall.TotalTrials++
+
+		isDone := tr.Status == domain.StatusCompleted || tr.Status == domain.StatusFailed || tr.Status == domain.StatusCancelled
+		if isDone {
+			b.completed++
+			overall.CompletedTrials++
+		}
+		if tr.Reward != nil {
+			b.scoreSum += tr.Reward.Score
+			if tr.Reward.Passed {
+				b.passed++
+				overall.PassedTrials++
+			}
+		}
+		b.costSum += tr.CostUSD
+		b.inTokSum += tr.InputTokens
+		b.outTokSum += tr.OutputTokens
+		b.turnsSum += tr.Turns
+		b.durSum += tr.DurationMS
+		b.toolSum += tr.ToolCalls
+		b.netSum += tr.NetRequests
+		if tr.NetRequests > 0 {
+			b.searchTrials++
+			overallSearch++
+		}
+		if tr.PostSearchAbandoned {
+			b.abandonedTrials++
+			overallAbandoned++
+		}
+
+		overall.TotalCostUSD += tr.CostUSD
+		overall.TotalTokens += tr.InputTokens + tr.OutputTokens
+		overallTurns += tr.Turns
+	}
+
+	keys := make([]string, 0, len(buckets))
+	for k := range buckets {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	groups := make([]domain.AblationGroup, 0, len(keys))
+	for _, k := range keys {
+		b := buckets[k]
+		denom := float64(maxInt(b.completed, 1))
+		passRate := 0.0
+		if b.completed > 0 {
+			passRate = float64(b.passed) / float64(b.completed)
+		}
+		abandonRate := 0.0
+		if b.searchTrials > 0 {
+			abandonRate = float64(b.abandonedTrials) / float64(b.searchTrials)
+		}
+		groups = append(groups, domain.AblationGroup{
+			GroupKey:                  b.groupKey,
+			Axes:                      b.axes,
+			TotalTrials:               b.total,
+			CompletedTrials:           b.completed,
+			PassedTrials:              b.passed,
+			PassRate:                  round4(passRate),
+			AvgScore:                  round4(b.scoreSum / denom),
+			AvgCostUSD:                round4(b.costSum / denom),
+			TotalCostUSD:              round4(b.costSum),
+			AvgInputTokens:            round2(float64(b.inTokSum) / denom),
+			AvgOutputTokens:           round2(float64(b.outTokSum) / denom),
+			AvgTurns:                  round2(float64(b.turnsSum) / denom),
+			AvgDurationMS:             round2(float64(b.durSum) / denom),
+			AvgToolCalls:              round2(float64(b.toolSum) / denom),
+			AvgNetRequests:            round2(float64(b.netSum) / denom),
+			PostSearchAbandonmentRate: round4(abandonRate),
+		})
+	}
+
+	if overall.CompletedTrials > 0 {
+		overall.PassRate = round4(float64(overall.PassedTrials) / float64(overall.CompletedTrials))
+		overall.AvgTurns = round2(float64(overallTurns) / float64(overall.CompletedTrials))
+	}
+	if overallSearch > 0 {
+		overall.PostSearchAbandonmentRate = round4(float64(overallAbandoned) / float64(overallSearch))
+	}
+	overall.TotalCostUSD = round4(overall.TotalCostUSD)
+
+	return &domain.AblationReport{
+		JobID:     job.ID,
+		JobName:   job.Name,
+		Status:    job.Status,
+		AxesOrder: axesOrder,
+		Groups:    groups,
+		Overall:   overall,
+	}, nil
+}
+
+// --- SQL Row Scanners & Helpers ---
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanAsset(r rowScanner) (*domain.Asset, error) {
+	var a domain.Asset
+	var tagsJSON, specJSON, extraJSON, updatedAt string
+	if err := r.Scan(
+		&a.Kind, &a.ID, &a.Name, &a.Description,
+		&tagsJSON, &specJSON, &extraJSON,
+		&a.SourcePath, &a.SHA256, &updatedAt,
+	); err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(tagsJSON), &a.Tags)
+	_ = json.Unmarshal([]byte(specJSON), &a.Spec)
+	_ = json.Unmarshal([]byte(extraJSON), &a.Extra)
+	if len(a.Extra) == 0 {
+		a.Extra = nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, updatedAt); err == nil {
+		a.UpdatedAt = t
+	}
+	return &a, nil
+}
+
+func scanJob(r rowScanner) (*domain.Job, error) {
+	var j domain.Job
+	var manifestJSON, createdAt, extraJSON string
+	var startedAt, finishedAt sql.NullString
+	if err := r.Scan(
+		&j.ID, &j.Name, &j.Description, &j.Status, &j.Mode, &j.ManifestDigest,
+		&j.ExperimentYAML, &manifestJSON,
+		&j.TotalTrials, &j.CompletedTrials, &j.PassedTrials, &j.FailedTrials,
+		&j.TotalCostUSD, &j.TotalInputTokens, &j.TotalOutputTokens,
+		&createdAt, &startedAt, &finishedAt, &j.Error, &extraJSON,
+	); err != nil {
+		return nil, err
+	}
+	if manifestJSON != "" && manifestJSON != "{}" && manifestJSON != "null" {
+		var m domain.ManifestLock
+		if err := json.Unmarshal([]byte(manifestJSON), &m); err == nil {
+			j.Manifest = &m
+		}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, createdAt); err == nil {
+		j.CreatedAt = t
+	}
+	j.StartedAt = parseNullableTime(startedAt)
+	j.FinishedAt = parseNullableTime(finishedAt)
+	_ = json.Unmarshal([]byte(extraJSON), &j.Extra)
+	if len(j.Extra) == 0 {
+		j.Extra = nil
+	}
+	return &j, nil
+}
+
+func scanTrial(r rowScanner) (*domain.Trial, error) {
+	var tr domain.Trial
+	var axesJSON, mountedJSON, digestsJSON, budgetJSON, extraJSON string
+	var rewardJSON, startedAt, finishedAt sql.NullString
+	var abandoned int
+	if err := r.Scan(
+		&tr.ID, &tr.JobID, &tr.LockTrialID, &tr.GroupKey, &tr.RepeatIndex, &tr.Status,
+		&axesJSON, &mountedJSON, &digestsJSON, &budgetJSON, &rewardJSON,
+		&tr.Turns, &tr.InputTokens, &tr.OutputTokens, &tr.CachedTokens,
+		&tr.CostUSD, &tr.DurationMS, &tr.ToolCalls, &tr.NetRequests, &abandoned,
+		&tr.ArtifactDir, &startedAt, &finishedAt, &tr.Error, &extraJSON,
+	); err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(axesJSON), &tr.Axes)
+	_ = json.Unmarshal([]byte(mountedJSON), &tr.Mounted)
+	if len(tr.Mounted) == 0 {
+		tr.Mounted = nil
+	}
+	_ = json.Unmarshal([]byte(digestsJSON), &tr.ResolvedDigests)
+	_ = json.Unmarshal([]byte(budgetJSON), &tr.Budget)
+	if rewardJSON.Valid && rewardJSON.String != "" && rewardJSON.String != "null" {
+		var rw domain.Reward
+		if err := json.Unmarshal([]byte(rewardJSON.String), &rw); err == nil {
+			tr.Reward = &rw
+		}
+	}
+	tr.PostSearchAbandoned = abandoned != 0
+	tr.StartedAt = parseNullableTime(startedAt)
+	tr.FinishedAt = parseNullableTime(finishedAt)
+	_ = json.Unmarshal([]byte(extraJSON), &tr.Extra)
+	if len(tr.Extra) == 0 {
+		tr.Extra = nil
+	}
+	return &tr, nil
+}
+
+func mustJSON(v any, fallback string) string {
+	if v == nil {
+		return fallback
+	}
+	b, err := json.Marshal(v)
+	if err != nil || string(b) == "null" {
+		return fallback
+	}
+	return string(b)
+}
+
+func formatNullableTime(t *time.Time) sql.NullString {
+	if t == nil || t.IsZero() {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: t.UTC().Format(time.RFC3339Nano), Valid: true}
+}
+
+func parseNullableTime(ns sql.NullString) *time.Time {
+	if !ns.Valid || ns.String == "" {
+		return nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, ns.String)
+	if err != nil {
+		return nil
+	}
+	return &t
+}
+
+func round4(v float64) float64 { return math.Round(v*10000) / 10000 }
+func round2(v float64) float64 { return math.Round(v*100) / 100 }
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}

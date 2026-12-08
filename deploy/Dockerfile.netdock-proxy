@@ -1,0 +1,28 @@
+# Multi-stage static build for PrismBench NetDock Egress Sidecar
+FROM golang:alpine AS builder
+
+ENV GOTOOLCHAIN=auto
+RUN apk add --no-cache ca-certificates tzdata
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY internal/netdock ./internal/netdock
+COPY cmd/netdock-proxy ./cmd/netdock-proxy
+
+RUN CGO_ENABLED=0 GOOS=linux go build \
+    -trimpath \
+    -ldflags="-s -w" \
+    -o /out/netdock-proxy \
+    ./cmd/netdock-proxy
+
+# Minimal runtime image with CA roots for upstream HTTPS egress
+FROM scratch
+
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /usr/share/zoneinfo /usr/share/zoneinfo
+COPY --from=builder /out/netdock-proxy /netdock-proxy
+
+EXPOSE 8081
+ENTRYPOINT ["/netdock-proxy"]

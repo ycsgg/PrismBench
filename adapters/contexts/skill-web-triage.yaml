@@ -1,0 +1,10 @@
+id: skill-web-triage
+kind: context
+name: Web Triage Skill
+description: Composable ContextDock skill bundle for HTTP path-normalization and auth-bypass verification.
+tags: ["skill", "web", "composable"]
+spec:
+  discovery: skill
+  read_only: true
+  skills:
+    - "skills/web-triage/SKILL.md"

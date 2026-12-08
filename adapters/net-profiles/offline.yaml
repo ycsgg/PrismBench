@@ -1,0 +1,17 @@
+id: offline
+kind: net_profile
+name: Offline (Kernel Zero-Egress)
+description: No NetDock egress sidecar attached. Trial container lives strictly on Docker internal:true network.
+tags: ["offline", "baseline", "g1", "g2"]
+spec:
+  mode: offline
+  egress_sidecar: false
+  modules:
+    domain_url_filter:
+      enabled: false
+    time_cutoff:
+      enabled: false
+    content_guard:
+      enabled: false
+    snapshot_cache:
+      enabled: false

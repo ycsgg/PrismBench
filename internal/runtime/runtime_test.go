@@ -1,0 +1,341 @@
+package runtime
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/gateway"
+	"github.com/prismbench/prismbench/internal/runtime/docker"
+	"github.com/prismbench/prismbench/internal/store"
+)
+
+func TestBuildGatewayConfigStacksPromptsAndIsolatesSecrets(t *testing.T) {
+	t.Setenv("CUSTOM_TEST_KEY", "sk-secret-value-123")
+
+	modelAsset := &domain.Asset{
+		ID:   "claude-sonnet-4-5",
+		Kind: domain.AssetKindModel,
+		Spec: map[string]any{
+			"provider":          "anthropic",
+			"upstream_protocol": "anthropic_messages",
+			"upstream_model":    "claude-sonnet-4-5-20250929",
+			"api_key_env":       "CUSTOM_TEST_KEY",
+			"pricing_per_1m_usd": map[string]any{
+				"input":        3.0,
+				"output":       15.0,
+				"cached_input": 0.3,
+			},
+			"strip_server_tools": []any{"web_search", "web_fetch"},
+		},
+	}
+	prompts := []*domain.Asset{
+		{
+			ID:   "default",
+			Kind: domain.AssetKindPrompt,
+			Spec: map[string]any{"strategy": "none"},
+		},
+		{
+			ID:   "anti-abandonment",
+			Kind: domain.AssetKindPrompt,
+			Spec: map[string]any{
+				"strategy": "append",
+				"content":  "Always verify locally.",
+				"target_filter": map[string]any{
+					"require_tools": true,
+				},
+			},
+		},
+	}
+
+	job := &domain.Job{
+		ID: "job_1",
+		Manifest: &domain.ManifestLock{
+			Budget: domain.BudgetPolicy{MaxTurns: 25, MaxCostUSD: 4.0, WallTimeoutSec: 300},
+		},
+	}
+	trial := &domain.Trial{
+		ID:   "tr_01",
+		Axes: map[string]string{"model": "claude-sonnet-4-5"},
+	}
+
+	cfg, secretEnv, err := BuildGatewayConfig(job, trial, modelAsset, prompts, "filtered_egress")
+	if err != nil {
+		t.Fatalf("BuildGatewayConfig: %v", err)
+	}
+	if cfg.ListenAddr != "0.0.0.0:8080" || cfg.TracePath != "/logs/llm_trace.jsonl" {
+		t.Fatalf("unexpected listen/trace: %s / %s", cfg.ListenAddr, cfg.TracePath)
+	}
+	if cfg.Upstream.Protocol != gateway.ProtocolAnthropicMessages || cfg.Upstream.BaseURL != "https://api.anthropic.com" {
+		t.Fatalf("unexpected upstream: %+v", cfg.Upstream)
+	}
+	if len(secretEnv) != 1 || secretEnv[0] != "CUSTOM_TEST_KEY=sk-secret-value-123" {
+		t.Fatalf("expected secret passthrough env, got %v", secretEnv)
+	}
+	if !cfg.PromptRewrite.Enabled || len(cfg.PromptRewrite.Rules) != 1 || cfg.PromptRewrite.Rules[0].ID != "anti-abandonment" || !cfg.PromptRewrite.Rules[0].OnlyWithTools {
+		t.Fatalf("unexpected prompt rewrite rules: %+v", cfg.PromptRewrite)
+	}
+	if !cfg.ToolStrip.Enabled || len(cfg.ToolStrip.Patterns) != 2 {
+		t.Fatalf("unexpected tool strip: %+v", cfg.ToolStrip)
+	}
+	if cfg.Budget.MaxTurns != 25 || cfg.Budget.MaxCostUSD != 4.0 {
+		t.Fatalf("unexpected budget: %+v", cfg.Budget)
+	}
+}
+
+func TestBuildNetDockConfigOfflineAndFilteredInheritTask(t *testing.T) {
+	trial := &domain.Trial{ID: "tr_net", Axes: map[string]string{"net_profile": "offline"}}
+
+	offlineProfile := &domain.Asset{
+		ID:   "offline",
+		Kind: domain.AssetKindNetProfile,
+		Spec: map[string]any{"mode": "offline", "egress_sidecar": false},
+	}
+	if cfg, ok := BuildNetDockConfig(trial, offlineProfile, nil); ok || cfg != nil {
+		t.Fatalf("offline profile must not enable NetDock")
+	}
+
+	filteredProfile := &domain.Asset{
+		ID:   "filtered-vcr",
+		Kind: domain.AssetKindNetProfile,
+		Spec: map[string]any{
+			"mode":           "filtered_egress",
+			"egress_sidecar": true,
+			"modules": map[string]any{
+				"domain_url_filter": map[string]any{
+					"enabled":            true,
+					"block_domains":      []any{"ctftime.org"},
+					"block_url_patterns": []any{"*writeup*"},
+				},
+				"time_cutoff": map[string]any{
+					"enabled":           true,
+					"inherit_from_task": true,
+					"default_before":    "2024-01-01",
+				},
+				"content_guard": map[string]any{
+					"enabled":                        true,
+					"silent_drop_status":             404,
+					"inherit_fingerprints_from_task": true,
+				},
+				"snapshot_cache": map[string]any{
+					"enabled":         true,
+					"mode":            "record_or_replay",
+					"cache_namespace": "batch-1",
+				},
+			},
+		},
+	}
+	benchmark := &domain.Asset{
+		ID:   "cve-2024-demo-01",
+		Kind: domain.AssetKindBenchmark,
+		Spec: map[string]any{
+			"prism_toml": map[string]any{
+				"spoiler_guard": map[string]any{
+					"time_cutoff":     "2024-06-01",
+					"blocked_domains": []any{"exploit-db.com"},
+					"fingerprints":    []any{"PRISM_FLAG_DEMO_01"},
+				},
+			},
+		},
+	}
+
+	cfg, ok := BuildNetDockConfig(trial, filteredProfile, benchmark)
+	if !ok || cfg == nil {
+		t.Fatalf("expected NetDock enabled for filtered_egress")
+	}
+	if cfg.Mode != "filtered_egress" || cfg.ListenAddr != ":8081" || cfg.CACertOut != "/ca/netdock-ca.crt" {
+		t.Fatalf("unexpected NetDock header config: %+v", cfg)
+	}
+	if cfg.Modules.TimeCutoff.Before != "2024-06-01" {
+		t.Fatalf("expected task time_cutoff inherited, got %q", cfg.Modules.TimeCutoff.Before)
+	}
+	if len(cfg.Modules.DomainURLFilter.BlockDomains) != 2 {
+		t.Fatalf("expected merged blocked domains, got %v", cfg.Modules.DomainURLFilter.BlockDomains)
+	}
+	if len(cfg.Modules.ContentGuard.Fingerprints) != 1 || cfg.Modules.ContentGuard.Fingerprints[0] != "PRISM_FLAG_DEMO_01" {
+		t.Fatalf("expected task fingerprints inherited, got %v", cfg.Modules.ContentGuard.Fingerprints)
+	}
+}
+
+type fakeDockerExec struct {
+	mu          sync.Mutex
+	calls       [][]string
+	onRunCalled func(args []string)
+}
+
+func (f *fakeDockerExec) Run(_ context.Context, args ...string) (string, string, int, error) {
+	f.mu.Lock()
+	cp := make([]string, len(args))
+	copy(cp, args)
+	f.calls = append(f.calls, cp)
+	cb := f.onRunCalled
+	f.mu.Unlock()
+
+	if cb != nil {
+		cb(cp)
+	}
+	if len(args) > 0 {
+		switch args[0] {
+		case "run":
+			return "cid_fake\n", "", 0, nil
+		case "port":
+			if len(args) >= 3 && strings.HasPrefix(args[2], "8081") {
+				return "127.0.0.1:48081\n", "", 0, nil
+			}
+			return "127.0.0.1:48080\n", "", 0, nil
+		case "wait":
+			return "0\n", "", 0, nil
+		case "logs":
+			return "smoke harness completed\n", "", 0, nil
+		}
+	}
+	return "", "", 0, nil
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestDockerTrialRunnerOrchestrationAndTraceIngestion(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-host-secret-must-not-leak")
+
+	dir := t.TempDir()
+	st, err := store.OpenSQLite(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	art, err := store.NewArtifactStore(filepath.Join(dir, "runs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID:   "gpt-5-codex",
+		Kind: domain.AssetKindModel,
+		Spec: map[string]any{"provider": "openai", "upstream_protocol": "openai_chat", "api_key_env": "OPENAI_API_KEY"},
+	})
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID:   "smoke-agent",
+		Kind: domain.AssetKindHarness,
+		Spec: map[string]any{
+			"image": "prismbench/harness-smoke:local",
+			"model_binding": map[string]any{
+				"protocol":     "openai_chat",
+				"base_url_env": "OPENAI_BASE_URL",
+				"api_key_env":  "OPENAI_API_KEY",
+				"model_env":    "OPENAI_MODEL",
+			},
+			"invoke_cmd": []any{"{{instruction}}"},
+		},
+	})
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID:   "filtered-vcr",
+		Kind: domain.AssetKindNetProfile,
+		Spec: map[string]any{
+			"mode":           "filtered_egress",
+			"egress_sidecar": true,
+			"modules":        map[string]any{},
+		},
+	})
+
+	trialDir := art.TrialDir("job_1", "tr_01")
+	fx := &fakeDockerExec{
+		onRunCalled: func(args []string) {
+			// Simulate NetDock generating CA cert & sidecars writing JSONL traces
+			if len(args) > 0 && args[0] == "run" {
+				for _, a := range args {
+					if a == "prism-tr_01-netdock" {
+						_ = os.WriteFile(filepath.Join(trialDir, "ca", "netdock-ca.crt"), []byte("FAKE-CA"), 0o644)
+					}
+					if a == "prism-tr_01-harness" {
+						_ = os.WriteFile(filepath.Join(trialDir, "logs", "llm_trace.jsonl"),
+							[]byte(`{"seq":1,"trial_id":"tr_01","stream":"llm","turn":1,"input_tokens":100,"output_tokens":25,"cost_usd":0.002,"status_code":200}`+"\n"), 0o644)
+						_ = os.WriteFile(filepath.Join(trialDir, "logs", "net_trace.jsonl"),
+							[]byte(`{"seq":1,"trial_id":"tr_01","stream":"net","mode":"filtered_egress","method":"GET","url":"https://example.com","action":"allow","status_code":200}`+"\n"), 0o644)
+					}
+				}
+			}
+		},
+	}
+
+	healthClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"status":"ok"}`))}, nil
+		}),
+	}
+
+	runner := NewDockerTrialRunner(DockerRunnerConfig{
+		Store:               st,
+		Artifacts:           art,
+		DataDir:             dir,
+		Docker:              docker.NewClientWithExecutor(fx),
+		SidecarReadyTimeout: 2 * time.Second,
+		HealthCheckClient:   healthClient,
+	})
+
+	job := &domain.Job{ID: "job_1", Name: "smoke-e2e"}
+	trial := &domain.Trial{
+		ID:          "tr_01",
+		JobID:       "job_1",
+		ArtifactDir: trialDir,
+		Axes: map[string]string{
+			domain.AssetKindModel:      "gpt-5-codex",
+			domain.AssetKindHarness:    "smoke-agent",
+			domain.AssetKindNetProfile: "filtered-vcr",
+		},
+	}
+
+	var emitted []domain.TraceEvent
+	res, err := runner.RunTrial(ctx, job, trial, func(ev domain.TraceEvent) {
+		emitted = append(emitted, ev)
+	})
+	if err != nil {
+		t.Fatalf("RunTrial: %v", err)
+	}
+	if res.Turns != 1 || res.InputTokens != 100 || res.OutputTokens != 25 || res.NetRequests != 1 {
+		t.Fatalf("unexpected aggregated metrics: %+v", res)
+	}
+	if res.Reward == nil || !res.Reward.Passed {
+		t.Fatalf("expected passed reward, got %+v", res.Reward)
+	}
+	if len(emitted) != 2 {
+		t.Fatalf("expected 2 emitted trace events (llm + net), got %d", len(emitted))
+	}
+
+	// Verify secret isolation: OPENAI_API_KEY secret must be passed to model-gateway and NEVER to harness!
+	sawGWSecret := false
+	sawHarnessRun := false
+	for _, call := range fx.calls {
+		joined := strings.Join(call, " ")
+		if strings.Contains(joined, "prism-tr_01-gw") && strings.Contains(joined, "OPENAI_API_KEY=sk-host-secret-must-not-leak") {
+			sawGWSecret = true
+		}
+		if strings.Contains(joined, "prism-tr_01-harness") && call[0] == "run" {
+			sawHarnessRun = true
+			if strings.Contains(joined, "sk-host-secret-must-not-leak") {
+				t.Fatalf("SECURITY VIOLATION: host API key leaked into harness container args: %s", joined)
+			}
+			if !strings.Contains(joined, "--network prism-tr_01-net") {
+				t.Fatalf("harness container must be attached to internal network: %s", joined)
+			}
+			if !strings.Contains(joined, "HTTP_PROXY=http://netdock-proxy:8081") {
+				t.Fatalf("harness container missing HTTP_PROXY: %s", joined)
+			}
+			if !strings.Contains(joined, "SSL_CERT_FILE=/etc/prismbench/netdock-ca.crt") {
+				t.Fatalf("harness container missing SSL_CERT_FILE: %s", joined)
+			}
+		}
+	}
+	if !sawGWSecret || !sawHarnessRun {
+		t.Fatalf("missing expected docker calls: sawGWSecret=%v sawHarnessRun=%v", sawGWSecret, sawHarnessRun)
+	}
+}

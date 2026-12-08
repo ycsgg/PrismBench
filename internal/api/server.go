@@ -1,0 +1,690 @@
+package api
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/prismbench/prismbench/internal/compiler"
+	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/store"
+)
+
+// ServerConfig configures the PrismBench HTTP API & SSE server.
+type ServerConfig struct {
+	Version    string
+	WebDistDir string
+	Store      *store.Store
+	Artifacts  *store.ArtifactStore
+	Scheduler  *Scheduler
+	Bus        *EventBus
+}
+
+// Server exposes the PrismBench v1 REST + SSE API and optional static WebUI assets.
+type Server struct {
+	version    string
+	startedAt  time.Time
+	webDistDir string
+	store      *store.Store
+	artifacts  *store.ArtifactStore
+	scheduler  *Scheduler
+	bus        *EventBus
+	mux        *http.ServeMux
+}
+
+// NewServer constructs a configured Server ready to be passed to http.ListenAndServe.
+func NewServer(cfg ServerConfig) *Server {
+	ver := cfg.Version
+	if ver == "" {
+		ver = "0.1.0-phase0"
+	}
+	s := &Server{
+		version:    ver,
+		startedAt:  time.Now().UTC(),
+		webDistDir: cfg.WebDistDir,
+		store:      cfg.Store,
+		artifacts:  cfg.Artifacts,
+		scheduler:  cfg.Scheduler,
+		bus:        cfg.Bus,
+		mux:        http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+// Handler returns the root http.Handler wrapped with CORS headers.
+func (s *Server) Handler() http.Handler {
+	return withCORS(s.mux)
+}
+
+func (s *Server) registerRoutes() {
+	// Health
+	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+
+	// Assets (7 docks + any future custom kinds)
+	s.mux.HandleFunc("GET /api/v1/assets", s.handleListAssets)
+	s.mux.HandleFunc("POST /api/v1/assets", s.handleCreateAsset)
+	s.mux.HandleFunc("GET /api/v1/assets/{kind}/{id}", s.handleGetAsset)
+	s.mux.HandleFunc("PUT /api/v1/assets/{kind}/{id}", s.handleUpdateAsset)
+	s.mux.HandleFunc("DELETE /api/v1/assets/{kind}/{id}", s.handleDeleteAsset)
+
+	// Experiment compiler
+	s.mux.HandleFunc("POST /api/v1/experiments/compile", s.handleCompileExperiment)
+
+	// Jobs + SSE + Ablation
+	s.mux.HandleFunc("GET /api/v1/jobs", s.handleListJobs)
+	s.mux.HandleFunc("POST /api/v1/jobs", s.handleCreateJob)
+	s.mux.HandleFunc("GET /api/v1/jobs/{id}", s.handleGetJob)
+	s.mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", s.handleCancelJob)
+	s.mux.HandleFunc("GET /api/v1/jobs/{id}/events", s.handleJobEvents)
+	s.mux.HandleFunc("GET /api/v1/jobs/{id}/ablation", s.handleJobAblation)
+
+	// Trials + Merged Three-Stream Traces + ATIF export
+	s.mux.HandleFunc("GET /api/v1/trials/{id}", s.handleGetTrial)
+	s.mux.HandleFunc("GET /api/v1/trials/{id}/traces", s.handleGetTrialTraces)
+	s.mux.HandleFunc("GET /api/v1/trials/{id}/atif", s.handleGetTrialATIF)
+
+	// Optional static WebUI serving (when web/dist is built)
+	s.mux.HandleFunc("/", s.handleStaticWeb)
+}
+
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin == "" {
+			origin = "*"
+		}
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Vary", "Origin")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, Accept")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// --- Handlers ---
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	assetCount, _ := s.store.CountAssets(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":     "ok",
+		"version":    s.version,
+		"uptime_sec": int64(time.Since(s.startedAt).Seconds()),
+		"storage": map[string]any{
+			"sqlite_path":   s.store.Path(),
+			"artifacts_dir": s.artifacts.RootDir(),
+			"assets_count":  assetCount,
+		},
+	})
+}
+
+func (s *Server) handleListAssets(w http.ResponseWriter, r *http.Request) {
+	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
+	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	tagFilter := strings.TrimSpace(r.URL.Query().Get("tag"))
+
+	items, err := s.store.ListAssets(r.Context(), kind)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if q != "" || tagFilter != "" {
+		filtered := make([]domain.Asset, 0, len(items))
+		for _, a := range items {
+			if q != "" {
+				haystack := strings.ToLower(a.ID + " " + a.Name + " " + a.Description + " " + a.Kind)
+				if !strings.Contains(haystack, q) {
+					continue
+				}
+			}
+			if tagFilter != "" && !containsString(a.Tags, tagFilter) {
+				continue
+			}
+			filtered = append(filtered, a)
+		}
+		items = filtered
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleGetAsset(w http.ResponseWriter, r *http.Request) {
+	kind := r.PathValue("kind")
+	id := r.PathValue("id")
+	asset, err := s.store.GetAsset(r.Context(), kind, id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if asset == nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("asset %s/%s not found", kind, id))
+		return
+	}
+	writeJSON(w, http.StatusOK, asset)
+}
+
+func (s *Server) handleCreateAsset(w http.ResponseWriter, r *http.Request) {
+	var asset domain.Asset
+	if err := json.NewDecoder(r.Body).Decode(&asset); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(asset.Kind) == "" || strings.TrimSpace(asset.ID) == "" {
+		writeError(w, http.StatusBadRequest, "asset kind and id are required")
+		return
+	}
+	asset.UpdatedAt = time.Now().UTC()
+	asset.SHA256 = "" // recompute from updated payload
+	if err := s.store.UpsertAsset(r.Context(), &asset); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, asset)
+}
+
+func (s *Server) handleUpdateAsset(w http.ResponseWriter, r *http.Request) {
+	kind := r.PathValue("kind")
+	id := r.PathValue("id")
+	var asset domain.Asset
+	if err := json.NewDecoder(r.Body).Decode(&asset); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
+		return
+	}
+	asset.Kind = kind
+	asset.ID = id
+	asset.UpdatedAt = time.Now().UTC()
+	asset.SHA256 = ""
+	if err := s.store.UpsertAsset(r.Context(), &asset); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, asset)
+}
+
+func (s *Server) handleDeleteAsset(w http.ResponseWriter, r *http.Request) {
+	kind := r.PathValue("kind")
+	id := r.PathValue("id")
+	deleted, err := s.store.DeleteAsset(r.Context(), kind, id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !deleted {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("asset %s/%s not found", kind, id))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "kind": kind, "id": id})
+}
+
+func (s *Server) handleCompileExperiment(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "read request body: "+err.Error())
+		return
+	}
+	spec, _, strict, err := parseExperimentInput(raw, r.Header.Get("Content-Type"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if r.URL.Query().Get("strict") == "true" {
+		strict = true
+	}
+
+	res, err := compiler.Compile(r.Context(), spec, s.store, compiler.CompileOptions{Strict: strict})
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
+	items, err := s.store.ListJobs(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+type createJobRequest struct {
+	YAML     string               `json:"yaml"`
+	Spec     *domain.ExperimentSpec `json:"spec"`
+	Manifest *domain.ManifestLock `json:"manifest"`
+	Mode     string               `json:"mode"`
+	Name     string               `json:"name"`
+	Strict   bool                 `json:"strict"`
+}
+
+func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 8*1024*1024))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "read request body: "+err.Error())
+		return
+	}
+
+	var req createJobRequest
+	var expYAML string
+	var manifest *domain.ManifestLock
+	var warnings []string
+
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.Contains(ct, "yaml") || strings.Contains(ct, "text/plain") {
+		expYAML = string(raw)
+		spec, err := compiler.ParseExperimentYAML(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := compiler.Compile(r.Context(), spec, s.store, compiler.CompileOptions{})
+		if err != nil {
+			writeError(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
+		manifest = res.Manifest
+		warnings = res.Warnings
+	} else {
+		if err := json.Unmarshal(raw, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
+			return
+		}
+		switch {
+		case req.Manifest != nil:
+			manifest = req.Manifest
+			warnings = manifest.Warnings
+		case strings.TrimSpace(req.YAML) != "":
+			expYAML = req.YAML
+			spec, err := compiler.ParseExperimentYAML([]byte(req.YAML))
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			res, err := compiler.Compile(r.Context(), spec, s.store, compiler.CompileOptions{Strict: req.Strict})
+			if err != nil {
+				writeError(w, http.StatusUnprocessableEntity, err.Error())
+				return
+			}
+			manifest = res.Manifest
+			warnings = res.Warnings
+		case req.Spec != nil:
+			res, err := compiler.Compile(r.Context(), req.Spec, s.store, compiler.CompileOptions{Strict: req.Strict})
+			if err != nil {
+				writeError(w, http.StatusUnprocessableEntity, err.Error())
+				return
+			}
+			manifest = res.Manifest
+			warnings = res.Warnings
+		default:
+			// Also allow sending ExperimentSpec directly at top level
+			spec, err := compiler.ParseExperimentJSON(raw)
+			if err != nil || !spec.HasAxes() {
+				writeError(w, http.StatusBadRequest, "provide yaml, spec, or manifest in request body")
+				return
+			}
+			res, err := compiler.Compile(r.Context(), spec, s.store, compiler.CompileOptions{Strict: req.Strict})
+			if err != nil {
+				writeError(w, http.StatusUnprocessableEntity, err.Error())
+				return
+			}
+			manifest = res.Manifest
+			warnings = res.Warnings
+		}
+	}
+
+	mode := strings.TrimSpace(r.URL.Query().Get("mode"))
+	if mode == "" {
+		mode = strings.TrimSpace(req.Mode)
+	}
+	if mode == "" {
+		mode = "dry_run"
+	}
+
+	jobShort := strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
+	jobID := "job_" + jobShort
+	jobName := strings.TrimSpace(req.Name)
+	if jobName == "" {
+		jobName = manifest.ExperimentName
+	}
+
+	job := &domain.Job{
+		ID:             jobID,
+		Name:           jobName,
+		Description:    manifest.Description,
+		Status:         domain.StatusPending,
+		Mode:           mode,
+		ManifestDigest: manifest.LockDigest,
+		ExperimentYAML: expYAML,
+		Manifest:       manifest,
+		TotalTrials:    len(manifest.Trials),
+		CreatedAt:      time.Now().UTC(),
+	}
+
+	trials := make([]domain.Trial, 0, len(manifest.Trials))
+	for i, tl := range manifest.Trials {
+		trialID := fmt.Sprintf("tr_%s_%03d", jobShort, i+1)
+		trials = append(trials, domain.Trial{
+			ID:              trialID,
+			JobID:           jobID,
+			LockTrialID:     tl.TrialID,
+			GroupKey:        tl.GroupKey,
+			RepeatIndex:     tl.RepeatIndex,
+			Status:          domain.StatusPending,
+			Axes:            tl.Axes,
+			Mounted:         tl.Mounted,
+			ResolvedDigests: tl.ResolvedDigests,
+			Budget:          tl.Budget,
+			ArtifactDir:     s.artifacts.TrialDir(jobID, trialID),
+		})
+	}
+
+	if err := s.artifacts.WriteJobArtifacts(jobID, expYAML, manifest); err != nil {
+		writeError(w, http.StatusInternalServerError, "write job artifacts: "+err.Error())
+		return
+	}
+	if err := s.store.CreateJob(r.Context(), job, trials); err != nil {
+		writeError(w, http.StatusInternalServerError, "persist job: "+err.Error())
+		return
+	}
+
+	s.scheduler.Enqueue(job, trials)
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id":       job.ID,
+		"job":      job,
+		"trials":   trials,
+		"warnings": warnings,
+	})
+}
+
+func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
+	jobID := r.PathValue("id")
+	job, err := s.store.GetJob(r.Context(), jobID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if job == nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("job %q not found", jobID))
+		return
+	}
+	trials, err := s.store.ListTrialsByJob(r.Context(), jobID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	passRate := 0.0
+	if job.CompletedTrials > 0 {
+		passRate = float64(job.PassedTrials) / float64(job.CompletedTrials)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"job":    job,
+		"trials": trials,
+		"summary": map[string]any{
+			"total_trials":        job.TotalTrials,
+			"completed_trials":    job.CompletedTrials,
+			"passed_trials":       job.PassedTrials,
+			"failed_trials":       job.FailedTrials,
+			"pass_rate":           passRate,
+			"total_cost_usd":      job.TotalCostUSD,
+			"total_input_tokens":  job.TotalInputTokens,
+			"total_output_tokens": job.TotalOutputTokens,
+		},
+	})
+}
+
+func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
+	jobID := r.PathValue("id")
+	job, err := s.scheduler.CancelJob(r.Context(), jobID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if job == nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("job %q not found", jobID))
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *Server) handleJobEvents(w http.ResponseWriter, r *http.Request) {
+	jobID := r.PathValue("id")
+	job, err := s.store.GetJob(r.Context(), jobID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if job == nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("job %q not found", jobID))
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+
+	// Send initial job snapshot right away so newly connected UI clients sync immediately.
+	initPayload, _ := json.Marshal(job)
+	fmt.Fprintf(w, "event: job.updated\ndata: %s\n\n", initPayload)
+	flusher.Flush()
+
+	ch, unsubscribe := s.bus.Subscribe(jobID)
+	defer unsubscribe()
+
+	keepAlive := time.NewTicker(15 * time.Second)
+	defer keepAlive.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-keepAlive.C:
+			fmt.Fprint(w, ": ping\n\n")
+			flusher.Flush()
+		case ev := <-ch:
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, ev.MarshalData())
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) handleJobAblation(w http.ResponseWriter, r *http.Request) {
+	jobID := r.PathValue("id")
+	var groupBy []string
+	if raw := strings.TrimSpace(r.URL.Query().Get("group_by")); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				groupBy = append(groupBy, p)
+			}
+		}
+	}
+
+	report, err := s.store.ComputeAblation(r.Context(), jobID, groupBy)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if report == nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("job %q not found", jobID))
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handleGetTrial(w http.ResponseWriter, r *http.Request) {
+	trialID := r.PathValue("id")
+	trial, err := s.store.GetTrial(r.Context(), trialID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if trial == nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", trialID))
+		return
+	}
+	writeJSON(w, http.StatusOK, trial)
+}
+
+func (s *Server) handleGetTrialTraces(w http.ResponseWriter, r *http.Request) {
+	trialID := r.PathValue("id")
+	trial, err := s.store.GetTrial(r.Context(), trialID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if trial == nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", trialID))
+		return
+	}
+
+	events, err := s.artifacts.ReadMergedTraces(trial.JobID, trial.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	// Optional stream filter (?stream=llm|tool|net)
+	if streamFilter := strings.TrimSpace(r.URL.Query().Get("stream")); streamFilter != "" {
+		filtered := make([]domain.TraceEvent, 0, len(events))
+		for _, ev := range events {
+			if ev.Stream == streamFilter {
+				filtered = append(filtered, ev)
+			}
+		}
+		events = filtered
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"trial_id": trial.ID,
+		"job_id":   trial.JobID,
+		"count":    len(events),
+		"items":    events,
+	})
+}
+
+func (s *Server) handleGetTrialATIF(w http.ResponseWriter, r *http.Request) {
+	trialID := r.PathValue("id")
+	trial, err := s.store.GetTrial(r.Context(), trialID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if trial == nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", trialID))
+		return
+	}
+
+	events, err := s.artifacts.ReadMergedTraces(trial.JobID, trial.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	atif := store.ExportATIF(trial, events)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="%s_trajectory.json"`, trial.ID))
+	writeJSON(w, http.StatusOK, atif)
+}
+
+func (s *Server) handleStaticWeb(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		writeError(w, http.StatusNotFound, "api route not found")
+		return
+	}
+	if s.webDistDir == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"service": "prismd",
+			"version": s.version,
+			"message": "PrismBench API server is running. Build web/dist or run Vite dev server on :5173.",
+		})
+		return
+	}
+
+	indexPath := filepath.Join(s.webDistDir, "index.html")
+	if _, err := os.Stat(indexPath); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"service": "prismd",
+			"version": s.version,
+			"message": "PrismBench API server is running (web/dist not found).",
+		})
+		return
+	}
+
+	cleanPath := filepath.Clean(strings.TrimPrefix(r.URL.Path, "/"))
+	candidate := filepath.Join(s.webDistDir, cleanPath)
+	if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+		http.ServeFile(w, r, candidate)
+		return
+	}
+	// SPA fallback
+	http.ServeFile(w, r, indexPath)
+}
+
+// --- Request/Response Helpers ---
+
+func parseExperimentInput(raw []byte, contentType string) (*domain.ExperimentSpec, string, bool, error) {
+	ct := strings.ToLower(contentType)
+	if strings.Contains(ct, "yaml") || strings.Contains(ct, "text/plain") {
+		spec, err := compiler.ParseExperimentYAML(raw)
+		return spec, string(raw), false, err
+	}
+
+	// JSON envelope: { "yaml": "...", "strict": false } or direct ExperimentSpec JSON
+	var envelope struct {
+		YAML   string                 `json:"yaml"`
+		Spec   *domain.ExperimentSpec `json:"spec"`
+		Strict bool                   `json:"strict"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err == nil {
+		if strings.TrimSpace(envelope.YAML) != "" {
+			spec, err := compiler.ParseExperimentYAML([]byte(envelope.YAML))
+			return spec, envelope.YAML, envelope.Strict, err
+		}
+		if envelope.Spec != nil {
+			return envelope.Spec, "", envelope.Strict, nil
+		}
+	}
+
+	// Fallback: try direct ExperimentSpec JSON, then raw YAML
+	if spec, err := compiler.ParseExperimentJSON(raw); err == nil && spec.HasAxes() {
+		return spec, "", envelope.Strict, nil
+	}
+	spec, err := compiler.ParseExperimentYAML(raw)
+	return spec, string(raw), envelope.Strict, err
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{"error": msg})
+}
+
+func containsString(list []string, target string) bool {
+	for _, s := range list {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}

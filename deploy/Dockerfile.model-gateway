@@ -1,0 +1,29 @@
+# Multi-stage static build for PrismBench Model Gateway Sidecar
+FROM golang:alpine AS builder
+
+ENV GOTOOLCHAIN=auto
+RUN apk add --no-cache ca-certificates tzdata
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY internal/gateway ./internal/gateway
+COPY cmd/model-gateway ./cmd/model-gateway
+
+RUN CGO_ENABLED=0 GOOS=linux go build \
+    -trimpath \
+    -ldflags="-s -w" \
+    -o /out/model-gateway \
+    ./cmd/model-gateway
+
+# Minimal runtime image with CA roots for HTTPS upstream LLM providers
+FROM scratch
+
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /usr/share/zoneinfo /usr/share/zoneinfo
+COPY --from=builder /out/model-gateway /usr/local/bin/model-gateway
+
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/model-gateway"]
+CMD ["--listen", "0.0.0.0:8080"]

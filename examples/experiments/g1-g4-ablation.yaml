@@ -1,0 +1,40 @@
+version: "0.1"
+name: "g1-g4-cve-search-vs-preloaded-ablation"
+description: "PrismBench G1-G4 ablation: Offline Baseline (G1) vs Preloaded CVE Docs (G2) vs Filtered VCR Egress (G3) vs Anti-Abandonment Prompt (G4)"
+repeats: 2
+concurrency: 4
+budget:
+  max_turns: 40
+  max_tokens: 200000
+  max_cost_usd: 5.0
+  wall_timeout_sec: 900
+matrix:
+  model: ["claude-sonnet-4-5", "gpt-5-codex"]
+  harness: ["claude-code", "codex-cli"]
+  prompt: ["default", "anti-abandonment"]
+  context: ["empty", "preloaded-cve-docs"]
+  toolset: ["cyber-basic"]
+  net_profile: ["offline", "filtered-vcr"]
+  benchmark: ["cve-2024-demo-01", "cve-2024-demo-02"]
+exclude:
+  # Keep the 4 clean G1-G4 groups:
+  #   G1: offline + empty + default
+  #   G2: offline + preloaded-cve-docs + default
+  #   G3: filtered-vcr + empty + default
+  #   G4: filtered-vcr + empty + anti-abandonment
+  - net_profile: "filtered-vcr"
+    context: "preloaded-cve-docs"
+  - net_profile: "offline"
+    prompt: "anti-abandonment"
+  # Match each harness with its primary model for this starter matrix
+  - harness: "claude-code"
+    model: "gpt-5-codex"
+  - harness: "codex-cli"
+    model: "claude-sonnet-4-5"
+extra:
+  study: "post-search-abandonment-v0"
+  groups:
+    G1: "offline + empty + default"
+    G2: "offline + preloaded-cve-docs + default"
+    G3: "filtered-vcr + empty + default"
+    G4: "filtered-vcr + empty + anti-abandonment"

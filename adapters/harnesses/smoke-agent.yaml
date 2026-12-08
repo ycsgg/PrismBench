@@ -1,0 +1,18 @@
+id: smoke-agent
+kind: harness
+name: PrismBench Smoke Harness
+description: Lightweight zero-dependency static Go smoke harness for real Docker sandwich end-to-end verification (Model Gateway + NetDock + internal:true isolation)
+tags: ["smoke", "e2e", "docker"]
+spec:
+  image: "prismbench/harness-smoke:local"
+  work_dir: "/workspace"
+  model_binding:
+    protocol: openai_chat
+    base_url_env: OPENAI_BASE_URL
+    api_key_env: OPENAI_API_KEY
+    model_env: OPENAI_MODEL
+  env:
+    PRISM_SMOKE_DIRECT_URL: "https://example.com"
+    PRISM_SMOKE_PROXY_URLS: "https://example.com,https://ctftime.org/writeups/demo"
+  invoke_cmd:
+    - "{{instruction}}"

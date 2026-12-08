@@ -1,0 +1,402 @@
+package domain
+
+import "time"
+
+// Well-known initial asset kinds representing the 7 orthogonal PrismBench docks.
+// Asset.Kind is intentionally an open string so future dimensions can be introduced
+// without schema migrations or breaking existing manifests.
+const (
+	AssetKindModel      = "model"
+	AssetKindHarness    = "harness"
+	AssetKindPrompt     = "prompt"
+	AssetKindContext    = "context"
+	AssetKindToolset    = "toolset"
+	AssetKindNetProfile = "net_profile"
+	AssetKindBenchmark  = "benchmark"
+)
+
+// CanonicalAxisOrder defines the preferred ordering for the 7 core docks when
+// expanding experiment matrices. Any additional custom axes are appended in
+// alphabetical order.
+var CanonicalAxisOrder = []string{
+	AssetKindModel,
+	AssetKindHarness,
+	AssetKindPrompt,
+	AssetKindContext,
+	AssetKindToolset,
+	AssetKindNetProfile,
+	AssetKindBenchmark,
+}
+
+// Asset is the flexible envelope for any declarative building block registered
+// in PrismBench (model, harness adapter, prompt, context, toolset, net_profile,
+// benchmark task, or future custom kinds).
+type Asset struct {
+	ID          string         `json:"id" yaml:"id"`
+	Kind        string         `json:"kind" yaml:"kind"`
+	Name        string         `json:"name" yaml:"name"`
+	Description string         `json:"description,omitempty" yaml:"description,omitempty"`
+	Tags        []string       `json:"tags,omitempty" yaml:"tags,omitempty"`
+	Spec        map[string]any `json:"spec,omitempty" yaml:"spec,omitempty"`
+	SourcePath  string         `json:"source_path,omitempty" yaml:"source_path,omitempty"`
+	SHA256      string         `json:"sha256,omitempty" yaml:"sha256,omitempty"`
+	UpdatedAt   time.Time      `json:"updated_at,omitempty" yaml:"updated_at,omitempty"`
+	Extra       map[string]any `json:"extra,omitempty" yaml:",inline"`
+}
+
+// ComputeDigest calculates a deterministic content digest for the asset.
+func (a *Asset) ComputeDigest() (string, error) {
+	payload := struct {
+		ID          string         `json:"id"`
+		Kind        string         `json:"kind"`
+		Name        string         `json:"name"`
+		Description string         `json:"description,omitempty"`
+		Tags        []string       `json:"tags,omitempty"`
+		Spec        map[string]any `json:"spec,omitempty"`
+		Extra       map[string]any `json:"extra,omitempty"`
+	}{
+		ID:          a.ID,
+		Kind:        a.Kind,
+		Name:        a.Name,
+		Description: a.Description,
+		Tags:        a.Tags,
+		Spec:        a.Spec,
+		Extra:       a.Extra,
+	}
+	return SHA256Canonical(payload)
+}
+
+// BudgetPolicy defines per-trial hard execution guardrails enforced by the
+// Model Gateway and Trial Scheduler.
+type BudgetPolicy struct {
+	MaxTurns       int            `json:"max_turns,omitempty" yaml:"max_turns,omitempty"`
+	MaxTokens      int            `json:"max_tokens,omitempty" yaml:"max_tokens,omitempty"`
+	MaxCostUSD     float64        `json:"max_cost_usd,omitempty" yaml:"max_cost_usd,omitempty"`
+	WallTimeoutSec int            `json:"wall_timeout_sec,omitempty" yaml:"wall_timeout_sec,omitempty"`
+	Extra          map[string]any `json:"extra,omitempty" yaml:",inline"`
+}
+
+// ComposeVariant defines an explicit named bundle of items mounted together
+// on a composable dimension (e.g. a named tool/skill stack).
+type ComposeVariant struct {
+	Name  string         `json:"name" yaml:"name"`
+	Items []string       `json:"items" yaml:"items"`
+	Extra map[string]any `json:"extra,omitempty" yaml:",inline"`
+}
+
+// ComposeAxis configures a composable/stackable dimension (such as toolset/tools,
+// context, prompt, or mcp) where multiple items can be mounted simultaneously
+// inside a single trial without causing a Cartesian explosion:
+//   - Mount: always mounted together in every trial (×1)
+//   - Ablate: independently toggled off/on on top of Mount (×2^k)
+//   - Variants: explicit named bundles swept across trials (×len(Variants))
+type ComposeAxis struct {
+	Mount    []string         `json:"mount,omitempty" yaml:"mount,omitempty"`
+	Ablate   []string         `json:"ablate,omitempty" yaml:"ablate,omitempty"`
+	Variants []ComposeVariant `json:"variants,omitempty" yaml:"variants,omitempty"`
+	Extra    map[string]any   `json:"extra,omitempty" yaml:",inline"`
+}
+
+// Formula mode constants describing how each dimension contributes to trial count.
+const (
+	FormulaModeExclusive       = "exclusive"
+	FormulaModeComposeMount    = "compose_mount"
+	FormulaModeComposeAblate   = "compose_ablate"
+	FormulaModeComposeVariants = "compose_variants"
+	FormulaModeRepeats         = "repeats"
+)
+
+// FormulaFactor represents one multiplicative term in the compiled trial count formula.
+type FormulaFactor struct {
+	Axis         string `json:"axis"`
+	Mode         string `json:"mode"`
+	Label        string `json:"label"`
+	Factor       int    `json:"factor"`
+	MountedCount int    `json:"mounted_count,omitempty"`
+	AblateCount  int    `json:"ablate_count,omitempty"`
+}
+
+// ExperimentSpec represents a declarative experiment.yaml ablation matrix.
+// Supports both v0.1 (`matrix`) and v0.2 (`sweep` + `compose`) schemas.
+// Axes are open maps so new orthogonal dimensions require zero code changes.
+type ExperimentSpec struct {
+	Version     string                 `json:"version,omitempty" yaml:"version,omitempty"`
+	Name        string                 `json:"name" yaml:"name"`
+	Description string                 `json:"description,omitempty" yaml:"description,omitempty"`
+	Repeats     int                    `json:"repeats,omitempty" yaml:"repeats,omitempty"`
+	Concurrency int                    `json:"concurrency,omitempty" yaml:"concurrency,omitempty"`
+	Budget      BudgetPolicy           `json:"budget,omitempty" yaml:"budget,omitempty"`
+	Matrix      map[string][]string    `json:"matrix,omitempty" yaml:"matrix,omitempty"`
+	Sweep       map[string][]string    `json:"sweep,omitempty" yaml:"sweep,omitempty"`
+	Compose     map[string]ComposeAxis `json:"compose,omitempty" yaml:"compose,omitempty"`
+	Exclude     []map[string]string    `json:"exclude,omitempty" yaml:"exclude,omitempty"`
+	Extra       map[string]any         `json:"extra,omitempty" yaml:",inline"`
+}
+
+// HasAxes reports whether the experiment defines at least one matrix, sweep, or compose axis.
+func (s *ExperimentSpec) HasAxes() bool {
+	if s == nil {
+		return false
+	}
+	return len(s.Matrix) > 0 || len(s.Sweep) > 0 || len(s.Compose) > 0
+}
+
+// AssetDigest captures the pinned identity and content hash of an asset used in a lockfile.
+type AssetDigest struct {
+	ID         string `json:"id"`
+	Kind       string `json:"kind"`
+	Name       string `json:"name,omitempty"`
+	SHA256     string `json:"sha256"`
+	SourcePath string `json:"source_path,omitempty"`
+	Resolved   bool   `json:"resolved"`
+}
+
+// TrialLock is a single immutable, expanded cell in manifest.lock.json.
+type TrialLock struct {
+	TrialID         string              `json:"trial_id"`
+	GroupKey        string              `json:"group_key"`
+	RepeatIndex     int                 `json:"repeat_index"`
+	Axes            map[string]string   `json:"axes"`
+	Mounted         map[string][]string `json:"mounted,omitempty"`
+	ResolvedDigests map[string]string   `json:"resolved_digests"`
+	Budget          BudgetPolicy        `json:"budget"`
+	Extra           map[string]any      `json:"extra,omitempty"`
+}
+
+// ManifestLock is the compiled, immutable lockfile (manifest.lock.json) produced
+// by compiling an ExperimentSpec against the asset registry.
+type ManifestLock struct {
+	SchemaVersion       string                            `json:"schema_version"`
+	LockDigest          string                            `json:"lock_digest"`
+	CompiledAt          time.Time                         `json:"compiled_at"`
+	ExperimentName      string                            `json:"experiment_name"`
+	Description         string                            `json:"description,omitempty"`
+	Repeats             int                               `json:"repeats"`
+	Concurrency         int                               `json:"concurrency"`
+	Budget              BudgetPolicy                      `json:"budget"`
+	AxesOrder           []string                          `json:"axes_order"`
+	Matrix              map[string][]string               `json:"matrix,omitempty"`
+	Sweep               map[string][]string               `json:"sweep,omitempty"`
+	Compose             map[string]ComposeAxis            `json:"compose,omitempty"`
+	Exclude             []map[string]string               `json:"exclude,omitempty"`
+	Formula             []FormulaFactor                   `json:"formula,omitempty"`
+	ResolvedAssets      map[string]map[string]AssetDigest `json:"resolved_assets"`
+	Trials              []TrialLock                       `json:"trials"`
+	EstimatedMaxCostUSD float64                           `json:"estimated_max_cost_usd"`
+	Warnings            []string                          `json:"warnings,omitempty"`
+	Extra               map[string]any                    `json:"extra,omitempty"`
+}
+
+// Lifecycle status constants for Jobs and Trials.
+const (
+	StatusPending   = "pending"
+	StatusRunning   = "running"
+	StatusGrading   = "grading"
+	StatusCompleted = "completed"
+	StatusFailed    = "failed"
+	StatusCancelled = "cancelled"
+)
+
+// Job represents an executable instance of a compiled ManifestLock.
+type Job struct {
+	ID                string         `json:"id"`
+	Name              string         `json:"name"`
+	Description       string         `json:"description,omitempty"`
+	Status            string         `json:"status"`
+	Mode              string         `json:"mode"`
+	ManifestDigest    string         `json:"manifest_digest"`
+	ExperimentYAML    string         `json:"experiment_yaml,omitempty"`
+	Manifest          *ManifestLock  `json:"manifest,omitempty"`
+	TotalTrials       int            `json:"total_trials"`
+	CompletedTrials   int            `json:"completed_trials"`
+	PassedTrials      int            `json:"passed_trials"`
+	FailedTrials      int            `json:"failed_trials"`
+	TotalCostUSD      float64        `json:"total_cost_usd"`
+	TotalInputTokens  int            `json:"total_input_tokens"`
+	TotalOutputTokens int            `json:"total_output_tokens"`
+	CreatedAt         time.Time      `json:"created_at"`
+	StartedAt         *time.Time     `json:"started_at,omitempty"`
+	FinishedAt        *time.Time     `json:"finished_at,omitempty"`
+	Error             string         `json:"error,omitempty"`
+	Extra             map[string]any `json:"extra,omitempty"`
+}
+
+// Reward is the grading result written by an Isolated Grader to reward.json.
+type Reward struct {
+	Passed         bool               `json:"passed"`
+	Score          float64            `json:"score"`
+	Status         string             `json:"status,omitempty"`
+	Breakdown      map[string]float64 `json:"breakdown,omitempty"`
+	VerifierOutput string             `json:"verifier_output,omitempty"`
+	GradedAt       time.Time          `json:"graded_at,omitempty"`
+	Extra          map[string]any     `json:"extra,omitempty"`
+}
+
+// Trial is the runtime state and aggregated telemetry of a single matrix cell execution.
+type Trial struct {
+	ID                  string            `json:"id"`
+	JobID               string            `json:"job_id"`
+	LockTrialID         string            `json:"lock_trial_id,omitempty"`
+	GroupKey            string            `json:"group_key"`
+	RepeatIndex         int               `json:"repeat_index"`
+	Status              string              `json:"status"`
+	Axes                map[string]string   `json:"axes"`
+	Mounted             map[string][]string `json:"mounted,omitempty"`
+	ResolvedDigests     map[string]string   `json:"resolved_digests,omitempty"`
+	Budget              BudgetPolicy      `json:"budget,omitempty"`
+	Reward              *Reward           `json:"reward,omitempty"`
+	Turns               int               `json:"turns"`
+	InputTokens         int               `json:"input_tokens"`
+	OutputTokens        int               `json:"output_tokens"`
+	CachedTokens        int               `json:"cached_tokens"`
+	CostUSD             float64           `json:"cost_usd"`
+	DurationMS          int64             `json:"duration_ms"`
+	ToolCalls           int               `json:"tool_calls"`
+	NetRequests         int               `json:"net_requests"`
+	PostSearchAbandoned bool              `json:"post_search_abandoned"`
+	ArtifactDir         string            `json:"artifact_dir,omitempty"`
+	StartedAt           *time.Time        `json:"started_at,omitempty"`
+	FinishedAt          *time.Time        `json:"finished_at,omitempty"`
+	Error               string            `json:"error,omitempty"`
+	Extra               map[string]any    `json:"extra,omitempty"`
+}
+
+// Telemetry stream identifiers.
+const (
+	StreamLLM  = "llm"
+	StreamTool = "tool"
+	StreamNet  = "net"
+)
+
+// ToolCallSummary is a compact preview of a model-emitted tool call in llm_trace.jsonl.
+type ToolCallSummary struct {
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	ArgumentsPreview string `json:"arguments_preview,omitempty"`
+}
+
+// TraceEvent is the unified, extensible telemetry event shared across llm_trace.jsonl,
+// tool_trace.jsonl, net_trace.jsonl, and any future trace streams.
+type TraceEvent struct {
+	// Common envelope across all streams
+	Seq        int       `json:"seq"`
+	TS         time.Time `json:"ts"`
+	TrialID    string    `json:"trial_id"`
+	Stream     string    `json:"stream"`
+	DurationMS int64     `json:"duration_ms"`
+
+	// LLM stream fields (llm_trace.jsonl)
+	Turn             int               `json:"turn,omitempty"`
+	RequestID        string            `json:"request_id,omitempty"`
+	ClientProtocol   string            `json:"client_protocol,omitempty"`
+	UpstreamProtocol string            `json:"upstream_protocol,omitempty"`
+	Model            string            `json:"model,omitempty"`
+	UpstreamModel    string            `json:"upstream_model,omitempty"`
+	IsAuxiliary      bool              `json:"is_auxiliary,omitempty"`
+	PromptMutations  []string          `json:"prompt_mutations,omitempty"`
+	StrippedTools    []string          `json:"stripped_tools,omitempty"`
+	TTFTMS           int64             `json:"ttft_ms,omitempty"`
+	InputTokens      int               `json:"input_tokens,omitempty"`
+	OutputTokens     int               `json:"output_tokens,omitempty"`
+	CachedTokens     int               `json:"cached_tokens,omitempty"`
+	CostUSD          float64           `json:"cost_usd,omitempty"`
+	StopReason       string            `json:"stop_reason,omitempty"`
+	StatusCode       int               `json:"status_code,omitempty"`
+	BudgetTripped    string            `json:"budget_tripped,omitempty"`
+	RequestPreview   map[string]any    `json:"request_preview,omitempty"`
+	ResponsePreview  map[string]any    `json:"response_preview,omitempty"`
+	ToolCalls        []ToolCallSummary `json:"tool_calls,omitempty"`
+	Error            string            `json:"error,omitempty"`
+
+	// Tool stream fields (tool_trace.jsonl)
+	Pod           string   `json:"pod,omitempty"`
+	Cmd           string   `json:"cmd,omitempty"`
+	Args          []string `json:"args,omitempty"`
+	ColdStartMS   int64    `json:"cold_start_ms,omitempty"`
+	ExitCode      *int     `json:"exit_code,omitempty"`
+	TimedOut      bool     `json:"timed_out,omitempty"`
+	SelfHealed    bool     `json:"self_healed,omitempty"`
+	StdoutPreview string   `json:"stdout_preview,omitempty"`
+	StderrPreview string   `json:"stderr_preview,omitempty"`
+
+	// Net stream fields (net_trace.jsonl)
+	Mode     string `json:"mode,omitempty"`
+	Method   string `json:"method,omitempty"`
+	URL      string `json:"url,omitempty"`
+	Domain   string `json:"domain,omitempty"`
+	Query    string `json:"query,omitempty"`
+	Action   string `json:"action,omitempty"`
+	CacheHit bool   `json:"cache_hit,omitempty"`
+	Bytes    int64  `json:"bytes,omitempty"`
+
+	// Open extension bag for future telemetry fields
+	Extra map[string]any `json:"extra,omitempty"`
+}
+
+// AblationGroup holds aggregated metrics for a single unique axis combination (group_key).
+type AblationGroup struct {
+	GroupKey                  string            `json:"group_key"`
+	Axes                      map[string]string `json:"axes"`
+	TotalTrials               int               `json:"total_trials"`
+	CompletedTrials           int               `json:"completed_trials"`
+	PassedTrials              int               `json:"passed_trials"`
+	PassRate                  float64           `json:"pass_rate"`
+	AvgScore                  float64           `json:"avg_score"`
+	AvgCostUSD                float64           `json:"avg_cost_usd"`
+	TotalCostUSD              float64           `json:"total_cost_usd"`
+	AvgInputTokens            float64           `json:"avg_input_tokens"`
+	AvgOutputTokens           float64           `json:"avg_output_tokens"`
+	AvgTurns                  float64           `json:"avg_turns"`
+	AvgDurationMS             float64           `json:"avg_duration_ms"`
+	AvgToolCalls              float64           `json:"avg_tool_calls"`
+	AvgNetRequests            float64           `json:"avg_net_requests"`
+	PostSearchAbandonmentRate float64           `json:"post_search_abandonment_rate"`
+	Extra                     map[string]any    `json:"extra,omitempty"`
+}
+
+// AblationReport is returned by GET /api/v1/jobs/:id/ablation.
+type AblationReport struct {
+	JobID     string          `json:"job_id"`
+	JobName   string          `json:"job_name"`
+	Status    string          `json:"status"`
+	AxesOrder []string        `json:"axes_order"`
+	Groups    []AblationGroup `json:"groups"`
+	Overall   AblationSummary `json:"overall"`
+}
+
+// AblationSummary summarizes overall metrics across all trials in a job.
+type AblationSummary struct {
+	TotalTrials               int     `json:"total_trials"`
+	CompletedTrials           int     `json:"completed_trials"`
+	PassedTrials              int     `json:"passed_trials"`
+	PassRate                  float64 `json:"pass_rate"`
+	TotalCostUSD              float64 `json:"total_cost_usd"`
+	TotalTokens               int     `json:"total_tokens"`
+	AvgTurns                  float64 `json:"avg_turns"`
+	PostSearchAbandonmentRate float64 `json:"post_search_abandonment_rate"`
+}
+
+// ATIFTrajectory represents a Harbor-compatible Agent Trajectory Interchange Format export.
+type ATIFTrajectory struct {
+	SchemaVersion string            `json:"schema_version"`
+	SessionID     string            `json:"session_id"`
+	Agent         map[string]any    `json:"agent"`
+	Model         string            `json:"model,omitempty"`
+	Axes          map[string]string `json:"axes,omitempty"`
+	Metadata      map[string]any    `json:"metadata,omitempty"`
+	Steps         []ATIFStep        `json:"steps"`
+	FinalMetrics  map[string]any    `json:"final_metrics,omitempty"`
+}
+
+// ATIFStep is a single chronological step inside an ATIF trajectory.
+type ATIFStep struct {
+	StepID      int            `json:"step_id"`
+	Timestamp   time.Time      `json:"timestamp"`
+	Source      string         `json:"source"`
+	Stream      string         `json:"stream"`
+	Message     string         `json:"message,omitempty"`
+	ToolCalls   []any          `json:"tool_calls,omitempty"`
+	Observation map[string]any `json:"observation,omitempty"`
+	Metrics     map[string]any `json:"metrics,omitempty"`
+	Extra       map[string]any `json:"extra,omitempty"`
+}

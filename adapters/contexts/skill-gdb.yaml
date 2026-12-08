@@ -1,0 +1,10 @@
+id: skill-gdb
+kind: context
+name: GDB Debugging Skill
+description: Composable ContextDock skill bundle teaching structured gdb triage workflows.
+tags: ["skill", "gdb", "composable"]
+spec:
+  discovery: skill
+  read_only: true
+  skills:
+    - "skills/gdb-triage/SKILL.md"

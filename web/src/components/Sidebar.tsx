@@ -1,0 +1,129 @@
+import React from 'react';
+import {
+  Activity,
+  BarChart3,
+  Boxes,
+  LayoutDashboard,
+  Wrench,
+} from 'lucide-react';
+import type { NavView } from '../types/prism';
+import { DOCK_META, DOCK_ORDER } from '../data/dockMeta';
+import { useI18n } from '../i18n';
+
+interface SidebarProps {
+  activeView: NavView;
+  onNavigate: (view: NavView) => void;
+  runningTrialsCount: number;
+  totalAssetsCount: number;
+}
+
+const NAV_ICONS: Record<NavView, React.FC<{ className?: string }>> = {
+  overview: LayoutDashboard,
+  catalog: Boxes,
+  builder: Wrench,
+  monitor: Activity,
+  analytics: BarChart3,
+};
+
+const NAV_ORDER: NavView[] = ['overview', 'catalog', 'builder', 'monitor', 'analytics'];
+
+export const Sidebar: React.FC<SidebarProps> = ({
+  activeView,
+  onNavigate,
+  runningTrialsCount,
+  totalAssetsCount,
+}) => {
+  const { t, dockShort } = useI18n();
+
+  return (
+    <aside className="w-64 shrink-0 border-r border-[var(--pb-border)] bg-[var(--pb-surface)] flex flex-col justify-between select-none">
+      <div>
+        {/* Brand Header */}
+        <div className="px-4 h-[58px] border-b border-[var(--pb-border)] flex items-center gap-3">
+          <div className="w-9 h-9 rounded-lg bg-blue-600 flex items-center justify-center shrink-0">
+            <svg viewBox="0 0 32 32" className="w-5 h-5">
+              <polygon
+                points="16,5 26,24 6,24"
+                fill="none"
+                stroke="#ffffff"
+                strokeWidth="2.4"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </div>
+          <div className="min-w-0">
+            <div className="font-bold text-[16px] tracking-tight text-[var(--pb-text)]">
+              {t.brand.name}
+            </div>
+          </div>
+        </div>
+
+        {/* Navigation */}
+        <nav className="p-3 space-y-1">
+          <div className="px-3 pt-1 pb-2 text-[11.5px] font-semibold text-[var(--pb-text-muted)]">
+            {t.nav.sectionTitle}
+          </div>
+          {NAV_ORDER.map((id) => {
+            const Icon = NAV_ICONS[id];
+            const isActive = activeView === id;
+            const label = t.nav[id].title;
+            return (
+              <button
+                key={id}
+                onClick={() => onNavigate(id)}
+                className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-lg text-left transition cursor-pointer ${
+                  isActive
+                    ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 font-semibold'
+                    : 'text-[var(--pb-text-secondary)] hover:bg-[var(--pb-surface-2)] hover:text-[var(--pb-text)] border border-transparent'
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Icon
+                    className={`w-4 h-4 shrink-0 ${
+                      isActive ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400'
+                    }`}
+                  />
+                  <span className="text-[13.5px] truncate">{label}</span>
+                </div>
+                {id === 'monitor' && runningTrialsCount > 0 && (
+                  <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-blue-600 text-white tabular-nums">
+                    {runningTrialsCount}
+                  </span>
+                )}
+                {id === 'catalog' && (
+                  <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-muted)] tabular-nums">
+                    {totalAssetsCount}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+      </div>
+
+      {/* Bottom 7-Dock Legend */}
+      <div className="p-4 border-t border-[var(--pb-border)] bg-[var(--pb-surface-2)]">
+        <div className="text-[11.5px] font-semibold text-[var(--pb-text-muted)] mb-2.5">
+          {t.nav.docksLegend}
+        </div>
+        <div className="grid grid-cols-2 gap-y-2 gap-x-2">
+          {DOCK_ORDER.map((kind) => {
+            const m = DOCK_META[kind];
+            return (
+              <div
+                key={kind}
+                className="flex items-center gap-1.5 text-[12px] text-[var(--pb-text-secondary)] truncate"
+              >
+                <span
+                  className="w-2.5 h-2.5 rounded-[2px] shrink-0"
+                  style={{ backgroundColor: m.hex }}
+                />
+                <span className="truncate">{dockShort(kind)}</span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </aside>
+  );
+};

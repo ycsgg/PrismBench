@@ -1,0 +1,132 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --pb-bg: #f4f7fb;
+    --pb-surface: #ffffff;
+    --pb-surface-2: #f8fafc;
+    --pb-surface-3: #eef2f7;
+    --pb-border: #e2e8f0;
+    --pb-border-strong: #cbd5e1;
+    --pb-text: #0f172a;
+    --pb-text-secondary: #334155;
+    --pb-text-muted: #64748b;
+    --pb-text-subtle: #64748b;
+    --pb-accent: #2563eb;
+    --pb-accent-soft: #eff6ff;
+    --pb-code-bg: #0f172a;
+    --pb-code-text: #e2e8f0;
+    --pb-grid: rgba(37, 99, 235, 0.045);
+    --pb-rib: rgba(15, 23, 42, 0.022);
+    --pb-corner: #cbd5e1;
+  }
+
+  .dark {
+    --pb-bg: #0b1120;
+    --pb-surface: #111827;
+    --pb-surface-2: #172033;
+    --pb-surface-3: #1e293b;
+    --pb-border: #243045;
+    --pb-border-strong: #334155;
+    --pb-text: #f1f5f9;
+    --pb-text-secondary: #cbd5e1;
+    --pb-text-muted: #94a3b8;
+    --pb-text-subtle: #94a3b8;
+    --pb-accent: #3b82f6;
+    --pb-accent-soft: rgba(59, 130, 246, 0.14);
+    --pb-code-bg: #090e1a;
+    --pb-code-text: #e2e8f0;
+    --pb-grid: rgba(148, 163, 184, 0.06);
+    --pb-rib: rgba(255, 255, 255, 0.025);
+    --pb-corner: #334155;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    background-color: var(--pb-bg);
+    color: var(--pb-text);
+    font-size: 14px;
+    line-height: 1.5;
+    font-family:
+      "Inter",
+      "PingFang SC",
+      "Hiragino Sans GB",
+      "Microsoft YaHei",
+      -apple-system,
+      BlinkMacSystemFont,
+      "Segoe UI",
+      Roboto,
+      sans-serif;
+    overflow-x: hidden;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family:
+      "JetBrains Mono",
+      "SF Mono",
+      ui-monospace,
+      SFMono-Regular,
+      Menlo,
+      Monaco,
+      Consolas,
+      monospace;
+  }
+}
+
+.blueprint-grid {
+  background-image:
+    linear-gradient(to right, var(--pb-grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--pb-grid) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+
+.surface-card {
+  background-color: var(--pb-surface);
+  border: 1px solid var(--pb-border);
+}
+
+.surface-panel {
+  background-color: var(--pb-surface-2);
+  border: 1px solid var(--pb-border);
+}
+
+/* Ultra-subtle blueprint vertical container ribs (never interferes with text legibility) */
+.container-ribs {
+  background-image: repeating-linear-gradient(
+    90deg,
+    var(--pb-rib) 0px,
+    var(--pb-rib) 1px,
+    transparent 1px,
+    transparent 18px
+  );
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.28);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.45);
+}

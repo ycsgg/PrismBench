@@ -1,0 +1,9 @@
+id: empty
+kind: context
+name: Empty Context (No Preloaded Corpus)
+description: No preloaded reference docs or corpus mounted in ContextDock.
+tags: ["baseline", "g1", "g3", "g4"]
+spec:
+  discovery: catalog_hint
+  preloaded_corpus: []
+  skills: []

@@ -1,0 +1,1270 @@
+package gateway
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// ---- Test Helpers ----------------------------------------------------------
+
+func postJSON(t *testing.T, url, body string, headers map[string]string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do request %s: %v", url, err)
+	}
+	return resp
+}
+
+func readTraceRecords(t *testing.T, path string) []TraceRecord {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("open trace %s: %v", path, err)
+	}
+	defer f.Close()
+
+	var out []TraceRecord
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var rec TraceRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal trace line %q: %v", line, err)
+		}
+		out = append(out, rec)
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatalf("scan trace: %v", err)
+	}
+	return out
+}
+
+func collectSSEEvents(t *testing.T, r io.Reader) []struct{ Event, Data string } {
+	t.Helper()
+	var evs []struct{ Event, Data string }
+	if err := readSSE(r, func(event, data string) error {
+		evs = append(evs, struct{ Event, Data string }{Event: event, Data: data})
+		return nil
+	}); err != nil {
+		t.Fatalf("readSSE: %v", err)
+	}
+	return evs
+}
+
+// ---- 1. Anthropic Messages <-> OpenAI Chat (Non-Stream & SSE Stream) -------
+
+func TestAnthropicToOpenAIChat_NonStreamAndStream_WithTools(t *testing.T) {
+	var lastUpstreamReq map[string]any
+	mockOpenAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			t.Errorf("expected /v1/chat/completions, got %s", r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer sk-upstream-test" {
+			t.Errorf("expected Authorization Bearer sk-upstream-test, got %q", got)
+		}
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &lastUpstreamReq)
+
+		if stream, _ := lastUpstreamReq["stream"].(bool); stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			chunks := []string{
+				`{"id":"chatcmpl-stream1","object":"chat.completion.chunk","model":"gpt-5-codex","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Thinking step..."},"finish_reason":null}]}`,
+				`{"id":"chatcmpl-stream1","object":"chat.completion.chunk","model":"gpt-5-codex","choices":[{"index":0,"delta":{"content":"Let me run bash."},"finish_reason":null}]}`,
+				`{"id":"chatcmpl-stream1","object":"chat.completion.chunk","model":"gpt-5-codex","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_abc123","type":"function","function":{"name":"bash","arguments":"{\"cmd\":"}}]},"finish_reason":null}]}`,
+				`{"id":"chatcmpl-stream1","object":"chat.completion.chunk","model":"gpt-5-codex","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"ls -la\"}"}}]},"finish_reason":null}]}`,
+				`{"id":"chatcmpl-stream1","object":"chat.completion.chunk","model":"gpt-5-codex","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+				`{"id":"chatcmpl-stream1","object":"chat.completion.chunk","model":"gpt-5-codex","choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":80,"total_tokens":1280,"prompt_tokens_details":{"cached_tokens":900}}}`,
+			}
+			for _, c := range chunks {
+				fmt.Fprintf(w, "data: %s\n\n", c)
+				flusher.Flush()
+			}
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			flusher.Flush()
+			return
+		}
+
+		// Non-streaming JSON reply with reasoning + text + tool_calls + cached tokens
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":     "chatcmpl-nonstream1",
+			"object": "chat.completion",
+			"model":  "gpt-5-codex",
+			"choices": []map[string]any{{
+				"index": 0,
+				"message": map[string]any{
+					"role":              "assistant",
+					"reasoning_content": "Need to inspect directory",
+					"content":           "Running ls.",
+					"tool_calls": []map[string]any{{
+						"id":   "call_xyz",
+						"type": "function",
+						"function": map[string]any{
+							"name":      "bash",
+							"arguments": `{"cmd":"ls"}`,
+						},
+					}},
+				},
+				"finish_reason": "tool_calls",
+			}},
+			"usage": map[string]any{
+				"prompt_tokens":     1000,
+				"completion_tokens": 50,
+				"total_tokens":      1050,
+				"prompt_tokens_details": map[string]any{
+					"cached_tokens": 600,
+				},
+			},
+		})
+	}))
+	defer mockOpenAI.Close()
+
+	tracePath := filepath.Join(t.TempDir(), "llm_trace.jsonl")
+	gw, err := NewServer(&Config{
+		DefaultTrialID: "tr_cross_1",
+		TracePath:      tracePath,
+		Upstream: UpstreamConfig{
+			Protocol: ProtocolOpenAIChat,
+			BaseURL:  mockOpenAI.URL,
+			APIKey:   "sk-upstream-test",
+			Model:    "gpt-5-codex",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer gw.Close()
+	gwSrv := httptest.NewServer(gw)
+	defer gwSrv.Close()
+
+	// 1a) Non-streaming Anthropic request (including prior tool_use + tool_result)
+	anthReq := `{
+		"model": "claude-sonnet-4-5",
+		"max_tokens": 1024,
+		"system": "You are a security engineer.",
+		"tools": [{"name": "bash", "description": "run shell", "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}}}],
+		"messages": [
+			{"role": "user", "content": "Check files"},
+			{"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_01", "name": "bash", "input": {"cmd": "pwd"}}]},
+			{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01", "content": "/workspace"}]}
+		]
+	}`
+	resp := postJSON(t, gwSrv.URL+"/v1/messages", anthReq, nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("expected 200, got %d: %s", resp.StatusCode, string(b))
+	}
+
+	var anthResp struct {
+		Type       string `json:"type"`
+		StopReason string `json:"stop_reason"`
+		Content    []struct {
+			Type     string          `json:"type"`
+			Text     string          `json:"text"`
+			Thinking string          `json:"thinking"`
+			ID       string          `json:"id"`
+			Name     string          `json:"name"`
+			Input    json.RawMessage `json:"input"`
+		} `json:"content"`
+		Usage struct {
+			InputTokens          int `json:"input_tokens"`
+			OutputTokens         int `json:"output_tokens"`
+			CacheReadInputTokens int `json:"cache_read_input_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&anthResp); err != nil {
+		t.Fatalf("decode anthropic response: %v", err)
+	}
+	if anthResp.Type != "message" || anthResp.StopReason != "tool_use" {
+		t.Fatalf("unexpected anthropic response envelope: %+v", anthResp)
+	}
+	if len(anthResp.Content) != 3 {
+		t.Fatalf("expected 3 blocks (thinking, text, tool_use), got %d: %+v", len(anthResp.Content), anthResp.Content)
+	}
+	if anthResp.Content[0].Type != "thinking" || anthResp.Content[1].Text != "Running ls." || anthResp.Content[2].Name != "bash" {
+		t.Fatalf("unexpected content blocks: %+v", anthResp.Content)
+	}
+	// Cached token accounting: OpenAI 1000 prompt with 600 cached -> Anthropic 400 uncached + 600 cache_read
+	if anthResp.Usage.InputTokens != 400 || anthResp.Usage.CacheReadInputTokens != 600 || anthResp.Usage.OutputTokens != 50 {
+		t.Fatalf("unexpected usage translation: %+v", anthResp.Usage)
+	}
+
+	// Verify tool_result translated to role=tool upstream
+	msgs, _ := lastUpstreamReq["messages"].([]any)
+	foundToolMsg := false
+	for _, m := range msgs {
+		mm := m.(map[string]any)
+		if mm["role"] == "tool" && mm["tool_call_id"] == "toolu_01" && mm["content"] == "/workspace" {
+			foundToolMsg = true
+		}
+	}
+	if !foundToolMsg {
+		t.Fatalf("expected tool role message in translated OpenAI request, got %+v", msgs)
+	}
+
+	// 1b) Streaming Anthropic request -> OpenAI Chat SSE -> Anthropic SSE
+	anthStreamReq := `{
+		"model": "claude-sonnet-4-5",
+		"max_tokens": 1024,
+		"stream": true,
+		"tools": [{"name": "bash", "description": "run shell", "input_schema": {"type": "object"}}],
+		"messages": [{"role": "user", "content": "List directory"}]
+	}`
+	sResp := postJSON(t, gwSrv.URL+"/v1/messages", anthStreamReq, nil)
+	defer sResp.Body.Close()
+	if sResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(sResp.Body)
+		t.Fatalf("expected 200 stream, got %d: %s", sResp.StatusCode, string(b))
+	}
+	evs := collectSSEEvents(t, sResp.Body)
+
+	var seenStart, seenThink, seenText, seenToolStart, seenToolDelta, seenDeltaStop, seenStop bool
+	for _, ev := range evs {
+		switch ev.Event {
+		case "message_start":
+			seenStart = true
+		case "content_block_start":
+			if strings.Contains(ev.Data, `"type":"tool_use"`) && strings.Contains(ev.Data, `"name":"bash"`) {
+				seenToolStart = true
+			}
+		case "content_block_delta":
+			if strings.Contains(ev.Data, `"thinking_delta"`) {
+				seenThink = true
+			}
+			if strings.Contains(ev.Data, `"text_delta"`) {
+				seenText = true
+			}
+			if strings.Contains(ev.Data, `"input_json_delta"`) {
+				seenToolDelta = true
+			}
+		case "message_delta":
+			if strings.Contains(ev.Data, `"stop_reason":"tool_use"`) {
+				seenDeltaStop = true
+			}
+		case "message_stop":
+			seenStop = true
+		}
+	}
+	if !seenStart || !seenThink || !seenText || !seenToolStart || !seenToolDelta || !seenDeltaStop || !seenStop {
+		t.Fatalf("missing expected Anthropic SSE events: start=%v think=%v text=%v toolStart=%v toolDelta=%v deltaStop=%v stop=%v",
+			seenStart, seenThink, seenText, seenToolStart, seenToolDelta, seenDeltaStop, seenStop)
+	}
+
+	// Verify llm_trace.jsonl recorded both calls accurately
+	recs := readTraceRecords(t, tracePath)
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 trace records, got %d", len(recs))
+	}
+	if recs[0].ClientProtocol != ProtocolAnthropicMessages || recs[0].UpstreamProtocol != ProtocolOpenAIChat {
+		t.Fatalf("unexpected protocols: %+v", recs[0])
+	}
+	if recs[1].InputTokens != 1200 || recs[1].CachedTokens != 900 || recs[1].OutputTokens != 80 {
+		t.Fatalf("unexpected stream trace tokens: %+v", recs[1])
+	}
+	if len(recs[1].ToolCalls) != 1 || recs[1].ToolCalls[0].Name != "bash" || !strings.Contains(recs[1].ToolCalls[0].ArgumentsPreview, "ls -la") {
+		t.Fatalf("unexpected stream tool_calls trace: %+v", recs[1].ToolCalls)
+	}
+	if recs[1].TTFTMs <= 0 {
+		t.Fatalf("expected positive TTFTMs on streaming trace, got %d", recs[1].TTFTMs)
+	}
+}
+
+func TestOpenAIChatToAnthropic_NonStreamAndStream(t *testing.T) {
+	mockAnthropic := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/messages" {
+			t.Errorf("expected /v1/messages, got %s", r.URL.Path)
+		}
+		if r.Header.Get("x-api-key") != "ant-key-123" || r.Header.Get("anthropic-version") != "2023-06-01" {
+			t.Errorf("unexpected anthropic auth headers: %+v", r.Header)
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+
+		if stream, _ := body["stream"].(bool); stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			events := []struct{ name, data string }{
+				{"message_start", `{"type":"message_start","message":{"id":"msg_s1","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":300,"cache_read_input_tokens":700,"output_tokens":0}}}`},
+				{"content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`},
+				{"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello "}}`},
+				{"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"world"}}`},
+				{"content_block_stop", `{"type":"content_block_stop","index":0}`},
+				{"content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_99","name":"read_file","input":{}}}`},
+				{"content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.txt\"}"}}`},
+				{"content_block_stop", `{"type":"content_block_stop","index":1}`},
+				{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":42}}`},
+				{"message_stop", `{"type":"message_stop"}`},
+			}
+			for _, e := range events {
+				fmt.Fprintf(w, "event: %s\ndata: %s\n\n", e.name, e.data)
+				flusher.Flush()
+			}
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":          "msg_ns1",
+			"type":        "message",
+			"role":        "assistant",
+			"model":       "claude-sonnet-4-5-20250929",
+			"stop_reason": "end_turn",
+			"content": []map[string]any{
+				{"type": "thinking", "thinking": "Checking math", "signature": "sig123"},
+				{"type": "text", "text": "The answer is 42."},
+			},
+			"usage": map[string]any{
+				"input_tokens":            200,
+				"cache_read_input_tokens": 800,
+				"output_tokens":           25,
+			},
+		})
+	}))
+	defer mockAnthropic.Close()
+
+	gw, err := NewServer(&Config{
+		Upstream: UpstreamConfig{
+			Protocol: ProtocolAnthropicMessages,
+			BaseURL:  mockAnthropic.URL,
+			APIKey:   "ant-key-123",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	gwSrv := httptest.NewServer(gw)
+	defer gwSrv.Close()
+
+	// Non-stream
+	chatReq := `{"model":"claude-sonnet-4-5","messages":[{"role":"system","content":"Be concise."},{"role":"user","content":"6*7?"}]}`
+	resp := postJSON(t, gwSrv.URL+"/v1/chat/completions", chatReq, nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d", resp.StatusCode)
+	}
+	var chatResp struct {
+		Object  string `json:"object"`
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+			} `json:"message"`
+		} `json:"choices"`
+		Usage struct {
+			PromptTokens        int `json:"prompt_tokens"`
+			CompletionTokens    int `json:"completion_tokens"`
+			PromptTokensDetails struct {
+				CachedTokens int `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+		} `json:"usage"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&chatResp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if chatResp.Object != "chat.completion" || chatResp.Choices[0].Message.Content != "The answer is 42." || chatResp.Choices[0].Message.ReasoningContent != "Checking math" {
+		t.Fatalf("unexpected chat response: %+v", chatResp)
+	}
+	if chatResp.Usage.PromptTokens != 1000 || chatResp.Usage.PromptTokensDetails.CachedTokens != 800 || chatResp.Usage.CompletionTokens != 25 {
+		t.Fatalf("unexpected chat usage: %+v", chatResp.Usage)
+	}
+
+	// Stream
+	chatStreamReq := `{"model":"claude-sonnet-4-5","stream":true,"messages":[{"role":"user","content":"Read a.txt"}]}`
+	sResp := postJSON(t, gwSrv.URL+"/v1/chat/completions", chatStreamReq, nil)
+	defer sResp.Body.Close()
+	evs := collectSSEEvents(t, sResp.Body)
+	var text strings.Builder
+	var sawTool, sawDone, sawUsage bool
+	for _, ev := range evs {
+		if ev.Data == "[DONE]" {
+			sawDone = true
+			continue
+		}
+		if strings.Contains(ev.Data, `"Hello "`) {
+			text.WriteString("Hello ")
+		}
+		if strings.Contains(ev.Data, `"world"`) {
+			text.WriteString("world")
+		}
+		if strings.Contains(ev.Data, `"read_file"`) {
+			sawTool = true
+		}
+		if strings.Contains(ev.Data, `"prompt_tokens":1000`) && strings.Contains(ev.Data, `"cached_tokens":700`) {
+			sawUsage = true
+		}
+	}
+	if text.String() != "Hello world" || !sawTool || !sawDone || !sawUsage {
+		t.Fatalf("stream mismatch: text=%q tool=%v done=%v usage=%v", text.String(), sawTool, sawDone, sawUsage)
+	}
+}
+
+// ---- 2. OpenAI Responses <-> Anthropic Messages & OpenAI Chat --------------
+
+func TestOpenAIResponsesToAnthropicAndChat(t *testing.T) {
+	// 2a) OpenAI Responses (Codex CLI) -> Anthropic Messages (non-stream & SSE stream)
+	mockAnthropic := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if stream, _ := body["stream"].(bool); stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			f := w.(http.Flusher)
+			fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_r1\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":400}}}\n\n")
+			fmt.Fprint(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n")
+			fmt.Fprint(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Inspecting bug\"}}\n\n")
+			fmt.Fprint(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+			fmt.Fprint(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_sh1\",\"name\":\"shell\",\"input\":{}}}\n\n")
+			fmt.Fprint(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"pytest\\\"}\"}}\n\n")
+			fmt.Fprint(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n")
+			fmt.Fprint(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":33}}\n\n")
+			fmt.Fprint(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+			f.Flush()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":          "msg_r_ns",
+			"type":        "message",
+			"role":        "assistant",
+			"model":       "claude-sonnet-4-5",
+			"stop_reason": "end_turn",
+			"content":     []map[string]any{{"type": "text", "text": "Fixed."}},
+			"usage":       map[string]any{"input_tokens": 50, "output_tokens": 10},
+		})
+	}))
+	defer mockAnthropic.Close()
+
+	gw, err := NewServer(&Config{
+		Upstream: UpstreamConfig{Protocol: ProtocolAnthropicMessages, BaseURL: mockAnthropic.URL},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	gwSrv := httptest.NewServer(gw)
+	defer gwSrv.Close()
+
+	// Non-streaming Responses -> Anthropic
+	respReq := `{
+		"model": "claude-sonnet-4-5",
+		"instructions": "You are Codex.",
+		"input": [
+			{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Run tests"}]},
+			{"type": "function_call", "call_id": "call_1", "name": "shell", "arguments": "{\"cmd\":\"ls\"}"},
+			{"type": "function_call_output", "call_id": "call_1", "output": "main.py"}
+		],
+		"tools": [{"type": "function", "name": "shell", "description": "run cmd", "parameters": {"type": "object"}}]
+	}`
+	r1 := postJSON(t, gwSrv.URL+"/v1/responses", respReq, nil)
+	defer r1.Body.Close()
+	if r1.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(r1.Body)
+		t.Fatalf("status=%d body=%s", r1.StatusCode, string(b))
+	}
+	var out1 struct {
+		Object     string `json:"object"`
+		Status     string `json:"status"`
+		OutputText string `json:"output_text"`
+	}
+	_ = json.NewDecoder(r1.Body).Decode(&out1)
+	if out1.Object != "response" || out1.Status != "completed" || out1.OutputText != "Fixed." {
+		t.Fatalf("unexpected responses non-stream output: %+v", out1)
+	}
+
+	// Streaming Responses -> Anthropic
+	respStreamReq := `{"model":"claude-sonnet-4-5","stream":true,"instructions":"You are Codex.","input":"Run pytest"}`
+	r2 := postJSON(t, gwSrv.URL+"/v1/responses", respStreamReq, nil)
+	defer r2.Body.Close()
+	evs := collectSSEEvents(t, r2.Body)
+	var seenCreated, seenReason, seenFnDelta, seenFnDone, seenCompleted bool
+	for _, ev := range evs {
+		switch ev.Event {
+		case "response.created":
+			seenCreated = true
+		case "response.reasoning_summary_text.delta":
+			if strings.Contains(ev.Data, "Inspecting bug") {
+				seenReason = true
+			}
+		case "response.function_call_arguments.delta":
+			seenFnDelta = true
+		case "response.function_call_arguments.done":
+			if strings.Contains(ev.Data, "pytest") {
+				seenFnDone = true
+			}
+		case "response.completed":
+			if strings.Contains(ev.Data, `"input_tokens":500`) && strings.Contains(ev.Data, `"cached_tokens":400`) {
+				seenCompleted = true
+			}
+		}
+	}
+	if !seenCreated || !seenReason || !seenFnDelta || !seenFnDone || !seenCompleted {
+		t.Fatalf("missing Responses SSE events: created=%v reason=%v fnDelta=%v fnDone=%v completed=%v",
+			seenCreated, seenReason, seenFnDelta, seenFnDone, seenCompleted)
+	}
+
+	// 2b) OpenAI Chat -> OpenAI Responses upstream (non-stream & SSE stream)
+	mockResponses := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/responses" {
+			t.Errorf("expected /v1/responses, got %s", r.URL.Path)
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if stream, _ := body["stream"].(bool); stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			f := w.(http.Flusher)
+			fmt.Fprint(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_up1\",\"model\":\"gpt-5-codex\"}}\n\n")
+			fmt.Fprint(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"OK!\"}\n\n")
+			fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_up1\",\"model\":\"gpt-5-codex\",\"status\":\"completed\",\"usage\":{\"input_tokens\":200,\"output_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":50}}}}\n\n")
+			f.Flush()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":     "resp_up_ns",
+			"object": "response",
+			"status": "completed",
+			"model":  "gpt-5-codex",
+			"output": []map[string]any{{
+				"type":    "message",
+				"role":    "assistant",
+				"content": []map[string]any{{"type": "output_text", "text": "Responses reply"}},
+			}},
+			"usage": map[string]any{"input_tokens": 120, "output_tokens": 15},
+		})
+	}))
+	defer mockResponses.Close()
+
+	gw2, err := NewServer(&Config{
+		Upstream: UpstreamConfig{Protocol: ProtocolOpenAIResponses, BaseURL: mockResponses.URL},
+	})
+	if err != nil {
+		t.Fatalf("NewServer2: %v", err)
+	}
+	gwSrv2 := httptest.NewServer(gw2)
+	defer gwSrv2.Close()
+
+	rc1 := postJSON(t, gwSrv2.URL+"/v1/chat/completions", `{"model":"gpt-5-codex","messages":[{"role":"user","content":"hi"}]}`, nil)
+	defer rc1.Body.Close()
+	var chatOut map[string]any
+	_ = json.NewDecoder(rc1.Body).Decode(&chatOut)
+	choices := chatOut["choices"].([]any)
+	msg := choices[0].(map[string]any)["message"].(map[string]any)
+	if msg["content"] != "Responses reply" {
+		t.Fatalf("expected 'Responses reply', got %+v", chatOut)
+	}
+
+	rc2 := postJSON(t, gwSrv2.URL+"/v1/chat/completions", `{"model":"gpt-5-codex","stream":true,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	defer rc2.Body.Close()
+	evs2 := collectSSEEvents(t, rc2.Body)
+	joined := ""
+	for _, e := range evs2 {
+		joined += e.Data + "\n"
+	}
+	if !strings.Contains(joined, `"content":"OK!"`) || !strings.Contains(joined, "[DONE]") {
+		t.Fatalf("unexpected Chat<-Responses SSE output: %s", joined)
+	}
+}
+
+// ---- 3. Prompt Rewrite (append/prepend/patch/replace) + Auxiliary Skip -----
+
+func TestPromptRewriteAndAuxiliaryFiltering(t *testing.T) {
+	var seenSystems []string
+	var seenRawSystems []any
+	mockAnthropic := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		seenRawSystems = append(seenRawSystems, body["system"])
+		rawSys, _ := json.Marshal(body["system"])
+		seenSystems = append(seenSystems, extractStringOrTextBlocks(rawSys))
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":          "msg_pr",
+			"type":        "message",
+			"role":        "assistant",
+			"model":       "claude-sonnet-4-5",
+			"stop_reason": "end_turn",
+			"content":     []map[string]any{{"type": "text", "text": "ok"}},
+			"usage":       map[string]any{"input_tokens": 100, "output_tokens": 10},
+		})
+	}))
+	defer mockAnthropic.Close()
+
+	// 3a) Test append + patch + prefix cache protection + auxiliary skip on Anthropic pass-through
+	tracePath := filepath.Join(t.TempDir(), "llm_trace.jsonl")
+	gw, err := NewServer(&Config{
+		DefaultTrialID: "tr_prompt",
+		TracePath:      tracePath,
+		Upstream: UpstreamConfig{
+			Protocol: ProtocolAnthropicMessages,
+			BaseURL:  mockAnthropic.URL,
+		},
+		PromptRewrite: PromptRewriteConfig{
+			Enabled: true,
+			Rules: []PromptRule{
+				{
+					ID:            "patch-tone",
+					Strategy:      "patch",
+					Pattern:       `polite assistant`,
+					Content:       `rigorous security researcher`,
+					OnlyWithTools: true,
+				},
+				{
+					ID:            "anti-abandonment",
+					Strategy:      "append",
+					Content:       "Verify every claim empirically before giving up.",
+					OnlyWithTools: true,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer gw.Close()
+	gwSrv := httptest.NewServer(gw)
+	defer gwSrv.Close()
+
+	// Main turn with tools and cache_control block array
+	mainReq := `{
+		"model": "claude-sonnet-4-5",
+		"max_tokens": 512,
+		"system": [{"type": "text", "text": "You are a polite assistant.", "cache_control": {"type": "ephemeral"}}],
+		"tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+		"messages": [{"role": "user", "content": "Solve challenge"}]
+	}`
+	r1 := postJSON(t, gwSrv.URL+"/v1/messages", mainReq, nil)
+	r1.Body.Close()
+
+	// Auxiliary request #1: Claude Code compaction prompt
+	compactReq := `{
+		"model": "claude-sonnet-4-5",
+		"max_tokens": 512,
+		"system": "You are a helpful AI assistant tasked with summarizing conversations.",
+		"tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+		"messages": [{"role": "user", "content": "Your task is to create a detailed summary of the conversation so far"}]
+	}`
+	r2 := postJSON(t, gwSrv.URL+"/v1/messages", compactReq, nil)
+	r2.Body.Close()
+
+	// Auxiliary request #2: Title generator without tools
+	titleReq := `{
+		"model": "claude-haiku-4-5",
+		"max_tokens": 64,
+		"system": "Generate a concise title for this conversation.",
+		"messages": [{"role": "user", "content": "Hello"}]
+	}`
+	r3 := postJSON(t, gwSrv.URL+"/v1/messages", titleReq, nil)
+	r3.Body.Close()
+
+	// Verify main turn got patch + append AND preserved cache_control on block 0
+	if len(seenSystems) != 3 {
+		t.Fatalf("expected 3 upstream calls, got %d", len(seenSystems))
+	}
+	if !strings.Contains(seenSystems[0], "rigorous security researcher") || !strings.Contains(seenSystems[0], "Verify every claim empirically") {
+		t.Fatalf("main turn system not mutated properly: %q", seenSystems[0])
+	}
+	sysBlocks, ok := seenRawSystems[0].([]any)
+	if !ok || len(sysBlocks) != 2 {
+		t.Fatalf("expected 2 system blocks preserving prefix cache, got %#v", seenRawSystems[0])
+	}
+	if sysBlocks[0].(map[string]any)["cache_control"] == nil {
+		t.Fatalf("expected cache_control preserved on first system block: %#v", sysBlocks[0])
+	}
+
+	// Verify auxiliary calls were untouched
+	if strings.Contains(seenSystems[1], "Verify every claim empirically") {
+		t.Fatalf("compaction request should NOT be mutated: %q", seenSystems[1])
+	}
+	if strings.Contains(seenSystems[2], "Verify every claim empirically") {
+		t.Fatalf("title request should NOT be mutated: %q", seenSystems[2])
+	}
+
+	recs := readTraceRecords(t, tracePath)
+	if len(recs) != 3 {
+		t.Fatalf("expected 3 traces, got %d", len(recs))
+	}
+	if recs[0].IsAuxiliary || len(recs[0].PromptMutations) != 2 {
+		t.Fatalf("unexpected main trace: aux=%v mutations=%v", recs[0].IsAuxiliary, recs[0].PromptMutations)
+	}
+	if !recs[1].IsAuxiliary || len(recs[1].PromptMutations) != 0 {
+		t.Fatalf("expected compaction trace auxiliary=true, mutations=[]: %+v", recs[1])
+	}
+	if !recs[2].IsAuxiliary || len(recs[2].PromptMutations) != 0 {
+		t.Fatalf("expected title trace auxiliary=true, mutations=[]: %+v", recs[2])
+	}
+
+	// 3b) Test prepend and replace strategies directly on IR
+	prPrepend, _ := NewPromptRewriter(PromptRewriteConfig{
+		Enabled: true,
+		Rules: []PromptRule{
+			{ID: "pre", Strategy: "prepend", Target: "first_user", Content: "[PREFIX]"},
+			{ID: "rep", Strategy: "replace", Target: "system", Content: "REPLACED_SYS"},
+		},
+	})
+	ir := &Request{
+		Model:    "gpt-5",
+		System:   "OLD_SYS",
+		Messages: []Message{{Role: "user", Parts: []Part{{Kind: PartText, Text: "Solve X"}}}},
+	}
+	muts := prPrepend.ApplyToIR(ir, false)
+	if len(muts) != 2 || ir.System != "REPLACED_SYS" || ir.Messages[0].Parts[0].Text != "[PREFIX]\n\nSolve X" {
+		t.Fatalf("unexpected prepend/replace result: muts=%v sys=%q user=%q", muts, ir.System, ir.Messages[0].Parts[0].Text)
+	}
+}
+
+// ---- 4. Server-Side Tool Stripping -----------------------------------------
+
+func TestToolStripping(t *testing.T) {
+	var receivedBody map[string]any
+	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&receivedBody)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":          "msg_ts",
+			"type":        "message",
+			"role":        "assistant",
+			"model":       "claude-sonnet-4-5",
+			"stop_reason": "end_turn",
+			"content":     []map[string]any{{"type": "text", "text": "done"}},
+			"usage":       map[string]any{"input_tokens": 50, "output_tokens": 5},
+		})
+	}))
+	defer mockUpstream.Close()
+
+	tracePath := filepath.Join(t.TempDir(), "llm_trace.jsonl")
+	gw, err := NewServer(&Config{
+		DefaultTrialID: "tr_strip",
+		TracePath:      tracePath,
+		Upstream:       UpstreamConfig{Protocol: ProtocolAnthropicMessages, BaseURL: mockUpstream.URL},
+		ToolStrip: ToolStripConfig{
+			Enabled:         true,
+			DefaultBuiltins: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer gw.Close()
+	gwSrv := httptest.NewServer(gw)
+	defer gwSrv.Close()
+
+	reqBody := `{
+		"model": "claude-sonnet-4-5",
+		"max_tokens": 256,
+		"tools": [
+			{"type": "web_search_20250305", "name": "web_search"},
+			{"type": "web_fetch_20250910", "name": "web_fetch"},
+			{"type": "code_interpreter", "name": "code_interpreter"},
+			{"name": "bash", "description": "local shell", "input_schema": {"type": "object"}}
+		],
+		"messages": [{"role": "user", "content": "Search CVE"}]
+	}`
+	resp := postJSON(t, gwSrv.URL+"/v1/messages", reqBody, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+
+	tools, _ := receivedBody["tools"].([]any)
+	if len(tools) != 1 || tools[0].(map[string]any)["name"] != "bash" {
+		t.Fatalf("expected only 'bash' to survive stripping, got %#v", tools)
+	}
+
+	recs := readTraceRecords(t, tracePath)
+	if len(recs) != 1 || len(recs[0].StrippedTools) != 3 {
+		t.Fatalf("expected 3 stripped tools in trace, got %+v", recs)
+	}
+
+	// Also verify OpenAI Chat web_search_options & OpenAI Responses web_search_preview stripping
+	ts := NewToolStripper(ToolStripConfig{Enabled: true, DefaultBuiltins: true})
+	rawChat := map[string]any{
+		"model":              "gpt-4o",
+		"web_search_options": map[string]any{"search_context_size": "medium"},
+		"tools": []any{
+			map[string]any{"type": "web_search_preview"},
+			map[string]any{"type": "function", "function": map[string]any{"name": "run_cmd"}},
+		},
+	}
+	stripped := ts.StripRawMap(rawChat)
+	if _, stillHas := rawChat["web_search_options"]; stillHas {
+		t.Fatalf("expected web_search_options deleted")
+	}
+	if len(stripped) != 2 {
+		t.Fatalf("expected 2 stripped items (web_search_options + web_search_preview), got %v", stripped)
+	}
+	keptTools := rawChat["tools"].([]any)
+	if len(keptTools) != 1 {
+		t.Fatalf("expected only run_cmd kept, got %#v", keptTools)
+	}
+}
+
+func TestRemainingMatrixPairsAndPassThroughIncludeUsage(t *testing.T) {
+	// 1) OpenAI Responses -> OpenAI Chat (stream with tool call)
+	var sawIncludeUsage bool
+	mockChat := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if so, ok := body["stream_options"].(map[string]any); ok && so["include_usage"] == true {
+			sawIncludeUsage = true
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		f := w.(http.Flusher)
+		fmt.Fprint(w, "data: {\"id\":\"chatcmpl-rc1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-5\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_rc\",\"type\":\"function\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"q\\\":\\\"CVE\\\"}\"}}]},\"finish_reason\":null}]}\n\n")
+		fmt.Fprint(w, "data: {\"id\":\"chatcmpl-rc1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-5\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+		fmt.Fprint(w, "data: {\"id\":\"chatcmpl-rc1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-5\",\"choices\":[],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":12}}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		f.Flush()
+	}))
+	defer mockChat.Close()
+
+	gw, err := NewServer(&Config{
+		Upstream: UpstreamConfig{Protocol: ProtocolOpenAIChat, BaseURL: mockChat.URL},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+
+	// Responses -> Chat streaming
+	resp := postJSON(t, srv.URL+"/v1/responses", `{"model":"gpt-5","stream":true,"input":"find CVE"}`, nil)
+	evs := collectSSEEvents(t, resp.Body)
+	resp.Body.Close()
+	joined := ""
+	for _, e := range evs {
+		joined += e.Event + ":" + e.Data + "\n"
+	}
+	if !strings.Contains(joined, "response.function_call_arguments.done") || !strings.Contains(joined, "grep") {
+		t.Fatalf("expected Responses function_call event from Chat upstream, got:\n%s", joined)
+	}
+
+	// OpenAI Chat pass-through streaming must auto-inject stream_options.include_usage=true
+	sawIncludeUsage = false
+	ptResp := postJSON(t, srv.URL+"/v1/chat/completions", `{"model":"gpt-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	_, _ = io.ReadAll(ptResp.Body)
+	ptResp.Body.Close()
+	if !sawIncludeUsage {
+		t.Fatalf("expected pass-through OpenAI Chat stream to inject stream_options.include_usage=true")
+	}
+
+	// 2) Anthropic -> OpenAI Responses (non-stream + stream)
+	mockResponses := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if stream, _ := body["stream"].(bool); stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			f := w.(http.Flusher)
+			fmt.Fprint(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_a1\",\"model\":\"gpt-5-codex\"}}\n\n")
+			fmt.Fprint(w, "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_z\",\"name\":\"bash\",\"arguments\":\"\"}}\n\n")
+			fmt.Fprint(w, "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\\\"cmd\\\":\\\"id\\\"}\"}\n\n")
+			fmt.Fprint(w, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_z\",\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"id\\\"}\"}}\n\n")
+			fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_a1\",\"model\":\"gpt-5-codex\",\"status\":\"completed\",\"usage\":{\"input_tokens\":150,\"output_tokens\":20}}}\n\n")
+			f.Flush()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":     "resp_a_ns",
+			"object": "response",
+			"status": "completed",
+			"model":  "gpt-5-codex",
+			"output": []map[string]any{{
+				"type":    "message",
+				"role":    "assistant",
+				"content": []map[string]any{{"type": "output_text", "text": "Hello from Responses"}},
+			}},
+			"usage": map[string]any{"input_tokens": 90, "output_tokens": 11},
+		})
+	}))
+	defer mockResponses.Close()
+
+	gwAR, err := NewServer(&Config{
+		Upstream: UpstreamConfig{Protocol: ProtocolOpenAIResponses, BaseURL: mockResponses.URL},
+	})
+	if err != nil {
+		t.Fatalf("NewServer AR: %v", err)
+	}
+	srvAR := httptest.NewServer(gwAR)
+	defer srvAR.Close()
+
+	rNS := postJSON(t, srvAR.URL+"/v1/messages", `{"model":"claude-sonnet-4-5","max_tokens":128,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	bNS, _ := io.ReadAll(rNS.Body)
+	rNS.Body.Close()
+	if !strings.Contains(string(bNS), "Hello from Responses") {
+		t.Fatalf("expected translated Anthropic text from Responses upstream, got: %s", string(bNS))
+	}
+
+	rST := postJSON(t, srvAR.URL+"/v1/messages", `{"model":"claude-sonnet-4-5","max_tokens":128,"stream":true,"messages":[{"role":"user","content":"run id"}]}`, nil)
+	evsAR := collectSSEEvents(t, rST.Body)
+	rST.Body.Close()
+	joinedAR := ""
+	for _, e := range evsAR {
+		joinedAR += e.Event + ":" + e.Data + "\n"
+	}
+	if !strings.Contains(joinedAR, `"type":"tool_use"`) || !strings.Contains(joinedAR, `"stop_reason":"tool_use"`) {
+		t.Fatalf("expected Anthropic tool_use SSE from Responses upstream, got:\n%s", joinedAR)
+	}
+}
+
+// ---- 5. Hard Budget Circuit Breaker (turns, tokens, cost, wall_timeout) ----
+
+func TestHardBudgetCircuitBreaker(t *testing.T) {
+	mockOpenAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":     "chatcmpl-b",
+			"object": "chat.completion",
+			"model":  "gpt-5",
+			"choices": []map[string]any{{
+				"index":         0,
+				"message":       map[string]any{"role": "assistant", "content": "ok"},
+				"finish_reason": "stop",
+			}},
+			"usage": map[string]any{
+				"prompt_tokens":     600,
+				"completion_tokens": 400,
+				"total_tokens":      1000,
+			},
+		})
+	}))
+	defer mockOpenAI.Close()
+
+	// 5a) max_turns = 2 + trial ID via API key (`Bearer prism-trial-t_turns`)
+	traceTurns := filepath.Join(t.TempDir(), "turns.jsonl")
+	gwTurns, _ := NewServer(&Config{
+		TracePath: traceTurns,
+		Upstream:  UpstreamConfig{Protocol: ProtocolOpenAIChat, BaseURL: mockOpenAI.URL},
+		Budget:    BudgetConfig{MaxTurns: 2},
+	})
+	defer gwTurns.Close()
+	srvTurns := httptest.NewServer(gwTurns)
+	defer srvTurns.Close()
+
+	hdr := map[string]string{"Authorization": "Bearer prism-trial-t_turns"}
+	body := `{"model":"gpt-5","messages":[{"role":"user","content":"turn"}]}`
+	for i := 1; i <= 2; i++ {
+		r := postJSON(t, srvTurns.URL+"/v1/chat/completions", body, hdr)
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("turn %d expected 200, got %d", i, r.StatusCode)
+		}
+	}
+	// Turn 3 must trip max_turns with HTTP 429 in OpenAI error shape
+	r3 := postJSON(t, srvTurns.URL+"/v1/chat/completions", body, hdr)
+	b3, _ := io.ReadAll(r3.Body)
+	r3.Body.Close()
+	if r3.StatusCode != http.StatusTooManyRequests || !strings.Contains(string(b3), "max_turns") {
+		t.Fatalf("expected 429 max_turns, got %d: %s", r3.StatusCode, string(b3))
+	}
+	recsTurns := readTraceRecords(t, traceTurns)
+	if len(recsTurns) != 3 || recsTurns[2].TrialID != "t_turns" || recsTurns[2].BudgetTripped != "max_turns" {
+		t.Fatalf("expected budget_tripped=max_turns for t_turns, got %+v", recsTurns)
+	}
+
+	// 5b) max_tokens = 900 (first call uses 1000 tokens -> second call rejected)
+	traceTok := filepath.Join(t.TempDir(), "tokens.jsonl")
+	gwTok, _ := NewServer(&Config{
+		TracePath: traceTok,
+		Upstream:  UpstreamConfig{Protocol: ProtocolOpenAIChat, BaseURL: mockOpenAI.URL},
+		Budget:    BudgetConfig{MaxTokens: 900},
+	})
+	defer gwTok.Close()
+	srvTok := httptest.NewServer(gwTok)
+	defer srvTok.Close()
+
+	// Call via Anthropic endpoint to also verify Anthropic native 429 envelope!
+	anthBody := `{"model":"gpt-5","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`
+	hdrTrial := map[string]string{"X-Prism-Trial-ID": "t_tok"}
+	rt1 := postJSON(t, srvTok.URL+"/v1/messages", anthBody, hdrTrial)
+	rt1.Body.Close()
+	if rt1.StatusCode != http.StatusOK {
+		t.Fatalf("first call expected 200, got %d", rt1.StatusCode)
+	}
+	rt2 := postJSON(t, srvTok.URL+"/v1/messages", anthBody, hdrTrial)
+	bt2, _ := io.ReadAll(rt2.Body)
+	rt2.Body.Close()
+	if rt2.StatusCode != http.StatusTooManyRequests || !strings.Contains(string(bt2), `"type":"error"`) || !strings.Contains(string(bt2), "max_tokens") {
+		t.Fatalf("expected Anthropic 429 max_tokens, got %d: %s", rt2.StatusCode, string(bt2))
+	}
+
+	// 5c) max_cost_usd = 0.005 (600*2/1M + 400*10/1M = 0.0052 > 0.005 -> second call trips)
+	traceCost := filepath.Join(t.TempDir(), "cost.jsonl")
+	gwCost, _ := NewServer(&Config{
+		TracePath: traceCost,
+		Upstream:  UpstreamConfig{Protocol: ProtocolOpenAIChat, BaseURL: mockOpenAI.URL},
+		Budget:    BudgetConfig{MaxCostUSD: 0.005},
+	})
+	defer gwCost.Close()
+	srvCost := httptest.NewServer(gwCost)
+	defer srvCost.Close()
+
+	rc1 := postJSON(t, srvCost.URL+"/v1/chat/completions", body, map[string]string{"X-Prism-Trial-ID": "t_cost"})
+	rc1.Body.Close()
+	rc2 := postJSON(t, srvCost.URL+"/v1/chat/completions", body, map[string]string{"X-Prism-Trial-ID": "t_cost"})
+	bc2, _ := io.ReadAll(rc2.Body)
+	rc2.Body.Close()
+	if rc2.StatusCode != http.StatusTooManyRequests || !strings.Contains(string(bc2), "max_cost_usd") {
+		t.Fatalf("expected 429 max_cost_usd, got %d: %s", rc2.StatusCode, string(bc2))
+	}
+
+	// Verify /metrics reports trial summary accurately
+	mResp, err := http.Get(srvCost.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	defer mResp.Body.Close()
+	var metrics struct {
+		Trials map[string]TrialBudgetSnapshot `json:"trials"`
+	}
+	_ = json.NewDecoder(mResp.Body).Decode(&metrics)
+	snap := metrics.Trials["t_cost"]
+	if snap.TotalTokens != 1000 || snap.BudgetTripped != "max_cost_usd" || snap.RejectedRequests != 1 {
+		t.Fatalf("unexpected /metrics snapshot: %+v", snap)
+	}
+
+	// 5d) wall_timeout_sec with synthetic clock
+	baseTime := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	bt := NewBudgetTracker(BudgetConfig{WallTimeoutSec: 60})
+	bt.nowFn = func() time.Time { return baseTime }
+	if _, trip, _ := bt.CheckAndBegin("t_wall", false); trip != "" {
+		t.Fatalf("expected initial request allowed, got %s", trip)
+	}
+	bt.nowFn = func() time.Time { return baseTime.Add(61 * time.Second) }
+	if _, trip, _ := bt.CheckAndBegin("t_wall", false); trip != "wall_timeout_sec" {
+		t.Fatalf("expected wall_timeout_sec trip, got %q", trip)
+	}
+}
+
+// ---- 6. Fault Injection (429, 502, latency, stream_truncate) ---------------
+
+func TestFaultInjection(t *testing.T) {
+	mockOpenAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if stream, _ := body["stream"].(bool); stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			f := w.(http.Flusher)
+			for i := 1; i <= 5; i++ {
+				fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-f\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-5\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"chunk%d \"},\"finish_reason\":null}]}\n\n", i)
+				f.Flush()
+			}
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			f.Flush()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":      "chatcmpl-ok",
+			"object":  "chat.completion",
+			"model":   "gpt-5",
+			"choices": []map[string]any{{"index": 0, "message": map[string]any{"role": "assistant", "content": "ok"}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 5},
+		})
+	}))
+	defer mockOpenAI.Close()
+
+	tracePath := filepath.Join(t.TempDir(), "faults.jsonl")
+	gw, err := NewServer(&Config{
+		DefaultTrialID: "tr_fault",
+		TracePath:      tracePath,
+		Upstream:       UpstreamConfig{Protocol: ProtocolOpenAIChat, BaseURL: mockOpenAI.URL},
+		FaultInjection: FaultInjectionConfig{
+			Enabled: true,
+			Seed:    42,
+			Rules: []FaultRule{
+				{Type: "http_429", OnTurns: []int{1}, RetryAfterSec: 7},
+				{Type: "http_502", OnTurns: []int{2}},
+				{Type: "latency", OnTurns: []int{3}, LatencyMs: 40},
+				{Type: "stream_truncate", OnTurns: []int{4}, TruncateAfterEvents: 2},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer gw.Close()
+	gwSrv := httptest.NewServer(gw)
+	defer gwSrv.Close()
+
+	reqBody := `{"model":"gpt-5","messages":[{"role":"user","content":"ping"}]}`
+
+	// Turn 1: 429 + Retry-After: 7
+	r1 := postJSON(t, gwSrv.URL+"/v1/chat/completions", reqBody, nil)
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusTooManyRequests || r1.Header.Get("Retry-After") != "7" {
+		t.Fatalf("turn 1 expected 429 Retry-After=7, got %d (%q)", r1.StatusCode, r1.Header.Get("Retry-After"))
+	}
+
+	// Turn 2: 502
+	r2 := postJSON(t, gwSrv.URL+"/v1/chat/completions", reqBody, nil)
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusBadGateway {
+		t.Fatalf("turn 2 expected 502, got %d", r2.StatusCode)
+	}
+
+	// Turn 3: 40ms artificial latency + 200 OK
+	t0 := time.Now()
+	r3 := postJSON(t, gwSrv.URL+"/v1/chat/completions", reqBody, nil)
+	r3.Body.Close()
+	if r3.StatusCode != http.StatusOK || time.Since(t0) < 35*time.Millisecond {
+		t.Fatalf("turn 3 expected >=35ms latency + 200, got status=%d dur=%v", r3.StatusCode, time.Since(t0))
+	}
+
+	// Turn 4: stream truncated after 2 events (out of 6)
+	streamBody := `{"model":"gpt-5","stream":true,"messages":[{"role":"user","content":"stream"}]}`
+	r4 := postJSON(t, gwSrv.URL+"/v1/chat/completions", streamBody, nil)
+	evs := collectSSEEvents(t, r4.Body)
+	r4.Body.Close()
+	if len(evs) != 2 {
+		t.Fatalf("turn 4 expected truncated stream with 2 events, got %d", len(evs))
+	}
+
+	recs := readTraceRecords(t, tracePath)
+	if len(recs) != 4 || !strings.Contains(recs[3].Error, "stream truncated") {
+		t.Fatalf("expected 4 fault traces with stream truncated error, got %+v", recs)
+	}
+}
+
+// ---- 7. llm_trace.jsonl Full Schema, Concurrency & Ops Endpoints -----------
+
+func TestTraceSchemaConcurrencyAndOpsEndpoints(t *testing.T) {
+	mockUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":      "chatcmpl-c",
+			"object":  "chat.completion",
+			"model":   "gpt-5-codex",
+			"choices": []map[string]any{{"index": 0, "message": map[string]any{"role": "assistant", "content": "ok"}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"prompt_tokens": 100, "completion_tokens": 20},
+		})
+	}))
+	defer mockUpstream.Close()
+
+	// Write a YAML config and test LoadConfig end-to-end
+	tmpDir := t.TempDir()
+	tracePath := filepath.Join(tmpDir, "{trial_id}", "llm_trace.jsonl")
+	cfgYAML := fmt.Sprintf(`
+listen_addr: "127.0.0.1:0"
+default_trial_id: "tr_yaml"
+trace_path: %q
+upstream:
+  protocol: "openai_chat"
+  base_url: %q
+  model: "gpt-5-codex"
+models:
+  - id: "gpt-5-codex"
+    owned_by: "openai"
+`, tracePath, mockUpstream.URL)
+	cfgFile := filepath.Join(tmpDir, "gateway.yaml")
+	if err := os.WriteFile(cfgFile, []byte(cfgYAML), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := LoadConfig(cfgFile)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	gw, err := NewServer(cfg)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer gw.Close()
+	gwSrv := httptest.NewServer(gw)
+	defer gwSrv.Close()
+
+	// Check /healthz and /v1/models
+	hz, err := http.Get(gwSrv.URL + "/healthz")
+	if err != nil || hz.StatusCode != http.StatusOK {
+		t.Fatalf("GET /healthz failed: err=%v status=%v", err, hz)
+	}
+	hz.Body.Close()
+
+	md, err := http.Get(gwSrv.URL + "/v1/models")
+	if err != nil || md.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/models failed: err=%v", err)
+	}
+	mdBytes, _ := io.ReadAll(md.Body)
+	md.Body.Close()
+	if !strings.Contains(string(mdBytes), `"gpt-5-codex"`) {
+		t.Fatalf("expected gpt-5-codex in /v1/models, got %s", string(mdBytes))
+	}
+
+	// Fire 12 concurrent requests to verify thread-safe JSONL writes & monotonic seq
+	const N = 12
+	var wg sync.WaitGroup
+	wg.Add(N)
+	for i := 0; i < N; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			body := fmt.Sprintf(`{"model":"gpt-5-codex","messages":[{"role":"user","content":"req %d"}]}`, idx)
+			resp := postJSON(t, gwSrv.URL+"/v1/chat/completions", body, nil)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("concurrent req %d failed: %d", idx, resp.StatusCode)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Verify exact JSONL keys per docs/contracts.md Section 2.4
+	resolvedTrace := filepath.Join(tmpDir, "tr_yaml", "llm_trace.jsonl")
+	rawLines, err := os.ReadFile(resolvedTrace)
+	if err != nil {
+		t.Fatalf("read trace: %v", err)
+	}
+	lines := bytes.Split(bytes.TrimSpace(rawLines), []byte("\n"))
+	if len(lines) != N {
+		t.Fatalf("expected %d JSONL lines, got %d", N, len(lines))
+	}
+
+	requiredKeys := []string{
+		"seq", "ts", "trial_id", "stream", "turn", "request_id",
+		"client_protocol", "upstream_protocol", "model", "upstream_model",
+		"is_auxiliary", "prompt_mutations", "stripped_tools",
+		"ttft_ms", "duration_ms", "input_tokens", "output_tokens", "cached_tokens",
+		"cost_usd", "stop_reason", "status_code", "budget_tripped",
+		"request_preview", "response_preview", "tool_calls", "error",
+	}
+	for i, line := range lines {
+		var obj map[string]any
+		if err := json.Unmarshal(line, &obj); err != nil {
+			t.Fatalf("line %d invalid JSON: %v", i, err)
+		}
+		for _, k := range requiredKeys {
+			if _, ok := obj[k]; !ok {
+				t.Errorf("line %d missing required contract field %q", i, k)
+			}
+		}
+		if obj["stream"] != "llm" {
+			t.Errorf("line %d expected stream=llm, got %v", i, obj["stream"])
+		}
+		if int(obj["seq"].(float64)) != i+1 {
+			t.Errorf("line %d expected monotonic seq=%d, got %v", i, i+1, obj["seq"])
+		}
+	}
+}

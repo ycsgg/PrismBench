@@ -1,0 +1,26 @@
+id: codex-cli
+kind: harness
+name: OpenAI Codex CLI
+description: Declarative HarnessDock adapter for OpenAI Codex CLI (headless exec routed through Model Gateway Responses API)
+tags: ["cli", "blackbox", "openai"]
+spec:
+  image: "prismbench/harness-codex-cli:v0"
+  model_binding:
+    protocol: openai_responses
+    base_url_env: OPENAI_BASE_URL
+    api_key_env: OPENAI_API_KEY
+    model_env: OPENAI_MODEL
+  context_projection:
+    instruction_file: "/workspace/AGENTS.md"
+    skills_dir: "/root/.codex/skills"
+    mcp_config_path: "/root/.codex/config.toml"
+  toolbus_attach:
+    socket_mount: "/run/toolbus"
+    shims_bin: "/opt/tool-shims/bin"
+    profile_hook: "/etc/profile.d/tooldock.sh"
+  invoke_cmd:
+    - "codex"
+    - "exec"
+    - "--full-auto"
+    - "--skip-git-repo-check"
+    - "{{instruction}}"

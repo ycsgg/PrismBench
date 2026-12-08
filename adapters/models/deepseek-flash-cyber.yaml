@@ -1,0 +1,16 @@
+id: deepseek-flash-cyber
+kind: model
+name: DeepSeek Flash Cyber (Magpie)
+description: Local magpie gateway model dpsk-modelhub/deepseek-flash-cyber (supports OpenAI Chat, Responses, and Anthropic Messages)
+tags: ["deepseek", "cyber", "magpie", "local"]
+spec:
+  provider: magpie
+  upstream_protocol: openai_chat
+  base_url: "http://host.docker.internal:3425/v1"
+  api_key: "magpie"
+  upstream_model: "dpsk-modelhub/deepseek-flash-cyber"
+  pricing_per_1m_usd:
+    input: 0.15
+    output: 0.60
+    cached_input: 0.003
+  strip_server_tools: ["web_search", "web_fetch", "web_search_preview"]

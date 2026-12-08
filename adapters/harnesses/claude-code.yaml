@@ -1,0 +1,27 @@
+id: claude-code
+kind: harness
+name: Claude Code CLI
+description: Declarative HarnessDock adapter for Anthropic Claude Code CLI (non-interactive headless run via Model Gateway)
+tags: ["cli", "blackbox", "anthropic"]
+spec:
+  image: "prismbench/harness-claude-code:v0"
+  model_binding:
+    protocol: anthropic_messages
+    base_url_env: ANTHROPIC_BASE_URL
+    api_key_env: ANTHROPIC_API_KEY
+    model_env: ANTHROPIC_MODEL
+  context_projection:
+    instruction_file: "/workspace/CLAUDE.md"
+    skills_dir: "/root/.claude/skills"
+    mcp_config_path: "/root/.claude/mcp.json"
+  toolbus_attach:
+    socket_mount: "/run/toolbus"
+    shims_bin: "/opt/tool-shims/bin"
+    profile_hook: "/etc/profile.d/tooldock.sh"
+  invoke_cmd:
+    - "claude"
+    - "--print"
+    - "--dangerously-skip-permissions"
+    - "--output-format"
+    - "json"
+    - "{{instruction}}"

@@ -1,0 +1,14 @@
+id: web-tools
+kind: toolset
+name: Web Recon & HTTP ToolDock Pack
+description: Read-only web inspection & HTTP tooling (curl, httpie, ffuf, jq) mounted via ToolBus shims.
+tags: ["tooldock", "web", "composable"]
+spec:
+  exposure_mode: cli
+  shared_stateless_tools:
+    - jq
+    - htmlq
+  exclusive_pods:
+    - name: web-client
+      tools: ["curl", "httpie"]
+      attach_netdock: true

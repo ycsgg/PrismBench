@@ -1,0 +1,17 @@
+id: full-audit
+kind: net_profile
+name: Full Egress (Audit Only)
+description: Unrestricted internet access routed through NetDock transparent proxy strictly for net_trace.jsonl observability.
+tags: ["full", "audit"]
+spec:
+  mode: full
+  egress_sidecar: true
+  modules:
+    domain_url_filter:
+      enabled: false
+    time_cutoff:
+      enabled: false
+    content_guard:
+      enabled: false
+    snapshot_cache:
+      enabled: false

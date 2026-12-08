@@ -1,0 +1,1267 @@
+import React, { useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Anchor,
+  Check,
+  Copy,
+  FileCode,
+  GitBranch,
+  Layers,
+  Lock,
+  Plus,
+  Rocket,
+  Shield,
+  Sliders,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  isComposableDock,
+  type AnyAsset,
+  type AssetEnvelope,
+  type ComposableDockConfig,
+  type ComposableDockKind,
+  type DockKind,
+  type ExcludeRule,
+  type ExclusiveDockKind,
+  type ExperimentConfig,
+  type FormulaFactor,
+  type ManifestLock,
+  type NetProfileSpec,
+} from '../types/prism';
+import { DOCK_META, DOCK_ORDER } from '../data/dockMeta';
+import {
+  PRESET_COMPOSE_ABLATE,
+  PRESET_G1_G4,
+  PRESET_VARIANTS,
+} from '../data/mockRuns';
+import { compileExperimentMatrix, serializeExperimentYaml } from '../utils/compiler';
+import { ContainerBlock, type SelectionState } from '../components/ContainerBlock';
+import { useI18n } from '../i18n';
+
+interface BuilderViewProps {
+  catalog: Record<DockKind, AnyAsset[]>;
+  config: ExperimentConfig;
+  onChangeConfig: (next: ExperimentConfig) => void;
+  onLaunchJob: (config: ExperimentConfig, lock: ManifestLock, yamlText: string) => void;
+}
+
+export const BuilderView: React.FC<BuilderViewProps> = ({
+  catalog,
+  config,
+  onChangeConfig,
+  onLaunchJob,
+}) => {
+  const { t, dockShort, dockLabel } = useI18n();
+  const [pickerDock, setPickerDock] = useState<DockKind>('toolset');
+  const [activeVariantIdxByDock, setActiveVariantIdxByDock] = useState<
+    Record<ComposableDockKind, number>
+  >({
+    toolset: 0,
+    context: 0,
+    prompt: 0,
+  });
+  const [outputTab, setOutputTab] = useState<'yaml' | 'lock'>('yaml');
+  const [copied, setCopied] = useState(false);
+
+  const [exAxisA, setExAxisA] = useState<DockKind>('net_profile');
+  const [exValA, setExValA] = useState<string>('filtered-vcr');
+  const [exAxisB, setExAxisB] = useState<DockKind>('context');
+  const [exValB, setExValB] = useState<string>('preloaded-migration-docs');
+
+  const yamlText = useMemo(() => serializeExperimentYaml(config), [config]);
+  const lock = useMemo(() => compileExperimentMatrix(config, catalog), [config, catalog]);
+
+  // --- Exclusive Dock Mutations ---
+  const toggleExclusiveAsset = (kind: ExclusiveDockKind, id: string) => {
+    const curr = config.sweep[kind];
+    const nextList = curr.includes(id) ? curr.filter((x) => x !== id) : [...curr, id];
+    onChangeConfig({
+      ...config,
+      sweep: {
+        ...config.sweep,
+        [kind]: nextList,
+      },
+    });
+  };
+
+  // --- Composable Dock Mutations ---
+  const updateComposable = (
+    kind: ComposableDockKind,
+    updater: (prev: ComposableDockConfig) => ComposableDockConfig
+  ) => {
+    onChangeConfig({
+      ...config,
+      compose: {
+        ...config.compose,
+        [kind]: updater(config.compose[kind]),
+      },
+    });
+  };
+
+  const handleComposableCardClick = (kind: ComposableDockKind, id: string) => {
+    const cfg = config.compose[kind];
+    if (cfg.mode === 'variants') {
+      const activeIdx = Math.min(
+        activeVariantIdxByDock[kind],
+        Math.max(0, cfg.variants.length - 1)
+      );
+      const activeVar = cfg.variants[activeIdx];
+      if (!activeVar) return;
+      updateComposable(kind, (prev) => ({
+        ...prev,
+        variants: prev.variants.map((v, idx) =>
+          idx !== activeIdx
+            ? v
+            : {
+                ...v,
+                items: v.items.includes(id)
+                  ? v.items.filter((x) => x !== id)
+                  : [...v.items, id],
+              }
+        ),
+      }));
+      return;
+    }
+
+    // mount_ablate mode:
+    // unselected -> mounted; mounted -> unselected; ablated -> unselected
+    updateComposable(kind, (prev) => {
+      if (prev.mount.includes(id)) {
+        return { ...prev, mount: prev.mount.filter((x) => x !== id) };
+      }
+      if (prev.ablate.includes(id)) {
+        return { ...prev, ablate: prev.ablate.filter((x) => x !== id) };
+      }
+      return { ...prev, mount: [...prev.mount, id] };
+    });
+  };
+
+  const toggleMountVsAblate = (kind: ComposableDockKind, id: string) => {
+    updateComposable(kind, (prev) => {
+      if (prev.mount.includes(id)) {
+        return {
+          ...prev,
+          mount: prev.mount.filter((x) => x !== id),
+          ablate: prev.ablate.includes(id) ? prev.ablate : [...prev.ablate, id],
+        };
+      }
+      if (prev.ablate.includes(id)) {
+        return {
+          ...prev,
+          ablate: prev.ablate.filter((x) => x !== id),
+          mount: prev.mount.includes(id) ? prev.mount : [...prev.mount, id],
+        };
+      }
+      return prev;
+    });
+  };
+
+  const addVariant = (kind: ComposableDockKind) => {
+    const cfg = config.compose[kind];
+    const nextNum = cfg.variants.length + 1;
+    const baseItems = cfg.mount.length > 0 ? [...cfg.mount] : [];
+    const newId = `v_${Date.now().toString(36)}`;
+    updateComposable(kind, (prev) => ({
+      ...prev,
+      variants: [
+        ...prev.variants,
+        {
+          id: newId,
+          name: `${t.builder.variantDefaultPrefix} ${nextNum}`,
+          items: baseItems,
+        },
+      ],
+    }));
+    setActiveVariantIdxByDock((prev) => ({ ...prev, [kind]: cfg.variants.length }));
+  };
+
+  const deleteVariant = (kind: ComposableDockKind, idx: number) => {
+    const cfg = config.compose[kind];
+    if (cfg.variants.length <= 1) return;
+    updateComposable(kind, (prev) => ({
+      ...prev,
+      variants: prev.variants.filter((_, i) => i !== idx),
+    }));
+    setActiveVariantIdxByDock((prev) => ({
+      ...prev,
+      [kind]: Math.max(0, Math.min(prev[kind], cfg.variants.length - 2)),
+    }));
+  };
+
+  const renameVariant = (kind: ComposableDockKind, idx: number, name: string) => {
+    updateComposable(kind, (prev) => ({
+      ...prev,
+      variants: prev.variants.map((v, i) => (i === idx ? { ...v, name } : v)),
+    }));
+  };
+
+  // --- Exclude Rules ---
+  const addExcludeRule = () => {
+    if (exAxisA === exAxisB || !exValA || !exValB) return;
+    const rule: ExcludeRule = { [exAxisA]: exValA, [exAxisB]: exValB };
+    onChangeConfig({
+      ...config,
+      exclude: [...config.exclude, rule],
+    });
+  };
+
+  const removeExcludeRule = (idx: number) => {
+    onChangeConfig({
+      ...config,
+      exclude: config.exclude.filter((_, i) => i !== idx),
+    });
+  };
+
+  const handleCopy = () => {
+    const text = outputTab === 'yaml' ? yamlText : JSON.stringify(lock, null, 2);
+    navigator.clipboard?.writeText(text);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1400);
+  };
+
+  const applyPreset = (preset: ExperimentConfig, focusDock: DockKind) => {
+    onChangeConfig(JSON.parse(JSON.stringify(preset)) as ExperimentConfig);
+    setPickerDock(focusDock);
+    setActiveVariantIdxByDock({ toolset: 0, context: 0, prompt: 0 });
+  };
+
+  // Selected assets for Bench Assembly
+  const selectedModels = catalog.model.filter((a) => config.sweep.model.includes(a.id));
+  const selectedNets = catalog.net_profile.filter((a) =>
+    config.sweep.net_profile.includes(a.id)
+  ) as AssetEnvelope<NetProfileSpec>[];
+  const selectedHarnesses = catalog.harness.filter((a) => config.sweep.harness.includes(a.id));
+  const selectedBenchmarks = catalog.benchmark.filter((a) => config.sweep.benchmark.includes(a.id));
+
+  const netLedState = {
+    DOM: selectedNets.some((n) => n.spec.switches.domain_url_filter),
+    CUT: selectedNets.some((n) => n.spec.switches.time_cutoff),
+    GRD: selectedNets.some((n) => n.spec.switches.content_guard),
+    VCR: selectedNets.some((n) => n.spec.switches.snapshot_cache),
+  };
+
+  const activeComposableCfg = isComposableDock(pickerDock)
+    ? config.compose[pickerDock]
+    : null;
+  const activeVarIdx =
+    isComposableDock(pickerDock) && activeComposableCfg
+      ? Math.min(
+          activeVariantIdxByDock[pickerDock],
+          Math.max(0, activeComposableCfg.variants.length - 1)
+        )
+      : 0;
+  const activeVariant =
+    activeComposableCfg && activeComposableCfg.mode === 'variants'
+      ? activeComposableCfg.variants[activeVarIdx]
+      : null;
+
+  const formatFormulaPill = (f: FormulaFactor): string => {
+    const name = dockShort(f.kind);
+    if (!f.isComposable) {
+      return `${name} (${f.factor})`;
+    }
+    if (f.mode === 'variants') {
+      return `${name} (${f.variantCount} ${t.builder.formulaVariants} · ×${f.factor})`;
+    }
+    if (f.ablateCount > 0 && f.mountCount > 0) {
+      return `${name} (${t.builder.formulaMounted} ${f.mountCount} + ±${f.ablateCount} · ×${f.factor})`;
+    }
+    if (f.ablateCount > 0) {
+      return `${name} (±${f.ablateCount} · ×${f.factor})`;
+    }
+    if (f.mountCount > 0) {
+      return `${name} (${t.builder.formulaMounted} ${f.mountCount} ${t.builder.formulaItems} · ×1)`;
+    }
+    return `${name} (${t.builder.formulaDefault} · ×1)`;
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Top Preset & Compile Bar */}
+      <div className="surface-card rounded-xl p-4 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[12.5px] font-semibold text-[var(--pb-text-muted)]">
+              {t.builder.presetsLabel}:
+            </span>
+            <button
+              onClick={() => applyPreset(PRESET_COMPOSE_ABLATE, 'toolset')}
+              className="px-3 py-1.5 rounded-lg border border-violet-200 dark:border-violet-800 bg-violet-50 dark:bg-violet-950/50 hover:bg-violet-100 text-violet-700 dark:text-violet-300 text-[12.5px] font-semibold transition cursor-pointer"
+            >
+              {t.builder.presetCompose}
+            </button>
+            <button
+              onClick={() => applyPreset(PRESET_G1_G4, 'net_profile')}
+              className="px-3 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 text-blue-700 dark:text-blue-300 text-[12.5px] font-semibold transition cursor-pointer"
+            >
+              {t.builder.presetG1G4}
+            </button>
+            <button
+              onClick={() => applyPreset(PRESET_VARIANTS, 'toolset')}
+              className="px-3 py-1.5 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] hover:border-blue-400 text-[var(--pb-text)] text-[12.5px] font-semibold transition cursor-pointer"
+            >
+              {t.builder.presetVariants}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3.5">
+            <div className="text-right font-mono text-[12px] tabular-nums">
+              <div className="text-[var(--pb-text)] font-bold text-[14px]">
+                {lock.trial_count} {t.builder.trialsSummary}
+              </div>
+              <div className="text-amber-700 dark:text-amber-400">
+                {t.builder.maxCeiling}: ${lock.estimated_max_cost_usd.toFixed(2)}
+              </div>
+            </div>
+
+            <button
+              disabled={lock.trial_count === 0}
+              onClick={() => onLaunchJob(config, lock, yamlText)}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white text-[13px] font-semibold transition cursor-pointer"
+            >
+              <Rocket className="w-4 h-4" />
+              {t.builder.btnCompileLaunch}
+            </button>
+          </div>
+        </div>
+
+        {/* Transparent Live Multiplication Formula Bar */}
+        <div className="pt-3 border-t border-[var(--pb-border)] flex flex-wrap items-center gap-1.5 text-[12px]">
+          <span className="text-[11.5px] font-semibold text-[var(--pb-text-muted)] mr-1">
+            {t.builder.formulaTitle}:
+          </span>
+          {lock.formula_factors.map((f, idx) => {
+            const meta = DOCK_META[f.kind];
+            return (
+              <React.Fragment key={f.kind}>
+                {idx > 0 && (
+                  <span className="font-mono text-[var(--pb-text-muted)] font-bold">×</span>
+                )}
+                <button
+                  onClick={() => setPickerDock(f.kind)}
+                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md font-mono text-[11.5px] border transition cursor-pointer ${
+                    f.factor === 0
+                      ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-300 text-rose-700 dark:text-rose-300 font-bold'
+                      : f.factor > 1
+                        ? meta.badgeClass
+                        : 'bg-[var(--pb-surface-2)] border-[var(--pb-border)] text-[var(--pb-text-secondary)] hover:border-slate-400'
+                  }`}
+                >
+                  <span
+                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                    style={{ backgroundColor: meta.hex }}
+                  />
+                  <span>{formatFormulaPill(f)}</span>
+                </button>
+              </React.Fragment>
+            );
+          })}
+
+          {config.repeats > 1 && (
+            <>
+              <span className="font-mono text-[var(--pb-text-muted)] font-bold">×</span>
+              <span className="px-2 py-0.5 rounded-md font-mono text-[11.5px] bg-[var(--pb-surface-2)] border border-[var(--pb-border)] text-[var(--pb-text-secondary)]">
+                {t.builder.formulaRepeats} ({config.repeats})
+              </span>
+            </>
+          )}
+
+          {lock.excluded_count > 0 && (
+            <span className="px-2 py-0.5 rounded-md font-mono text-[11.5px] bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300">
+              − {t.builder.excludedDetail} {lock.excluded_count}
+            </span>
+          )}
+
+          <span className="font-mono font-bold text-[12.5px] text-blue-700 dark:text-blue-400 ml-1 tabular-nums">
+            = {lock.trial_count} {t.builder.trialsSummary}
+          </span>
+        </div>
+      </div>
+
+      {/* Main Split: Left Picker + Controls | Right Bench Assembly + YAML/Lock */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+        {/* LEFT COLUMN */}
+        <div className="xl:col-span-6 space-y-5">
+          {/* Experiment Metadata */}
+          <div className="surface-card rounded-xl p-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label className="block text-[12px] font-semibold text-[var(--pb-text-muted)] mb-1.5">
+                  {t.builder.expName}
+                </label>
+                <input
+                  value={config.name}
+                  onChange={(e) => onChangeConfig({ ...config, name: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] text-[var(--pb-text)] focus:outline-none focus:border-blue-600"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[12px] font-semibold text-[var(--pb-text-muted)] mb-1.5">
+                    {t.builder.repeats}
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={10}
+                    value={config.repeats}
+                    onChange={(e) =>
+                      onChangeConfig({ ...config, repeats: Math.max(1, Number(e.target.value) || 1) })
+                    }
+                    className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[12px] font-semibold text-[var(--pb-text-muted)] mb-1.5">
+                    {t.builder.concurrency}
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={32}
+                    value={config.concurrency}
+                    onChange={(e) =>
+                      onChangeConfig({
+                        ...config,
+                        concurrency: Math.max(1, Number(e.target.value) || 1),
+                      })
+                    }
+                    className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* 7-Dock Interactive Component Picker */}
+          <div className="surface-card rounded-xl p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Anchor className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <h3 className="text-[14px] font-bold">{t.builder.pickerTitle}</h3>
+              </div>
+
+              {/* Composable Mode Switch (only shown for toolset / context / prompt) */}
+              {isComposableDock(pickerDock) && activeComposableCfg && (
+                <div className="inline-flex items-center rounded-lg p-0.5 border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)]">
+                  <button
+                    onClick={() =>
+                      updateComposable(pickerDock, (prev) => ({
+                        ...prev,
+                        mode: 'mount_ablate',
+                      }))
+                    }
+                    className={`px-2.5 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
+                      activeComposableCfg.mode === 'mount_ablate'
+                        ? 'text-white'
+                        : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+                    }`}
+                    style={
+                      activeComposableCfg.mode === 'mount_ablate'
+                        ? { backgroundColor: DOCK_META[pickerDock].hex }
+                        : undefined
+                    }
+                  >
+                    {t.builder.modeMountAblate}
+                  </button>
+                  <button
+                    onClick={() =>
+                      updateComposable(pickerDock, (prev) => ({
+                        ...prev,
+                        mode: 'variants',
+                        variants:
+                          prev.variants.length > 0
+                            ? prev.variants
+                            : [
+                                {
+                                  id: 'v1',
+                                  name: `${t.builder.variantDefaultPrefix} 1`,
+                                  items: [...prev.mount],
+                                },
+                                {
+                                  id: 'v2',
+                                  name: `${t.builder.variantDefaultPrefix} 2`,
+                                  items: [...prev.mount, ...prev.ablate],
+                                },
+                              ],
+                      }))
+                    }
+                    className={`px-2.5 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
+                      activeComposableCfg.mode === 'variants'
+                        ? 'text-white'
+                        : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+                    }`}
+                    style={
+                      activeComposableCfg.mode === 'variants'
+                        ? { backgroundColor: DOCK_META[pickerDock].hex }
+                        : undefined
+                    }
+                  >
+                    {t.builder.modeVariants}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* 7 Dock Tabs with clear 互斥 / 可叠加 tags */}
+            <div className="flex flex-wrap gap-2">
+              {DOCK_ORDER.map((kind) => {
+                const m = DOCK_META[kind];
+                const composable = isComposableDock(kind);
+                const active = pickerDock === kind;
+                const factorInfo = lock.formula_factors.find((f) => f.kind === kind);
+                const badgeNum = composable
+                  ? factorInfo?.mode === 'variants'
+                    ? `${factorInfo.variantCount}V`
+                    : `${(factorInfo?.mountCount ?? 0) + (factorInfo?.ablateCount ?? 0)}`
+                  : `${factorInfo?.selectedCount ?? 0}`;
+
+                return (
+                  <button
+                    key={kind}
+                    onClick={() => setPickerDock(kind)}
+                    style={
+                      active
+                        ? { backgroundColor: m.hex, borderColor: m.hex }
+                        : undefined
+                    }
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-[12.5px] font-semibold transition cursor-pointer ${
+                      active
+                        ? 'text-white'
+                        : 'border-[var(--pb-border)] bg-[var(--pb-surface-2)] text-[var(--pb-text-secondary)] hover:border-slate-400'
+                    }`}
+                  >
+                    <span
+                      className="w-2 h-2 rounded-[2px]"
+                      style={{ backgroundColor: active ? '#FFFFFF' : m.hex }}
+                    />
+                    <span>{dockShort(kind)}</span>
+                    <span
+                      className={`text-[10.5px] px-1.5 py-0.2 rounded font-medium ${
+                        active
+                          ? 'bg-white/20 text-white'
+                          : 'bg-slate-200/75 dark:bg-slate-700 text-[var(--pb-text-muted)]'
+                      }`}
+                    >
+                      {composable ? t.builder.tagComposable : t.builder.tagExclusive}
+                    </span>
+                    <span
+                      className={`font-mono text-[11px] px-1.5 py-0.2 rounded tabular-nums ${
+                        !composable && (factorInfo?.selectedCount ?? 0) === 0
+                          ? 'bg-rose-100 text-rose-700'
+                          : active
+                            ? 'bg-black/20 text-white'
+                            : 'bg-slate-200/80 dark:bg-slate-700 text-[var(--pb-text)]'
+                      }`}
+                    >
+                      {badgeNum}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Mode Helper Hint */}
+            <div className="text-[12.5px] text-[var(--pb-text-muted)] px-3 py-2 rounded-lg bg-[var(--pb-surface-2)] border border-[var(--pb-border)]">
+              {!isComposableDock(pickerDock)
+                ? t.builder.pickerHintExclusive
+                : activeComposableCfg?.mode === 'variants'
+                  ? t.builder.pickerHintVariants
+                  : t.builder.pickerHintMountAblate}
+            </div>
+
+            {/* Variants Bar (only in Variants mode for Composable Docks) */}
+            {isComposableDock(pickerDock) &&
+              activeComposableCfg &&
+              activeComposableCfg.mode === 'variants' && (
+                <div className="rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {activeComposableCfg.variants.map((v, idx) => {
+                      const isCur = idx === activeVarIdx;
+                      return (
+                        <div
+                          key={v.id}
+                          className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[12px] font-semibold transition ${
+                            isCur
+                              ? 'text-white border-transparent'
+                              : 'bg-[var(--pb-surface)] border-[var(--pb-border)] text-[var(--pb-text-secondary)] hover:border-slate-400'
+                          }`}
+                          style={
+                            isCur ? { backgroundColor: DOCK_META[pickerDock].hex } : undefined
+                          }
+                        >
+                          <button
+                            onClick={() =>
+                              setActiveVariantIdxByDock((prev) => ({
+                                ...prev,
+                                [pickerDock]: idx,
+                              }))
+                            }
+                            className="cursor-pointer inline-flex items-center gap-1.5"
+                          >
+                            <GitBranch className="w-3 h-3" />
+                            <span>{v.name}</span>
+                            <span className="font-mono text-[11px] opacity-80">
+                              ({v.items.length})
+                            </span>
+                          </button>
+                          {activeComposableCfg.variants.length > 1 && (
+                            <button
+                              onClick={() => deleteVariant(pickerDock, idx)}
+                              className={`ml-0.5 p-0.5 rounded hover:bg-black/15 cursor-pointer ${
+                                isCur ? 'text-white/90' : 'text-slate-400 hover:text-rose-600'
+                              }`}
+                              title="Delete variant"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+
+                    <button
+                      onClick={() => addVariant(pickerDock)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-dashed border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-blue-500 text-[12px] font-semibold text-blue-700 dark:text-blue-400 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      {t.builder.addVariant}
+                    </button>
+                  </div>
+
+                  {activeVariant && (
+                    <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-[var(--pb-border)]">
+                      <input
+                        value={activeVariant.name}
+                        onChange={(e) => renameVariant(pickerDock, activeVarIdx, e.target.value)}
+                        className="px-2.5 py-1 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] text-[12.5px] font-semibold w-52 focus:outline-none focus:border-blue-600"
+                      />
+                      <span className="text-[12px] text-[var(--pb-text-muted)]">
+                        {activeVariant.items.length === 0
+                          ? t.builder.variantEmptyHint
+                          : `${t.builder.variantItemsLabel}: ${activeVariant.items.join(' + ')}`}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+            {/* Container Cards for Selected Dock */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {catalog[pickerDock].map((asset) => {
+                if (!isComposableDock(pickerDock)) {
+                  const isSelected = config.sweep[pickerDock].includes(asset.id);
+                  return (
+                    <ContainerBlock
+                      key={asset.id}
+                      kind={pickerDock}
+                      id={asset.id}
+                      name={asset.name}
+                      subtitle={asset.description}
+                      sha256={asset.sha256}
+                      selectionState={isSelected ? 'mounted' : 'unselected'}
+                      selectable
+                      statusLabel={isSelected ? t.builder.dockedTag : t.builder.inYardTag}
+                      statusTone={isSelected ? 'spectral' : 'neutral'}
+                      onClick={() => toggleExclusiveAsset(pickerDock, asset.id)}
+                    />
+                  );
+                }
+
+                // Composable Dock card
+                const cfg = config.compose[pickerDock];
+                if (cfg.mode === 'variants') {
+                  const inVar = activeVariant?.items.includes(asset.id) ?? false;
+                  return (
+                    <ContainerBlock
+                      key={asset.id}
+                      kind={pickerDock}
+                      id={asset.id}
+                      name={asset.name}
+                      subtitle={asset.description}
+                      sha256={asset.sha256}
+                      selectionState={inVar ? 'mounted' : 'unselected'}
+                      selectable
+                      statusLabel={inVar ? t.builder.mountedTag : t.builder.inYardTag}
+                      statusTone={inVar ? 'spectral' : 'neutral'}
+                      onClick={() => handleComposableCardClick(pickerDock, asset.id)}
+                    />
+                  );
+                }
+
+                // mount_ablate mode: 3 unmistakable states + direct inline ± toggle
+                const isMounted = cfg.mount.includes(asset.id);
+                const isAblated = cfg.ablate.includes(asset.id);
+                const selState: SelectionState = isAblated
+                  ? 'ablated'
+                  : isMounted
+                    ? 'mounted'
+                    : 'unselected';
+                const statusText = isAblated
+                  ? t.builder.ablatedTag
+                  : isMounted
+                    ? t.builder.mountedTag
+                    : t.builder.inYardTag;
+
+                return (
+                  <ContainerBlock
+                    key={asset.id}
+                    kind={pickerDock}
+                    id={asset.id}
+                    name={asset.name}
+                    subtitle={asset.description}
+                    sha256={asset.sha256}
+                    selectionState={selState}
+                    selectable
+                    statusLabel={statusText}
+                    statusTone={selState === 'unselected' ? 'neutral' : 'spectral'}
+                    onClick={() => handleComposableCardClick(pickerDock, asset.id)}
+                    footerSlot={
+                      selState !== 'unselected' ? (
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-[11px] text-[var(--pb-text-muted)]">
+                            {isAblated ? 'off / on (×2)' : 'stacked (×1)'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => toggleMountVsAblate(pickerDock, asset.id)}
+                            className="px-2.5 py-1 rounded-md text-[11.5px] font-semibold border transition cursor-pointer bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800"
+                            style={{
+                              borderColor: DOCK_META[pickerDock].hex,
+                              color: DOCK_META[pickerDock].hex,
+                            }}
+                          >
+                            {isAblated ? t.builder.btnSetMounted : t.builder.btnSetAblate}
+                          </button>
+                        </div>
+                      ) : undefined
+                    }
+                  />
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Exclude Rules & Hard Budget */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="surface-card rounded-xl p-4 space-y-3">
+              <div className="flex items-center gap-2 text-[13px] font-bold">
+                <Shield className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                {t.builder.excludeTitle} ({config.exclude.length})
+              </div>
+
+              <div className="space-y-2">
+                {config.exclude.map((rule, idx) => (
+                  <div
+                    key={idx}
+                    className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[var(--pb-surface-2)] border border-[var(--pb-border)] font-mono text-[11.5px]"
+                  >
+                    <span className="break-all">
+                      {Object.entries(rule)
+                        .map(([k, v]) => `${k}=${v}`)
+                        .join(' ∧ ')}
+                    </span>
+                    <button
+                      onClick={() => removeExcludeRule(idx)}
+                      className="text-rose-600 hover:text-rose-500 cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))}
+                {config.exclude.length === 0 && (
+                  <div className="text-[12.5px] text-[var(--pb-text-muted)]">
+                    {t.builder.fullCartesian}
+                  </div>
+                )}
+              </div>
+
+              <div className="pt-2.5 border-t border-[var(--pb-border)] space-y-2">
+                <div className="grid grid-cols-2 gap-2">
+                  <select
+                    value={exAxisA}
+                    onChange={(e) => {
+                      const k = e.target.value as DockKind;
+                      setExAxisA(k);
+                      setExValA(catalog[k][0]?.id ?? '');
+                    }}
+                    className="px-2 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px]"
+                  >
+                    {DOCK_ORDER.map((k) => (
+                      <option key={k} value={k}>
+                        {k}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={exValA}
+                    onChange={(e) => setExValA(e.target.value)}
+                    className="px-2 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px]"
+                  >
+                    {catalog[exAxisA].map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.id}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <select
+                    value={exAxisB}
+                    onChange={(e) => {
+                      const k = e.target.value as DockKind;
+                      setExAxisB(k);
+                      setExValB(catalog[k][0]?.id ?? '');
+                    }}
+                    className="px-2 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px]"
+                  >
+                    {DOCK_ORDER.map((k) => (
+                      <option key={k} value={k}>
+                        {k}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={exValB}
+                    onChange={(e) => setExValB(e.target.value)}
+                    className="px-2 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px]"
+                  >
+                    {catalog[exAxisB].map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.id}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <button
+                  onClick={addExcludeRule}
+                  className="w-full inline-flex items-center justify-center gap-1.5 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] hover:border-blue-500 text-[12.5px] font-semibold cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  {t.builder.btnAddExclude}
+                </button>
+              </div>
+            </div>
+
+            <div className="surface-card rounded-xl p-4 space-y-3">
+              <div className="flex items-center gap-2 text-[13px] font-bold">
+                <Sliders className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                {t.builder.budgetTitle}
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-mono text-[11.5px] text-[var(--pb-text-muted)] mb-1">
+                    max_turns
+                  </label>
+                  <input
+                    type="number"
+                    value={config.budget.max_turns}
+                    onChange={(e) =>
+                      onChangeConfig({
+                        ...config,
+                        budget: { ...config.budget, max_turns: Number(e.target.value) || 10 },
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block font-mono text-[11.5px] text-[var(--pb-text-muted)] mb-1">
+                    max_tokens
+                  </label>
+                  <input
+                    type="number"
+                    step={10000}
+                    value={config.budget.max_tokens}
+                    onChange={(e) =>
+                      onChangeConfig({
+                        ...config,
+                        budget: { ...config.budget, max_tokens: Number(e.target.value) || 50000 },
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block font-mono text-[11.5px] text-[var(--pb-text-muted)] mb-1">
+                    max_cost_usd ($)
+                  </label>
+                  <input
+                    type="number"
+                    step={0.5}
+                    value={config.budget.max_cost_usd}
+                    onChange={(e) =>
+                      onChangeConfig({
+                        ...config,
+                        budget: { ...config.budget, max_cost_usd: Number(e.target.value) || 1.0 },
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block font-mono text-[11.5px] text-[var(--pb-text-muted)] mb-1">
+                    wall_timeout_sec
+                  </label>
+                  <input
+                    type="number"
+                    step={60}
+                    value={config.budget.wall_timeout_sec}
+                    onChange={(e) =>
+                      onChangeConfig({
+                        ...config,
+                        budget: { ...config.budget, wall_timeout_sec: Number(e.target.value) || 300 },
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* RIGHT COLUMN: Bench Assembly + YAML/Lock */}
+        <div className="xl:col-span-6 space-y-5">
+          <div className="surface-card rounded-xl p-5 blueprint-grid">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+              <div className="flex items-center gap-2">
+                <Layers className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <span className="text-[14.5px] font-bold">{t.builder.rigTitle}</span>
+              </div>
+              <span className="font-mono text-[11.5px] font-medium px-2.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
+                {t.builder.rigLiveSync}
+              </span>
+            </div>
+
+            <div className="space-y-4">
+              {/* Gateway Layer */}
+              <div className="rounded-xl border border-blue-200 dark:border-blue-800 bg-[var(--pb-surface)] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[12.5px] font-bold text-blue-700 dark:text-blue-300">
+                    {t.builder.deck1Title}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                    {(['DOM', 'CUT', 'GRD', 'VCR'] as const).map((led) => (
+                      <span
+                        key={led}
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border ${
+                          netLedState[led]
+                            ? 'border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold'
+                            : 'border-[var(--pb-border)] text-[var(--pb-text-muted)] opacity-60'
+                        }`}
+                      >
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            netLedState[led] ? 'bg-rose-600' : 'bg-slate-400'
+                          }`}
+                        />
+                        {led}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <ExclusiveAssemblySlot
+                    kind="model"
+                    assets={selectedModels}
+                    emptyText={`${t.builder.selectPrompt} ${dockLabel('model')}`}
+                    stackedPrefix={t.builder.stackedPrefix}
+                    onPick={() => setPickerDock('model')}
+                  />
+                  <ExclusiveAssemblySlot
+                    kind="net_profile"
+                    assets={selectedNets}
+                    emptyText={`${t.builder.selectPrompt} ${dockLabel('net_profile')}`}
+                    stackedPrefix={t.builder.stackedPrefix}
+                    onPick={() => setPickerDock('net_profile')}
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 text-center font-mono text-[11.5px] text-[var(--pb-text-muted)]">
+                <span>{t.builder.bridgeTopLeft}</span>
+                <span>{t.builder.bridgeTopRight}</span>
+              </div>
+
+              {/* Runtime Layer */}
+              <div className="rounded-xl border-2 border-dashed border-cyan-300 dark:border-cyan-800 bg-cyan-50/25 dark:bg-cyan-950/15 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[12.5px] font-bold text-cyan-800 dark:text-cyan-300">
+                    <Lock className="w-3.5 h-3.5" />
+                    {t.builder.deck2Title}
+                  </span>
+                  <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-white dark:bg-slate-900 text-[var(--pb-text-muted)] border border-[var(--pb-border)]">
+                    {t.builder.deck2Tag}
+                  </span>
+                </div>
+
+                <ExclusiveAssemblySlot
+                  kind="harness"
+                  assets={selectedHarnesses}
+                  emptyText={`${t.builder.selectPrompt} ${dockLabel('harness')}`}
+                  stackedPrefix={t.builder.stackedPrefix}
+                  onPick={() => setPickerDock('harness')}
+                />
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <ComposableAssemblySlot
+                    kind="prompt"
+                    cfg={config.compose.prompt}
+                    catalog={catalog.prompt}
+                    onPick={() => setPickerDock('prompt')}
+                  />
+                  <ComposableAssemblySlot
+                    kind="context"
+                    cfg={config.compose.context}
+                    catalog={catalog.context}
+                    onPick={() => setPickerDock('context')}
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 text-center font-mono text-[11.5px] text-[var(--pb-text-muted)]">
+                <span>{t.builder.bridgeBotLeft}</span>
+                <span>{t.builder.bridgeBotRight}</span>
+              </div>
+
+              {/* Execution & Bench Layer */}
+              <div className="rounded-xl border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[12.5px] font-bold text-[var(--pb-text)]">
+                    {t.builder.deck3Title}
+                  </span>
+                  <span className="font-mono text-[11px] text-[var(--pb-text-muted)]">
+                    {t.builder.deck3Tag}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <ComposableAssemblySlot
+                    kind="toolset"
+                    cfg={config.compose.toolset}
+                    catalog={catalog.toolset}
+                    onPick={() => setPickerDock('toolset')}
+                  />
+                  <ExclusiveAssemblySlot
+                    kind="benchmark"
+                    assets={selectedBenchmarks}
+                    emptyText={`${t.builder.selectPrompt} ${dockLabel('benchmark')}`}
+                    stackedPrefix={t.builder.stackedPrefix}
+                    onPick={() => setPickerDock('benchmark')}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Warnings */}
+          {lock.warnings.length > 0 && (
+            <div className="rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 p-3.5 space-y-1.5">
+              {lock.warnings.map((w, idx) => (
+                <div
+                  key={idx}
+                  className="flex items-start gap-2 text-[13px] text-amber-900 dark:text-amber-200"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                  <span>{w}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Live Synced YAML / manifest.lock.json Viewer */}
+          <div className="surface-card rounded-xl overflow-hidden">
+            <div className="px-4 py-2.5 border-b border-[var(--pb-border)] flex flex-wrap items-center justify-between gap-2 bg-[var(--pb-surface-2)]">
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setOutputTab('yaml')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-mono text-[12px] font-semibold cursor-pointer ${
+                    outputTab === 'yaml'
+                      ? 'bg-blue-600 text-white'
+                      : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+                  }`}
+                >
+                  <FileCode className="w-3.5 h-3.5" />
+                  experiment.yaml
+                </button>
+                <button
+                  onClick={() => setOutputTab('lock')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-mono text-[12px] font-semibold cursor-pointer ${
+                    outputTab === 'lock'
+                      ? 'bg-blue-600 text-white'
+                      : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+                  }`}
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  manifest.lock.json
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <span className="hidden sm:inline font-mono text-[11.5px] text-[var(--pb-text-muted)]">
+                  {lock.lock_sha256.slice(0, 18)}…
+                </span>
+                <button
+                  onClick={handleCopy}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] text-[12px] font-medium cursor-pointer hover:border-blue-500"
+                >
+                  {copied ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  {copied ? t.builder.copiedBtn : t.builder.copyBtn}
+                </button>
+              </div>
+            </div>
+
+            <pre className="p-4 bg-[var(--pb-code-bg)] text-[var(--pb-code-text)] font-mono text-[12px] leading-relaxed overflow-auto max-h-72">
+              {outputTab === 'yaml'
+                ? yamlText
+                : JSON.stringify(
+                    {
+                      lock_version: lock.lock_version,
+                      lock_sha256: lock.lock_sha256,
+                      experiment_name: lock.experiment_name,
+                      cartesian_total: lock.cartesian_total,
+                      excluded_count: lock.excluded_count,
+                      trial_count: lock.trial_count,
+                      estimated_max_cost_usd: lock.estimated_max_cost_usd,
+                      resolved_asset_digests: lock.resolved_asset_digests,
+                      trials_preview: lock.trials.slice(0, 4),
+                    },
+                    null,
+                    2
+                  )}
+            </pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const ExclusiveAssemblySlot: React.FC<{
+  kind: ExclusiveDockKind;
+  assets: AnyAsset[];
+  emptyText: string;
+  stackedPrefix: string;
+  onPick: () => void;
+}> = ({ kind, assets, emptyText, stackedPrefix, onPick }) => {
+  if (assets.length === 0) {
+    return (
+      <button
+        onClick={onPick}
+        className="w-full rounded-lg border border-dashed border-rose-300 dark:border-rose-700 bg-rose-50/50 dark:bg-rose-950/25 p-3.5 text-center text-[13px] font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-50 transition cursor-pointer"
+      >
+        + {emptyText}
+      </button>
+    );
+  }
+
+  const primary = assets[0];
+  const allIds = assets.map((a) => a.id).join(', ');
+  return (
+    <ContainerBlock
+      kind={kind}
+      id={primary.id}
+      name={primary.name}
+      subtitle={assets.length > 1 ? `${stackedPrefix}: ${allIds}` : primary.id}
+      sha256={primary.sha256}
+      variant="deck-slot"
+      stackCount={assets.length}
+      locked
+      onClick={onPick}
+    />
+  );
+};
+
+const ComposableAssemblySlot: React.FC<{
+  kind: ComposableDockKind;
+  cfg: ComposableDockConfig;
+  catalog: AnyAsset[];
+  onPick: () => void;
+}> = ({ kind, cfg, catalog, onPick }) => {
+  const { t, dockLabel } = useI18n();
+  const findAsset = (id: string) => catalog.find((a) => a.id === id);
+
+  if (cfg.mode === 'variants') {
+    const varNames = cfg.variants.map((v) => v.name).join(' / ');
+    const firstId = cfg.variants[0]?.items[0] ?? kind;
+    const firstAsset = findAsset(firstId);
+    return (
+      <ContainerBlock
+        kind={kind}
+        id={firstAsset?.id ?? kind}
+        name={dockLabel(kind)}
+        subtitle={varNames || t.builder.defaultEmptyLabel}
+        sha256={firstAsset?.sha256}
+        variant="deck-slot"
+        countLabel={`×${cfg.variants.length} ${t.builder.variantsBadgeSuffix}`}
+        locked
+        onClick={onPick}
+      />
+    );
+  }
+
+  // mount_ablate mode
+  const mountAssets = cfg.mount.map(findAsset).filter(Boolean) as AnyAsset[];
+  const ablateAssets = cfg.ablate.map(findAsset).filter(Boolean) as AnyAsset[];
+
+  if (mountAssets.length === 0 && ablateAssets.length === 0) {
+    return (
+      <ContainerBlock
+        kind={kind}
+        id="default"
+        name={dockLabel(kind)}
+        subtitle={t.builder.defaultEmptyLabel}
+        variant="deck-slot"
+        statusLabel="×1"
+        statusTone="neutral"
+        onClick={onPick}
+      />
+    );
+  }
+
+  const primary = mountAssets[0] ?? ablateAssets[0];
+  const factor = 1 << ablateAssets.length;
+
+  let countLabel: string;
+  if (ablateAssets.length === 0) {
+    countLabel =
+      mountAssets.length > 1
+        ? `${t.builder.stackedBadge} ${mountAssets.length} ${t.builder.formulaItems} · ×1`
+        : `${t.builder.mountedTag} · ×1`;
+  } else {
+    countLabel =
+      mountAssets.length > 0
+        ? `${t.builder.ablateSummaryPrefix} ${mountAssets.length} + ±${ablateAssets.length} · ×${factor}`
+        : `±${ablateAssets.length} · ×${factor}`;
+  }
+
+  const parts: string[] = [];
+  if (mountAssets.length > 0) {
+    parts.push(mountAssets.map((a) => a.name).join(' + '));
+  }
+  if (ablateAssets.length > 0) {
+    parts.push(`± ${ablateAssets.map((a) => a.name).join(', ')}`);
+  }
+
+  return (
+    <ContainerBlock
+      kind={kind}
+      id={primary.id}
+      name={mountAssets.length === 1 && ablateAssets.length === 0 ? primary.name : dockLabel(kind)}
+      subtitle={parts.join(' | ')}
+      sha256={primary.sha256}
+      variant="deck-slot"
+      countLabel={countLabel}
+      selectionState={ablateAssets.length > 0 ? 'ablated' : undefined}
+      locked
+      onClick={onPick}
+    />
+  );
+};

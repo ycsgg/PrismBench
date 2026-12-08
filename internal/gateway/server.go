@@ -1,0 +1,760 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// Server is the PrismBench Model Gateway Sidecar HTTP server.
+type Server struct {
+	cfg       *Config
+	client    *http.Client
+	rewriter  *PromptRewriter
+	stripper  *ToolStripper
+	budget    *BudgetTracker
+	tracer    *TraceWriter
+	faults    *FaultInjector
+	startedAt time.Time
+	mux       *http.ServeMux
+}
+
+// NewServer constructs a ready-to-serve Model Gateway Sidecar from cfg.
+func NewServer(cfg *Config) (*Server, error) {
+	if cfg == nil {
+		return nil, errors.New("gateway config is nil")
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	rewriter, err := NewPromptRewriter(cfg.PromptRewrite)
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{
+		cfg: cfg,
+		client: &http.Client{
+			Timeout: time.Duration(cfg.Upstream.TimeoutSec) * time.Second,
+		},
+		rewriter:  rewriter,
+		stripper:  NewToolStripper(cfg.ToolStrip),
+		budget:    NewBudgetTracker(cfg.Budget),
+		tracer:    NewTraceWriter(cfg.TracePath, cfg.TraceDir),
+		faults:    NewFaultInjector(cfg.FaultInjection),
+		startedAt: time.Now(),
+		mux:       http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s, nil
+}
+
+// ServeHTTP implements http.Handler.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
+
+// Close flushes and closes underlying resources such as trace files.
+func (s *Server) Close() error {
+	if s.tracer != nil {
+		return s.tracer.Close()
+	}
+	return nil
+}
+
+// Budget returns the underlying BudgetTracker for inspection or testing.
+func (s *Server) Budget() *BudgetTracker {
+	return s.budget
+}
+
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("/healthz", s.handleHealth)
+	s.mux.HandleFunc("/metrics", s.handleMetrics)
+	s.mux.HandleFunc("/v1/models", s.handleModels)
+	s.mux.HandleFunc("/models", s.handleModels)
+
+	s.mux.HandleFunc("/v1/chat/completions", s.handleLLM(ProtocolOpenAIChat))
+	s.mux.HandleFunc("/chat/completions", s.handleLLM(ProtocolOpenAIChat))
+
+	s.mux.HandleFunc("/v1/responses", s.handleLLM(ProtocolOpenAIResponses))
+	s.mux.HandleFunc("/responses", s.handleLLM(ProtocolOpenAIResponses))
+
+	s.mux.HandleFunc("/v1/messages", s.handleLLM(ProtocolAnthropicMessages))
+	s.mux.HandleFunc("/messages", s.handleLLM(ProtocolAnthropicMessages))
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"status":     "ok",
+		"service":    "prism-model-gateway",
+		"uptime_sec": int64(time.Since(s.startedAt).Seconds()),
+	})
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"uptime_sec": int64(time.Since(s.startedAt).Seconds()),
+		"budget":     s.cfg.Budget,
+		"trials":     s.budget.Snapshots(),
+	})
+}
+
+func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeProtocolError(w, ProtocolOpenAIChat, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "method not allowed", 0)
+		return
+	}
+	now := time.Now().Unix()
+	seen := map[string]bool{}
+	var data []map[string]any
+	addModel := func(id, owner string) {
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		if owner == "" {
+			owner = "prismbench"
+		}
+		data = append(data, map[string]any{
+			"id":       id,
+			"object":   "model",
+			"created":  now,
+			"owned_by": owner,
+		})
+	}
+	for _, m := range s.cfg.Models {
+		addModel(m.ID, m.OwnedBy)
+	}
+	for pattern, route := range s.cfg.Routes {
+		if !strings.Contains(pattern, "*") {
+			addModel(pattern, string(route.Protocol))
+		}
+		if route.Model != "" {
+			addModel(route.Model, string(route.Protocol))
+		}
+	}
+	if s.cfg.Upstream.Model != "" {
+		addModel(s.cfg.Upstream.Model, string(s.cfg.Upstream.Protocol))
+	}
+	if len(data) == 0 {
+		addModel("default", string(s.cfg.Upstream.Protocol))
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"object": "list",
+		"data":   data,
+	})
+}
+
+func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeProtocolError(w, clientProto, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "only POST is supported", 0)
+			return
+		}
+
+		start := time.Now()
+		requestID := "req_" + shortID()
+		trialID := s.resolveTrialID(r)
+
+		rawBody, err := io.ReadAll(io.LimitReader(r.Body, 64<<20))
+		if err != nil {
+			writeProtocolError(w, clientProto, http.StatusBadRequest, "invalid_request_error", "read_error", "failed to read request body", 0)
+			return
+		}
+
+		reqIR, err := parseInboundRequest(clientProto, rawBody)
+		if err != nil {
+			writeProtocolError(w, clientProto, http.StatusBadRequest, "invalid_request_error", "invalid_json", err.Error(), 0)
+			return
+		}
+
+		upstream := s.cfg.ResolveUpstream(reqIR.Model)
+		upstreamProto := upstream.Protocol
+		upstreamModel := upstream.Model
+		if upstreamModel == "" {
+			upstreamModel = reqIR.Model
+		}
+
+		isAuxiliary := s.rewriter.IsAuxiliary(reqIR)
+
+		// Hard Budget Circuit Breaker (fail-closed pre-flight check).
+		turn, tripped, trippedMsg := s.budget.CheckAndBegin(trialID, isAuxiliary)
+		if tripped != "" {
+			writeProtocolError(w, clientProto, http.StatusTooManyRequests, "rate_limit_error", "budget_exceeded", trippedMsg, 0)
+			_ = s.tracer.Write(TraceRecord{
+				TS:               start.UTC().Format(time.RFC3339Nano),
+				TrialID:          trialID,
+				Turn:             turn,
+				RequestID:        requestID,
+				ClientProtocol:   clientProto,
+				UpstreamProtocol: upstreamProto,
+				Model:            reqIR.Model,
+				UpstreamModel:    upstreamModel,
+				IsAuxiliary:      isAuxiliary,
+				DurationMs:       time.Since(start).Milliseconds(),
+				StatusCode:       http.StatusTooManyRequests,
+				BudgetTripped:    tripped,
+				RequestPreview:   buildRequestPreview(reqIR, s.cfg.PreviewMaxChars),
+				Error:            trippedMsg,
+			})
+			return
+		}
+
+		// Optional Fault Injection (Harness robustness ablation).
+		faultDec := s.faults.Evaluate(turn, isAuxiliary)
+		if faultDec.Latency > 0 {
+			timer := time.NewTimer(faultDec.Latency)
+			select {
+			case <-r.Context().Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+		if faultDec.RejectStatus != 0 {
+			writeProtocolError(w, clientProto, faultDec.RejectStatus, "", "injected_fault", faultDec.RejectMessage, faultDec.RetryAfterSec)
+			_ = s.tracer.Write(TraceRecord{
+				TS:               start.UTC().Format(time.RFC3339Nano),
+				TrialID:          trialID,
+				Turn:             turn,
+				RequestID:        requestID,
+				ClientProtocol:   clientProto,
+				UpstreamProtocol: upstreamProto,
+				Model:            reqIR.Model,
+				UpstreamModel:    upstreamModel,
+				IsAuxiliary:      isAuxiliary,
+				DurationMs:       time.Since(start).Milliseconds(),
+				StatusCode:       faultDec.RejectStatus,
+				RequestPreview:   buildRequestPreview(reqIR, s.cfg.PreviewMaxChars),
+				Error:            faultDec.RejectMessage,
+			})
+			return
+		}
+
+		// Build outbound payload: pass-through preserves unknown/vendor fields,
+		// cross-protocol compiles through canonical IR.
+		var (
+			outboundBody    []byte
+			strippedTools   []string
+			promptMutations []string
+		)
+		passThrough := clientProto == upstreamProto
+
+		if passThrough {
+			rawMap, err := ensureJSONObjectMap(rawBody)
+			if err != nil {
+				writeProtocolError(w, clientProto, http.StatusBadRequest, "invalid_request_error", "invalid_json", err.Error(), 0)
+				return
+			}
+			strippedTools = s.stripper.StripRawMap(rawMap)
+			// Keep IR in sync for OnlyWithTools checks and request preview.
+			_ = s.stripper.StripIR(reqIR)
+			promptMutations = s.rewriter.ApplyToRawMap(clientProto, rawMap, reqIR, isAuxiliary)
+			_ = s.rewriter.ApplyToIR(reqIR, isAuxiliary)
+			if upstream.Model != "" {
+				rawMap["model"] = upstream.Model
+			}
+			if clientProto == ProtocolOpenAIChat && reqIR.Stream {
+				ensureChatStreamIncludeUsage(rawMap)
+			}
+			outboundBody, err = json.Marshal(rawMap)
+			if err != nil {
+				writeProtocolError(w, clientProto, http.StatusInternalServerError, "server_error", "marshal_error", err.Error(), 0)
+				return
+			}
+		} else {
+			strippedTools = s.stripper.StripIR(reqIR)
+			promptMutations = s.rewriter.ApplyToIR(reqIR, isAuxiliary)
+			outboundBody, err = buildOutboundRequest(upstreamProto, reqIR, upstreamModel)
+			if err != nil {
+				writeProtocolError(w, clientProto, http.StatusInternalServerError, "server_error", "translate_error", err.Error(), 0)
+				return
+			}
+		}
+
+		reqPreview := buildRequestPreview(reqIR, s.cfg.PreviewMaxChars)
+
+		// Send HTTP request to upstream provider.
+		upURL := upstreamEndpointURL(upstream.BaseURL, upstreamProto)
+		upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upURL, bytes.NewReader(outboundBody))
+		if err != nil {
+			writeProtocolError(w, clientProto, http.StatusBadGateway, "server_error", "upstream_request_error", err.Error(), 0)
+			return
+		}
+		upReq.Header.Set("Content-Type", "application/json")
+		if reqIR.Stream {
+			upReq.Header.Set("Accept", "text/event-stream")
+		}
+		applyUpstreamAuthHeaders(upReq, r.Header, upstream, passThrough)
+
+		httpClient := s.client
+		if upstream.TimeoutSec > 0 && time.Duration(upstream.TimeoutSec)*time.Second != s.client.Timeout {
+			httpClient = &http.Client{Timeout: time.Duration(upstream.TimeoutSec) * time.Second}
+		}
+
+		upResp, err := httpClient.Do(upReq)
+		if err != nil {
+			errMsg := fmt.Sprintf("upstream transport error: %v", err)
+			writeProtocolError(w, clientProto, http.StatusBadGateway, "server_error", "upstream_unreachable", errMsg, 0)
+			_ = s.tracer.Write(TraceRecord{
+				TS:               start.UTC().Format(time.RFC3339Nano),
+				TrialID:          trialID,
+				Turn:             turn,
+				RequestID:        requestID,
+				ClientProtocol:   clientProto,
+				UpstreamProtocol: upstreamProto,
+				Model:            reqIR.Model,
+				UpstreamModel:    upstreamModel,
+				IsAuxiliary:      isAuxiliary,
+				PromptMutations:  promptMutations,
+				StrippedTools:    strippedTools,
+				DurationMs:       time.Since(start).Milliseconds(),
+				StatusCode:       http.StatusBadGateway,
+				RequestPreview:   reqPreview,
+				Error:            errMsg,
+			})
+			return
+		}
+		defer upResp.Body.Close()
+
+		// Non-2xx upstream error handling.
+		if upResp.StatusCode < 200 || upResp.StatusCode >= 300 {
+			errBody, _ := io.ReadAll(io.LimitReader(upResp.Body, 1<<20))
+			errMsg := extractUpstreamErrorMessage(errBody, upResp.StatusCode)
+			if passThrough && json.Valid(errBody) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(upResp.StatusCode)
+				_, _ = w.Write(errBody)
+			} else {
+				writeProtocolError(w, clientProto, upResp.StatusCode, "", "", errMsg, 0)
+			}
+			_ = s.tracer.Write(TraceRecord{
+				TS:               start.UTC().Format(time.RFC3339Nano),
+				TrialID:          trialID,
+				Turn:             turn,
+				RequestID:        requestID,
+				ClientProtocol:   clientProto,
+				UpstreamProtocol: upstreamProto,
+				Model:            reqIR.Model,
+				UpstreamModel:    upstreamModel,
+				IsAuxiliary:      isAuxiliary,
+				PromptMutations:  promptMutations,
+				StrippedTools:    strippedTools,
+				DurationMs:       time.Since(start).Milliseconds(),
+				StatusCode:       upResp.StatusCode,
+				RequestPreview:   reqPreview,
+				Error:            errMsg,
+			})
+			return
+		}
+
+		// Handle streaming vs non-streaming 2xx responses.
+		isStreamResp := reqIR.Stream && strings.Contains(strings.ToLower(upResp.Header.Get("Content-Type")), "text/event-stream")
+		if isStreamResp {
+			s.handleStreamingResponse(w, upResp.Body, streamContext{
+				start:           start,
+				trialID:         trialID,
+				turn:            turn,
+				requestID:       requestID,
+				clientProto:     clientProto,
+				upstreamProto:   upstreamProto,
+				passThrough:     passThrough,
+				model:           reqIR.Model,
+				upstreamModel:   upstreamModel,
+				isAuxiliary:     isAuxiliary,
+				promptMutations: promptMutations,
+				strippedTools:   strippedTools,
+				reqPreview:      reqPreview,
+				truncateAfter:   faultDec.TruncateAfterEvents,
+			})
+			return
+		}
+
+		// Non-streaming response path.
+		respBody, err := io.ReadAll(io.LimitReader(upResp.Body, 64<<20))
+		if err != nil {
+			errMsg := fmt.Sprintf("read upstream response: %v", err)
+			writeProtocolError(w, clientProto, http.StatusBadGateway, "server_error", "upstream_read_error", errMsg, 0)
+			return
+		}
+
+		res, parseErr := parseOutboundResponse(upstreamProto, respBody)
+		if parseErr != nil {
+			if passThrough {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(upResp.StatusCode)
+				_, _ = w.Write(respBody)
+				return
+			}
+			errMsg := fmt.Sprintf("decode upstream response: %v", parseErr)
+			writeProtocolError(w, clientProto, http.StatusBadGateway, "server_error", "upstream_decode_error", errMsg, 0)
+			return
+		}
+
+		var clientBody []byte
+		if passThrough {
+			clientBody = respBody
+		} else {
+			clientBody = renderInboundResponse(clientProto, res, reqIR.Model)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(clientBody)
+
+		durMs := time.Since(start).Milliseconds()
+		servedModel := firstNonEmpty(res.Model, upstreamModel)
+		costUSD := EstimateCostUSD(reqIR.Model, servedModel, res.Usage, s.cfg.Pricing)
+		s.budget.RecordUsage(trialID, res.Usage, costUSD)
+		respPreview, toolCalls := buildResponsePreview(res, s.cfg.PreviewMaxChars)
+
+		_ = s.tracer.Write(TraceRecord{
+			TS:               start.UTC().Format(time.RFC3339Nano),
+			TrialID:          trialID,
+			Turn:             turn,
+			RequestID:        requestID,
+			ClientProtocol:   clientProto,
+			UpstreamProtocol: upstreamProto,
+			Model:            reqIR.Model,
+			UpstreamModel:    servedModel,
+			IsAuxiliary:      isAuxiliary,
+			PromptMutations:  promptMutations,
+			StrippedTools:    strippedTools,
+			TTFTMs:           durMs,
+			DurationMs:       durMs,
+			InputTokens:      res.Usage.TotalInput(),
+			OutputTokens:     res.Usage.Output,
+			CachedTokens:     res.Usage.CacheRead,
+			CostUSD:          costUSD,
+			StopReason:       traceStopReason(res.Stop),
+			StatusCode:       http.StatusOK,
+			RequestPreview:   reqPreview,
+			ResponsePreview:  respPreview,
+			ToolCalls:        toolCalls,
+		})
+	}
+}
+
+type streamContext struct {
+	start           time.Time
+	trialID         string
+	turn            int
+	requestID       string
+	clientProto     Protocol
+	upstreamProto   Protocol
+	passThrough     bool
+	model           string
+	upstreamModel   string
+	isAuxiliary     bool
+	promptMutations []string
+	strippedTools   []string
+	reqPreview      map[string]any
+	truncateAfter   int
+}
+
+func (s *Server) handleStreamingResponse(w http.ResponseWriter, body io.Reader, sc streamContext) {
+	sse := newSSEWriter(w)
+	dec := newStreamDecoder(sc.upstreamProto)
+	var enc StreamEncoder
+	if !sc.passThrough {
+		enc = newStreamEncoder(sc.clientProto, sse, sc.model)
+	}
+
+	var col Collector
+	var ttftMs int64
+	eventCount := 0
+	truncated := false
+	errTruncated := errors.New("stream_truncated_fault")
+
+	emit := func(ev Event) {
+		if ttftMs == 0 && isContentEvent(ev.Kind) {
+			ttftMs = max(time.Since(sc.start).Milliseconds(), 1)
+		}
+		col.Add(ev)
+		if enc != nil {
+			enc.Emit(ev)
+		}
+	}
+
+	readErr := readSSE(body, func(evName, data string) error {
+		eventCount++
+		if sc.passThrough {
+			sse.WriteRaw(evName, data)
+		}
+		if err := dec.Decode(evName, data, emit); err != nil {
+			return err
+		}
+		if sc.truncateAfter > 0 && eventCount >= sc.truncateAfter {
+			truncated = true
+			return errTruncated
+		}
+		return nil
+	})
+
+	if !truncated {
+		dec.Flush(emit)
+		if enc != nil {
+			enc.Finish()
+		}
+	}
+
+	res := col.Finish()
+	durMs := time.Since(sc.start).Milliseconds()
+	servedModel := firstNonEmpty(res.Model, sc.upstreamModel)
+	costUSD := EstimateCostUSD(sc.model, servedModel, res.Usage, s.cfg.Pricing)
+	s.budget.RecordUsage(sc.trialID, res.Usage, costUSD)
+	respPreview, toolCalls := buildResponsePreview(&res, s.cfg.PreviewMaxChars)
+
+	errStr := res.Error
+	if truncated {
+		errStr = "injected fault: stream truncated"
+	} else if readErr != nil && !errors.Is(readErr, errTruncated) {
+		errStr = readErr.Error()
+	}
+
+	_ = s.tracer.Write(TraceRecord{
+		TS:               sc.start.UTC().Format(time.RFC3339Nano),
+		TrialID:          sc.trialID,
+		Turn:             sc.turn,
+		RequestID:        sc.requestID,
+		ClientProtocol:   sc.clientProto,
+		UpstreamProtocol: sc.upstreamProto,
+		Model:            sc.model,
+		UpstreamModel:    servedModel,
+		IsAuxiliary:      sc.isAuxiliary,
+		PromptMutations:  sc.promptMutations,
+		StrippedTools:    sc.strippedTools,
+		TTFTMs:           ttftMs,
+		DurationMs:       durMs,
+		InputTokens:      res.Usage.TotalInput(),
+		OutputTokens:     res.Usage.Output,
+		CachedTokens:     res.Usage.CacheRead,
+		CostUSD:          costUSD,
+		StopReason:       traceStopReason(res.Stop),
+		StatusCode:       http.StatusOK,
+		RequestPreview:   sc.reqPreview,
+		ResponsePreview:  respPreview,
+		ToolCalls:        toolCalls,
+		Error:            errStr,
+	})
+}
+
+func isContentEvent(k EventKind) bool {
+	switch k {
+	case EvText, EvThink, EvToolStart, EvToolArgs:
+		return true
+	}
+	return false
+}
+
+func traceStopReason(stop string) string {
+	switch stop {
+	case "tool":
+		return "tool_use"
+	case "length":
+		return "max_tokens"
+	case "filter":
+		return "content_filter"
+	case "stop":
+		return "stop"
+	default:
+		return stop
+	}
+}
+
+// resolveTrialID determines the trial ID from X-Prism-Trial-ID header, API key convention
+// (`prism-trial-<id>` or `sk-prism-trial-<id>`), or config default.
+func (s *Server) resolveTrialID(r *http.Request) string {
+	if id := strings.TrimSpace(r.Header.Get("X-Prism-Trial-ID")); id != "" {
+		return id
+	}
+	for _, rawKey := range []string{
+		strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")),
+		strings.TrimSpace(r.Header.Get("x-api-key")),
+	} {
+		if id := extractTrialIDFromKey(rawKey); id != "" {
+			return id
+		}
+	}
+	return s.cfg.DefaultTrialID
+}
+
+func extractTrialIDFromKey(key string) string {
+	for _, prefix := range []string{"prism-trial-", "sk-prism-trial-"} {
+		if id, ok := strings.CutPrefix(key, prefix); ok && id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func upstreamEndpointURL(baseURL string, proto Protocol) string {
+	base := strings.TrimRight(baseURL, "/")
+	switch proto {
+	case ProtocolOpenAIChat:
+		if strings.HasSuffix(base, "/chat/completions") {
+			return base
+		}
+		if strings.HasSuffix(base, "/v1") {
+			return base + "/chat/completions"
+		}
+		return base + "/v1/chat/completions"
+	case ProtocolOpenAIResponses:
+		if strings.HasSuffix(base, "/responses") {
+			return base
+		}
+		if strings.HasSuffix(base, "/v1") {
+			return base + "/responses"
+		}
+		return base + "/v1/responses"
+	case ProtocolAnthropicMessages:
+		if strings.HasSuffix(base, "/messages") {
+			return base
+		}
+		if strings.HasSuffix(base, "/v1") {
+			return base + "/messages"
+		}
+		return base + "/v1/messages"
+	default:
+		return base
+	}
+}
+
+func applyUpstreamAuthHeaders(upReq *http.Request, clientHdr http.Header, upstream UpstreamConfig, passThrough bool) {
+	apiKey := upstream.ResolvedAPIKey()
+	switch upstream.Protocol {
+	case ProtocolAnthropicMessages:
+		if apiKey != "" {
+			upReq.Header.Set("x-api-key", apiKey)
+		}
+		ver := upstream.AnthropicVersion
+		if passThrough {
+			if cv := clientHdr.Get("anthropic-version"); cv != "" {
+				ver = cv
+			}
+			if beta := clientHdr.Get("anthropic-beta"); beta != "" {
+				upReq.Header.Set("anthropic-beta", beta)
+			}
+		}
+		upReq.Header.Set("anthropic-version", ver)
+	default:
+		if apiKey != "" {
+			upReq.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+	}
+	for k, v := range upstream.Headers {
+		upReq.Header.Set(k, v)
+	}
+}
+
+func ensureChatStreamIncludeUsage(rawMap map[string]any) {
+	so, ok := rawMap["stream_options"].(map[string]any)
+	if !ok || so == nil {
+		rawMap["stream_options"] = map[string]any{"include_usage": true}
+		return
+	}
+	if _, exists := so["include_usage"]; !exists {
+		so["include_usage"] = true
+	}
+}
+
+func parseInboundRequest(proto Protocol, body []byte) (*Request, error) {
+	switch proto {
+	case ProtocolOpenAIChat:
+		return parseOpenAIChatRequest(body)
+	case ProtocolOpenAIResponses:
+		return parseOpenAIResponsesRequest(body)
+	case ProtocolAnthropicMessages:
+		return parseAnthropicRequest(body)
+	default:
+		return nil, fmt.Errorf("unsupported inbound protocol %q", proto)
+	}
+}
+
+func buildOutboundRequest(proto Protocol, req *Request, upstreamModel string) ([]byte, error) {
+	switch proto {
+	case ProtocolOpenAIChat:
+		return buildOpenAIChatRequest(req, upstreamModel)
+	case ProtocolOpenAIResponses:
+		return buildOpenAIResponsesRequest(req, upstreamModel)
+	case ProtocolAnthropicMessages:
+		return buildAnthropicRequest(req, upstreamModel)
+	default:
+		return nil, fmt.Errorf("unsupported outbound protocol %q", proto)
+	}
+}
+
+func parseOutboundResponse(proto Protocol, body []byte) (*Result, error) {
+	switch proto {
+	case ProtocolOpenAIChat:
+		return parseOpenAIChatResponse(body)
+	case ProtocolOpenAIResponses:
+		return parseOpenAIResponsesResponse(body)
+	case ProtocolAnthropicMessages:
+		return parseAnthropicResponse(body)
+	default:
+		return nil, fmt.Errorf("unsupported outbound protocol %q", proto)
+	}
+}
+
+func renderInboundResponse(proto Protocol, res *Result, model string) []byte {
+	switch proto {
+	case ProtocolOpenAIChat:
+		return renderOpenAIChatResponse(res, model)
+	case ProtocolOpenAIResponses:
+		return renderOpenAIResponsesResponse(res, model)
+	case ProtocolAnthropicMessages:
+		return renderAnthropicResponse(res, model)
+	default:
+		return nil
+	}
+}
+
+func newStreamDecoder(proto Protocol) StreamDecoder {
+	switch proto {
+	case ProtocolOpenAIChat:
+		return newOpenAIChatStreamDecoder()
+	case ProtocolOpenAIResponses:
+		return newOpenAIResponsesStreamDecoder()
+	case ProtocolAnthropicMessages:
+		return newAnthropicStreamDecoder()
+	default:
+		return newOpenAIChatStreamDecoder()
+	}
+}
+
+func newStreamEncoder(proto Protocol, w *sseWriter, model string) StreamEncoder {
+	switch proto {
+	case ProtocolOpenAIChat:
+		return newOpenAIChatStreamEncoder(w, model)
+	case ProtocolOpenAIResponses:
+		return newOpenAIResponsesStreamEncoder(w, model)
+	case ProtocolAnthropicMessages:
+		return newAnthropicStreamEncoder(w, model)
+	default:
+		return newOpenAIChatStreamEncoder(w, model)
+	}
+}
+
+// NewRequestID generates a unique gateway request ID (exported helper).
+func NewRequestID() string {
+	return "req_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+}
+
+// ShutdownContext helper for graceful server shutdown.
+func ShutdownServer(srv *http.Server, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return srv.Shutdown(ctx)
+}

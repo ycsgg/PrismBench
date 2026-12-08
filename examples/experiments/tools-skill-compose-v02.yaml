@@ -1,0 +1,49 @@
+version: "0.2"
+name: "tools-skill-compose-ablation-v02"
+description: "Demonstrates v0.2 sweep (exclusive) vs compose (mount ×1, ablate ×2^k, variants ×M) without accidental Cartesian explosion"
+repeats: 1
+concurrency: 4
+budget:
+  max_turns: 35
+  max_tokens: 180000
+  max_cost_usd: 3.0
+  wall_timeout_sec: 900
+
+# Mutually-exclusive dimensions: each trial picks 1 value (multiplies trial count).
+sweep:
+  model: ["claude-sonnet-4-5", "gpt-5-codex"]
+  harness: ["claude-code", "codex-cli"]
+  net_profile: ["offline", "filtered-vcr"]
+  benchmark: ["cve-2024-demo-01", "cve-2024-demo-02"]
+
+# Composable/stackable dimensions: multiple items mount together in one trial.
+compose:
+  # Pure mount: mounts web-tools + reverse-tools together in EVERY trial (×1, no explosion!)
+  toolset:
+    mount: ["web-tools", "reverse-tools"]
+
+  # Mount + Ablate: always mounts skill-web-triage, independently toggles skill-gdb off/on (×2^1 = ×2)
+  context:
+    mount: ["skill-web-triage"]
+    ablate: ["skill-gdb"]
+
+  # Named variants: sweeps explicit prompt stacks (×2)
+  prompt:
+    variants:
+      - name: "baseline"
+        items: ["default"]
+      - name: "anti-abandon-stack"
+        items: ["default", "anti-abandonment"]
+
+exclude:
+  # Match each harness with its primary model
+  - harness: "claude-code"
+    model: "gpt-5-codex"
+  - harness: "codex-cli"
+    model: "claude-sonnet-4-5"
+  # Exclude trials combining offline mode with the anti-abandonment item (matched inside Mounted["prompt"])
+  - net_profile: "offline"
+    prompt: "anti-abandonment"
+
+extra:
+  schema_notes: "2 paired (model+harness) × 2 net_profile × 2 benchmark × 1 toolset(mount) × 2 context(ablate) × 2 prompt(variants) = 32 -> minus 8 excluded = 24 trials"

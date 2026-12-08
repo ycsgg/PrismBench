@@ -1,0 +1,130 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/prismbench/prismbench/internal/api"
+	"github.com/prismbench/prismbench/internal/runtime"
+	"github.com/prismbench/prismbench/internal/store"
+)
+
+const version = "0.2.0-stage1"
+
+func main() {
+	addr := flag.String("addr", envOr("PRISM_ADDR", ":8420"), "HTTP listen address")
+	dataDir := flag.String("data-dir", envOr("PRISM_DATA_DIR", "./data"), "Directory for SQLite DB and run artifacts")
+	workspace := flag.String("workspace", envOr("PRISM_WORKSPACE", "."), "Workspace root containing adapters/ and examples/tasks/")
+	webDist := flag.String("web-dist", envOr("PRISM_WEB_DIST", "./web/dist"), "Optional built WebUI directory to serve statically")
+	stepDelayMS := flag.Int("dry-run-step-ms", envIntOr("PRISM_DRY_RUN_STEP_MS", 150), "Per-step simulated latency (ms) for dry_run runner")
+	defaultRunnerMode := flag.String("default-runner", envOr("PRISM_DEFAULT_RUNNER", "dry_run"), "Default trial runner mode (dry_run | docker)")
+	gatewayImage := flag.String("gateway-image", envOr("PRISM_GATEWAY_IMAGE", runtime.DefaultGatewayImage), "Docker image for Model Gateway Sidecar")
+	netDockImage := flag.String("netdock-image", envOr("PRISM_NETDOCK_IMAGE", runtime.DefaultNetDockImage), "Docker image for NetDock Egress Sidecar")
+	flag.Parse()
+
+	dbPath := filepath.Join(*dataDir, "prismbench.db")
+	st, err := store.OpenSQLite(dbPath)
+	if err != nil {
+		log.Fatalf("failed to open sqlite store at %s: %v", dbPath, err)
+	}
+	defer st.Close()
+
+	runsDir := filepath.Join(*dataDir, "runs")
+	art, err := store.NewArtifactStore(runsDir)
+	if err != nil {
+		log.Fatalf("failed to initialize artifact store at %s: %v", runsDir, err)
+	}
+
+	syncSummary, err := store.SyncWorkspaceAssets(context.Background(), st, *workspace)
+	if err != nil {
+		log.Printf("warning: workspace asset sync encountered error: %v", err)
+	} else {
+		log.Printf("prismd synced %d declarative assets and %d harbor tasks from %s", syncSummary.AssetsLoaded, syncSummary.TasksLoaded, *workspace)
+		for _, w := range syncSummary.Warnings {
+			log.Printf("  sync warning: %s", w)
+		}
+	}
+
+	bus := api.NewEventBus()
+	dryRunner := api.NewDryRunRunner(time.Duration(*stepDelayMS) * time.Millisecond)
+	dockerRunner := runtime.NewDockerTrialRunner(runtime.DockerRunnerConfig{
+		Store:        st,
+		Artifacts:    art,
+		DataDir:      *dataDir,
+		GatewayImage: *gatewayImage,
+		NetDockImage: *netDockImage,
+	})
+
+	defaultMode := strings.ToLower(strings.TrimSpace(*defaultRunnerMode))
+	var defaultRunner api.TrialRunner = dryRunner
+	if defaultMode == "docker" {
+		defaultRunner = dockerRunner
+	}
+	scheduler := api.NewScheduler(st, art, bus, defaultRunner)
+	scheduler.RegisterRunner("docker", dockerRunner)
+	if defaultMode != "docker" {
+		scheduler.RegisterRunner("dry_run", dryRunner)
+	} else {
+		// Allow explicit mock runs even when --default-runner=docker
+		scheduler.RegisterRunner("mock", dryRunner)
+	}
+
+	srv := api.NewServer(api.ServerConfig{
+		Version:    version,
+		WebDistDir: *webDist,
+		Store:      st,
+		Artifacts:  art,
+		Scheduler:  scheduler,
+		Bus:        bus,
+	})
+
+	httpServer := &http.Server{
+		Addr:              *addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		log.Printf("prismd %s listening on %s (db=%s, runs=%s, default_runner=%s, gw=%s, netdock=%s)",
+			version, *addr, dbPath, runsDir, defaultMode, *gatewayImage, *netDockImage)
+		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("http server error: %v", err)
+		}
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	sig := <-sigCh
+	log.Printf("received %s, shutting down prismd...", sig)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = httpServer.Shutdown(ctx)
+	scheduler.Wait()
+	log.Printf("prismd stopped cleanly")
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envIntOr(key string, fallback int) int {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return fallback
+}

@@ -1,0 +1,458 @@
+package docker
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const ManagedLabelKey = "prismbench.managed"
+
+// Executor abstracts shelling out to the docker CLI so all orchestration can be
+// thoroughly unit-tested without requiring a live Docker daemon.
+type Executor interface {
+	Run(ctx context.Context, args ...string) (stdout, stderr string, exitCode int, err error)
+}
+
+// CLIExecutor invokes the local `docker` binary.
+type CLIExecutor struct {
+	Binary string
+}
+
+func (e *CLIExecutor) Run(ctx context.Context, args ...string) (string, string, int, error) {
+	bin := e.Binary
+	if bin == "" {
+		bin = "docker"
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	exitCode := 0
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = -1
+		}
+	}
+	return stdout.String(), stderr.String(), exitCode, err
+}
+
+// Mount represents a bind mount passed via `-v host:container[:ro]`.
+type Mount struct {
+	HostPath      string
+	ContainerPath string
+	ReadOnly      bool
+}
+
+// RunOptions configures `docker run`.
+type RunOptions struct {
+	Name           string
+	Image          string
+	Network        string
+	NetworkAliases []string
+	Entrypoint     []string
+	Cmd            []string
+	Env            []string
+	Mounts         []Mount
+	PublishPorts   []string // e.g. "127.0.0.1:0:8080"
+	ExtraHosts     []string // e.g. "host.docker.internal:host-gateway"
+	Labels         map[string]string
+	WorkDir        string
+	AutoRemove     bool
+	ExtraArgs      []string
+}
+
+// ReapResult reports how many orphan managed resources were removed.
+type ReapResult struct {
+	RemovedContainers []string `json:"removed_containers"`
+	RemovedNetworks   []string `json:"removed_networks"`
+}
+
+// Client is a clean, lightweight Docker CLI wrapper tailored for PrismBench trial sandboxes.
+type Client struct {
+	exec Executor
+}
+
+// NewClient constructs a Client backed by the system `docker` CLI.
+func NewClient() *Client {
+	return &Client{exec: &CLIExecutor{Binary: "docker"}}
+}
+
+// NewClientWithExecutor constructs a Client with a custom Executor (useful for tests).
+func NewClientWithExecutor(exec Executor) *Client {
+	if exec == nil {
+		exec = &CLIExecutor{Binary: "docker"}
+	}
+	return &Client{exec: exec}
+}
+
+// Ping verifies that the Docker daemon is reachable.
+func (c *Client) Ping(ctx context.Context) error {
+	_, stderr, _, err := c.exec.Run(ctx, "info", "--format", "{{.ServerVersion}}")
+	if err != nil {
+		return fmt.Errorf("docker daemon unavailable: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// CreateInternalNetwork creates a Docker bridge network with `--internal` (kernel-level zero external route).
+func (c *Client) CreateInternalNetwork(ctx context.Context, name string, labels map[string]string) error {
+	args := []string{"network", "create", "--driver", "bridge", "--internal"}
+	args = append(args, formatLabelArgs(labels)...)
+	args = append(args, name)
+	_, stderr, _, err := c.exec.Run(ctx, args...)
+	if err != nil {
+		return fmt.Errorf("docker network create %q: %w (%s)", name, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// RemoveNetwork deletes a Docker network. Ignores not-found errors cleanly.
+func (c *Client) RemoveNetwork(ctx context.Context, name string) error {
+	_, stderr, _, err := c.exec.Run(ctx, "network", "rm", name)
+	if err != nil {
+		lower := strings.ToLower(stderr)
+		if strings.Contains(lower, "not found") || strings.Contains(lower, "no such network") {
+			return nil
+		}
+		return fmt.Errorf("docker network rm %q: %w (%s)", name, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// ConnectNetwork attaches an existing container to an additional network (dual-NIC sidecar pattern).
+func (c *Client) ConnectNetwork(ctx context.Context, network, container string, aliases ...string) error {
+	args := []string{"network", "connect"}
+	for _, a := range aliases {
+		if a != "" {
+			args = append(args, "--alias", a)
+		}
+	}
+	args = append(args, network, container)
+	_, stderr, _, err := c.exec.Run(ctx, args...)
+	if err != nil {
+		return fmt.Errorf("docker network connect %q -> %q: %w (%s)", container, network, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// RunDetached starts a container in detached mode (`docker run -d`) and returns its container ID.
+func (c *Client) RunDetached(ctx context.Context, opts RunOptions) (string, error) {
+	args := buildRunArgs(opts, true)
+	stdout, stderr, _, err := c.exec.Run(ctx, args...)
+	if err != nil {
+		return "", fmt.Errorf("docker run -d %q (%s): %w (%s)", opts.Name, opts.Image, err, strings.TrimSpace(stderr))
+	}
+	return strings.TrimSpace(stdout), nil
+}
+
+// WaitContainer blocks until container exits (or ctx cancels) and returns its numeric exit code.
+func (c *Client) WaitContainer(ctx context.Context, name string) (int, error) {
+	stdout, stderr, _, err := c.exec.Run(ctx, "wait", name)
+	if err != nil {
+		return -1, fmt.Errorf("docker wait %q: %w (%s)", name, err, strings.TrimSpace(stderr))
+	}
+	codeStr := strings.TrimSpace(stdout)
+	// Handle multi-line edge case by reading first line
+	if idx := strings.IndexByte(codeStr, '\n'); idx >= 0 {
+		codeStr = strings.TrimSpace(codeStr[:idx])
+	}
+	code, parseErr := strconv.Atoi(codeStr)
+	if parseErr != nil {
+		return -1, fmt.Errorf("parse docker wait exit code %q for %q: %w", codeStr, name, parseErr)
+	}
+	return code, nil
+}
+
+// StopContainer gracefully stops a running container with the given timeout in seconds.
+func (c *Client) StopContainer(ctx context.Context, name string, timeoutSec int) error {
+	if timeoutSec <= 0 {
+		timeoutSec = 2
+	}
+	_, stderr, _, err := c.exec.Run(ctx, "stop", "-t", strconv.Itoa(timeoutSec), name)
+	if err != nil {
+		lower := strings.ToLower(stderr)
+		if strings.Contains(lower, "no such container") || strings.Contains(lower, "is not running") {
+			return nil
+		}
+		return fmt.Errorf("docker stop %q: %w (%s)", name, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// RemoveContainer removes a container (optionally forcing removal). Ignores not-found errors.
+func (c *Client) RemoveContainer(ctx context.Context, name string, force bool) error {
+	args := []string{"rm"}
+	if force {
+		args = append(args, "-f")
+	}
+	args = append(args, name)
+	_, stderr, _, err := c.exec.Run(ctx, args...)
+	if err != nil {
+		lower := strings.ToLower(stderr)
+		if strings.Contains(lower, "no such container") || strings.Contains(lower, "already in progress") {
+			return nil
+		}
+		return fmt.Errorf("docker rm %q: %w (%s)", name, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// Logs fetches combined stdout+stderr logs for a container.
+func (c *Client) Logs(ctx context.Context, name string) (string, error) {
+	stdout, stderr, _, err := c.exec.Run(ctx, "logs", name)
+	if err != nil {
+		return stdout + stderr, fmt.Errorf("docker logs %q: %w (%s)", name, err, strings.TrimSpace(stderr))
+	}
+	if stderr != "" {
+		if stdout != "" && !strings.HasSuffix(stdout, "\n") {
+			stdout += "\n"
+		}
+		stdout += stderr
+	}
+	return stdout, nil
+}
+
+// Port resolves the host address (`host:port`, e.g. `127.0.0.1:54321`) mapped to containerPort (e.g. `8080/tcp`).
+func (c *Client) Port(ctx context.Context, container, containerPort string) (string, error) {
+	stdout, stderr, _, err := c.exec.Run(ctx, "port", container, containerPort)
+	if err != nil {
+		return "", fmt.Errorf("docker port %q %q: %w (%s)", container, containerPort, err, strings.TrimSpace(stderr))
+	}
+	for _, line := range strings.Split(stdout, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		// Prefer IPv4 loopback binding if present
+		if strings.HasPrefix(line, "127.0.0.1:") {
+			return line, nil
+		}
+	}
+	for _, line := range strings.Split(stdout, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			return line, nil
+		}
+	}
+	return "", fmt.Errorf("no published host port found for %s %s", container, containerPort)
+}
+
+// ReapManaged finds and removes all Docker containers and networks labeled `prismbench.managed=true`
+// (plus any additional filterLabels). Useful for orphan cleanup after crashes or `prism cleanup`.
+func (c *Client) ReapManaged(ctx context.Context, extraLabels map[string]string) (*ReapResult, error) {
+	filters := map[string]string{ManagedLabelKey: "true"}
+	for k, v := range extraLabels {
+		filters[k] = v
+	}
+
+	res := &ReapResult{}
+
+	// 1. Reap containers
+	psArgs := []string{"ps", "-aq"}
+	for _, k := range sortedKeys(filters) {
+		psArgs = append(psArgs, "--filter", fmt.Sprintf("label=%s=%s", k, filters[k]))
+	}
+	stdout, stderr, _, err := c.exec.Run(ctx, psArgs...)
+	if err != nil {
+		return res, fmt.Errorf("list managed containers: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	for _, id := range nonEmptyLines(stdout) {
+		if err := c.RemoveContainer(ctx, id, true); err == nil {
+			res.RemovedContainers = append(res.RemovedContainers, id)
+		}
+	}
+
+	// 2. Reap networks
+	netArgs := []string{"network", "ls", "-q"}
+	for _, k := range sortedKeys(filters) {
+		netArgs = append(netArgs, "--filter", fmt.Sprintf("label=%s=%s", k, filters[k]))
+	}
+	netOut, netErr, _, err := c.exec.Run(ctx, netArgs...)
+	if err != nil {
+		return res, fmt.Errorf("list managed networks: %w (%s)", err, strings.TrimSpace(netErr))
+	}
+	for _, id := range nonEmptyLines(netOut) {
+		if err := c.RemoveNetwork(ctx, id); err == nil {
+			res.RemovedNetworks = append(res.RemovedNetworks, id)
+		}
+	}
+
+	return res, nil
+}
+
+// WaitForHTTPHealth polls url via HTTP GET until a 2xx response is returned or ctx expires.
+func WaitForHTTPHealth(ctx context.Context, client *http.Client, url string, pollInterval time.Duration) error {
+	if client == nil {
+		client = &http.Client{Timeout: 2 * time.Second}
+	}
+	if pollInterval <= 0 {
+		pollInterval = 150 * time.Millisecond
+	}
+
+	var lastErr error
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	checkOnce := func() bool {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			lastErr = err
+			return false
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			return false
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return true
+		}
+		lastErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
+		return false
+	}
+
+	if checkOnce() {
+		return nil
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			if lastErr != nil {
+				return fmt.Errorf("healthz %s not ready: %w (last error: %v)", url, ctx.Err(), lastErr)
+			}
+			return fmt.Errorf("healthz %s not ready: %w", url, ctx.Err())
+		case <-ticker.C:
+			if checkOnce() {
+				return nil
+			}
+		}
+	}
+}
+
+// WaitForFile polls until path exists and is non-empty or ctx expires.
+func WaitForFile(ctx context.Context, path string, pollInterval time.Duration) error {
+	if pollInterval <= 0 {
+		pollInterval = 100 * time.Millisecond
+	}
+	check := func() bool {
+		info, err := os.Stat(path)
+		return err == nil && !info.IsDir() && info.Size() > 0
+	}
+	if check() {
+		return nil
+	}
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("file %q not ready: %w", path, ctx.Err())
+		case <-ticker.C:
+			if check() {
+				return nil
+			}
+		}
+	}
+}
+
+func buildRunArgs(opts RunOptions, detached bool) []string {
+	args := []string{"run"}
+	if detached {
+		args = append(args, "-d")
+	}
+	if opts.AutoRemove {
+		args = append(args, "--rm")
+	}
+	if opts.Name != "" {
+		args = append(args, "--name", opts.Name)
+	}
+	if opts.Network != "" {
+		args = append(args, "--network", opts.Network)
+		for _, alias := range opts.NetworkAliases {
+			if alias != "" {
+				args = append(args, "--network-alias", alias)
+			}
+		}
+	}
+	for _, p := range opts.PublishPorts {
+		if p != "" {
+			args = append(args, "-p", p)
+		}
+	}
+	for _, h := range opts.ExtraHosts {
+		if h != "" {
+			args = append(args, "--add-host", h)
+		}
+	}
+	args = append(args, formatLabelArgs(opts.Labels)...)
+	for _, m := range opts.Mounts {
+		mode := "rw"
+		if m.ReadOnly {
+			mode = "ro"
+		}
+		args = append(args, "-v", fmt.Sprintf("%s:%s:%s", m.HostPath, m.ContainerPath, mode))
+	}
+	for _, env := range opts.Env {
+		if env != "" {
+			args = append(args, "-e", env)
+		}
+	}
+	if opts.WorkDir != "" {
+		args = append(args, "-w", opts.WorkDir)
+	}
+	if len(opts.Entrypoint) > 0 {
+		args = append(args, "--entrypoint", opts.Entrypoint[0])
+	}
+	args = append(args, opts.ExtraArgs...)
+	args = append(args, opts.Image)
+	if len(opts.Entrypoint) > 1 {
+		args = append(args, opts.Entrypoint[1:]...)
+	}
+	args = append(args, opts.Cmd...)
+	return args
+}
+
+func formatLabelArgs(labels map[string]string) []string {
+	if len(labels) == 0 {
+		return nil
+	}
+	keys := sortedKeys(labels)
+	out := make([]string, 0, len(keys)*2)
+	for _, k := range keys {
+		out = append(out, "--label", fmt.Sprintf("%s=%s", k, labels[k]))
+	}
+	return out
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func nonEmptyLines(s string) []string {
+	var out []string
+	for _, line := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}

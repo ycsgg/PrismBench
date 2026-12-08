@@ -1,0 +1,27 @@
+version: "0.2"
+name: "stage1-multimodel-slots-smoke"
+description: "Sweeps multi-model role slots (primary=deepseek-flash-cyber, subagent=[deepseek-flash, deepseek-flash-cyber]) through Model Gateway slot/* routing + smoke-agent"
+repeats: 1
+concurrency: 2
+budget:
+  max_turns: 10
+  max_tokens: 50000
+  max_cost_usd: 1.0
+  wall_timeout_sec: 120
+
+# Multi-model role routing sweep (expands per declared slot!)
+model_slots:
+  primary: ["deepseek-flash-cyber"]
+  subagent: ["deepseek-flash", "deepseek-flash-cyber"]
+
+sweep:
+  harness: ["smoke-agent"]
+  net_profile: ["offline", "filtered-vcr"]
+  benchmark: ["cve-2024-demo-01"]
+
+compose:
+  prompt:
+    mount: ["default"]
+
+extra:
+  notes: "Compare subagent=deepseek-flash vs subagent=deepseek-flash-cyber via slot/primary and slot/subagent routes; alternatively sweep.model can directly compare [deepseek-flash-cyber, cyber-main-flash-sub]"

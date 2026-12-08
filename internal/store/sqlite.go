@@ -120,6 +120,7 @@ CREATE TABLE IF NOT EXISTS trials (
 	status                TEXT NOT NULL,
 	axes_json             TEXT NOT NULL DEFAULT '{}',
 	mounted_json          TEXT NOT NULL DEFAULT '{}',
+	model_slots_json      TEXT NOT NULL DEFAULT '{}',
 	digests_json          TEXT NOT NULL DEFAULT '{}',
 	budget_json           TEXT NOT NULL DEFAULT '{}',
 	reward_json           TEXT,
@@ -147,8 +148,9 @@ CREATE INDEX IF NOT EXISTS idx_trials_group_key ON trials(job_id, group_key);
 	if _, err := s.db.Exec(ddl); err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)
 	}
-	// Backfill mounted_json column on existing Phase 0 databases if upgrading in place.
+	// Backfill mounted_json / model_slots_json columns on existing databases if upgrading in place.
 	_, _ = s.db.Exec(`ALTER TABLE trials ADD COLUMN mounted_json TEXT NOT NULL DEFAULT '{}'`)
+	_, _ = s.db.Exec(`ALTER TABLE trials ADD COLUMN model_slots_json TEXT NOT NULL DEFAULT '{}'`)
 	return nil
 }
 
@@ -317,14 +319,14 @@ func insertTrialTx(ctx context.Context, tx *sql.Tx, tr *domain.Trial) error {
 	_, err := tx.ExecContext(ctx, `
 INSERT INTO trials (
 	id, job_id, lock_trial_id, group_key, repeat_index, status,
-	axes_json, mounted_json, digests_json, budget_json, reward_json,
+	axes_json, mounted_json, model_slots_json, digests_json, budget_json, reward_json,
 	passed, score, turns, input_tokens, output_tokens, cached_tokens,
 	cost_usd, duration_ms, tool_calls, net_requests, post_search_abandoned,
 	artifact_dir, started_at, finished_at, error, extra_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
 		tr.ID, tr.JobID, tr.LockTrialID, tr.GroupKey, tr.RepeatIndex, tr.Status,
-		mustJSON(tr.Axes, "{}"), mustJSON(tr.Mounted, "{}"), mustJSON(tr.ResolvedDigests, "{}"), mustJSON(tr.Budget, "{}"), rewardJSON,
+		mustJSON(tr.Axes, "{}"), mustJSON(tr.Mounted, "{}"), mustJSON(tr.ModelSlots, "{}"), mustJSON(tr.ResolvedDigests, "{}"), mustJSON(tr.Budget, "{}"), rewardJSON,
 		passed, score, tr.Turns, tr.InputTokens, tr.OutputTokens, tr.CachedTokens,
 		tr.CostUSD, tr.DurationMS, tr.ToolCalls, tr.NetRequests, abandoned,
 		tr.ArtifactDir, formatNullableTime(tr.StartedAt), formatNullableTime(tr.FinishedAt),
@@ -452,7 +454,7 @@ WHERE id = ?
 func (s *Store) GetTrial(ctx context.Context, id string) (*domain.Trial, error) {
 	row := s.db.QueryRowContext(ctx, `
 SELECT id, job_id, lock_trial_id, group_key, repeat_index, status,
-	axes_json, mounted_json, digests_json, budget_json, reward_json,
+	axes_json, mounted_json, model_slots_json, digests_json, budget_json, reward_json,
 	turns, input_tokens, output_tokens, cached_tokens,
 	cost_usd, duration_ms, tool_calls, net_requests, post_search_abandoned,
 	artifact_dir, started_at, finished_at, error, extra_json
@@ -468,7 +470,7 @@ FROM trials WHERE id = ?
 func (s *Store) ListTrialsByJob(ctx context.Context, jobID string) ([]domain.Trial, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id, job_id, lock_trial_id, group_key, repeat_index, status,
-	axes_json, mounted_json, digests_json, budget_json, reward_json,
+	axes_json, mounted_json, model_slots_json, digests_json, budget_json, reward_json,
 	turns, input_tokens, output_tokens, cached_tokens,
 	cost_usd, duration_ms, tool_calls, net_requests, post_search_abandoned,
 	artifact_dir, started_at, finished_at, error, extra_json
@@ -756,12 +758,12 @@ func scanJob(r rowScanner) (*domain.Job, error) {
 
 func scanTrial(r rowScanner) (*domain.Trial, error) {
 	var tr domain.Trial
-	var axesJSON, mountedJSON, digestsJSON, budgetJSON, extraJSON string
+	var axesJSON, mountedJSON, modelSlotsJSON, digestsJSON, budgetJSON, extraJSON string
 	var rewardJSON, startedAt, finishedAt sql.NullString
 	var abandoned int
 	if err := r.Scan(
 		&tr.ID, &tr.JobID, &tr.LockTrialID, &tr.GroupKey, &tr.RepeatIndex, &tr.Status,
-		&axesJSON, &mountedJSON, &digestsJSON, &budgetJSON, &rewardJSON,
+		&axesJSON, &mountedJSON, &modelSlotsJSON, &digestsJSON, &budgetJSON, &rewardJSON,
 		&tr.Turns, &tr.InputTokens, &tr.OutputTokens, &tr.CachedTokens,
 		&tr.CostUSD, &tr.DurationMS, &tr.ToolCalls, &tr.NetRequests, &abandoned,
 		&tr.ArtifactDir, &startedAt, &finishedAt, &tr.Error, &extraJSON,
@@ -772,6 +774,10 @@ func scanTrial(r rowScanner) (*domain.Trial, error) {
 	_ = json.Unmarshal([]byte(mountedJSON), &tr.Mounted)
 	if len(tr.Mounted) == 0 {
 		tr.Mounted = nil
+	}
+	_ = json.Unmarshal([]byte(modelSlotsJSON), &tr.ModelSlots)
+	if len(tr.ModelSlots) == 0 {
+		tr.ModelSlots = nil
 	}
 	_ = json.Unmarshal([]byte(digestsJSON), &tr.ResolvedDigests)
 	_ = json.Unmarshal([]byte(budgetJSON), &tr.Budget)

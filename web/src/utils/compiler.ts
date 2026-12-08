@@ -1,7 +1,6 @@
 import yaml from 'js-yaml';
 import {
   COMPOSABLE_DOCKS,
-  EXCLUSIVE_DOCKS,
   type AnyAsset,
   type CompiledTrial,
   type ComposableDockConfig,
@@ -9,9 +8,12 @@ import {
   type DockKind,
   type ExperimentConfig,
   type FormulaFactor,
+  type HarnessModelSlot,
   type HarnessSpec,
   type ManifestLock,
+  type ModelSpec,
   type PromptSpec,
+  type SlotFactorInfo,
 } from '../types/prism';
 import { DOCK_ORDER } from '../data/dockMeta';
 
@@ -30,7 +32,38 @@ function fastHash(input: string): string {
   return `${a}${b}${a.split('').reverse().join('')}${b.split('').reverse().join('')}`;
 }
 
-export function serializeExperimentYaml(config: ExperimentConfig): string {
+export function getDeclaredModelSlots(
+  harnessIds: string[],
+  catalog: Record<DockKind, AnyAsset[]>
+): HarnessModelSlot[] {
+  const seen = new Map<string, HarnessModelSlot>();
+  for (const hid of harnessIds) {
+    const asset = catalog.harness.find((a) => a.id === hid);
+    if (!asset || asset.kind !== 'harness') continue;
+    const spec = asset.spec as HarnessSpec;
+    for (const s of spec.model_slots ?? []) {
+      if (!seen.has(s.slot)) {
+        seen.set(s.slot, s);
+      }
+    }
+  }
+  const slots = Array.from(seen.values());
+  // Ensure primary is always first if present
+  slots.sort((a, b) => (a.slot === 'primary' ? -1 : b.slot === 'primary' ? 1 : 0));
+  return slots;
+}
+
+export function isBySlotActive(
+  config: ExperimentConfig,
+  declaredSlots: HarnessModelSlot[]
+): boolean {
+  return config.model_mode === 'by_slot' && declaredSlots.length > 1;
+}
+
+export function serializeExperimentYaml(
+  config: ExperimentConfig,
+  catalog?: Record<DockKind, AnyAsset[]>
+): string {
   const composeYaml: Record<string, unknown> = {};
   for (const kind of COMPOSABLE_DOCKS) {
     const cfg = config.compose[kind];
@@ -52,14 +85,42 @@ export function serializeExperimentYaml(config: ExperimentConfig): string {
     }
   }
 
-  const payload = {
+  const declaredSlots = catalog ? getDeclaredModelSlots(config.sweep.harness, catalog) : [];
+  const useBySlot = catalog
+    ? isBySlotActive(config, declaredSlots)
+    : config.model_mode === 'by_slot';
+
+  const sweepBlock: Record<string, unknown> = {};
+  if (!useBySlot) {
+    sweepBlock.model = config.sweep.model;
+  }
+  sweepBlock.harness = config.sweep.harness;
+  sweepBlock.net_profile = config.sweep.net_profile;
+  sweepBlock.benchmark = config.sweep.benchmark;
+
+  const modelSlotsBlock: Record<string, string[]> = {};
+  if (useBySlot) {
+    const slotOrder =
+      declaredSlots.length > 0
+        ? declaredSlots.map((s) => s.slot)
+        : Object.keys(config.model_slots ?? { primary: config.sweep.model });
+    for (const slotName of slotOrder) {
+      const list = config.model_slots?.[slotName] ?? [];
+      if (slotName === 'primary' || list.length > 0) {
+        modelSlotsBlock[slotName] = list;
+      }
+    }
+  }
+
+  const payload: Record<string, unknown> = {
     version: config.version,
     name: config.name,
     description: config.description,
     repeats: config.repeats,
     concurrency: config.concurrency,
     budget: config.budget,
-    sweep: config.sweep,
+    ...(useBySlot ? { model_slots: modelSlotsBlock } : {}),
+    sweep: sweepBlock,
     compose: composeYaml,
     ...(config.exclude.length > 0 ? { exclude: config.exclude } : {}),
   };
@@ -86,7 +147,6 @@ function expandComposableOptions(cfg: ComposableDockConfig): ComposableOption[] 
     }));
   }
 
-  // mount_ablate mode: every subset of ablate[] combined with mount[]
   const baseMount = [...cfg.mount];
   const ablateList = [...cfg.ablate];
   const subsetCount = 1 << ablateList.length;
@@ -105,6 +165,106 @@ function expandComposableOptions(cfg: ComposableDockConfig): ComposableOption[] 
   }
 
   return options;
+}
+
+interface ModelOption {
+  label: string;
+  slots?: Record<string, string>;
+}
+
+function expandModelOptions(
+  config: ExperimentConfig,
+  declaredSlots: HarnessModelSlot[],
+  catalog: Record<DockKind, AnyAsset[]>
+): { options: ModelOption[]; slotFactors?: SlotFactorInfo[]; warnings: string[] } {
+  const warnings: string[] = [];
+
+  if (!isBySlotActive(config, declaredSlots)) {
+    const ids = config.sweep.model ?? [];
+    if (ids.length === 0) {
+      warnings.push('互斥层 "model" 至少需要选择 1 个模型才能编译试验。');
+    }
+    const options: ModelOption[] = ids.map((id) => {
+      const asset = catalog.model.find((a) => a.id === id);
+      const roleMap = asset && asset.kind === 'model' ? (asset.spec as ModelSpec).role_map : undefined;
+      return {
+        label: id,
+        slots: roleMap ? { ...roleMap } : undefined,
+      };
+    });
+    return { options, warnings };
+  }
+
+  // by_slot expansion
+  const primaryList = config.model_slots?.primary ?? [];
+  if (primaryList.length === 0) {
+    warnings.push('按角色分配模式下，主模型 (primary) 至少需要选择 1 个模型。');
+  }
+
+  const slotFactors: SlotFactorInfo[] = [];
+  let slotCombos: Array<Record<string, string>> = [{}];
+
+  for (const s of declaredSlots) {
+    const selected = config.model_slots?.[s.slot] ?? [];
+    if (s.slot === 'primary') {
+      slotFactors.push({
+        slot: s.slot,
+        labelZh: s.labelZh,
+        labelEn: s.labelEn,
+        factor: selected.length,
+        inheritsPrimary: false,
+      });
+      if (selected.length === 0) {
+        slotCombos = [];
+        break;
+      }
+      const next: Array<Record<string, string>> = [];
+      for (const c of slotCombos) {
+        for (const mid of selected) {
+          next.push({ ...c, [s.slot]: mid });
+        }
+      }
+      slotCombos = next;
+    } else if (selected.length === 0) {
+      // Inherits primary cleanly (factor ×1)
+      slotFactors.push({
+        slot: s.slot,
+        labelZh: s.labelZh,
+        labelEn: s.labelEn,
+        factor: 1,
+        inheritsPrimary: true,
+      });
+      slotCombos = slotCombos.map((c) => ({ ...c, [s.slot]: c.primary }));
+    } else {
+      slotFactors.push({
+        slot: s.slot,
+        labelZh: s.labelZh,
+        labelEn: s.labelEn,
+        factor: selected.length,
+        inheritsPrimary: false,
+      });
+      const next: Array<Record<string, string>> = [];
+      for (const c of slotCombos) {
+        for (const mid of selected) {
+          next.push({ ...c, [s.slot]: mid });
+        }
+      }
+      slotCombos = next;
+    }
+  }
+
+  const options: ModelOption[] = slotCombos.map((slots) => {
+    const nonPrimaryParts = declaredSlots
+      .filter((s) => s.slot !== 'primary' && slots[s.slot] && slots[s.slot] !== slots.primary)
+      .map((s) => `${s.slot}:${slots[s.slot]}`);
+    const label =
+      nonPrimaryParts.length > 0
+        ? `${slots.primary} (${nonPrimaryParts.join(', ')})`
+        : slots.primary;
+    return { label, slots };
+  });
+
+  return { options, slotFactors, warnings };
 }
 
 function classifyAblationGroup(
@@ -126,7 +286,7 @@ function classifyAblationGroup(
   if (axes.net_profile === 'filtered-vcr' && !hasPreload && hasAntiAbandon) {
     return 'G4';
   }
-  return `${axes.model.slice(0, 6)}/${axes.harness.slice(0, 6)}`;
+  return `${axes.model.slice(0, 8)}/${axes.harness.slice(0, 6)}`;
 }
 
 export function compileExperimentMatrix(
@@ -141,14 +301,17 @@ export function compileExperimentMatrix(
     }
   }
 
-  // Validate exclusive docks
-  for (const kind of EXCLUSIVE_DOCKS) {
+  for (const kind of ['harness', 'net_profile', 'benchmark'] as const) {
     if (!config.sweep[kind] || config.sweep[kind].length === 0) {
       warnings.push(`互斥层 "${kind}" 至少需要选择 1 个组件才能编译试验。`);
     }
   }
 
-  // Expand composable options & validate
+  const declaredSlots = getDeclaredModelSlots(config.sweep.harness, catalog);
+  const bySlotActive = isBySlotActive(config, declaredSlots);
+  const modelExpansion = expandModelOptions(config, declaredSlots, catalog);
+  warnings.push(...modelExpansion.warnings);
+
   const composableOptions: Record<ComposableDockKind, ComposableOption[]> = {
     toolset: expandComposableOptions(config.compose.toolset),
     context: expandComposableOptions(config.compose.context),
@@ -162,7 +325,6 @@ export function compileExperimentMatrix(
     }
   }
 
-  // Check blackbox-unsafe prompt with blackbox harness
   const allReferencedPrompts = new Set<string>();
   for (const opt of composableOptions.prompt) {
     for (const pid of opt.items) allReferencedPrompts.add(pid);
@@ -173,16 +335,27 @@ export function compileExperimentMatrix(
       for (const hid of config.sweep.harness) {
         const hAsset = assetByKindAndId.get(`harness:${hid}`);
         if (hAsset && hAsset.kind === 'harness' && (hAsset.spec as HarnessSpec).type === 'blackbox') {
-          warnings.push(
-            `提示词 "${pid}" 为非黑盒安全策略，但同时选择了黑盒框架 "${hid}"。`
-          );
+          warnings.push(`提示词 "${pid}" 为非黑盒安全策略，但同时选择了黑盒框架 "${hid}"。`);
         }
       }
     }
   }
 
-  // Build exact formula factors in DOCK_ORDER
+  // Formula factors
   const formulaFactors: FormulaFactor[] = DOCK_ORDER.map((kind) => {
+    if (kind === 'model') {
+      return {
+        kind: 'model',
+        isComposable: false,
+        factor: modelExpansion.options.length,
+        mode: bySlotActive ? 'by_slot' : 'uniform',
+        selectedCount: modelExpansion.options.length,
+        mountCount: 0,
+        ablateCount: 0,
+        variantCount: 0,
+        slotFactors: modelExpansion.slotFactors,
+      };
+    }
     if (kind === 'toolset' || kind === 'context' || kind === 'prompt') {
       const cfg = config.compose[kind];
       const opts = composableOptions[kind];
@@ -212,10 +385,11 @@ export function compileExperimentMatrix(
     };
   });
 
-  // Expand full combinations cleanly
+  // Expand combinations
   interface PartialCombo {
     axes: Record<DockKind, string>;
     mounted: Record<ComposableDockKind, string[]>;
+    modelSlots?: Record<string, string>;
   }
 
   let combos: PartialCombo[] = [
@@ -226,7 +400,23 @@ export function compileExperimentMatrix(
   ];
 
   for (const kind of DOCK_ORDER) {
-    if (kind === 'toolset' || kind === 'context' || kind === 'prompt') {
+    if (kind === 'model') {
+      if (modelExpansion.options.length === 0) {
+        combos = [];
+        break;
+      }
+      const next: PartialCombo[] = [];
+      for (const c of combos) {
+        for (const mOpt of modelExpansion.options) {
+          next.push({
+            axes: { ...c.axes, model: mOpt.label },
+            mounted: { ...c.mounted },
+            modelSlots: mOpt.slots ? { ...mOpt.slots } : undefined,
+          });
+        }
+      }
+      combos = next;
+    } else if (kind === 'toolset' || kind === 'context' || kind === 'prompt') {
       const opts = composableOptions[kind];
       if (opts.length === 0) {
         combos = [];
@@ -238,6 +428,7 @@ export function compileExperimentMatrix(
           next.push({
             axes: { ...c.axes, [kind]: opt.label },
             mounted: { ...c.mounted, [kind]: opt.items },
+            modelSlots: c.modelSlots ? { ...c.modelSlots } : undefined,
           });
         }
       }
@@ -254,6 +445,7 @@ export function compileExperimentMatrix(
           next.push({
             axes: { ...c.axes, [kind]: id },
             mounted: { ...c.mounted },
+            modelSlots: c.modelSlots ? { ...c.modelSlots } : undefined,
           });
         }
       }
@@ -280,6 +472,9 @@ export function compileExperimentMatrix(
           }
           return items.includes(val!) || combo.axes[dock] === val;
         }
+        if (dock === 'model' && combo.modelSlots) {
+          return combo.axes.model === val || Object.values(combo.modelSlots).includes(val!);
+        }
         return combo.axes[dock] === val;
       });
     });
@@ -290,8 +485,21 @@ export function compileExperimentMatrix(
     }
 
     const resolvedDigests = {} as Record<DockKind, string>;
+    let modelSlotDigests: Record<string, string> | undefined;
+
     for (const kind of DOCK_ORDER) {
-      if (kind === 'toolset' || kind === 'context' || kind === 'prompt') {
+      if (kind === 'model' && combo.modelSlots) {
+        modelSlotDigests = {};
+        const slotDigestParts: string[] = [];
+        for (const [slotName, mid] of Object.entries(combo.modelSlots)) {
+          const asset = assetByKindAndId.get(`model:${mid}`);
+          const d = asset?.sha256 ?? `sha256:${fastHash(`model:${mid}`).slice(0, 32)}`;
+          modelSlotDigests[slotName] = d;
+          resolvedAssetDigests[`model/${mid}`] = d;
+          slotDigestParts.push(`${slotName}=${d}`);
+        }
+        resolvedDigests.model = `sha256:${fastHash(slotDigestParts.join('|')).slice(0, 32)}`;
+      } else if (kind === 'toolset' || kind === 'context' || kind === 'prompt') {
         const items = combo.mounted[kind];
         if (items.length === 0) {
           resolvedDigests[kind] = 'sha256:0000000000000000';
@@ -332,6 +540,8 @@ export function compileExperimentMatrix(
           context: [...combo.mounted.context],
           prompt: [...combo.mounted.prompt],
         },
+        ...(combo.modelSlots ? { model_slots: { ...combo.modelSlots } } : {}),
+        ...(modelSlotDigests ? { model_slot_digests: modelSlotDigests } : {}),
         resolved_digests: resolvedDigests,
         budget: { ...config.budget },
       });

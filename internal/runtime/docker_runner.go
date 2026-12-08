@@ -103,8 +103,8 @@ func (r *DockerTrialRunner) RunTrial(
 ) (*api.TrialRunResult, error) {
 	startTime := time.Now()
 
-	// 1. Resolve declarative assets from Store.
-	modelAsset, harnessAsset, promptAssets, netAsset, benchAsset, err := r.resolveAssets(ctx, trial)
+	// 1. Resolve declarative assets (including multi-model slots) from Store.
+	slotModels, slotModelIDs, harnessAsset, promptAssets, netAsset, benchAsset, err := r.resolveAssets(ctx, trial)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +147,7 @@ func (r *DockerTrialRunner) RunTrial(
 		netMode = ndCfg.Mode
 	}
 
-	gwCfg, gwSecretEnv, err := BuildGatewayConfig(job, trial, modelAsset, promptAssets, netMode)
+	gwCfg, gwSecretEnv, err := BuildMultiSlotGatewayConfig(job, trial, slotModels, slotModelIDs, promptAssets, netMode)
 	if err != nil {
 		return nil, fmt.Errorf("build gateway config: %w", err)
 	}
@@ -313,11 +313,21 @@ func (r *DockerTrialRunner) RunTrial(
 		instruction = fmt.Sprintf("Complete benchmark task %s in /workspace.", trial.Axes[domain.AssetKindBenchmark])
 	}
 
+	slotAliases := make(map[string]string, len(slotModelIDs))
+	for slot := range slotModelIDs {
+		slotAliases[slot] = "slot/" + slot
+	}
+	primaryAlias := slotAliases["primary"]
+	if primaryAlias == "" {
+		primaryAlias = trial.Axes[domain.AssetKindModel]
+	}
+
 	extraEnv := collectHarnessExtraEnv(job, trial)
 	inv, err := adapter.Render(harness.RenderContext{
 		JobID:               job.ID,
 		TrialID:             trial.ID,
-		ModelID:             trial.Axes[domain.AssetKindModel],
+		ModelID:             primaryAlias,
+		SlotAliases:         slotAliases,
 		Instruction:         instruction,
 		WorkspaceDir:        "/workspace",
 		GatewayURL:          "http://model-gateway:8080",
@@ -327,6 +337,19 @@ func (r *DockerTrialRunner) RunTrial(
 	})
 	if err != nil {
 		return nil, fmt.Errorf("render harness invocation: %w", err)
+	}
+
+	// Optional rendered multi-model config file mounted read-only into Harness
+	if inv.ConfigFile != nil && inv.ConfigFile.ContainerPath != "" {
+		harnessCfgHostPath := filepath.Join(configsDir, "harness-model.conf")
+		if err := os.WriteFile(harnessCfgHostPath, []byte(inv.ConfigFile.Content), 0o644); err != nil {
+			return nil, fmt.Errorf("write harness model config: %w", err)
+		}
+		harnessMounts = append(harnessMounts, docker.Mount{
+			HostPath:      harnessCfgHostPath,
+			ContainerPath: inv.ConfigFile.ContainerPath,
+			ReadOnly:      true,
+		})
 	}
 
 	wallTimeout := r.defaultWallTimeout
@@ -412,7 +435,8 @@ func (r *DockerTrialRunner) RunTrial(
 }
 
 func (r *DockerTrialRunner) resolveAssets(ctx context.Context, trial *domain.Trial) (
-	modelAsset *domain.Asset,
+	slotModels map[string]*domain.Asset,
+	slotModelIDs map[string]string,
 	harnessAsset *domain.Asset,
 	promptAssets []*domain.Asset,
 	netAsset *domain.Asset,
@@ -420,23 +444,42 @@ func (r *DockerTrialRunner) resolveAssets(ctx context.Context, trial *domain.Tri
 	err error,
 ) {
 	if r.store == nil {
-		return nil, nil, nil, nil, nil, fmt.Errorf("docker runner requires non-nil store")
+		return nil, nil, nil, nil, nil, nil, fmt.Errorf("docker runner requires non-nil store")
 	}
 
-	if id := trial.Axes[domain.AssetKindModel]; id != "" {
-		modelAsset, _ = r.store.GetAsset(ctx, domain.AssetKindModel, id)
+	slotModels = map[string]*domain.Asset{}
+	slotModelIDs = map[string]string{}
+
+	if len(trial.ModelSlots) > 0 {
+		for slot, mid := range trial.ModelSlots {
+			slotModelIDs[slot] = mid
+			asset, _ := r.store.GetAsset(ctx, domain.AssetKindModel, mid)
+			slotModels[slot] = asset
+		}
+	} else if id := trial.Axes[domain.AssetKindModel]; id != "" {
+		asset, _ := r.store.GetAsset(ctx, domain.AssetKindModel, id)
+		if stratSlots := asset.ModelSlotsSpec(); len(stratSlots) > 0 {
+			for slot, mid := range stratSlots {
+				slotModelIDs[slot] = mid
+				slotAsset, _ := r.store.GetAsset(ctx, domain.AssetKindModel, mid)
+				slotModels[slot] = slotAsset
+			}
+		} else {
+			slotModelIDs["primary"] = id
+			slotModels["primary"] = asset
+		}
 	}
 
 	harnessID := trial.Axes[domain.AssetKindHarness]
 	if harnessID == "" {
-		return nil, nil, nil, nil, nil, fmt.Errorf("trial %s missing harness axis", trial.ID)
+		return nil, nil, nil, nil, nil, nil, fmt.Errorf("trial %s missing harness axis", trial.ID)
 	}
 	harnessAsset, err = r.store.GetAsset(ctx, domain.AssetKindHarness, harnessID)
 	if err != nil {
-		return nil, nil, nil, nil, nil, fmt.Errorf("lookup harness %q: %w", harnessID, err)
+		return nil, nil, nil, nil, nil, nil, fmt.Errorf("lookup harness %q: %w", harnessID, err)
 	}
 	if harnessAsset == nil {
-		return nil, nil, nil, nil, nil, fmt.Errorf("harness asset %q not found in registry", harnessID)
+		return nil, nil, nil, nil, nil, nil, fmt.Errorf("harness asset %q not found in registry", harnessID)
 	}
 
 	// Stacked prompts (v0.2 compose Mounted["prompt"] or v0.1 single Axes["prompt"])
@@ -459,7 +502,7 @@ func (r *DockerTrialRunner) resolveAssets(ctx context.Context, trial *domain.Tri
 		benchAsset, _ = r.store.GetAsset(ctx, domain.AssetKindBenchmark, benchID)
 	}
 
-	return modelAsset, harnessAsset, promptAssets, netAsset, benchAsset, nil
+	return slotModels, slotModelIDs, harnessAsset, promptAssets, netAsset, benchAsset, nil
 }
 
 func ingestSidecarTraces(logsDir, trialID string, emit func(domain.TraceEvent)) *api.TrialRunResult {

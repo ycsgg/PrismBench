@@ -66,6 +66,37 @@ func (a *Asset) ComputeDigest() (string, error) {
 	return SHA256Canonical(payload)
 }
 
+// ModelSlotsSpec extracts `spec.slots` as a map[string]string if this asset is a
+// Named Model Strategy (e.g. primary -> deepseek-flash-cyber, subagent -> deepseek-flash).
+func (a *Asset) ModelSlotsSpec() map[string]string {
+	if a == nil || a.Spec == nil {
+		return nil
+	}
+	raw, ok := a.Spec["slots"]
+	if !ok || raw == nil {
+		return nil
+	}
+	out := map[string]string{}
+	switch m := raw.(type) {
+	case map[string]string:
+		for k, v := range m {
+			if k != "" && v != "" {
+				out[k] = v
+			}
+		}
+	case map[string]any:
+		for k, v := range m {
+			if s, ok := v.(string); ok && k != "" && s != "" {
+				out[k] = s
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // BudgetPolicy defines per-trial hard execution guardrails enforced by the
 // Model Gateway and Trial Scheduler.
 type BudgetPolicy struct {
@@ -129,16 +160,17 @@ type ExperimentSpec struct {
 	Matrix      map[string][]string    `json:"matrix,omitempty" yaml:"matrix,omitempty"`
 	Sweep       map[string][]string    `json:"sweep,omitempty" yaml:"sweep,omitempty"`
 	Compose     map[string]ComposeAxis `json:"compose,omitempty" yaml:"compose,omitempty"`
+	ModelSlots  map[string][]string    `json:"model_slots,omitempty" yaml:"model_slots,omitempty"`
 	Exclude     []map[string]string    `json:"exclude,omitempty" yaml:"exclude,omitempty"`
 	Extra       map[string]any         `json:"extra,omitempty" yaml:",inline"`
 }
 
-// HasAxes reports whether the experiment defines at least one matrix, sweep, or compose axis.
+// HasAxes reports whether the experiment defines at least one matrix, sweep, compose, or model_slots axis.
 func (s *ExperimentSpec) HasAxes() bool {
 	if s == nil {
 		return false
 	}
-	return len(s.Matrix) > 0 || len(s.Sweep) > 0 || len(s.Compose) > 0
+	return len(s.Matrix) > 0 || len(s.Sweep) > 0 || len(s.Compose) > 0 || len(s.ModelSlots) > 0
 }
 
 // AssetDigest captures the pinned identity and content hash of an asset used in a lockfile.
@@ -158,6 +190,7 @@ type TrialLock struct {
 	RepeatIndex     int                 `json:"repeat_index"`
 	Axes            map[string]string   `json:"axes"`
 	Mounted         map[string][]string `json:"mounted,omitempty"`
+	ModelSlots      map[string]string   `json:"model_slots,omitempty"`
 	ResolvedDigests map[string]string   `json:"resolved_digests"`
 	Budget          BudgetPolicy        `json:"budget"`
 	Extra           map[string]any      `json:"extra,omitempty"`
@@ -178,6 +211,7 @@ type ManifestLock struct {
 	Matrix              map[string][]string               `json:"matrix,omitempty"`
 	Sweep               map[string][]string               `json:"sweep,omitempty"`
 	Compose             map[string]ComposeAxis            `json:"compose,omitempty"`
+	ModelSlots          map[string][]string               `json:"model_slots,omitempty"`
 	Exclude             []map[string]string               `json:"exclude,omitempty"`
 	Formula             []FormulaFactor                   `json:"formula,omitempty"`
 	ResolvedAssets      map[string]map[string]AssetDigest `json:"resolved_assets"`
@@ -242,6 +276,7 @@ type Trial struct {
 	Status              string              `json:"status"`
 	Axes                map[string]string   `json:"axes"`
 	Mounted             map[string][]string `json:"mounted,omitempty"`
+	ModelSlots          map[string]string   `json:"model_slots,omitempty"`
 	ResolvedDigests     map[string]string   `json:"resolved_digests,omitempty"`
 	Budget              BudgetPolicy      `json:"budget,omitempty"`
 	Reward              *Reward           `json:"reward,omitempty"`

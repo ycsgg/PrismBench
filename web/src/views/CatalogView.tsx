@@ -119,7 +119,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       case 'model': {
         const s = asset.spec as ModelSpec;
         return {
-          statusLabel: s.supports_prompt_caching ? 'KV CACHE' : 'STD',
+          statusLabel: s.role_map ? 'MULTI-ROLE' : s.supports_prompt_caching ? 'KV CACHE' : 'STD',
           badges: [
             { label: s.provider, tone: 'spectral' as const },
             { label: s.upstream_protocol, tone: 'neutral' as const },
@@ -129,10 +129,14 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       }
       case 'harness': {
         const s = asset.spec as HarnessSpec;
+        const slotCount = s.model_slots?.length ?? 1;
         return {
           statusLabel: s.type === 'blackbox' ? 'BLACKBOX' : 'OSS',
           badges: [
             { label: s.client_protocol, tone: 'spectral' as const },
+            ...(slotCount > 1
+              ? [{ label: `${slotCount} ${t.catalog.harnessFields.rolesCount}`, tone: 'spectral' as const }]
+              : []),
             { label: 'ToolBus', tone: 'good' as const },
           ],
         };
@@ -806,6 +810,25 @@ const ModelSpecInspector: React.FC<{ asset: AssetEnvelope<ModelSpec> }> = ({ ass
         </div>
       </div>
 
+      {spec.role_map && (
+        <div className="surface-panel rounded-lg p-4 space-y-2">
+          <div className="text-[12.5px] font-semibold text-indigo-700 dark:text-indigo-300">
+            {t.catalog.modelFields.roleMap}
+          </div>
+          <div className="space-y-1.5">
+            {Object.entries(spec.role_map).map(([slot, mid]) => (
+              <div
+                key={slot}
+                className="flex items-center justify-between gap-2 font-mono text-[12px] px-3 py-1.5 rounded bg-[var(--pb-surface)] border border-[var(--pb-border)]"
+              >
+                <span className="font-semibold text-indigo-700 dark:text-indigo-300">{slot}</span>
+                <span>→ {mid}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div className="surface-panel rounded-lg p-4">
         <div className="text-[12.5px] font-semibold text-[var(--pb-text-secondary)] mb-2.5">
           {t.catalog.modelFields.strippedTools}
@@ -833,7 +856,7 @@ const ModelSpecInspector: React.FC<{ asset: AssetEnvelope<ModelSpec> }> = ({ ass
 };
 
 const HarnessSpecInspector: React.FC<{ asset: AssetEnvelope<HarnessSpec> }> = ({ asset }) => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { spec } = asset;
   return (
     <div className="space-y-3.5">
@@ -861,6 +884,41 @@ const HarnessSpecInspector: React.FC<{ asset: AssetEnvelope<HarnessSpec> }> = ({
           <span className="font-mono text-[12px]">{spec.context_projection.instructions_file}</span>
         </div>
       </div>
+
+      {/* Model Role Slots */}
+      {spec.model_slots && spec.model_slots.length > 0 && (
+        <div className="surface-panel rounded-lg p-4 space-y-2.5">
+          <div className="text-[12.5px] font-semibold text-[var(--pb-text-secondary)]">
+            {t.catalog.harnessFields.modelSlots}
+          </div>
+          <div className="space-y-2">
+            {spec.model_slots.map((s) => (
+              <div
+                key={s.slot}
+                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-md bg-[var(--pb-surface)] border border-[var(--pb-border)] text-[12.5px]"
+              >
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold text-cyan-800 dark:text-cyan-300">
+                    {locale === 'zh' ? s.labelZh : s.labelEn}
+                  </span>
+                  <code className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-muted)]">
+                    {s.slot}
+                  </code>
+                  <span className="text-[11.5px] text-[var(--pb-text-muted)]">
+                    {s.required
+                      ? t.catalog.harnessFields.requiredRole
+                      : t.catalog.harnessFields.optionalRole}
+                  </span>
+                </div>
+                <code className="font-mono text-[11.5px] text-indigo-700 dark:text-indigo-300">
+                  {s.env_var}
+                </code>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       <pre className="rounded-lg bg-[var(--pb-code-bg)] text-[var(--pb-code-text)] p-3.5 font-mono text-[12px] overflow-x-auto">
         $ {spec.invoke_cmd}
       </pre>

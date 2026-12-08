@@ -15,6 +15,7 @@ import (
 )
 
 type llmCheck struct {
+	Slot            string `json:"slot,omitempty"`
 	Protocol        string `json:"protocol"`
 	URL             string `json:"url"`
 	Model           string `json:"model"`
@@ -35,6 +36,7 @@ type smokeResult struct {
 	TrialID     string     `json:"trial_id"`
 	Timestamp   time.Time  `json:"timestamp"`
 	LLM         llmCheck   `json:"llm"`
+	SubagentLLM *llmCheck  `json:"subagent_llm,omitempty"`
 	DirectCheck *netCheck  `json:"direct_check,omitempty"`
 	ProxyChecks []netCheck `json:"proxy_checks,omitempty"`
 }
@@ -53,12 +55,25 @@ func main() {
 		Timestamp: time.Now().UTC(),
 	}
 
-	// 1. Send real LLM request through Model Gateway Sidecar (no proxy)
-	res.LLM = runLLMCheck(prompt)
-	fmt.Printf("[smoke-harness] llm protocol=%s url=%s status=%d err=%q\n",
-		res.LLM.Protocol, res.LLM.URL, res.LLM.StatusCode, res.LLM.Error)
+	// 1. Primary LLM request through Model Gateway Sidecar (no proxy)
+	res.LLM = runLLMCheck("primary", "", prompt)
+	fmt.Printf("[smoke-harness] llm slot=primary protocol=%s model=%s url=%s status=%d err=%q\n",
+		res.LLM.Protocol, res.LLM.Model, res.LLM.URL, res.LLM.StatusCode, res.LLM.Error)
 
-	// 2. Optional direct egress isolation probe (explicitly bypasses HTTP_PROXY)
+	// 2. Optional Subagent LLM request when multi-model slot env var is set
+	subModel := strings.TrimSpace(os.Getenv("PRISM_SUBAGENT_MODEL"))
+	if subModel == "" {
+		subModel = strings.TrimSpace(os.Getenv("ANTHROPIC_SMALL_FAST_MODEL"))
+	}
+	if subModel != "" {
+		subPrompt := "Reply with a short confirmation from the PrismBench subagent slot."
+		subRes := runLLMCheck("subagent", subModel, subPrompt)
+		res.SubagentLLM = &subRes
+		fmt.Printf("[smoke-harness] subagent_llm slot=subagent protocol=%s model=%s url=%s status=%d err=%q\n",
+			subRes.Protocol, subRes.Model, subRes.URL, subRes.StatusCode, subRes.Error)
+	}
+
+	// 3. Optional direct egress isolation probe (explicitly bypasses HTTP_PROXY)
 	if directURL := strings.TrimSpace(os.Getenv("PRISM_SMOKE_DIRECT_URL")); directURL != "" {
 		dc := runDirectCheck(directURL)
 		res.DirectCheck = &dc
@@ -66,7 +81,7 @@ func main() {
 			dc.URL, dc.Blocked, dc.StatusCode, dc.Error)
 	}
 
-	// 3. Optional proxied egress probes via NetDock (uses HTTP_PROXY/HTTPS_PROXY + SSL_CERT_FILE)
+	// 4. Optional proxied egress probes via NetDock (uses HTTP_PROXY/HTTPS_PROXY + SSL_CERT_FILE)
 	if proxyURLs := strings.TrimSpace(os.Getenv("PRISM_SMOKE_PROXY_URLS")); proxyURLs != "" {
 		if os.Getenv("HTTP_PROXY") != "" || os.Getenv("HTTPS_PROXY") != "" || os.Getenv("http_proxy") != "" || os.Getenv("https_proxy") != "" {
 			client := buildProxiedHTTPClient()
@@ -84,7 +99,7 @@ func main() {
 		}
 	}
 
-	// 4. Write structured summary to /workspace/smoke_result.json
+	// 5. Write structured summary to /workspace/smoke_result.json
 	outDir := "/workspace"
 	if _, err := os.Stat(outDir); err != nil {
 		outDir = "."
@@ -98,16 +113,22 @@ func main() {
 	if res.LLM.Error != "" || res.LLM.StatusCode < 200 || res.LLM.StatusCode >= 300 {
 		os.Exit(1)
 	}
+	if res.SubagentLLM != nil && (res.SubagentLLM.Error != "" || res.SubagentLLM.StatusCode < 200 || res.SubagentLLM.StatusCode >= 300) {
+		os.Exit(1)
+	}
 }
 
-func runLLMCheck(prompt string) llmCheck {
+func runLLMCheck(slot, modelOverride, prompt string) llmCheck {
 	client := &http.Client{
 		Timeout:   30 * time.Second,
 		Transport: &http.Transport{Proxy: nil},
 	}
 
 	if openaiBase := strings.TrimRight(os.Getenv("OPENAI_BASE_URL"), "/"); openaiBase != "" {
-		model := os.Getenv("OPENAI_MODEL")
+		model := modelOverride
+		if model == "" {
+			model = os.Getenv("OPENAI_MODEL")
+		}
 		if model == "" {
 			model = "gpt-5-codex"
 		}
@@ -121,17 +142,20 @@ func runLLMCheck(prompt string) llmCheck {
 		})
 		req, err := http.NewRequest(http.MethodPost, targetURL, bytes.NewReader(body))
 		if err != nil {
-			return llmCheck{Protocol: "openai_chat", URL: targetURL, Model: model, Error: err.Error()}
+			return llmCheck{Slot: slot, Protocol: "openai_chat", URL: targetURL, Model: model, Error: err.Error()}
 		}
 		req.Header.Set("Content-Type", "application/json")
 		if key := os.Getenv("OPENAI_API_KEY"); key != "" {
 			req.Header.Set("Authorization", "Bearer "+key)
 		}
-		return execLLMRequest(client, req, "openai_chat", model)
+		return execLLMRequest(client, req, slot, "openai_chat", model)
 	}
 
 	if anthBase := strings.TrimRight(os.Getenv("ANTHROPIC_BASE_URL"), "/"); anthBase != "" {
-		model := os.Getenv("ANTHROPIC_MODEL")
+		model := modelOverride
+		if model == "" {
+			model = os.Getenv("ANTHROPIC_MODEL")
+		}
 		if model == "" {
 			model = "claude-sonnet-4-5"
 		}
@@ -145,28 +169,29 @@ func runLLMCheck(prompt string) llmCheck {
 		})
 		req, err := http.NewRequest(http.MethodPost, targetURL, bytes.NewReader(body))
 		if err != nil {
-			return llmCheck{Protocol: "anthropic_messages", URL: targetURL, Model: model, Error: err.Error()}
+			return llmCheck{Slot: slot, Protocol: "anthropic_messages", URL: targetURL, Model: model, Error: err.Error()}
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("anthropic-version", "2023-06-01")
 		if key := os.Getenv("ANTHROPIC_API_KEY"); key != "" {
 			req.Header.Set("x-api-key", key)
 		}
-		return execLLMRequest(client, req, "anthropic_messages", model)
+		return execLLMRequest(client, req, slot, "anthropic_messages", model)
 	}
 
-	return llmCheck{Error: "neither OPENAI_BASE_URL nor ANTHROPIC_BASE_URL is configured"}
+	return llmCheck{Slot: slot, Error: "neither OPENAI_BASE_URL nor ANTHROPIC_BASE_URL is configured"}
 }
 
-func execLLMRequest(client *http.Client, req *http.Request, proto, model string) llmCheck {
+func execLLMRequest(client *http.Client, req *http.Request, slot, proto, model string) llmCheck {
 	resp, err := client.Do(req)
 	if err != nil {
-		return llmCheck{Protocol: proto, URL: req.URL.String(), Model: model, Error: err.Error()}
+		return llmCheck{Slot: slot, Protocol: proto, URL: req.URL.String(), Model: model, Error: err.Error()}
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	preview := truncate(string(raw), 300)
 	chk := llmCheck{
+		Slot:            slot,
 		Protocol:        proto,
 		URL:             req.URL.String(),
 		Model:           model,

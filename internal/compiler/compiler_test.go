@@ -423,3 +423,149 @@ func TestCompileToolsAliasResolvesToolsetRegistry(t *testing.T) {
 		t.Fatalf("expected tools:web digest sha_web, got %+v", res.Manifest.Trials[0].ResolvedDigests)
 	}
 }
+
+func TestCompileModelSlotsSweepFormulaAndDigests(t *testing.T) {
+	raw := `
+version: "0.2"
+name: "slots-sweep-test"
+model_slots:
+  primary: ["deepseek-flash-cyber"]
+  subagent: ["deepseek-flash", "deepseek-flash-cyber"]
+sweep:
+  harness: ["smoke-agent"]
+  benchmark: ["t1"]
+`
+	spec, err := ParseExperimentYAML([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseExperimentYAML: %v", err)
+	}
+	resolver := &MapResolver{
+		Assets: map[string]map[string]*domain.Asset{
+			domain.AssetKindModel: {
+				"deepseek-flash-cyber": {ID: "deepseek-flash-cyber", Kind: domain.AssetKindModel, SHA256: "sha_cyber"},
+				"deepseek-flash":       {ID: "deepseek-flash", Kind: domain.AssetKindModel, SHA256: "sha_flash"},
+			},
+			domain.AssetKindHarness:   {"smoke-agent": {ID: "smoke-agent", Kind: domain.AssetKindHarness, SHA256: "sha_smoke"}},
+			domain.AssetKindBenchmark: {"t1": {ID: "t1", Kind: domain.AssetKindBenchmark, SHA256: "sha_t1"}},
+		},
+	}
+
+	res, err := Compile(context.Background(), spec, resolver, CompileOptions{Strict: true})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if res.TrialCount != 2 {
+		t.Fatalf("expected 2 trials, got %d", res.TrialCount)
+	}
+
+	// Verify formula includes model_slots.primary (×1) and model_slots.subagent (×2)
+	seenSlots := map[string]int{}
+	for _, f := range res.Formula {
+		seenSlots[f.Axis] = f.Factor
+	}
+	if seenSlots["model_slots.primary"] != 1 || seenSlots["model_slots.subagent"] != 2 {
+		t.Fatalf("unexpected model_slots formula factors: %+v", res.Formula)
+	}
+
+	tr0 := res.Manifest.Trials[0]
+	if tr0.ModelSlots["primary"] != "deepseek-flash-cyber" || tr0.ModelSlots["subagent"] != "deepseek-flash" {
+		t.Fatalf("unexpected trial 0 ModelSlots: %+v", tr0.ModelSlots)
+	}
+	if tr0.Axes["model"] != "primary=deepseek-flash-cyber+subagent=deepseek-flash" {
+		t.Fatalf("unexpected concise Axes[model]: %q", tr0.Axes["model"])
+	}
+	if tr0.ResolvedDigests["model_slot:primary:deepseek-flash-cyber"] != "sha_cyber" ||
+		tr0.ResolvedDigests["model_slot:subagent:deepseek-flash"] != "sha_flash" ||
+		tr0.ResolvedDigests["model_slot:subagent"] != "sha_flash" {
+		t.Fatalf("unexpected slot digests: %+v", tr0.ResolvedDigests)
+	}
+}
+
+func TestCompileNamedModelStrategyInSweep(t *testing.T) {
+	raw := `
+version: "0.2"
+name: "strategy-vs-single-test"
+sweep:
+  model: ["deepseek-flash-cyber", "cyber-main-flash-sub"]
+  harness: ["smoke-agent"]
+`
+	spec, err := ParseExperimentYAML([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseExperimentYAML: %v", err)
+	}
+	resolver := &MapResolver{
+		Assets: map[string]map[string]*domain.Asset{
+			domain.AssetKindModel: {
+				"deepseek-flash-cyber": {ID: "deepseek-flash-cyber", Kind: domain.AssetKindModel, SHA256: "sha_cyber"},
+				"deepseek-flash":       {ID: "deepseek-flash", Kind: domain.AssetKindModel, SHA256: "sha_flash"},
+				"cyber-main-flash-sub": {
+					ID:     "cyber-main-flash-sub",
+					Kind:   domain.AssetKindModel,
+					SHA256: "sha_strat",
+					Spec: map[string]any{
+						"slots": map[string]any{
+							"primary":  "deepseek-flash-cyber",
+							"subagent": "deepseek-flash",
+						},
+					},
+				},
+			},
+			domain.AssetKindHarness: {"smoke-agent": {ID: "smoke-agent", Kind: domain.AssetKindHarness, SHA256: "sha_smoke"}},
+		},
+	}
+
+	res, err := Compile(context.Background(), spec, resolver, CompileOptions{Strict: true})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if res.TrialCount != 2 {
+		t.Fatalf("expected 2 trials, got %d", res.TrialCount)
+	}
+
+	// Trial 0: single model (backward compatible, no ModelSlots)
+	if len(res.Manifest.Trials[0].ModelSlots) != 0 {
+		t.Fatalf("single model trial should not force ModelSlots: %+v", res.Manifest.Trials[0].ModelSlots)
+	}
+	// Trial 1: Named Model Strategy expanded into ModelSlots + underlying digests
+	stratTrial := res.Manifest.Trials[1]
+	if stratTrial.Axes["model"] != "cyber-main-flash-sub" {
+		t.Fatalf("expected strategy ID on Axes[model], got %q", stratTrial.Axes["model"])
+	}
+	if stratTrial.ModelSlots["primary"] != "deepseek-flash-cyber" || stratTrial.ModelSlots["subagent"] != "deepseek-flash" {
+		t.Fatalf("expected strategy ModelSlots populated, got %+v", stratTrial.ModelSlots)
+	}
+	if stratTrial.ResolvedDigests["model"] != "sha_strat" ||
+		stratTrial.ResolvedDigests["model_slot:primary:deepseek-flash-cyber"] != "sha_cyber" ||
+		stratTrial.ResolvedDigests["model_slot:subagent:deepseek-flash"] != "sha_flash" {
+		t.Fatalf("unexpected strategy digests: %+v", stratTrial.ResolvedDigests)
+	}
+}
+
+func TestCompileModelSlotsExclude(t *testing.T) {
+	raw := `
+version: "0.2"
+name: "slots-exclude-test"
+model_slots:
+  primary: ["m1", "m2"]
+  subagent: ["s1", "s2"]
+exclude:
+  - model_slots.primary: "m2"
+    model_slots.subagent: "s1"
+`
+	spec, err := ParseExperimentYAML([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := Compile(context.Background(), spec, nil, CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.TrialCount != 3 {
+		t.Fatalf("expected 3 trials after slot exclude, got %d", res.TrialCount)
+	}
+	for _, tr := range res.Manifest.Trials {
+		if tr.ModelSlots["primary"] == "m2" && tr.ModelSlots["subagent"] == "s1" {
+			t.Fatalf("excluded slot pair leaked: %+v", tr.ModelSlots)
+		}
+	}
+}

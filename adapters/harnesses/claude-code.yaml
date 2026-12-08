@@ -10,6 +10,15 @@ spec:
     base_url_env: ANTHROPIC_BASE_URL
     api_key_env: ANTHROPIC_API_KEY
     model_env: ANTHROPIC_MODEL
+    model_slots:
+      primary:
+        label: "Primary Agent"
+        env: ANTHROPIC_MODEL
+        required: true
+      subagent:
+        label: "Subagent / Fast"
+        env: ANTHROPIC_SMALL_FAST_MODEL
+        fallback_slot: primary
   context_projection:
     instruction_file: "/workspace/CLAUDE.md"
     skills_dir: "/root/.claude/skills"

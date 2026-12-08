@@ -85,3 +85,81 @@ func TestLoadAndRenderDeclarativeHarnesses(t *testing.T) {
 		t.Fatalf("unexpected smoke OPENAI_BASE_URL: %q", inv3.EnvMap["OPENAI_BASE_URL"])
 	}
 }
+
+func TestModelSlotsFallbackAndConfigTemplate(t *testing.T) {
+	// 1. Verify smoke-agent.yaml injects both primary and subagent slots, with fallback_slot inheritance
+	smokePath := filepath.Join("..", "..", "..", "adapters", "harnesses", "smoke-agent.yaml")
+	smoke, err := LoadFile(smokePath)
+	if err != nil {
+		t.Fatalf("LoadFile smoke-agent: %v", err)
+	}
+
+	// Only primary provided -> subagent inherits primary via fallback_slot
+	invFallback, err := smoke.Render(RenderContext{
+		JobID:       "job_1",
+		TrialID:     "tr_fb",
+		SlotAliases: map[string]string{"primary": "slot/primary"},
+		Instruction: "check",
+	})
+	if err != nil {
+		t.Fatalf("Render fallback: %v", err)
+	}
+	if invFallback.EnvMap["OPENAI_MODEL"] != "slot/primary" || invFallback.EnvMap["PRISM_SUBAGENT_MODEL"] != "slot/primary" {
+		t.Fatalf("expected fallback_slot inheritance to slot/primary, got OPENAI_MODEL=%q PRISM_SUBAGENT_MODEL=%q",
+			invFallback.EnvMap["OPENAI_MODEL"], invFallback.EnvMap["PRISM_SUBAGENT_MODEL"])
+	}
+
+	// Both primary and subagent provided -> distinct aliases injected
+	invDual, err := smoke.Render(RenderContext{
+		JobID:   "job_1",
+		TrialID: "tr_dual",
+		SlotAliases: map[string]string{
+			"primary":  "slot/primary",
+			"subagent": "slot/subagent",
+		},
+		Instruction: "check",
+	})
+	if err != nil {
+		t.Fatalf("Render dual: %v", err)
+	}
+	if invDual.EnvMap["OPENAI_MODEL"] != "slot/primary" || invDual.EnvMap["PRISM_SUBAGENT_MODEL"] != "slot/subagent" {
+		t.Fatalf("expected distinct slot aliases, got OPENAI_MODEL=%q PRISM_SUBAGENT_MODEL=%q",
+			invDual.EnvMap["OPENAI_MODEL"], invDual.EnvMap["PRISM_SUBAGENT_MODEL"])
+	}
+
+	// 2. Verify config_template + config_path rendering
+	custom := &Adapter{
+		ID: "custom-multi",
+		Spec: AdapterSpec{
+			Image: "prismbench/custom:local",
+			ModelBinding: ModelBinding{
+				Protocol:       "openai_chat",
+				BaseURLEnv:     "OPENAI_BASE_URL",
+				APIKeyEnv:      "OPENAI_API_KEY",
+				ConfigPath:     "/etc/agent/models.json",
+				ConfigTemplate: `{"base_url":"{{base_url}}","api_key":"{{api_key}}","planner":"{{slot.planner}}","executor":"{{slot.executor}}"}`,
+				ModelSlots: map[string]ModelSlotSpec{
+					"planner":  {Env: "PLANNER_MODEL", Required: true},
+					"executor": {Env: "EXECUTOR_MODEL", FallbackSlot: "planner"},
+				},
+			},
+		},
+	}
+	invCfg, err := custom.Render(RenderContext{
+		TrialID: "tr_cfg",
+		SlotAliases: map[string]string{
+			"planner":  "slot/planner",
+			"executor": "slot/executor",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Render custom config_template: %v", err)
+	}
+	if invCfg.ConfigFile == nil || invCfg.ConfigFile.ContainerPath != "/etc/agent/models.json" {
+		t.Fatalf("expected rendered ConfigFile, got %+v", invCfg.ConfigFile)
+	}
+	wantJSON := `{"base_url":"http://model-gateway:8080/v1","api_key":"prism-trial-tr_cfg","planner":"slot/planner","executor":"slot/executor"}`
+	if invCfg.ConfigFile.Content != wantJSON {
+		t.Fatalf("rendered config = %s, want %s", invCfg.ConfigFile.Content, wantJSON)
+	}
+}

@@ -383,6 +383,7 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 			Status:          domain.StatusPending,
 			Axes:            tl.Axes,
 			Mounted:         tl.Mounted,
+			ModelSlots:      tl.ModelSlots,
 			ResolvedDigests: tl.ResolvedDigests,
 			Budget:          tl.Budget,
 			ArtifactDir:     s.artifacts.TrialDir(jobID, trialID),

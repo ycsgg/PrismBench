@@ -26,16 +26,24 @@ import {
   type ExclusiveDockKind,
   type ExperimentConfig,
   type FormulaFactor,
+  type HarnessModelSlot,
   type ManifestLock,
+  type ModelSpec,
   type NetProfileSpec,
 } from '../types/prism';
 import { DOCK_META, DOCK_ORDER } from '../data/dockMeta';
 import {
   PRESET_COMPOSE_ABLATE,
   PRESET_G1_G4,
+  PRESET_MULTI_MODEL_ROLES,
   PRESET_VARIANTS,
 } from '../data/mockRuns';
-import { compileExperimentMatrix, serializeExperimentYaml } from '../utils/compiler';
+import {
+  compileExperimentMatrix,
+  getDeclaredModelSlots,
+  isBySlotActive,
+  serializeExperimentYaml,
+} from '../utils/compiler';
 import { ContainerBlock, type SelectionState } from '../components/ContainerBlock';
 import { useI18n } from '../i18n';
 
@@ -52,7 +60,7 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
   onChangeConfig,
   onLaunchJob,
 }) => {
-  const { t, dockShort, dockLabel } = useI18n();
+  const { t, locale, dockShort, dockLabel } = useI18n();
   const [pickerDock, setPickerDock] = useState<DockKind>('toolset');
   const [activeVariantIdxByDock, setActiveVariantIdxByDock] = useState<
     Record<ComposableDockKind, number>
@@ -69,8 +77,56 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
   const [exAxisB, setExAxisB] = useState<DockKind>('context');
   const [exValB, setExValB] = useState<string>('preloaded-migration-docs');
 
-  const yamlText = useMemo(() => serializeExperimentYaml(config), [config]);
+  const declaredModelSlots = useMemo(
+    () => getDeclaredModelSlots(config.sweep.harness, catalog),
+    [config.sweep.harness, catalog]
+  );
+  const bySlotActive = isBySlotActive(config, declaredModelSlots);
+
+  const yamlText = useMemo(() => serializeExperimentYaml(config, catalog), [config, catalog]);
   const lock = useMemo(() => compileExperimentMatrix(config, catalog), [config, catalog]);
+
+  // --- Model Role Slot Mutations ---
+  const switchModelMode = (mode: 'uniform' | 'by_slot') => {
+    if (mode === 'by_slot') {
+      const existingPrimary = config.model_slots?.primary;
+      const fallbackPrimary =
+        existingPrimary && existingPrimary.length > 0
+          ? existingPrimary
+          : config.sweep.model.filter((id) => {
+              const a = catalog.model.find((m) => m.id === id);
+              return !(a && a.kind === 'model' && (a.spec as ModelSpec).role_map);
+            });
+      onChangeConfig({
+        ...config,
+        model_mode: 'by_slot',
+        model_slots: {
+          ...(config.model_slots ?? {}),
+          primary: fallbackPrimary.length > 0 ? fallbackPrimary : ['claude-sonnet-4-5'],
+        },
+      });
+    } else {
+      onChangeConfig({
+        ...config,
+        model_mode: 'uniform',
+      });
+    }
+  };
+
+  const toggleModelInSlot = (slotName: string, modelId: string) => {
+    const curr = config.model_slots?.[slotName] ?? [];
+    const next = curr.includes(modelId)
+      ? curr.filter((x) => x !== modelId)
+      : [...curr, modelId];
+    onChangeConfig({
+      ...config,
+      model_mode: 'by_slot',
+      model_slots: {
+        ...(config.model_slots ?? {}),
+        [slotName]: next,
+      },
+    });
+  };
 
   // --- Exclusive Dock Mutations ---
   const toggleExclusiveAsset = (kind: ExclusiveDockKind, id: string) => {
@@ -258,6 +314,15 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
 
   const formatFormulaPill = (f: FormulaFactor): string => {
     const name = dockShort(f.kind);
+    if (f.kind === 'model' && f.mode === 'by_slot' && f.slotFactors && f.slotFactors.length > 0) {
+      const inner = f.slotFactors
+        .map((sf) => {
+          const lbl = locale === 'zh' ? sf.labelZh : sf.labelEn;
+          return sf.inheritsPrimary ? `${lbl}(=)` : `${lbl}(${sf.factor})`;
+        })
+        .join(' × ');
+      return `${name} [${inner}]`;
+    }
     if (!f.isComposable) {
       return `${name} (${f.factor})`;
     }
@@ -302,6 +367,12 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
               className="px-3 py-1.5 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] hover:border-blue-400 text-[var(--pb-text)] text-[12.5px] font-semibold transition cursor-pointer"
             >
               {t.builder.presetVariants}
+            </button>
+            <button
+              onClick={() => applyPreset(PRESET_MULTI_MODEL_ROLES, 'model')}
+              className="px-3 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/50 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 text-[12.5px] font-semibold transition cursor-pointer"
+            >
+              {t.builder.presetMultiModel}
             </button>
           </div>
 
@@ -442,6 +513,34 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                 <h3 className="text-[14px] font-bold">{t.builder.pickerTitle}</h3>
               </div>
 
+              {/* Model Role Mode Switch (only shown when selected Harness declares >1 model_slots) */}
+              {pickerDock === 'model' && declaredModelSlots.length > 1 && (
+                <div className="inline-flex items-center rounded-lg p-0.5 border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)]">
+                  <button
+                    onClick={() => switchModelMode('uniform')}
+                    className={`px-2.5 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
+                      !bySlotActive
+                        ? 'text-white'
+                        : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+                    }`}
+                    style={!bySlotActive ? { backgroundColor: DOCK_META.model.hex } : undefined}
+                  >
+                    {t.builder.modelModeUniform}
+                  </button>
+                  <button
+                    onClick={() => switchModelMode('by_slot')}
+                    className={`px-2.5 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
+                      bySlotActive
+                        ? 'text-white'
+                        : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+                    }`}
+                    style={bySlotActive ? { backgroundColor: DOCK_META.model.hex } : undefined}
+                  >
+                    {t.builder.modelModeBySlot}
+                  </button>
+                </div>
+              )}
+
               {/* Composable Mode Switch (only shown for toolset / context / prompt) */}
               {isComposableDock(pickerDock) && activeComposableCfg && (
                 <div className="inline-flex items-center rounded-lg p-0.5 border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)]">
@@ -564,11 +663,13 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
 
             {/* Mode Helper Hint */}
             <div className="text-[12.5px] text-[var(--pb-text-muted)] px-3 py-2 rounded-lg bg-[var(--pb-surface-2)] border border-[var(--pb-border)]">
-              {!isComposableDock(pickerDock)
-                ? t.builder.pickerHintExclusive
-                : activeComposableCfg?.mode === 'variants'
-                  ? t.builder.pickerHintVariants
-                  : t.builder.pickerHintMountAblate}
+              {pickerDock === 'model' && bySlotActive
+                ? t.builder.pickerHintBySlot
+                : !isComposableDock(pickerDock)
+                  ? t.builder.pickerHintExclusive
+                  : activeComposableCfg?.mode === 'variants'
+                    ? t.builder.pickerHintVariants
+                    : t.builder.pickerHintMountAblate}
             </div>
 
             {/* Variants Bar (only in Variants mode for Composable Docks) */}
@@ -647,7 +748,88 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                 </div>
               )}
 
-            {/* Container Cards for Selected Dock */}
+            {/* Model By-Role Slot Allocator OR Standard 7-Dock Cards */}
+            {pickerDock === 'model' && bySlotActive ? (
+              <div className="space-y-3">
+                {declaredModelSlots.map((slotDef) => {
+                  const selectedIds = config.model_slots?.[slotDef.slot] ?? [];
+                  const isPrimary = slotDef.slot === 'primary';
+                  const inherits = !isPrimary && selectedIds.length === 0;
+                  const baseModels = catalog.model.filter(
+                    (a) => !(a.kind === 'model' && (a.spec as ModelSpec).role_map)
+                  );
+
+                  return (
+                    <div
+                      key={slotDef.slot}
+                      className="rounded-xl border border-indigo-200 dark:border-indigo-800/80 bg-indigo-50/35 dark:bg-indigo-950/20 p-3.5 space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[13.5px] font-bold text-indigo-900 dark:text-indigo-200">
+                            {locale === 'zh' ? slotDef.labelZh : slotDef.labelEn}
+                          </span>
+                          <code className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300">
+                            {slotDef.slot}
+                          </code>
+                          <code className="font-mono text-[11px] text-[var(--pb-text-muted)]">
+                            {slotDef.env_var}
+                          </code>
+                        </div>
+
+                        <div>
+                          {isPrimary && selectedIds.length === 0 ? (
+                            <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800">
+                              {t.builder.selectAtLeastOnePrimary}
+                            </span>
+                          ) : inherits ? (
+                            <span className="font-mono text-[11.5px] font-medium px-2 py-0.5 rounded bg-white dark:bg-slate-900 text-[var(--pb-text-muted)] border border-[var(--pb-border)]">
+                              {t.builder.inheritsPrimary} (×1)
+                            </span>
+                          ) : (
+                            <span className="font-mono text-[11.5px] font-semibold px-2 py-0.5 rounded bg-indigo-600 text-white tabular-nums">
+                              ×{selectedIds.length}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2">
+                        {baseModels.map((mAsset) => {
+                          const picked = selectedIds.includes(mAsset.id);
+                          return (
+                            <button
+                              key={mAsset.id}
+                              type="button"
+                              onClick={() => toggleModelInSlot(slotDef.slot, mAsset.id)}
+                              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-[12.5px] font-medium transition cursor-pointer ${
+                                picked
+                                  ? 'bg-[#EEF2FF] dark:bg-indigo-500/22 border-indigo-600 dark:border-indigo-400 text-indigo-950 dark:text-indigo-100 font-semibold'
+                                  : 'bg-white dark:bg-[#111827] border-slate-200 dark:border-slate-700 text-[var(--pb-text-secondary)] hover:border-indigo-400'
+                              }`}
+                            >
+                              <span
+                                className={`inline-flex items-center justify-center w-4 h-4 rounded border ${
+                                  picked
+                                    ? 'bg-indigo-600 border-indigo-600 text-white'
+                                    : 'border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900'
+                                }`}
+                              >
+                                {picked && <Check className="w-3 h-3 stroke-[2.8]" />}
+                              </span>
+                              <span>{mAsset.name}</span>
+                              <span className="font-mono text-[11px] text-[var(--pb-text-muted)]">
+                                {mAsset.id}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {catalog[pickerDock].map((asset) => {
                 if (!isComposableDock(pickerDock)) {
@@ -741,6 +923,7 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                 );
               })}
             </div>
+            )}
           </div>
 
           {/* Exclude Rules & Hard Budget */}
@@ -964,9 +1147,12 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <ExclusiveAssemblySlot
-                    kind="model"
+                  <ModelAssemblySlot
                     assets={selectedModels}
+                    allModels={catalog.model}
+                    bySlotActive={bySlotActive}
+                    declaredSlots={declaredModelSlots}
+                    modelSlots={config.model_slots ?? {}}
                     emptyText={`${t.builder.selectPrompt} ${dockLabel('model')}`}
                     stackedPrefix={t.builder.stackedPrefix}
                     onPick={() => setPickerDock('model')}
@@ -1141,6 +1327,125 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
         </div>
       </div>
     </div>
+  );
+};
+
+const ModelAssemblySlot: React.FC<{
+  assets: AnyAsset[];
+  allModels: AnyAsset[];
+  bySlotActive: boolean;
+  declaredSlots: HarnessModelSlot[];
+  modelSlots: Record<string, string[]>;
+  emptyText: string;
+  stackedPrefix: string;
+  onPick: () => void;
+}> = ({
+  assets,
+  allModels,
+  bySlotActive,
+  declaredSlots,
+  modelSlots,
+  emptyText,
+  stackedPrefix,
+  onPick,
+}) => {
+  const { t, locale, dockLabel } = useI18n();
+
+  if (bySlotActive) {
+    const primaryIds = modelSlots.primary ?? [];
+    if (primaryIds.length === 0) {
+      return (
+        <button
+          onClick={onPick}
+          className="w-full rounded-lg border border-dashed border-rose-300 dark:border-rose-700 bg-rose-50/50 dark:bg-rose-950/25 p-3.5 text-center text-[13px] font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-50 transition cursor-pointer"
+        >
+          + {t.builder.selectAtLeastOnePrimary}
+        </button>
+      );
+    }
+
+    const primaryAsset = allModels.find((a) => a.id === primaryIds[0]);
+    const totalFactor = declaredSlots.reduce((acc, s) => {
+      const list = modelSlots[s.slot] ?? [];
+      if (s.slot === 'primary') return acc * list.length;
+      return acc * Math.max(1, list.length);
+    }, 1);
+
+    return (
+      <ContainerBlock
+        kind="model"
+        id={primaryAsset?.id ?? primaryIds[0]}
+        name={dockLabel('model')}
+        sha256={primaryAsset?.sha256}
+        variant="deck-slot"
+        countLabel={totalFactor > 1 ? `×${totalFactor}` : t.builder.modelModeBySlot}
+        locked
+        onClick={onPick}
+        footerSlot={
+          <div className="space-y-1">
+            {declaredSlots.map((s) => {
+              const list = modelSlots[s.slot] ?? [];
+              const lbl = locale === 'zh' ? s.labelZh : s.labelEn;
+              const valText =
+                s.slot !== 'primary' && list.length === 0
+                  ? t.builder.inheritsPrimary
+                  : list.join(' / ');
+              return (
+                <div
+                  key={s.slot}
+                  className="flex items-center justify-between gap-2 font-mono text-[11.5px]"
+                >
+                  <span className="text-indigo-700 dark:text-indigo-300 font-semibold shrink-0">
+                    {lbl}
+                  </span>
+                  <span className="text-[var(--pb-text-secondary)] truncate">→ {valText}</span>
+                </div>
+              );
+            })}
+          </div>
+        }
+      />
+    );
+  }
+
+  // Uniform mode — check if single selected asset has role_map
+  if (assets.length === 1 && assets[0].kind === 'model' && (assets[0].spec as ModelSpec).role_map) {
+    const roleMap = (assets[0].spec as ModelSpec).role_map!;
+    return (
+      <ContainerBlock
+        kind="model"
+        id={assets[0].id}
+        name={assets[0].name}
+        sha256={assets[0].sha256}
+        variant="deck-slot"
+        statusLabel="MULTI-ROLE"
+        locked
+        onClick={onPick}
+        footerSlot={
+          <div className="space-y-1">
+            {Object.entries(roleMap).map(([slot, mid]) => (
+              <div
+                key={slot}
+                className="flex items-center justify-between gap-2 font-mono text-[11.5px]"
+              >
+                <span className="text-indigo-700 dark:text-indigo-300 font-semibold">{slot}</span>
+                <span className="text-[var(--pb-text-secondary)] truncate">→ {mid}</span>
+              </div>
+            ))}
+          </div>
+        }
+      />
+    );
+  }
+
+  return (
+    <ExclusiveAssemblySlot
+      kind="model"
+      assets={assets}
+      emptyText={emptyText}
+      stackedPrefix={stackedPrefix}
+      onPick={onPick}
+    />
   );
 };
 

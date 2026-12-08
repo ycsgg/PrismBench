@@ -50,12 +50,22 @@ export interface ModelSpec {
   price_cached_per_1m: number;
   stripped_cloud_tools: string[];
   supports_prompt_caching: boolean;
+  role_map?: Record<string, string>;
+}
+
+export interface HarnessModelSlot {
+  slot: string;
+  labelZh: string;
+  labelEn: string;
+  env_var: string;
+  required?: boolean;
 }
 
 export interface HarnessSpec {
   image: string;
   type: 'blackbox' | 'open_source';
   client_protocol: 'anthropic_messages' | 'openai_chat' | 'openai_responses';
+  model_slots: HarnessModelSlot[];
   model_binding: {
     base_url_env: string;
     api_key_env: string;
@@ -181,20 +191,31 @@ export interface ExperimentConfig {
   repeats: number;
   concurrency: number;
   budget: BudgetConfig;
+  model_mode?: 'uniform' | 'by_slot';
+  model_slots?: Record<string, string[]>;
   sweep: Record<ExclusiveDockKind, string[]>;
   compose: Record<ComposableDockKind, ComposableDockConfig>;
   exclude: ExcludeRule[];
+}
+
+export interface SlotFactorInfo {
+  slot: string;
+  labelZh: string;
+  labelEn: string;
+  factor: number;
+  inheritsPrimary: boolean;
 }
 
 export interface FormulaFactor {
   kind: DockKind;
   isComposable: boolean;
   factor: number;
-  mode?: 'mount_ablate' | 'variants';
+  mode?: 'mount_ablate' | 'variants' | 'uniform' | 'by_slot';
   selectedCount: number;
   mountCount: number;
   ablateCount: number;
   variantCount: number;
+  slotFactors?: SlotFactorInfo[];
 }
 
 export interface CompiledTrial {
@@ -204,6 +225,8 @@ export interface CompiledTrial {
   repeat_index: number;
   axes: Record<DockKind, string>;
   mounted: Record<ComposableDockKind, string[]>;
+  model_slots?: Record<string, string>;
+  model_slot_digests?: Record<string, string>;
   resolved_digests: Record<DockKind, string>;
   budget: BudgetConfig;
 }

@@ -10,6 +10,15 @@ spec:
     base_url_env: OPENAI_BASE_URL
     api_key_env: OPENAI_API_KEY
     model_env: OPENAI_MODEL
+    model_slots:
+      primary:
+        label: "Primary Agent"
+        env: OPENAI_MODEL
+        required: true
+      review:
+        label: "Code Review"
+        env: CODEX_REVIEW_MODEL
+        fallback_slot: primary
   context_projection:
     instruction_file: "/workspace/AGENTS.md"
     skills_dir: "/root/.codex/skills"

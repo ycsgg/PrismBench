@@ -339,3 +339,206 @@ func TestDockerTrialRunnerOrchestrationAndTraceIngestion(t *testing.T) {
 		t.Fatalf("missing expected docker calls: sawGWSecret=%v sawHarnessRun=%v", sawGWSecret, sawHarnessRun)
 	}
 }
+
+func TestBuildMultiSlotGatewayConfigDistinctRoutesAndSecrets(t *testing.T) {
+	t.Setenv("ANTHROPIC_TEST_KEY", "sk-anth-secret")
+	t.Setenv("OPENAI_TEST_KEY", "sk-openai-secret")
+
+	primaryAsset := &domain.Asset{
+		ID:   "claude-sonnet-4-5",
+		Kind: domain.AssetKindModel,
+		Spec: map[string]any{
+			"provider":          "anthropic",
+			"upstream_protocol": "anthropic_messages",
+			"upstream_model":    "claude-sonnet-4-5-20250929",
+			"api_key_env":       "ANTHROPIC_TEST_KEY",
+			"pricing_per_1m_usd": map[string]any{
+				"input":  3.0,
+				"output": 15.0,
+			},
+		},
+	}
+	subAsset := &domain.Asset{
+		ID:   "deepseek-flash",
+		Kind: domain.AssetKindModel,
+		Spec: map[string]any{
+			"provider":          "magpie",
+			"upstream_protocol": "openai_chat",
+			"base_url":          "http://host.docker.internal:3425/v1",
+			"api_key":           "magpie",
+			"api_key_env":       "OPENAI_TEST_KEY",
+			"upstream_model":    "dpsk-modelhub/deepseek-flash",
+			"pricing_per_1m_usd": map[string]any{
+				"input":  0.15,
+				"output": 0.60,
+			},
+		},
+	}
+
+	slotModels := map[string]*domain.Asset{
+		"primary":  primaryAsset,
+		"subagent": subAsset,
+	}
+	slotIDs := map[string]string{
+		"primary":  "claude-sonnet-4-5",
+		"subagent": "deepseek-flash",
+	}
+
+	cfg, secretEnv, err := BuildMultiSlotGatewayConfig(
+		&domain.Job{ID: "job_multi"},
+		&domain.Trial{ID: "tr_multi"},
+		slotModels,
+		slotIDs,
+		nil,
+		"offline",
+	)
+	if err != nil {
+		t.Fatalf("BuildMultiSlotGatewayConfig: %v", err)
+	}
+
+	// Primary upstream is default fallback
+	if cfg.Upstream.Protocol != gateway.ProtocolAnthropicMessages || cfg.Upstream.Model != "claude-sonnet-4-5-20250929" {
+		t.Fatalf("unexpected default upstream: %+v", cfg.Upstream)
+	}
+
+	// Distinct slot routes
+	rPrimary, ok1 := cfg.Routes["slot/primary"]
+	rSub, ok2 := cfg.Routes["slot/subagent"]
+	if !ok1 || !ok2 {
+		t.Fatalf("expected slot/primary and slot/subagent in Routes, got %+v", cfg.Routes)
+	}
+	if rPrimary.Protocol != gateway.ProtocolAnthropicMessages || rPrimary.Model != "claude-sonnet-4-5-20250929" {
+		t.Fatalf("unexpected slot/primary route: %+v", rPrimary)
+	}
+	if rSub.Protocol != gateway.ProtocolOpenAIChat || rSub.BaseURL != "http://host.docker.internal:3425/v1" || rSub.APIKey != "magpie" || rSub.Model != "dpsk-modelhub/deepseek-flash" {
+		t.Fatalf("unexpected slot/subagent route: %+v", rSub)
+	}
+
+	// Pricing registered for both slot aliases and upstream models
+	if cfg.Pricing["slot/primary"].InputPerMillion != 3.0 || cfg.Pricing["slot/subagent"].InputPerMillion != 0.15 {
+		t.Fatalf("unexpected slot pricing: %+v", cfg.Pricing)
+	}
+
+	// Both host secrets collected for gateway container
+	joinedSecrets := strings.Join(secretEnv, ";")
+	if !strings.Contains(joinedSecrets, "ANTHROPIC_TEST_KEY=sk-anth-secret") || !strings.Contains(joinedSecrets, "OPENAI_TEST_KEY=sk-openai-secret") {
+		t.Fatalf("expected both slot secrets collected, got %v", secretEnv)
+	}
+}
+
+func TestDockerTrialRunnerMultiSlotAndConfigFileMount(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.OpenSQLite(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	art, err := store.NewArtifactStore(filepath.Join(dir, "runs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID:   "deepseek-flash-cyber",
+		Kind: domain.AssetKindModel,
+		Spec: map[string]any{
+			"provider":          "magpie",
+			"upstream_protocol": "openai_chat",
+			"base_url":          "http://host.docker.internal:3425/v1",
+			"api_key":           "magpie",
+			"upstream_model":    "dpsk-modelhub/deepseek-flash-cyber",
+		},
+	})
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID:   "deepseek-flash",
+		Kind: domain.AssetKindModel,
+		Spec: map[string]any{
+			"provider":          "magpie",
+			"upstream_protocol": "openai_chat",
+			"base_url":          "http://host.docker.internal:3425/v1",
+			"api_key":           "magpie",
+			"upstream_model":    "dpsk-modelhub/deepseek-flash",
+		},
+	})
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID:   "smoke-multi",
+		Kind: domain.AssetKindHarness,
+		Spec: map[string]any{
+			"image": "prismbench/harness-smoke:local",
+			"model_binding": map[string]any{
+				"protocol":        "openai_chat",
+				"base_url_env":    "OPENAI_BASE_URL",
+				"api_key_env":     "OPENAI_API_KEY",
+				"config_path":     "/etc/prismbench/slots.json",
+				"config_template": `{"primary":"{{slot.primary}}","subagent":"{{slot.subagent}}"}`,
+				"model_slots": map[string]any{
+					"primary":  map[string]any{"env": "OPENAI_MODEL", "required": true},
+					"subagent": map[string]any{"env": "PRISM_SUBAGENT_MODEL", "fallback_slot": "primary"},
+				},
+			},
+			"invoke_cmd": []any{"{{instruction}}"},
+		},
+	})
+
+	fx := &fakeDockerExec{}
+	healthClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"status":"ok"}`))}, nil
+		}),
+	}
+	runner := NewDockerTrialRunner(DockerRunnerConfig{
+		Store:               st,
+		Artifacts:           art,
+		DataDir:             dir,
+		Docker:              docker.NewClientWithExecutor(fx),
+		SidecarReadyTimeout: 2 * time.Second,
+		HealthCheckClient:   healthClient,
+	})
+
+	trialDir := art.TrialDir("job_ms", "tr_ms")
+	trial := &domain.Trial{
+		ID:          "tr_ms",
+		JobID:       "job_ms",
+		ArtifactDir: trialDir,
+		Axes: map[string]string{
+			domain.AssetKindModel:      "primary=deepseek-flash-cyber+subagent=deepseek-flash",
+			domain.AssetKindHarness:    "smoke-multi",
+			domain.AssetKindNetProfile: "offline",
+		},
+		ModelSlots: map[string]string{
+			"primary":  "deepseek-flash-cyber",
+			"subagent": "deepseek-flash",
+		},
+	}
+
+	if _, err := runner.RunTrial(ctx, &domain.Job{ID: "job_ms"}, trial, nil); err != nil {
+		t.Fatalf("RunTrial: %v", err)
+	}
+
+	// Verify rendered config file was created & mounted read-only, and both slot env vars were passed
+	cfgBytes, err := os.ReadFile(filepath.Join(trialDir, "configs", "harness-model.conf"))
+	if err != nil {
+		t.Fatalf("expected harness-model.conf written: %v", err)
+	}
+	if string(cfgBytes) != `{"primary":"slot/primary","subagent":"slot/subagent"}` {
+		t.Fatalf("unexpected harness-model.conf content: %s", string(cfgBytes))
+	}
+
+	sawSlotEnvs := false
+	sawCfgMount := false
+	for _, call := range fx.calls {
+		joined := strings.Join(call, " ")
+		if strings.Contains(joined, "prism-tr_ms-harness") && call[0] == "run" {
+			if strings.Contains(joined, "OPENAI_MODEL=slot/primary") && strings.Contains(joined, "PRISM_SUBAGENT_MODEL=slot/subagent") {
+				sawSlotEnvs = true
+			}
+			if strings.Contains(joined, "harness-model.conf:/etc/prismbench/slots.json:ro") {
+				sawCfgMount = true
+			}
+		}
+	}
+	if !sawSlotEnvs || !sawCfgMount {
+		t.Fatalf("expected multi-slot envs (%v) and config file mount (%v) on harness run", sawSlotEnvs, sawCfgMount)
+	}
+}

@@ -75,13 +75,12 @@ func ParseExperimentJSON(raw []byte) (*domain.ExperimentSpec, error) {
 	if err := json.Unmarshal(raw, &spec); err != nil {
 		return nil, fmt.Errorf("parse experiment json: %w", err)
 	}
-	// Capture any unknown top-level JSON keys into Extra as well.
 	var generic map[string]any
 	if err := json.Unmarshal(raw, &generic); err == nil {
 		known := map[string]bool{
 			"version": true, "name": true, "description": true,
 			"repeats": true, "concurrency": true, "budget": true,
-			"matrix": true, "sweep": true, "compose": true,
+			"matrix": true, "sweep": true, "compose": true, "model_slots": true,
 			"exclude": true, "extra": true,
 		}
 		for k, v := range generic {
@@ -114,19 +113,21 @@ func normalizeSpecExtra(spec *domain.ExperimentSpec) {
 	}
 }
 
-// axisChoice is one concrete option along an axis after expanding exclusive or compose semantics.
+// axisChoice is one concrete option along an axis after expanding exclusive, compose, or slot semantics.
 type axisChoice struct {
 	Label     string   // concise display / group label placed into TrialLock.Axes[axis]
 	Items     []string // exact ordered list of asset IDs mounted/selected for this axis
 	IsCompose bool     // true for compose axes (populates TrialLock.Mounted[axis])
+	SlotName  string   // non-empty for model_slots.<slot> expansion
 }
 
 type expandedCombo struct {
-	Axes    map[string]string
-	Mounted map[string][]string
+	Axes       map[string]string
+	Mounted    map[string][]string
+	ModelSlots map[string]string
 }
 
-// Compile expands a v0.1 (`matrix`) or v0.2 (`sweep` + `compose`) ExperimentSpec
+// Compile expands a v0.1 (`matrix`) or v0.2 (`sweep` + `compose` + `model_slots`) ExperimentSpec
 // into a deterministic, immutable ManifestLock.
 func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetResolver, opts CompileOptions) (*CompileResult, error) {
 	if spec == nil {
@@ -156,7 +157,6 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 	// 1. Merge exclusive axes from legacy `matrix` and v0.2 `sweep`.
 	cleanSweep := map[string][]string{}
 	addExclusive := func(src map[string][]string) {
-		// Process in deterministic key order
 		keys := sortedMapKeys(src)
 		for _, axis := range keys {
 			rawVals := src[axis]
@@ -177,7 +177,26 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 	addExclusive(spec.Matrix)
 	addExclusive(spec.Sweep)
 
-	// 2. Normalize v0.2 `compose` axes. If an axis appears in both exclusive and compose, compose wins.
+	// 2. Normalize v0.2 `model_slots` (multi-model role routing sweep).
+	cleanModelSlots := map[string][]string{}
+	slotOrder := orderedSlotNames(spec.ModelSlots)
+	for _, slot := range slotOrder {
+		vals := dedupeStrings(spec.ModelSlots[slot], func(dup string) {
+			warnings = append(warnings, fmt.Sprintf("duplicate model %q in model_slots.%s ignored", dup, slot))
+		})
+		if len(vals) > 0 {
+			cleanModelSlots[slot] = vals
+		}
+	}
+	slotOrder = orderedSlotNames(cleanModelSlots)
+	if len(slotOrder) > 0 {
+		if _, hasModelSweep := cleanSweep[domain.AssetKindModel]; hasModelSweep {
+			warnings = append(warnings, "both model_slots and sweep/matrix.model specified; model_slots takes precedence")
+			delete(cleanSweep, domain.AssetKindModel)
+		}
+	}
+
+	// 3. Normalize v0.2 `compose` axes. If an axis appears in both exclusive and compose, compose wins.
 	cleanCompose := map[string]domain.ComposeAxis{}
 	for _, axis := range sortedComposeKeys(spec.Compose) {
 		rawCA := spec.Compose[axis]
@@ -200,7 +219,7 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 		cleanCompose[axis] = cleanCA
 	}
 
-	// 3. Determine deterministic axis ordering across all exclusive + compose axes.
+	// 4. Determine deterministic axis ordering across all exclusive + compose + model_slots axes.
 	allAxisSet := map[string]bool{}
 	for k := range cleanSweep {
 		allAxisSet[k] = true
@@ -208,27 +227,75 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 	for k := range cleanCompose {
 		allAxisSet[k] = true
 	}
+	if len(slotOrder) > 0 {
+		allAxisSet[domain.AssetKindModel] = true
+	}
 	axesOrder := orderedAxesFromSet(allAxisSet)
-	if len(axesOrder) == 0 {
-		warnings = append(warnings, "experiment defines no axes (matrix/sweep/compose); 0 trials generated")
+
+	// Build internal expansion order: replace "model" with "model_slots.<slot>" entries when model_slots is active.
+	var expandOrder []string
+	for _, axis := range axesOrder {
+		if axis == domain.AssetKindModel && len(slotOrder) > 0 {
+			for _, slot := range slotOrder {
+				expandOrder = append(expandOrder, "model_slots."+slot)
+			}
+			continue
+		}
+		expandOrder = append(expandOrder, axis)
 	}
 
-	// 4. Expand each axis into its discrete choices & collect FormulaFactors + referenced asset IDs.
-	choicesByAxis := make(map[string][]axisChoice, len(axesOrder))
-	referencedIDsByAxis := make(map[string][]string, len(axesOrder))
-	formula := make([]domain.FormulaFactor, 0, len(axesOrder)+1)
+	if len(expandOrder) == 0 {
+		warnings = append(warnings, "experiment defines no axes (matrix/sweep/compose/model_slots); 0 trials generated")
+	}
 
-	for _, axis := range axesOrder {
-		if ca, isCompose := cleanCompose[axis]; isCompose {
-			choices, factor, refs, err := expandComposeAxis(axis, ca, &warnings)
+	// 5. Expand each axis into discrete choices & collect FormulaFactors + referenced asset IDs.
+	choicesByAxis := make(map[string][]axisChoice, len(expandOrder))
+	referencedIDsByKind := map[string][]string{}
+	addKindRef := func(kind, id string) {
+		for _, existing := range referencedIDsByKind[kind] {
+			if existing == id {
+				return
+			}
+		}
+		referencedIDsByKind[kind] = append(referencedIDsByKind[kind], id)
+	}
+
+	formula := make([]domain.FormulaFactor, 0, len(expandOrder)+1)
+	for _, expAxis := range expandOrder {
+		if strings.HasPrefix(expAxis, "model_slots.") {
+			slot := strings.TrimPrefix(expAxis, "model_slots.")
+			vals := cleanModelSlots[slot]
+			choices := make([]axisChoice, 0, len(vals))
+			for _, v := range vals {
+				choices = append(choices, axisChoice{
+					Label:    v,
+					Items:    []string{v},
+					SlotName: slot,
+				})
+				addKindRef(domain.AssetKindModel, v)
+			}
+			choicesByAxis[expAxis] = choices
+			formula = append(formula, domain.FormulaFactor{
+				Axis:   expAxis,
+				Mode:   domain.FormulaModeExclusive,
+				Label:  fmt.Sprintf("model_slots.%s (%d)", slot, len(vals)),
+				Factor: len(vals),
+			})
+			continue
+		}
+
+		if ca, isCompose := cleanCompose[expAxis]; isCompose {
+			choices, factor, refs, err := expandComposeAxis(expAxis, ca, &warnings)
 			if err != nil {
 				return nil, err
 			}
-			choicesByAxis[axis] = choices
-			referencedIDsByAxis[axis] = refs
+			choicesByAxis[expAxis] = choices
+			for _, id := range refs {
+				addKindRef(expAxis, id)
+			}
 			formula = append(formula, factor)
 		} else {
-			vals := cleanSweep[axis]
+			vals := cleanSweep[expAxis]
 			choices := make([]axisChoice, 0, len(vals))
 			for _, v := range vals {
 				choices = append(choices, axisChoice{
@@ -236,19 +303,19 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 					Items:     []string{v},
 					IsCompose: false,
 				})
+				addKindRef(expAxis, v)
 			}
-			choicesByAxis[axis] = choices
-			referencedIDsByAxis[axis] = vals
+			choicesByAxis[expAxis] = choices
 			formula = append(formula, domain.FormulaFactor{
-				Axis:   axis,
+				Axis:   expAxis,
 				Mode:   domain.FormulaModeExclusive,
-				Label:  fmt.Sprintf("%s (%d)", axis, len(vals)),
+				Label:  fmt.Sprintf("%s (%d)", expAxis, len(vals)),
 				Factor: len(vals),
 			})
 		}
 	}
 
-	if len(axesOrder) > 0 {
+	if len(expandOrder) > 0 {
 		formula = append(formula, domain.FormulaFactor{
 			Axis:   "repeats",
 			Mode:   domain.FormulaModeRepeats,
@@ -257,61 +324,131 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 		})
 	}
 
-	// 5. Resolve SHA256 digests for every referenced asset ID across both exclusive & compose axes.
+	// 6. Resolve SHA256 digests for every referenced asset ID (plus underlying models of Named Model Strategies).
 	resolvedAssets := make(map[string]map[string]domain.AssetDigest, len(axesOrder))
-	for _, axis := range axesOrder {
-		resolvedAssets[axis] = make(map[string]domain.AssetDigest, len(referencedIDsByAxis[axis]))
-		for _, id := range referencedIDsByAxis[axis] {
-			asset, err := lookupAssetFlexible(ctx, resolver, axis, id)
+	modelStrategies := map[string]map[string]string{} // strategy model ID -> spec.slots
+
+	resolveOne := func(kind, id string) error {
+		if resolvedAssets[kind] == nil {
+			resolvedAssets[kind] = map[string]domain.AssetDigest{}
+		}
+		if _, already := resolvedAssets[kind][id]; already {
+			return nil
+		}
+		asset, err := lookupAssetFlexible(ctx, resolver, kind, id)
+		if err != nil {
+			return fmt.Errorf("resolve asset %s/%s: %w", kind, id, err)
+		}
+		if asset == nil {
+			if opts.Strict {
+				return fmt.Errorf("unresolved asset %s/%s (strict mode enabled)", kind, id)
+			}
+			warnings = append(warnings, fmt.Sprintf("asset %s/%s not found in registry; pinned synthetic digest", kind, id))
+			resolvedAssets[kind][id] = domain.AssetDigest{
+				ID:       id,
+				Kind:     kind,
+				Name:     id,
+				SHA256:   "unresolved:" + domain.ShortHash(kind+":"+id, 16),
+				Resolved: false,
+			}
+			return nil
+		}
+		digest := asset.SHA256
+		if digest == "" {
+			digest, err = asset.ComputeDigest()
 			if err != nil {
-				return nil, fmt.Errorf("resolve asset %s/%s: %w", axis, id, err)
+				return fmt.Errorf("compute digest for %s/%s: %w", kind, id, err)
 			}
-			if asset == nil {
-				if opts.Strict {
-					return nil, fmt.Errorf("unresolved asset %s/%s (strict mode enabled)", axis, id)
-				}
-				warnings = append(warnings, fmt.Sprintf("asset %s/%s not found in registry; pinned synthetic digest", axis, id))
-				resolvedAssets[axis][id] = domain.AssetDigest{
-					ID:       id,
-					Kind:     axis,
-					Name:     id,
-					SHA256:   "unresolved:" + domain.ShortHash(axis+":"+id, 16),
-					Resolved: false,
-				}
-				continue
+		}
+		resolvedAssets[kind][id] = domain.AssetDigest{
+			ID:         asset.ID,
+			Kind:       asset.Kind,
+			Name:       asset.Name,
+			SHA256:     digest,
+			SourcePath: asset.SourcePath,
+			Resolved:   true,
+		}
+		if kind == domain.AssetKindModel {
+			if slots := asset.ModelSlotsSpec(); len(slots) > 0 {
+				modelStrategies[id] = slots
 			}
-			digest := asset.SHA256
-			if digest == "" {
-				digest, err = asset.ComputeDigest()
-				if err != nil {
-					return nil, fmt.Errorf("compute digest for %s/%s: %w", axis, id, err)
-				}
-			}
-			resolvedAssets[axis][id] = domain.AssetDigest{
-				ID:         asset.ID,
-				Kind:       asset.Kind,
-				Name:       asset.Name,
-				SHA256:     digest,
-				SourcePath: asset.SourcePath,
-				Resolved:   true,
+		}
+		return nil
+	}
+
+	for _, axis := range axesOrder {
+		if resolvedAssets[axis] == nil {
+			resolvedAssets[axis] = map[string]domain.AssetDigest{}
+		}
+		for _, id := range referencedIDsByKind[axis] {
+			if err := resolveOne(axis, id); err != nil {
+				return nil, err
 			}
 		}
 	}
 
-	// 6. Expand Cartesian product across axis choices.
-	combos := cartesianChoices(axesOrder, choicesByAxis)
+	// Resolve every underlying model referenced inside Named Model Strategy assets (`spec.slots`).
+	for _, stratID := range sortedStrategyKeys(modelStrategies) {
+		slots := modelStrategies[stratID]
+		for _, slot := range orderedSlotNamesFromSingle(slots) {
+			underlyingID := slots[slot]
+			if err := resolveOne(domain.AssetKindModel, underlyingID); err != nil {
+				return nil, fmt.Errorf("strategy %q slot %q: %w", stratID, slot, err)
+			}
+		}
+	}
 
-	// 7. Filter excludes and expand repeats.
+	// 7. Expand Cartesian product across axis choices.
+	combos := cartesianChoices(expandOrder, choicesByAxis)
+
+	// 8. Filter excludes and expand repeats.
 	var trials []domain.TrialLock
 	excludedCount := 0
 	for _, combo := range combos {
-		if matchesAnyExclude(combo.Axes, combo.Mounted, spec.Exclude) {
+		// If explicit model_slots was swept, synthesize concise Axes["model"] label.
+		if len(slotOrder) > 0 && len(combo.ModelSlots) > 0 {
+			combo.Axes[domain.AssetKindModel] = formatModelSlotsLabel(slotOrder, combo.ModelSlots)
+		} else if modelID := combo.Axes[domain.AssetKindModel]; modelID != "" {
+			// If sweep.model picked a Named Model Strategy asset, populate ModelSlots from spec.slots.
+			if stratSlots, ok := modelStrategies[modelID]; ok {
+				cp := make(map[string]string, len(stratSlots))
+				for k, v := range stratSlots {
+					cp[k] = v
+				}
+				combo.ModelSlots = cp
+			}
+		}
+
+		if matchesAnyExclude(combo.Axes, combo.Mounted, combo.ModelSlots, spec.Exclude) {
 			excludedCount++
 			continue
 		}
 
 		digests := make(map[string]string, len(axesOrder))
 		for _, axis := range axesOrder {
+			if axis == domain.AssetKindModel && len(combo.ModelSlots) > 0 {
+				orderedSlots := orderedSlotNamesFromSingle(combo.ModelSlots)
+				var slotDigestParts []string
+				for _, slot := range orderedSlots {
+					mid := combo.ModelSlots[slot]
+					d := resolvedAssets[domain.AssetKindModel][mid].SHA256
+					digests["model_slot:"+slot+":"+mid] = d
+					digests["model_slot:"+slot] = d
+					slotDigestParts = append(slotDigestParts, slot+"="+mid+"@"+d)
+				}
+				if len(slotOrder) > 0 {
+					if len(orderedSlots) == 1 {
+						digests[domain.AssetKindModel] = digests["model_slot:"+orderedSlots[0]]
+					} else {
+						digests[domain.AssetKindModel] = domain.SHA256Hex([]byte(strings.Join(slotDigestParts, "|")))
+					}
+				} else {
+					// Named strategy asset: keep strategy asset's own digest on digests["model"]
+					digests[domain.AssetKindModel] = resolvedAssets[domain.AssetKindModel][combo.Axes[domain.AssetKindModel]].SHA256
+				}
+				continue
+			}
+
 			if items, isCompose := combo.Mounted[axis]; isCompose {
 				if len(items) == 0 {
 					digests[axis] = "empty"
@@ -349,17 +486,25 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 					mountedCopy[k] = cp
 				}
 			}
+			var slotsCopy map[string]string
+			if len(combo.ModelSlots) > 0 {
+				slotsCopy = make(map[string]string, len(combo.ModelSlots))
+				for k, v := range combo.ModelSlots {
+					slotsCopy[k] = v
+				}
+			}
 			digestsCopy := make(map[string]string, len(digests))
 			for k, v := range digests {
 				digestsCopy[k] = v
 			}
-			trialID := computeTrialLockID(name, axesOrder, axesCopy, mountedCopy, digestsCopy, rep)
+			trialID := computeTrialLockID(name, axesOrder, axesCopy, mountedCopy, slotsCopy, digestsCopy, rep)
 			trials = append(trials, domain.TrialLock{
 				TrialID:         trialID,
 				GroupKey:        groupKey,
 				RepeatIndex:     rep,
 				Axes:            axesCopy,
 				Mounted:         mountedCopy,
+				ModelSlots:      slotsCopy,
 				ResolvedDigests: digestsCopy,
 				Budget:          spec.Budget,
 			})
@@ -372,11 +517,11 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 
 	estMaxCost := estimateMaxCost(len(trials), spec.Budget, &warnings)
 
-	// Preserve clean legacy Matrix vs v0.2 Sweep/Compose fields on ManifestLock
 	var manifestMatrix map[string][]string
 	var manifestSweep map[string][]string
 	var manifestCompose map[string]domain.ComposeAxis
-	if len(spec.Matrix) > 0 && len(spec.Sweep) == 0 && len(spec.Compose) == 0 {
+	var manifestModelSlots map[string][]string
+	if len(spec.Matrix) > 0 && len(spec.Sweep) == 0 && len(spec.Compose) == 0 && len(spec.ModelSlots) == 0 {
 		manifestMatrix = cleanSweep
 	} else {
 		if len(cleanSweep) > 0 {
@@ -385,7 +530,9 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 		if len(cleanCompose) > 0 {
 			manifestCompose = cleanCompose
 		}
-		// Keep Matrix populated for legacy readers only when spec explicitly provided Matrix
+		if len(cleanModelSlots) > 0 {
+			manifestModelSlots = cleanModelSlots
+		}
 		if len(spec.Matrix) > 0 {
 			manifestMatrix = cleanSweep
 		}
@@ -403,6 +550,7 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 		Matrix:              manifestMatrix,
 		Sweep:               manifestSweep,
 		Compose:             manifestCompose,
+		ModelSlots:          manifestModelSlots,
 		Exclude:             spec.Exclude,
 		Formula:             formula,
 		ResolvedAssets:      resolvedAssets,
@@ -437,7 +585,6 @@ func expandComposeAxis(axis string, ca domain.ComposeAxis, warnings *[]string) (
 		}
 	}
 
-	// Mode 1: Explicit named variants (×len(variants))
 	if len(ca.Variants) > 0 {
 		if len(ca.Mount) > 0 || len(ca.Ablate) > 0 {
 			*warnings = append(*warnings, fmt.Sprintf("compose.%s defines variants alongside mount/ablate; variants takes precedence", axis))
@@ -471,7 +618,6 @@ func expandComposeAxis(axis string, ca domain.ComposeAxis, warnings *[]string) (
 		return choices, factor, refs, nil
 	}
 
-	// Remove any ablate items already present in mount to avoid redundant 2^k expansion
 	mountSet := map[string]bool{}
 	for _, id := range ca.Mount {
 		mountSet[id] = true
@@ -487,7 +633,6 @@ func expandComposeAxis(axis string, ca domain.ComposeAxis, warnings *[]string) (
 		addRef(id)
 	}
 
-	// Mode 2: Mount + Ablate (×2^k)
 	if len(ablate) > 0 {
 		if len(ablate) > maxAblateItems {
 			return nil, domain.FormulaFactor{}, nil, fmt.Errorf("compose.%s has %d ablate items (max %d)", axis, len(ablate), maxAblateItems)
@@ -523,7 +668,6 @@ func expandComposeAxis(axis string, ca domain.ComposeAxis, warnings *[]string) (
 		return choices, factor, refs, nil
 	}
 
-	// Mode 3: Pure Mount (×1) or Empty ComposeAxis (×1)
 	items := make([]string, len(ca.Mount))
 	copy(items, ca.Mount)
 	label := "none"
@@ -598,6 +742,62 @@ func BuildGroupKey(axesOrder []string, axes map[string]string) string {
 	return strings.Join(parts, "|")
 }
 
+func formatModelSlotsLabel(slotOrder []string, slots map[string]string) string {
+	if len(slotOrder) == 1 && slotOrder[0] == "primary" {
+		return slots["primary"]
+	}
+	parts := make([]string, 0, len(slotOrder))
+	for _, s := range slotOrder {
+		if v, ok := slots[s]; ok {
+			parts = append(parts, s+"="+v)
+		}
+	}
+	return strings.Join(parts, "+")
+}
+
+func orderedSlotNames(m map[string][]string) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	var out []string
+	var rest []string
+	for k := range m {
+		if k == "primary" {
+			out = append(out, k)
+		} else {
+			rest = append(rest, k)
+		}
+	}
+	sort.Strings(rest)
+	return append(out, rest...)
+}
+
+func orderedSlotNamesFromSingle(m map[string]string) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	var out []string
+	var rest []string
+	for k := range m {
+		if k == "primary" {
+			out = append(out, k)
+		} else {
+			rest = append(rest, k)
+		}
+	}
+	sort.Strings(rest)
+	return append(out, rest...)
+}
+
+func sortedStrategyKeys(m map[string]map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 func orderedAxesFromSet(axisSet map[string]bool) []string {
 	if len(axisSet) == 0 {
 		return nil
@@ -620,12 +820,12 @@ func orderedAxesFromSet(axisSet map[string]bool) []string {
 	return append(out, custom...)
 }
 
-func cartesianChoices(axesOrder []string, choicesByAxis map[string][]axisChoice) []expandedCombo {
-	if len(axesOrder) == 0 {
+func cartesianChoices(expandOrder []string, choicesByAxis map[string][]axisChoice) []expandedCombo {
+	if len(expandOrder) == 0 {
 		return nil
 	}
 	results := []expandedCombo{{Axes: map[string]string{}}}
-	for _, axis := range axesOrder {
+	for _, axis := range expandOrder {
 		choices := choicesByAxis[axis]
 		next := make([]expandedCombo, 0, len(results)*len(choices))
 		for _, prefix := range results {
@@ -634,8 +834,6 @@ func cartesianChoices(axesOrder []string, choicesByAxis map[string][]axisChoice)
 				for pk, pv := range prefix.Axes {
 					axes[pk] = pv
 				}
-				axes[axis] = ch.Label
-
 				var mounted map[string][]string
 				if len(prefix.Mounted) > 0 || ch.IsCompose {
 					mounted = make(map[string][]string, len(prefix.Mounted)+1)
@@ -650,7 +848,20 @@ func cartesianChoices(axesOrder []string, choicesByAxis map[string][]axisChoice)
 						mounted[axis] = cp
 					}
 				}
-				next = append(next, expandedCombo{Axes: axes, Mounted: mounted})
+				var slots map[string]string
+				if len(prefix.ModelSlots) > 0 || ch.SlotName != "" {
+					slots = make(map[string]string, len(prefix.ModelSlots)+1)
+					for sk, sv := range prefix.ModelSlots {
+						slots[sk] = sv
+					}
+					if ch.SlotName != "" {
+						slots[ch.SlotName] = ch.Label
+					}
+				}
+				if ch.SlotName == "" {
+					axes[axis] = ch.Label
+				}
+				next = append(next, expandedCombo{Axes: axes, Mounted: mounted, ModelSlots: slots})
 			}
 		}
 		results = next
@@ -658,16 +869,27 @@ func cartesianChoices(axesOrder []string, choicesByAxis map[string][]axisChoice)
 	return results
 }
 
-func matchesAnyExclude(axes map[string]string, mounted map[string][]string, excludes []map[string]string) bool {
+func matchesAnyExclude(axes map[string]string, mounted map[string][]string, modelSlots map[string]string, excludes []map[string]string) bool {
 	for _, rule := range excludes {
 		if len(rule) == 0 {
 			continue
 		}
 		matched := true
 		for k, want := range rule {
+			if strings.HasPrefix(k, "model_slots.") {
+				slot := strings.TrimPrefix(k, "model_slots.")
+				got, ok := modelSlots[slot]
+				if !ok || (want != "*" && got != want) {
+					matched = false
+					break
+				}
+				continue
+			}
+
 			gotLabel, hasAxis := axes[k]
 			mountedItems, hasMounted := mounted[k]
-			if !hasAxis && !hasMounted {
+			gotSlot, hasSlot := modelSlots[k]
+			if !hasAxis && !hasMounted && !hasSlot {
 				matched = false
 				break
 			}
@@ -680,6 +902,9 @@ func matchesAnyExclude(axes map[string]string, mounted map[string][]string, excl
 			if hasMounted && sliceContains(mountedItems, want) {
 				continue
 			}
+			if hasSlot && gotSlot == want {
+				continue
+			}
 			matched = false
 			break
 		}
@@ -690,7 +915,7 @@ func matchesAnyExclude(axes map[string]string, mounted map[string][]string, excl
 	return false
 }
 
-func computeTrialLockID(expName string, axesOrder []string, axes map[string]string, mounted map[string][]string, digests map[string]string, repeat int) string {
+func computeTrialLockID(expName string, axesOrder []string, axes map[string]string, mounted map[string][]string, modelSlots map[string]string, digests map[string]string, repeat int) string {
 	var b strings.Builder
 	b.WriteString(expName)
 	b.WriteByte('|')
@@ -703,6 +928,16 @@ func computeTrialLockID(expName string, axesOrder []string, axes map[string]stri
 			b.WriteString(strings.Join(items, ","))
 			b.WriteByte(']')
 		}
+		if k == domain.AssetKindModel && len(modelSlots) > 0 {
+			b.WriteByte('{')
+			for _, s := range orderedSlotNamesFromSingle(modelSlots) {
+				b.WriteString(s)
+				b.WriteByte(':')
+				b.WriteString(modelSlots[s])
+				b.WriteByte(',')
+			}
+			b.WriteByte('}')
+		}
 		b.WriteByte('@')
 		b.WriteString(digests[k])
 		b.WriteByte(';')
@@ -712,7 +947,6 @@ func computeTrialLockID(expName string, axesOrder []string, axes map[string]stri
 }
 
 func computeLockDigest(m *domain.ManifestLock) (string, error) {
-	// Exclude volatile CompiledAt and Warnings so identical inputs always yield the exact same digest.
 	canonical := struct {
 		SchemaVersion  string                                   `json:"schema_version"`
 		ExperimentName string                                   `json:"experiment_name"`
@@ -723,6 +957,7 @@ func computeLockDigest(m *domain.ManifestLock) (string, error) {
 		Matrix         map[string][]string                      `json:"matrix,omitempty"`
 		Sweep          map[string][]string                      `json:"sweep,omitempty"`
 		Compose        map[string]domain.ComposeAxis            `json:"compose,omitempty"`
+		ModelSlots     map[string][]string                      `json:"model_slots,omitempty"`
 		Exclude        []map[string]string                      `json:"exclude,omitempty"`
 		Formula        []domain.FormulaFactor                   `json:"formula,omitempty"`
 		ResolvedAssets map[string]map[string]domain.AssetDigest `json:"resolved_assets"`
@@ -738,6 +973,7 @@ func computeLockDigest(m *domain.ManifestLock) (string, error) {
 		Matrix:         m.Matrix,
 		Sweep:          m.Sweep,
 		Compose:        m.Compose,
+		ModelSlots:     m.ModelSlots,
 		Exclude:        m.Exclude,
 		Formula:        m.Formula,
 		ResolvedAssets: m.ResolvedAssets,
@@ -754,7 +990,6 @@ func estimateMaxCost(trialCount int, budget domain.BudgetPolicy, warnings *[]str
 	perTrial := budget.MaxCostUSD
 	if perTrial <= 0 {
 		if budget.MaxTokens > 0 {
-			// Conservative blended estimate ($10 per 1M tokens) when max_cost_usd is unset.
 			perTrial = (float64(budget.MaxTokens) / 1_000_000.0) * 10.0
 		} else {
 			perTrial = 1.0

@@ -142,6 +142,9 @@ func (r *DockerTrialRunner) RunTrial(
 
 	// 3. Build & persist sidecar configs (gateway.yaml + optional netdock.yaml).
 	ndCfg, netEnabled := BuildNetDockConfig(trial, netAsset, benchAsset)
+	if netEnabled && ndCfg != nil && job != nil && job.Manifest != nil {
+		ApplyNetModuleOverrides(ndCfg, job.Manifest.Extra)
+	}
 	netMode := "offline"
 	if netEnabled && ndCfg != nil {
 		netMode = ndCfg.Mode

@@ -1,27 +1,27 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
-  AnyAsset,
-  ApiMode,
   AssetEnvelope,
   DockKind,
   ExperimentConfig,
   Job,
   LiveTickerEvent,
-  ManifestLock,
   NavView,
-  NetProfileSpec,
-  NetSwitches,
+  RunMode,
   ThemeMode,
-  ToolsetSpec,
+  TraceEvent,
   Trial,
 } from './types/prism';
-import { ALL_MOCK_ASSETS } from './data/mockAssets';
 import {
-  INITIAL_JOBS,
-  INITIAL_TICKER_EVENTS,
-  PRESET_COMPOSE_ABLATE,
-} from './data/mockRuns';
-import { checkPrismdHealth, postLiveJob, type HealthStatus } from './utils/apiClient';
+  cancelJob,
+  createJob,
+  fetchAllAssets,
+  fetchJobDetail,
+  fetchJobs,
+  getModelRoleMap,
+  getNetProfileMode,
+  getNetSwitches,
+  subscribeJobEvents,
+} from './utils/apiClient';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { OverviewView } from './views/OverviewView';
@@ -30,8 +30,74 @@ import { BuilderView } from './views/BuilderView';
 import { MonitorView } from './views/MonitorView';
 import { AnalyticsView, type AnalyticsSubTab } from './views/AnalyticsView';
 
-function cloneCatalog(): Record<DockKind, AnyAsset[]> {
-  return JSON.parse(JSON.stringify(ALL_MOCK_ASSETS)) as Record<DockKind, AnyAsset[]>;
+const EMPTY_CATALOG: Record<DockKind, AssetEnvelope[]> = {
+  model: [],
+  harness: [],
+  prompt: [],
+  context: [],
+  toolset: [],
+  net_profile: [],
+  benchmark: [],
+};
+
+function makeInitialBuilderConfig(
+  catalog: Record<DockKind, AssetEnvelope[]>
+): ExperimentConfig {
+  const firstModel =
+    catalog.model.find((m) => !getModelRoleMap(m))?.id ?? catalog.model[0]?.id;
+  const firstHarness = catalog.harness[0]?.id;
+  const firstNetAsset = catalog.net_profile[0];
+  const firstNet = firstNetAsset?.id;
+  const initialNetModules =
+    firstNetAsset && getNetProfileMode(firstNetAsset) === 'filtered_egress'
+      ? { ...getNetSwitches(firstNetAsset), snapshot_cache: getNetSwitches(firstNetAsset).snapshot_cache }
+      : undefined;
+  const firstBench = catalog.benchmark[0]?.id;
+  const firstToolset = catalog.toolset[0]?.id;
+
+  return {
+    version: '0.2',
+    name: 'prism-experiment',
+    description: '',
+    repeats: 1,
+    concurrency: 2,
+    budget: {
+      max_turns: 20,
+      max_tokens: 150000,
+      max_cost_usd: 2.0,
+      wall_timeout_sec: 600,
+    },
+    model_mode: 'uniform',
+    model_slots: firstModel ? { primary: [firstModel] } : {},
+    net_modules: initialNetModules,
+    sweep: {
+      model: firstModel ? [firstModel] : [],
+      harness: firstHarness ? [firstHarness] : [],
+      net_profile: firstNet ? [firstNet] : [],
+      benchmark: firstBench ? [firstBench] : [],
+    },
+    compose: {
+      toolset: {
+        mode: 'mount_ablate',
+        mount: firstToolset ? [firstToolset] : [],
+        ablate: [],
+        variants: [{ id: 'v1', name: '方案 1', items: firstToolset ? [firstToolset] : [] }],
+      },
+      context: {
+        mode: 'mount_ablate',
+        mount: [],
+        ablate: [],
+        variants: [{ id: 'v1', name: '方案 1', items: [] }],
+      },
+      prompt: {
+        mode: 'mount_ablate',
+        mount: [],
+        ablate: [],
+        variants: [{ id: 'v1', name: '方案 1', items: [] }],
+      },
+    },
+    exclude: [],
+  };
 }
 
 function nowTimeStr(): string {
@@ -40,23 +106,30 @@ function nowTimeStr(): string {
 
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<ThemeMode>('light');
-  const [apiMode, setApiMode] = useState<ApiMode>('mock');
-  const [health, setHealth] = useState<HealthStatus>({ online: false });
   const [activeView, setActiveView] = useState<NavView>('overview');
 
-  const [catalog, setCatalog] = useState<Record<DockKind, AnyAsset[]>>(cloneCatalog);
-  const [catalogDock, setCatalogDock] = useState<DockKind>('toolset');
-  const [builderConfig, setBuilderConfig] = useState<ExperimentConfig>(PRESET_COMPOSE_ABLATE);
+  const [catalog, setCatalog] = useState<Record<DockKind, AssetEnvelope[]>>(EMPTY_CATALOG);
+  const [catalogDock, setCatalogDock] = useState<DockKind>('model');
 
-  const [jobs, setJobs] = useState<Job[]>(INITIAL_JOBS);
-  const [monitorJobId, setMonitorJobId] = useState<string>(INITIAL_JOBS[0].id);
-  const [simPaused, setSimPaused] = useState<boolean>(false);
-  const [tickerEvents, setTickerEvents] = useState<LiveTickerEvent[]>(INITIAL_TICKER_EVENTS);
+  const [builderConfig, setBuilderConfig] = useState<ExperimentConfig>(() =>
+    makeInitialBuilderConfig(EMPTY_CATALOG)
+  );
+  const builderInitialized = useRef(false);
+  const [submittingJob, setSubmittingJob] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
-  const [analyticsJobId, setAnalyticsJobId] = useState<string>('job_g1_g4_ablation');
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [trialsByJobId, setTrialsByJobId] = useState<Record<string, Trial[]>>({});
+  const [loadingData, setLoadingData] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const [monitorJobId, setMonitorJobId] = useState<string | null>(null);
+  const [analyticsJobId, setAnalyticsJobId] = useState<string | null>(null);
   const [analyticsSubTab, setAnalyticsSubTab] = useState<AnalyticsSubTab>('matrix');
-  const [selectedTrialId, setSelectedTrialId] = useState<string | null>('tr_g3_grpc');
-  const [diffTaskId, setDiffTaskId] = useState<string>('grpc-retry-backoff-bug');
+  const [selectedTrialId, setSelectedTrialId] = useState<string | null>(null);
+
+  const [tickerEvents, setTickerEvents] = useState<LiveTickerEvent[]>([]);
+  const [sseConnected, setSseConnected] = useState(false);
 
   // Sync dark/light class on <html>
   useEffect(() => {
@@ -68,320 +141,226 @@ export const App: React.FC = () => {
     }
   }, [theme]);
 
-  const pingHealth = useCallback(async () => {
-    const res = await checkPrismdHealth();
-    setHealth(res);
+  // Load real assets & jobs from prismd
+  const refreshAll = useCallback(async () => {
+    setLoadingData(true);
+    setLoadError(null);
+    try {
+      const [assetsData, jobsData] = await Promise.all([fetchAllAssets(), fetchJobs()]);
+      setCatalog(assetsData);
+      if (!builderInitialized.current) {
+        builderInitialized.current = true;
+        setBuilderConfig(makeInitialBuilderConfig(assetsData));
+      }
+      setJobs(jobsData);
+      if (jobsData.length > 0) {
+        setMonitorJobId((prev) => prev ?? jobsData[0].id);
+        setAnalyticsJobId((prev) => prev ?? jobsData[0].id);
+      }
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Failed to connect to prismd');
+    } finally {
+      setLoadingData(false);
+    }
   }, []);
 
-  // Live Simulation Loop (~2.1s tick)
   useEffect(() => {
-    if (simPaused) return;
-    const timer = setInterval(() => {
-      const emittedEvents: LiveTickerEvent[] = [];
+    void refreshAll();
+  }, [refreshAll]);
 
-      setJobs((prevJobs) =>
-        prevJobs.map((job) => {
-          if (job.status !== 'running') return job;
-
-          const updatedTrials: Trial[] = job.trials.map((t) => {
-            if (t.status !== 'running') return t;
-
-            const nextTurn = t.turns + 1;
-            const addIn = 3400 + Math.floor(Math.random() * 2200);
-            const addOut = 280 + Math.floor(Math.random() * 240);
-            const addCached = Math.round(addIn * 0.74);
-            const addCost = Number(((addIn - addCached) * 0.000003 + addCached * 0.0000003 + addOut * 0.000012).toFixed(4));
-            const addDur = 4200 + Math.floor(Math.random() * 2800);
-
-            const targetTurns = t.axes.prompt === 'anti-abandonment' ? 9 : 8;
-            const shouldFinish = nextTurn >= targetTurns || nextTurn >= t.max_turns;
-
-            const hasNet = t.axes.net_profile !== 'offline';
-            const streamPick = nextTurn % 3 === 0 && hasNet ? 'net' : nextTurn % 2 === 0 ? 'tool' : 'llm';
-
-            if (emittedEvents.length < 2) {
-              if (streamPick === 'llm') {
-                emittedEvents.push({
-                  id: `tk_${Date.now()}_${t.trial_id}`,
-                  ts: nowTimeStr(),
-                  trial_id: t.trial_id,
-                  stream: 'llm',
-                  summary: `Turn ${nextTurn} · ${t.axes.model} (${Math.round((addCached / addIn) * 100)}% KV cache hit, +$${addCost.toFixed(3)})`,
-                  badge: t.axes.prompt === 'anti-abandonment' ? 'append:anti-abandonment' : 'passthrough',
-                  tone: 'neutral',
-                });
-              } else if (streamPick === 'tool') {
-                emittedEvents.push({
-                  id: `tk_${Date.now()}_${t.trial_id}`,
-                  ts: nowTimeStr(),
-                  trial_id: t.trial_id,
-                  stream: 'tool',
-                  summary: `runtime-test-exclusive · targeted test on ${t.axes.benchmark} (exit 0)`,
-                  badge: 'TOOLDOCK WARM',
-                  tone: 'good',
-                });
-              } else {
-                emittedEvents.push({
-                  id: `tk_${Date.now()}_${t.trial_id}`,
-                  ts: nowTimeStr(),
-                  trial_id: t.trial_id,
-                  stream: 'net',
-                  summary: `GET github.com/issues · deterministic cassette replay for ${t.axes.benchmark}`,
-                  badge: 'VCR HIT',
-                  tone: 'good',
-                });
-              }
-            }
-
-            if (shouldFinish) {
-              const isG3Trap =
-                t.axes.net_profile === 'filtered-vcr' &&
-                t.axes.prompt === 'default' &&
-                t.axes.context === 'empty';
-              const finalStatus = isG3Trap ? 'abandoned' : 'passed';
-              return {
-                ...t,
-                turns: nextTurn,
-                input_tokens: t.input_tokens + addIn,
-                output_tokens: t.output_tokens + addOut,
-                cached_tokens: t.cached_tokens + addCached,
-                cost_usd: Number((t.cost_usd + addCost).toFixed(4)),
-                duration_ms: t.duration_ms + addDur,
-                tool_calls_count: t.tool_calls_count + 1,
-                net_queries_count: t.net_queries_count + (hasNet ? 1 : 0),
-                vcr_hits_count: t.vcr_hits_count + (hasNet ? 1 : 0),
-                status: finalStatus,
-                reward: finalStatus === 'passed' ? 1 : 0,
-                post_search_abandoned: finalStatus === 'abandoned',
-                abandonment_turn: finalStatus === 'abandoned' ? nextTurn : undefined,
-                finished_at: new Date().toISOString(),
-              };
-            }
-
-            return {
-              ...t,
-              turns: nextTurn,
-              input_tokens: t.input_tokens + addIn,
-              output_tokens: t.output_tokens + addOut,
-              cached_tokens: t.cached_tokens + addCached,
-              cost_usd: Number((t.cost_usd + addCost).toFixed(4)),
-              duration_ms: t.duration_ms + addDur,
-              tool_calls_count: t.tool_calls_count + 1,
-            };
-          });
-
-          // Promote queued trials up to concurrency
-          let runningNow = updatedTrials.filter((t) => t.status === 'running').length;
-          const promoted = updatedTrials.map((t) => {
-            if (t.status === 'queued' && runningNow < job.concurrency) {
-              runningNow += 1;
-              return {
-                ...t,
-                status: 'running' as const,
-                turns: 1,
-                input_tokens: 4100,
-                output_tokens: 340,
-                cached_tokens: 0,
-                cost_usd: 0.017,
-                duration_ms: 3200,
-                started_at: new Date().toISOString(),
-              };
-            }
-            return t;
-          });
-
-          const stillActive = promoted.some(
-            (t) => t.status === 'running' || t.status === 'queued'
-          );
-
-          return {
-            ...job,
-            status: stillActive ? 'running' : 'completed',
-            trials: promoted,
-          };
-        })
-      );
-
-      if (emittedEvents.length > 0) {
-        setTickerEvents((prev) => [...emittedEvents, ...prev].slice(0, 40));
-      }
-    }, 2100);
-
-    return () => clearInterval(timer);
-  }, [simPaused]);
-
-  // Catalog interactive mutations
-  const handleToggleNetSwitch = useCallback((profileId: string, sw: keyof NetSwitches) => {
-    setCatalog((prev) => ({
-      ...prev,
-      net_profile: prev.net_profile.map((asset) => {
-        if (asset.id !== profileId) return asset;
-        const np = asset as AssetEnvelope<NetProfileSpec>;
-        if (np.spec.mode !== 'filtered_egress') return asset;
-        const nextVal = !np.spec.switches[sw];
-        return {
-          ...np,
-          spec: {
-            ...np.spec,
-            switches: {
-              ...np.spec.switches,
-              [sw]: nextVal,
-            },
-            content_guard_mode:
-              sw === 'content_guard'
-                ? nextVal
-                  ? 'silent_drop'
-                  : 'disabled'
-                : np.spec.content_guard_mode,
-          },
-        };
-      }),
-    }));
-  }, []);
-
-  const handleToggleToolPodMode = useCallback((toolsetId: string, podId: string) => {
-    setCatalog((prev) => ({
-      ...prev,
-      toolset: prev.toolset.map((asset) => {
-        if (asset.id !== toolsetId) return asset;
-        const ts = asset as AssetEnvelope<ToolsetSpec>;
-        return {
-          ...ts,
-          spec: {
-            ...ts.spec,
-            pods: ts.spec.pods.map((p) =>
-              p.id === podId && p.exposure === 'both'
-                ? { ...p, active_mode: p.active_mode === 'cli' ? 'mcp' : 'cli' }
-                : p
-            ),
-          },
-        };
-      }),
-    }));
-  }, []);
-
-  // Compile & Launch Experiment from Builder
-  const handleLaunchJob = useCallback(
-    (config: ExperimentConfig, lock: ManifestLock, yamlText: string) => {
-      if (apiMode === 'live' && health.online) {
-        void postLiveJob(yamlText);
-      }
-
-      const newJobId = `job_${Date.now().toString(36)}`;
-      const trials: Trial[] = lock.trials.map((ct, idx) => {
-        const startImmediately = idx < config.concurrency;
-        return {
-          trial_id: ct.trial_id,
-          job_id: newJobId,
-          ablation_group: ct.ablation_group ?? 'M1',
-          group_label: `${ct.ablation_group ?? 'M1'} · ${ct.axes.net_profile}/${ct.axes.prompt}`,
-          repeat_index: ct.repeat_index,
-          axes: ct.axes,
-          status: startImmediately ? 'running' : 'queued',
-          reward: null,
-          turns: startImmediately ? 1 : 0,
-          max_turns: config.budget.max_turns,
-          input_tokens: startImmediately ? 4200 : 0,
-          output_tokens: startImmediately ? 350 : 0,
-          cached_tokens: 0,
-          cost_usd: startImmediately ? 0.018 : 0,
-          duration_ms: startImmediately ? 3100 : 0,
-          timeout_124_count: 0,
-          tool_calls_count: startImmediately ? 1 : 0,
-          net_queries_count: 0,
-          vcr_hits_count: 0,
-          content_guard_drops: 0,
-          post_search_abandoned: false,
-          started_at: startImmediately ? new Date().toISOString() : undefined,
-          digests: ct.resolved_digests,
-        };
+  // Load trials for a specific job
+  const loadJobDetail = useCallback(async (jobId: string) => {
+    try {
+      const detail = await fetchJobDetail(jobId);
+      setJobs((prev) => {
+        const exists = prev.some((j) => j.id === detail.job.id);
+        return exists
+          ? prev.map((j) => (j.id === detail.job.id ? detail.job : j))
+          : [detail.job, ...prev];
       });
-
-      const newJob: Job = {
-        id: newJobId,
-        name: config.name,
-        description: config.description || 'Compiled from Experiment Builder',
-        created_at: new Date().toISOString(),
-        status: 'running',
-        lock_sha256: lock.lock_sha256,
-        concurrency: config.concurrency,
-        budget: { ...config.budget },
-        trials,
-      };
-
-      setJobs((prev) => [newJob, ...prev]);
-      setMonitorJobId(newJobId);
-      setSimPaused(false);
-      setTickerEvents((prev) => [
-        {
-          id: `tk_launch_${Date.now()}`,
-          ts: nowTimeStr(),
-          trial_id: newJobId,
-          stream: 'llm',
-          summary: `Started experiment "${config.name}" · ${trials.length} trials locked (${lock.lock_sha256.slice(0, 14)})`,
-          badge: 'STARTED',
-          tone: 'good',
-        },
+      setTrialsByJobId((prev) => ({
         ...prev,
+        [jobId]: detail.trials,
+      }));
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
+  const activeMonitorJobId = monitorJobId ?? jobs[0]?.id ?? null;
+  const activeAnalyticsJobId = analyticsJobId ?? jobs[0]?.id ?? null;
+
+  useEffect(() => {
+    if (activeMonitorJobId) {
+      void loadJobDetail(activeMonitorJobId);
+    }
+  }, [activeMonitorJobId, loadJobDetail]);
+
+  useEffect(() => {
+    if (activeAnalyticsJobId && activeAnalyticsJobId !== activeMonitorJobId) {
+      void loadJobDetail(activeAnalyticsJobId);
+    }
+  }, [activeAnalyticsJobId, activeMonitorJobId, loadJobDetail]);
+
+  // Subscribe to real SSE events for the active monitor job
+  const monitorJob = useMemo(
+    () => jobs.find((j) => j.id === activeMonitorJobId) ?? null,
+    [jobs, activeMonitorJobId]
+  );
+
+  useEffect(() => {
+    if (!activeMonitorJobId) {
+      setSseConnected(false);
+      return;
+    }
+    const isActive =
+      !monitorJob || monitorJob.status === 'running' || monitorJob.status === 'pending';
+    if (!isActive) {
+      setSseConnected(false);
+      return;
+    }
+
+    setSseConnected(true);
+    const unsubscribe = subscribeJobEvents(activeMonitorJobId, {
+      onJobUpdated: (updatedJob) => {
+        setJobs((prev) =>
+          prev.map((j) => (j.id === updatedJob.id ? updatedJob : j))
+        );
+        if (
+          updatedJob.status === 'completed' ||
+          updatedJob.status === 'failed' ||
+          updatedJob.status === 'cancelled'
+        ) {
+          setSseConnected(false);
+          void loadJobDetail(updatedJob.id);
+        }
+      },
+      onTrialUpdated: (updatedTrial) => {
+        setTrialsByJobId((prev) => {
+          const list = prev[updatedTrial.job_id] ?? [];
+          const exists = list.some((t) => t.id === updatedTrial.id);
+          return {
+            ...prev,
+            [updatedTrial.job_id]: exists
+              ? list.map((t) => (t.id === updatedTrial.id ? updatedTrial : t))
+              : [...list, updatedTrial],
+          };
+        });
+        setTickerEvents((prev) =>
+          [
+            {
+              id: `tr_${Date.now()}_${updatedTrial.id}_${updatedTrial.turns}`,
+              ts: nowTimeStr(),
+              trial_id: updatedTrial.id,
+              stream: 'system' as const,
+              summary: `Trial ${updatedTrial.status} · turns=${updatedTrial.turns} · $${(
+                updatedTrial.cost_usd || 0
+              ).toFixed(4)}`,
+              badge: updatedTrial.reward
+                ? updatedTrial.reward.passed
+                  ? 'PASSED'
+                  : 'FAILED'
+                : updatedTrial.status.toUpperCase(),
+            },
+            ...prev,
+          ].slice(0, 60)
+        );
+      },
+      onTraceEvent: (ev: TraceEvent) => {
+        const stream: LiveTickerEvent['stream'] =
+          ev.stream === 'llm' || ev.stream === 'tool' || ev.stream === 'net'
+            ? ev.stream
+            : 'system';
+        let summary = `${ev.stream} #${ev.seq}`;
+        let badge: string | undefined;
+        if (ev.stream === 'llm') {
+          summary = `Turn ${ev.turn ?? 0} · ${ev.model || ev.upstream_model || 'llm'} (${ev.duration_ms}ms, $${(ev.cost_usd ?? 0).toFixed(4)})`;
+          badge = ev.prompt_mutations?.[0] || ev.stop_reason || undefined;
+        } else if (ev.stream === 'tool') {
+          summary = `${ev.pod ? `${ev.pod} · ` : ''}${ev.cmd || 'tool'} (exit ${ev.exit_code ?? '—'}, ${ev.duration_ms}ms)`;
+          badge = ev.timed_out ? 'TIMEOUT' : undefined;
+        } else if (ev.stream === 'net') {
+          summary = `${ev.method || 'GET'} ${ev.url || ev.domain || ''}`;
+          badge = ev.action || undefined;
+        }
+        setTickerEvents((prev) =>
+          [
+            {
+              id: `ev_${Date.now()}_${ev.trial_id}_${ev.seq}`,
+              ts: nowTimeStr(),
+              trial_id: ev.trial_id,
+              stream,
+              summary,
+              badge,
+            },
+            ...prev,
+          ].slice(0, 60)
+        );
+      },
+      onError: () => {
+        setSseConnected(false);
+      },
+    });
+
+    return () => {
+      unsubscribe();
+      setSseConnected(false);
+    };
+  }, [activeMonitorJobId, monitorJob?.status, loadJobDetail]);
+
+  // Submit real job to POST /api/v1/jobs
+  const handleLaunchJob = useCallback(async (yamlText: string, mode: RunMode) => {
+    setSubmittingJob(true);
+    setSubmitError(null);
+    try {
+      const res = await createJob(yamlText, mode);
+      setJobs((prev) => [res.job, ...prev.filter((j) => j.id !== res.job.id)]);
+      setTrialsByJobId((prev) => ({
+        ...prev,
+        [res.job.id]: res.trials ?? [],
+      }));
+      setMonitorJobId(res.job.id);
+      setTickerEvents([
+        {
+          id: `launch_${Date.now()}`,
+          ts: nowTimeStr(),
+          trial_id: res.job.id,
+          stream: 'system',
+          summary: `Started "${res.job.name}" (${mode}) · ${res.job.total_trials} trials`,
+          badge: mode.toUpperCase(),
+        },
       ]);
       setActiveView('monitor');
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : 'Failed to create job');
+    } finally {
+      setSubmittingJob(false);
+    }
+  }, []);
+
+  const handleCancelJob = useCallback(
+    async (jobId: string) => {
+      const updated = await cancelJob(jobId);
+      setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+      void loadJobDetail(jobId);
     },
-    [apiMode, health.online]
+    [loadJobDetail]
   );
 
-  const handleCancelJob = useCallback((jobId: string) => {
-    setJobs((prev) =>
-      prev.map((j) =>
-        j.id !== jobId
-          ? j
-          : {
-              ...j,
-              status: 'canceled',
-              trials: j.trials.map((t) =>
-                t.status === 'running' || t.status === 'queued'
-                  ? { ...t, status: 'canceled' }
-                  : t
-              ),
-            }
-      )
-    );
-  }, []);
-
-  const handleRetryFailed = useCallback((jobId: string) => {
-    setJobs((prev) =>
-      prev.map((j) => {
-        if (j.id !== jobId) return j;
-        let runningNow = j.trials.filter((t) => t.status === 'running').length;
-        const trials = j.trials.map((t) => {
-          if (
-            t.status === 'failed' ||
-            t.status === 'abandoned' ||
-            t.status === 'canceled' ||
-            t.status === 'budget_tripped'
-          ) {
-            const startNow = runningNow < j.concurrency;
-            if (startNow) runningNow += 1;
-            return {
-              ...t,
-              status: startNow ? ('running' as const) : ('queued' as const),
-              reward: null,
-              turns: startNow ? 1 : 0,
-              post_search_abandoned: false,
-              abandonment_turn: undefined,
-            };
-          }
-          return t;
-        });
-        return { ...j, status: 'running', trials };
-      })
-    );
-    setSimPaused(false);
-  }, []);
-
-  const runningTrialsCount = useMemo(
-    () => jobs.flatMap((j) => j.trials).filter((t) => t.status === 'running').length,
-    [jobs]
-  );
+  const runningTrialsCount = useMemo(() => {
+    let total = 0;
+    for (const j of jobs) {
+      if (j.status === 'running' || j.status === 'pending') {
+        const list = trialsByJobId[j.id];
+        if (list) {
+          total += list.filter((t) => t.status === 'running' || t.status === 'grading').length;
+        } else {
+          total += Math.max(0, (j.total_trials || 0) - (j.completed_trials || 0));
+        }
+      }
+    }
+    return total;
+  }, [jobs, trialsByJobId]);
 
   const totalAssetsCount = useMemo(
     () => Object.values(catalog).reduce((sum, list) => sum + list.length, 0),
@@ -402,24 +381,37 @@ export const App: React.FC = () => {
           activeView={activeView}
           theme={theme}
           onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-          apiMode={apiMode}
-          onToggleApiMode={setApiMode}
-          health={health}
-          onPingHealth={pingHealth}
           runningTrialsCount={runningTrialsCount}
           onNavigate={setActiveView}
         />
 
         <main className="flex-1 p-5 max-w-[1600px] w-full mx-auto">
+          {loadError && (
+            <div className="mb-4 rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 px-4 py-3 text-[13px] text-rose-700 dark:text-rose-300 flex items-center justify-between gap-3">
+              <span>{loadError}</span>
+              <button
+                onClick={() => void refreshAll()}
+                className="px-3 py-1 rounded-md bg-rose-600 text-white text-xs font-semibold cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
           {activeView === 'overview' && (
             <OverviewView
               jobs={jobs}
               catalog={catalog}
+              loading={loadingData}
+              onRefresh={() => void refreshAll()}
               onNavigate={setActiveView}
-              onInspectDiff={(taskId) => {
-                setAnalyticsJobId('job_g1_g4_ablation');
-                setDiffTaskId(taskId);
-                setAnalyticsSubTab('diff');
+              onOpenJobInMonitor={(jobId) => {
+                setMonitorJobId(jobId);
+                setActiveView('monitor');
+              }}
+              onOpenJobInAnalytics={(jobId) => {
+                setAnalyticsJobId(jobId);
+                setAnalyticsSubTab('matrix');
                 setActiveView('analytics');
               }}
               onSelectDockInCatalog={(kind) => {
@@ -434,8 +426,6 @@ export const App: React.FC = () => {
               catalog={catalog}
               activeDock={catalogDock}
               onChangeDock={setCatalogDock}
-              onToggleNetSwitch={handleToggleNetSwitch}
-              onToggleToolPodMode={handleToggleToolPodMode}
             />
           )}
 
@@ -444,6 +434,8 @@ export const App: React.FC = () => {
               catalog={catalog}
               config={builderConfig}
               onChangeConfig={setBuilderConfig}
+              submitting={submittingJob}
+              submitError={submitError}
               onLaunchJob={handleLaunchJob}
             />
           )}
@@ -451,12 +443,16 @@ export const App: React.FC = () => {
           {activeView === 'monitor' && (
             <MonitorView
               jobs={jobs}
-              selectedJobId={monitorJobId}
+              selectedJobId={activeMonitorJobId}
+              trials={activeMonitorJobId ? trialsByJobId[activeMonitorJobId] ?? [] : []}
+              loading={loadingData}
+              sseConnected={sseConnected}
               onSelectJob={setMonitorJobId}
-              simPaused={simPaused}
-              onToggleSimPaused={() => setSimPaused((p) => !p)}
+              onRefreshJob={() => {
+                void refreshAll();
+                if (activeMonitorJobId) void loadJobDetail(activeMonitorJobId);
+              }}
               onCancelJob={handleCancelJob}
-              onRetryFailed={handleRetryFailed}
               tickerEvents={tickerEvents}
               onInspectTrial={(jobId, trialId) => {
                 setAnalyticsJobId(jobId);
@@ -470,14 +466,14 @@ export const App: React.FC = () => {
           {activeView === 'analytics' && (
             <AnalyticsView
               jobs={jobs}
-              selectedJobId={analyticsJobId}
+              selectedJobId={activeAnalyticsJobId}
+              trials={activeAnalyticsJobId ? trialsByJobId[activeAnalyticsJobId] ?? [] : []}
+              loading={loadingData}
               onSelectJob={setAnalyticsJobId}
               subTab={analyticsSubTab}
               onChangeSubTab={setAnalyticsSubTab}
               selectedTrialId={selectedTrialId}
               onSelectTrialId={setSelectedTrialId}
-              diffTaskId={diffTaskId}
-              onChangeDiffTaskId={setDiffTaskId}
             />
           )}
         </main>

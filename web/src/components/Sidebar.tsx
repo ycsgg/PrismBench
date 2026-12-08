@@ -7,7 +7,6 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { NavView } from '../types/prism';
-import { DOCK_META, DOCK_ORDER } from '../data/dockMeta';
 import { useI18n } from '../i18n';
 
 interface SidebarProps {
@@ -33,7 +32,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   runningTrialsCount,
   totalAssetsCount,
 }) => {
-  const { t, dockShort } = useI18n();
+  const { t } = useI18n();
 
   return (
     <aside className="w-64 shrink-0 border-r border-[var(--pb-border)] bg-[var(--pb-surface)] flex flex-col justify-between select-none">
@@ -99,30 +98,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
             );
           })}
         </nav>
-      </div>
-
-      {/* Bottom 7-Dock Legend */}
-      <div className="p-4 border-t border-[var(--pb-border)] bg-[var(--pb-surface-2)]">
-        <div className="text-[11.5px] font-semibold text-[var(--pb-text-muted)] mb-2.5">
-          {t.nav.docksLegend}
-        </div>
-        <div className="grid grid-cols-2 gap-y-2 gap-x-2">
-          {DOCK_ORDER.map((kind) => {
-            const m = DOCK_META[kind];
-            return (
-              <div
-                key={kind}
-                className="flex items-center gap-1.5 text-[12px] text-[var(--pb-text-secondary)] truncate"
-              >
-                <span
-                  className="w-2.5 h-2.5 rounded-[2px] shrink-0"
-                  style={{ backgroundColor: m.hex }}
-                />
-                <span className="truncate">{dockShort(kind)}</span>
-              </div>
-            );
-          })}
-        </div>
       </div>
     </aside>
   );

@@ -17,7 +17,6 @@ import {
 } from 'lucide-react';
 import {
   isComposableDock,
-  type AnyAsset,
   type AssetEnvelope,
   type ComposableDockConfig,
   type ComposableDockKind,
@@ -27,41 +26,40 @@ import {
   type ExperimentConfig,
   type FormulaFactor,
   type HarnessModelSlot,
-  type ManifestLock,
-  type ModelSpec,
-  type NetProfileSpec,
+  type NetSwitches,
+  type RunMode,
 } from '../types/prism';
 import { DOCK_META, DOCK_ORDER } from '../data/dockMeta';
-import {
-  PRESET_COMPOSE_ABLATE,
-  PRESET_G1_G4,
-  PRESET_MULTI_MODEL_ROLES,
-  PRESET_VARIANTS,
-} from '../data/mockRuns';
 import {
   compileExperimentMatrix,
   getDeclaredModelSlots,
   isBySlotActive,
   serializeExperimentYaml,
 } from '../utils/compiler';
+import { getModelRoleMap, getNetProfileMode, getNetSwitches } from '../utils/apiClient';
 import { ContainerBlock, type SelectionState } from '../components/ContainerBlock';
 import { useI18n } from '../i18n';
 
 interface BuilderViewProps {
-  catalog: Record<DockKind, AnyAsset[]>;
+  catalog: Record<DockKind, AssetEnvelope[]>;
   config: ExperimentConfig;
   onChangeConfig: (next: ExperimentConfig) => void;
-  onLaunchJob: (config: ExperimentConfig, lock: ManifestLock, yamlText: string) => void;
+  submitting: boolean;
+  submitError: string | null;
+  onLaunchJob: (yamlText: string, mode: RunMode) => Promise<void>;
 }
 
 export const BuilderView: React.FC<BuilderViewProps> = ({
   catalog,
   config,
   onChangeConfig,
+  submitting,
+  submitError,
   onLaunchJob,
 }) => {
-  const { t, locale, dockShort, dockLabel } = useI18n();
-  const [pickerDock, setPickerDock] = useState<DockKind>('toolset');
+  const { t, dockShort, dockLabel } = useI18n();
+  const [pickerDock, setPickerDock] = useState<DockKind>('model');
+  const [runMode, setRunMode] = useState<RunMode>('docker');
   const [activeVariantIdxByDock, setActiveVariantIdxByDock] = useState<
     Record<ComposableDockKind, number>
   >({
@@ -73,9 +71,18 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
   const [copied, setCopied] = useState(false);
 
   const [exAxisA, setExAxisA] = useState<DockKind>('net_profile');
-  const [exValA, setExValA] = useState<string>('filtered-vcr');
+  const [exValA, setExValA] = useState<string>('');
   const [exAxisB, setExAxisB] = useState<DockKind>('context');
-  const [exValB, setExValB] = useState<string>('preloaded-migration-docs');
+  const [exValB, setExValB] = useState<string>('');
+
+  const effectiveExValA =
+    exValA && (catalog[exAxisA] ?? []).some((a) => a.id === exValA)
+      ? exValA
+      : catalog[exAxisA]?.[0]?.id ?? '';
+  const effectiveExValB =
+    exValB && (catalog[exAxisB] ?? []).some((a) => a.id === exValB)
+      ? exValB
+      : catalog[exAxisB]?.[0]?.id ?? '';
 
   const declaredModelSlots = useMemo(
     () => getDeclaredModelSlots(config.sweep.harness, catalog),
@@ -95,14 +102,20 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
           ? existingPrimary
           : config.sweep.model.filter((id) => {
               const a = catalog.model.find((m) => m.id === id);
-              return !(a && a.kind === 'model' && (a.spec as ModelSpec).role_map);
+              return !(a && getModelRoleMap(a));
             });
+      const firstBase = catalog.model.find((m) => !getModelRoleMap(m))?.id;
       onChangeConfig({
         ...config,
         model_mode: 'by_slot',
         model_slots: {
           ...(config.model_slots ?? {}),
-          primary: fallbackPrimary.length > 0 ? fallbackPrimary : ['claude-sonnet-4-5'],
+          primary:
+            fallbackPrimary.length > 0
+              ? fallbackPrimary
+              : firstBase
+                ? [firstBase]
+                : [],
         },
       });
     } else {
@@ -132,11 +145,37 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
   const toggleExclusiveAsset = (kind: ExclusiveDockKind, id: string) => {
     const curr = config.sweep[kind];
     const nextList = curr.includes(id) ? curr.filter((x) => x !== id) : [...curr, id];
+
+    // If selecting a filtered_egress net_profile and net_modules not initialized yet, seed from its defaults
+    let nextNetModules = config.net_modules;
+    if (kind === 'net_profile') {
+      const firstFiltered = nextList
+        .map((nid) => catalog.net_profile.find((a) => a.id === nid))
+        .find((a) => a && getNetProfileMode(a) === 'filtered_egress');
+      if (firstFiltered && !nextNetModules) {
+        nextNetModules = getNetSwitches(firstFiltered);
+      } else if (!firstFiltered) {
+        nextNetModules = undefined;
+      }
+    }
+
     onChangeConfig({
       ...config,
+      net_modules: nextNetModules,
       sweep: {
         ...config.sweep,
         [kind]: nextList,
+      },
+    });
+  };
+
+  const toggleBuilderNetModule = (sw: keyof NetSwitches) => {
+    const base = effectiveNetModules;
+    onChangeConfig({
+      ...config,
+      net_modules: {
+        ...base,
+        [sw]: !base[sw],
       },
     });
   };
@@ -180,8 +219,6 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
       return;
     }
 
-    // mount_ablate mode:
-    // unselected -> mounted; mounted -> unselected; ablated -> unselected
     updateComposable(kind, (prev) => {
       if (prev.mount.includes(id)) {
         return { ...prev, mount: prev.mount.filter((x) => x !== id) };
@@ -254,8 +291,8 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
 
   // --- Exclude Rules ---
   const addExcludeRule = () => {
-    if (exAxisA === exAxisB || !exValA || !exValB) return;
-    const rule: ExcludeRule = { [exAxisA]: exValA, [exAxisB]: exValB };
+    if (exAxisA === exAxisB || !effectiveExValA || !effectiveExValB) return;
+    const rule: ExcludeRule = { [exAxisA]: effectiveExValA, [exAxisB]: effectiveExValB };
     onChangeConfig({
       ...config,
       exclude: [...config.exclude, rule],
@@ -276,26 +313,39 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
     setTimeout(() => setCopied(false), 1400);
   };
 
-  const applyPreset = (preset: ExperimentConfig, focusDock: DockKind) => {
-    onChangeConfig(JSON.parse(JSON.stringify(preset)) as ExperimentConfig);
-    setPickerDock(focusDock);
-    setActiveVariantIdxByDock({ toolset: 0, context: 0, prompt: 0 });
-  };
-
-  // Selected assets for Bench Assembly
   const selectedModels = catalog.model.filter((a) => config.sweep.model.includes(a.id));
   const selectedNets = catalog.net_profile.filter((a) =>
     config.sweep.net_profile.includes(a.id)
-  ) as AssetEnvelope<NetProfileSpec>[];
+  );
   const selectedHarnesses = catalog.harness.filter((a) => config.sweep.harness.includes(a.id));
   const selectedBenchmarks = catalog.benchmark.filter((a) => config.sweep.benchmark.includes(a.id));
 
-  const netLedState = {
-    DOM: selectedNets.some((n) => n.spec.switches.domain_url_filter),
-    CUT: selectedNets.some((n) => n.spec.switches.time_cutoff),
-    GRD: selectedNets.some((n) => n.spec.switches.content_guard),
-    VCR: selectedNets.some((n) => n.spec.switches.snapshot_cache),
-  };
+  const firstFilteredNet = selectedNets.find((n) => getNetProfileMode(n) === 'filtered_egress');
+  const hasFilteredEgress = Boolean(firstFilteredNet);
+  const effectiveNetModules: NetSwitches =
+    config.net_modules ??
+    (firstFilteredNet
+      ? getNetSwitches(firstFilteredNet)
+      : {
+          domain_url_filter: false,
+          time_cutoff: false,
+          content_guard: false,
+          snapshot_cache: false,
+        });
+
+  const netLedState = hasFilteredEgress
+    ? {
+        DOM: effectiveNetModules.domain_url_filter,
+        CUT: effectiveNetModules.time_cutoff,
+        GRD: effectiveNetModules.content_guard,
+        VCR: effectiveNetModules.snapshot_cache,
+      }
+    : {
+        DOM: false,
+        CUT: false,
+        GRD: false,
+        VCR: false,
+      };
 
   const activeComposableCfg = isComposableDock(pickerDock)
     ? config.compose[pickerDock]
@@ -316,10 +366,7 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
     const name = dockShort(f.kind);
     if (f.kind === 'model' && f.mode === 'by_slot' && f.slotFactors && f.slotFactors.length > 0) {
       const inner = f.slotFactors
-        .map((sf) => {
-          const lbl = locale === 'zh' ? sf.labelZh : sf.labelEn;
-          return sf.inheritsPrimary ? `${lbl}(=)` : `${lbl}(${sf.factor})`;
-        })
+        .map((sf) => (sf.inheritsPrimary ? `${sf.label}(=)` : `${sf.label}(${sf.factor})`))
         .join(' × ');
       return `${name} [${inner}]`;
     }
@@ -343,114 +390,114 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
 
   return (
     <div className="space-y-4">
-      {/* Top Preset & Compile Bar */}
+      {/* Top Formula & Run Action Bar (No Presets!) */}
       <div className="surface-card rounded-xl p-4 space-y-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[12.5px] font-semibold text-[var(--pb-text-muted)]">
-              {t.builder.presetsLabel}:
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          {/* Transparent Live Multiplication Formula */}
+          <div className="flex flex-wrap items-center gap-1.5 text-[12px] flex-1 min-w-[260px]">
+            <span className="text-[11.5px] font-semibold text-[var(--pb-text-muted)] mr-1">
+              {t.builder.formulaTitle}:
             </span>
-            <button
-              onClick={() => applyPreset(PRESET_COMPOSE_ABLATE, 'toolset')}
-              className="px-3 py-1.5 rounded-lg border border-violet-200 dark:border-violet-800 bg-violet-50 dark:bg-violet-950/50 hover:bg-violet-100 text-violet-700 dark:text-violet-300 text-[12.5px] font-semibold transition cursor-pointer"
-            >
-              {t.builder.presetCompose}
-            </button>
-            <button
-              onClick={() => applyPreset(PRESET_G1_G4, 'net_profile')}
-              className="px-3 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 text-blue-700 dark:text-blue-300 text-[12.5px] font-semibold transition cursor-pointer"
-            >
-              {t.builder.presetG1G4}
-            </button>
-            <button
-              onClick={() => applyPreset(PRESET_VARIANTS, 'toolset')}
-              className="px-3 py-1.5 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] hover:border-blue-400 text-[var(--pb-text)] text-[12.5px] font-semibold transition cursor-pointer"
-            >
-              {t.builder.presetVariants}
-            </button>
-            <button
-              onClick={() => applyPreset(PRESET_MULTI_MODEL_ROLES, 'model')}
-              className="px-3 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/50 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 text-[12.5px] font-semibold transition cursor-pointer"
-            >
-              {t.builder.presetMultiModel}
-            </button>
+            {lock.formula_factors.map((f, idx) => {
+              const meta = DOCK_META[f.kind];
+              return (
+                <React.Fragment key={f.kind}>
+                  {idx > 0 && (
+                    <span className="font-mono text-[var(--pb-text-muted)] font-bold">×</span>
+                  )}
+                  <button
+                    onClick={() => setPickerDock(f.kind)}
+                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md font-mono text-[11.5px] border transition cursor-pointer ${
+                      f.factor === 0
+                        ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-300 text-rose-700 dark:text-rose-300 font-bold'
+                        : f.factor > 1
+                          ? meta.badgeClass
+                          : 'bg-[var(--pb-surface-2)] border-[var(--pb-border)] text-[var(--pb-text-secondary)] hover:border-slate-400'
+                    }`}
+                  >
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{ backgroundColor: meta.hex }}
+                    />
+                    <span>{formatFormulaPill(f)}</span>
+                  </button>
+                </React.Fragment>
+              );
+            })}
+
+            {config.repeats > 1 && (
+              <>
+                <span className="font-mono text-[var(--pb-text-muted)] font-bold">×</span>
+                <span className="px-2 py-0.5 rounded-md font-mono text-[11.5px] bg-[var(--pb-surface-2)] border border-[var(--pb-border)] text-[var(--pb-text-secondary)]">
+                  {t.builder.formulaRepeats} ({config.repeats})
+                </span>
+              </>
+            )}
+
+            {lock.excluded_count > 0 && (
+              <span className="px-2 py-0.5 rounded-md font-mono text-[11.5px] bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300">
+                − {t.builder.excludedDetail} {lock.excluded_count}
+              </span>
+            )}
+
+            <span className="font-mono font-bold text-[12.5px] text-blue-700 dark:text-blue-400 ml-1 tabular-nums">
+              = {lock.trial_count} {t.builder.trialsSummary}
+            </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3.5">
-            <div className="text-right font-mono text-[12px] tabular-nums">
-              <div className="text-[var(--pb-text)] font-bold text-[14px]">
-                {lock.trial_count} {t.builder.trialsSummary}
-              </div>
-              <div className="text-amber-700 dark:text-amber-400">
+          {/* Right: Budget Summary + Docker/Dry-Run Switch + Submit */}
+          <div className="flex flex-wrap items-center gap-3 shrink-0">
+            <div className="text-right font-mono text-[11.5px] tabular-nums">
+              <div className="text-amber-700 dark:text-amber-400 font-semibold">
                 {t.builder.maxCeiling}: ${lock.estimated_max_cost_usd.toFixed(2)}
               </div>
             </div>
 
+            <div className="inline-flex items-center rounded-lg p-0.5 border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)]">
+              <button
+                type="button"
+                onClick={() => setRunMode('docker')}
+                className={`px-2.5 py-1.5 rounded-md font-mono text-[12px] font-semibold transition cursor-pointer ${
+                  runMode === 'docker'
+                    ? 'bg-blue-600 text-white'
+                    : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+                }`}
+              >
+                {t.builder.modeDocker}
+              </button>
+              <button
+                type="button"
+                onClick={() => setRunMode('dry_run')}
+                className={`px-2.5 py-1.5 rounded-md font-mono text-[12px] font-semibold transition cursor-pointer ${
+                  runMode === 'dry_run'
+                    ? 'bg-slate-700 text-white'
+                    : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+                }`}
+              >
+                {t.builder.modeDryRun}
+              </button>
+            </div>
+
             <button
-              disabled={lock.trial_count === 0}
-              onClick={() => onLaunchJob(config, lock, yamlText)}
+              disabled={lock.trial_count === 0 || submitting}
+              onClick={() => void onLaunchJob(yamlText, runMode)}
               className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white text-[13px] font-semibold transition cursor-pointer"
             >
               <Rocket className="w-4 h-4" />
-              {t.builder.btnCompileLaunch}
+              {submitting ? t.builder.submitting : t.builder.btnCompileLaunch}
             </button>
           </div>
         </div>
 
-        {/* Transparent Live Multiplication Formula Bar */}
-        <div className="pt-3 border-t border-[var(--pb-border)] flex flex-wrap items-center gap-1.5 text-[12px]">
-          <span className="text-[11.5px] font-semibold text-[var(--pb-text-muted)] mr-1">
-            {t.builder.formulaTitle}:
-          </span>
-          {lock.formula_factors.map((f, idx) => {
-            const meta = DOCK_META[f.kind];
-            return (
-              <React.Fragment key={f.kind}>
-                {idx > 0 && (
-                  <span className="font-mono text-[var(--pb-text-muted)] font-bold">×</span>
-                )}
-                <button
-                  onClick={() => setPickerDock(f.kind)}
-                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md font-mono text-[11.5px] border transition cursor-pointer ${
-                    f.factor === 0
-                      ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-300 text-rose-700 dark:text-rose-300 font-bold'
-                      : f.factor > 1
-                        ? meta.badgeClass
-                        : 'bg-[var(--pb-surface-2)] border-[var(--pb-border)] text-[var(--pb-text-secondary)] hover:border-slate-400'
-                  }`}
-                >
-                  <span
-                    className="w-1.5 h-1.5 rounded-full shrink-0"
-                    style={{ backgroundColor: meta.hex }}
-                  />
-                  <span>{formatFormulaPill(f)}</span>
-                </button>
-              </React.Fragment>
-            );
-          })}
-
-          {config.repeats > 1 && (
-            <>
-              <span className="font-mono text-[var(--pb-text-muted)] font-bold">×</span>
-              <span className="px-2 py-0.5 rounded-md font-mono text-[11.5px] bg-[var(--pb-surface-2)] border border-[var(--pb-border)] text-[var(--pb-text-secondary)]">
-                {t.builder.formulaRepeats} ({config.repeats})
-              </span>
-            </>
-          )}
-
-          {lock.excluded_count > 0 && (
-            <span className="px-2 py-0.5 rounded-md font-mono text-[11.5px] bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300">
-              − {t.builder.excludedDetail} {lock.excluded_count}
-            </span>
-          )}
-
-          <span className="font-mono font-bold text-[12.5px] text-blue-700 dark:text-blue-400 ml-1 tabular-nums">
-            = {lock.trial_count} {t.builder.trialsSummary}
-          </span>
-        </div>
+        {submitError && (
+          <div className="rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 px-3.5 py-2.5 text-[12.5px] text-rose-700 dark:text-rose-300 flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{submitError}</span>
+          </div>
+        )}
       </div>
 
-      {/* Main Split: Left Picker + Controls | Right Bench Assembly + YAML/Lock */}
+      {/* Main Split */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
         {/* LEFT COLUMN */}
         <div className="xl:col-span-6 space-y-5">
@@ -513,7 +560,7 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                 <h3 className="text-[14px] font-bold">{t.builder.pickerTitle}</h3>
               </div>
 
-              {/* Model Role Mode Switch (only shown when selected Harness declares >1 model_slots) */}
+              {/* Model Role Mode Switch (only when selected Harness declares >1 model_slots) */}
               {pickerDock === 'model' && declaredModelSlots.length > 1 && (
                 <div className="inline-flex items-center rounded-lg p-0.5 border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)]">
                   <button
@@ -541,7 +588,7 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                 </div>
               )}
 
-              {/* Composable Mode Switch (only shown for toolset / context / prompt) */}
+              {/* Composable Mode Switch (only for toolset / context / prompt) */}
               {isComposableDock(pickerDock) && activeComposableCfg && (
                 <div className="inline-flex items-center rounded-lg p-0.5 border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)]">
                   <button
@@ -603,7 +650,7 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
               )}
             </div>
 
-            {/* 7 Dock Tabs with clear 互斥 / 可叠加 tags */}
+            {/* 7 Dock Tabs */}
             <div className="flex flex-wrap gap-2">
               {DOCK_ORDER.map((kind) => {
                 const m = DOCK_META[kind];
@@ -620,11 +667,7 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                   <button
                     key={kind}
                     onClick={() => setPickerDock(kind)}
-                    style={
-                      active
-                        ? { backgroundColor: m.hex, borderColor: m.hex }
-                        : undefined
-                    }
+                    style={active ? { backgroundColor: m.hex, borderColor: m.hex } : undefined}
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-[12.5px] font-semibold transition cursor-pointer ${
                       active
                         ? 'text-white'
@@ -661,7 +704,7 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
               })}
             </div>
 
-            {/* Mode Helper Hint */}
+            {/* Helper Hint */}
             <div className="text-[12.5px] text-[var(--pb-text-muted)] px-3 py-2 rounded-lg bg-[var(--pb-surface-2)] border border-[var(--pb-border)]">
               {pickerDock === 'model' && bySlotActive
                 ? t.builder.pickerHintBySlot
@@ -672,7 +715,7 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                     : t.builder.pickerHintMountAblate}
             </div>
 
-            {/* Variants Bar (only in Variants mode for Composable Docks) */}
+            {/* Variants Bar */}
             {isComposableDock(pickerDock) &&
               activeComposableCfg &&
               activeComposableCfg.mode === 'variants' && (
@@ -713,7 +756,6 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                               className={`ml-0.5 p-0.5 rounded hover:bg-black/15 cursor-pointer ${
                                 isCur ? 'text-white/90' : 'text-slate-400 hover:text-rose-600'
                               }`}
-                              title="Delete variant"
                             >
                               <X className="w-3 h-3" />
                             </button>
@@ -748,16 +790,14 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                 </div>
               )}
 
-            {/* Model By-Role Slot Allocator OR Standard 7-Dock Cards */}
+            {/* Model By-Role Allocator OR Standard Dock Cards */}
             {pickerDock === 'model' && bySlotActive ? (
               <div className="space-y-3">
                 {declaredModelSlots.map((slotDef) => {
                   const selectedIds = config.model_slots?.[slotDef.slot] ?? [];
                   const isPrimary = slotDef.slot === 'primary';
                   const inherits = !isPrimary && selectedIds.length === 0;
-                  const baseModels = catalog.model.filter(
-                    (a) => !(a.kind === 'model' && (a.spec as ModelSpec).role_map)
-                  );
+                  const baseModels = catalog.model.filter((a) => !getModelRoleMap(a));
 
                   return (
                     <div
@@ -767,14 +807,16 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-[13.5px] font-bold text-indigo-900 dark:text-indigo-200">
-                            {locale === 'zh' ? slotDef.labelZh : slotDef.labelEn}
+                            {slotDef.label}
                           </span>
                           <code className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300">
                             {slotDef.slot}
                           </code>
-                          <code className="font-mono text-[11px] text-[var(--pb-text-muted)]">
-                            {slotDef.env_var}
-                          </code>
+                          {slotDef.env_var && (
+                            <code className="font-mono text-[11px] text-[var(--pb-text-muted)]">
+                              {slotDef.env_var}
+                            </code>
+                          )}
                         </div>
 
                         <div>
@@ -830,31 +872,60 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                 })}
               </div>
             ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {catalog[pickerDock].map((asset) => {
-                if (!isComposableDock(pickerDock)) {
-                  const isSelected = config.sweep[pickerDock].includes(asset.id);
-                  return (
-                    <ContainerBlock
-                      key={asset.id}
-                      kind={pickerDock}
-                      id={asset.id}
-                      name={asset.name}
-                      subtitle={asset.description}
-                      sha256={asset.sha256}
-                      selectionState={isSelected ? 'mounted' : 'unselected'}
-                      selectable
-                      statusLabel={isSelected ? t.builder.dockedTag : t.builder.inYardTag}
-                      statusTone={isSelected ? 'spectral' : 'neutral'}
-                      onClick={() => toggleExclusiveAsset(pickerDock, asset.id)}
-                    />
-                  );
-                }
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {(catalog[pickerDock] ?? []).map((asset) => {
+                  if (!isComposableDock(pickerDock)) {
+                    const isSelected = config.sweep[pickerDock].includes(asset.id);
+                    return (
+                      <ContainerBlock
+                        key={asset.id}
+                        kind={pickerDock}
+                        id={asset.id}
+                        name={asset.name}
+                        subtitle={asset.description}
+                        sha256={asset.sha256}
+                        selectionState={isSelected ? 'mounted' : 'unselected'}
+                        selectable
+                        statusLabel={isSelected ? t.builder.dockedTag : t.builder.inYardTag}
+                        statusTone={isSelected ? 'spectral' : 'neutral'}
+                        onClick={() => toggleExclusiveAsset(pickerDock, asset.id)}
+                      />
+                    );
+                  }
 
-                // Composable Dock card
-                const cfg = config.compose[pickerDock];
-                if (cfg.mode === 'variants') {
-                  const inVar = activeVariant?.items.includes(asset.id) ?? false;
+                  const cfg = config.compose[pickerDock];
+                  if (cfg.mode === 'variants') {
+                    const inVar = activeVariant?.items.includes(asset.id) ?? false;
+                    return (
+                      <ContainerBlock
+                        key={asset.id}
+                        kind={pickerDock}
+                        id={asset.id}
+                        name={asset.name}
+                        subtitle={asset.description}
+                        sha256={asset.sha256}
+                        selectionState={inVar ? 'mounted' : 'unselected'}
+                        selectable
+                        statusLabel={inVar ? t.builder.mountedTag : t.builder.inYardTag}
+                        statusTone={inVar ? 'spectral' : 'neutral'}
+                        onClick={() => handleComposableCardClick(pickerDock, asset.id)}
+                      />
+                    );
+                  }
+
+                  const isMounted = cfg.mount.includes(asset.id);
+                  const isAblated = cfg.ablate.includes(asset.id);
+                  const selState: SelectionState = isAblated
+                    ? 'ablated'
+                    : isMounted
+                      ? 'mounted'
+                      : 'unselected';
+                  const statusText = isAblated
+                    ? t.builder.ablatedTag
+                    : isMounted
+                      ? t.builder.mountedTag
+                      : t.builder.inYardTag;
+
                   return (
                     <ContainerBlock
                       key={asset.id}
@@ -863,66 +934,87 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                       name={asset.name}
                       subtitle={asset.description}
                       sha256={asset.sha256}
-                      selectionState={inVar ? 'mounted' : 'unselected'}
+                      selectionState={selState}
                       selectable
-                      statusLabel={inVar ? t.builder.mountedTag : t.builder.inYardTag}
-                      statusTone={inVar ? 'spectral' : 'neutral'}
+                      statusLabel={statusText}
+                      statusTone={selState === 'unselected' ? 'neutral' : 'spectral'}
                       onClick={() => handleComposableCardClick(pickerDock, asset.id)}
+                      footerSlot={
+                        selState !== 'unselected' ? (
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono text-[11px] text-[var(--pb-text-muted)]">
+                              {isAblated ? 'off / on (×2)' : 'stacked (×1)'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => toggleMountVsAblate(pickerDock, asset.id)}
+                              className="px-2.5 py-1 rounded-md text-[11.5px] font-semibold border transition cursor-pointer bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800"
+                              style={{
+                                borderColor: DOCK_META[pickerDock].hex,
+                                color: DOCK_META[pickerDock].hex,
+                              }}
+                            >
+                              {isAblated ? t.builder.btnSetMounted : t.builder.btnSetAblate}
+                            </button>
+                          </div>
+                        ) : undefined
+                      }
                     />
                   );
-                }
+                })}
+              </div>
+            )}
 
-                // mount_ablate mode: 3 unmistakable states + direct inline ± toggle
-                const isMounted = cfg.mount.includes(asset.id);
-                const isAblated = cfg.ablate.includes(asset.id);
-                const selState: SelectionState = isAblated
-                  ? 'ablated'
-                  : isMounted
-                    ? 'mounted'
-                    : 'unselected';
-                const statusText = isAblated
-                  ? t.builder.ablatedTag
-                  : isMounted
-                    ? t.builder.mountedTag
-                    : t.builder.inYardTag;
-
-                return (
-                  <ContainerBlock
-                    key={asset.id}
-                    kind={pickerDock}
-                    id={asset.id}
-                    name={asset.name}
-                    subtitle={asset.description}
-                    sha256={asset.sha256}
-                    selectionState={selState}
-                    selectable
-                    statusLabel={statusText}
-                    statusTone={selState === 'unselected' ? 'neutral' : 'spectral'}
-                    onClick={() => handleComposableCardClick(pickerDock, asset.id)}
-                    footerSlot={
-                      selState !== 'unselected' ? (
+            {/* 4 Independent Anti-Contamination Switches when filtered_egress is selected */}
+            {pickerDock === 'net_profile' && hasFilteredEgress && (
+              <div className="pt-3 border-t border-[var(--pb-border)] space-y-2.5">
+                <div className="text-[12.5px] font-bold text-rose-800 dark:text-rose-300">
+                  {t.builder.netModulesTitle}
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {(
+                    [
+                      'domain_url_filter',
+                      'time_cutoff',
+                      'content_guard',
+                      'snapshot_cache',
+                    ] as const
+                  ).map((sw) => {
+                    const on = effectiveNetModules[sw];
+                    const copy = t.catalog.netSwitches[sw];
+                    return (
+                      <button
+                        key={sw}
+                        type="button"
+                        onClick={() => toggleBuilderNetModule(sw)}
+                        className={`text-left rounded-lg border p-3 transition cursor-pointer ${
+                          on
+                            ? 'border-rose-500 bg-[#FFF1F2] dark:bg-rose-500/16'
+                            : 'border-[var(--pb-border)] bg-white dark:bg-[#111827] hover:border-rose-300'
+                        }`}
+                      >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono text-[11px] text-[var(--pb-text-muted)]">
-                            {isAblated ? 'off / on (×2)' : 'stacked (×1)'}
+                          <span className="text-[12.5px] font-semibold text-[var(--pb-text)]">
+                            {copy.label}
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => toggleMountVsAblate(pickerDock, asset.id)}
-                            className="px-2.5 py-1 rounded-md text-[11.5px] font-semibold border transition cursor-pointer bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800"
-                            style={{
-                              borderColor: DOCK_META[pickerDock].hex,
-                              color: DOCK_META[pickerDock].hex,
-                            }}
+                          <span
+                            className={`inline-flex items-center w-9 h-5 rounded-full p-0.5 transition shrink-0 ${
+                              on
+                                ? 'bg-rose-600 justify-end'
+                                : 'bg-slate-300 dark:bg-slate-600 justify-start'
+                            }`}
                           >
-                            {isAblated ? t.builder.btnSetMounted : t.builder.btnSetAblate}
-                          </button>
+                            <span className="w-4 h-4 rounded-full bg-white" />
+                          </span>
                         </div>
-                      ) : undefined
-                    }
-                  />
-                );
-              })}
-            </div>
+                        <p className="text-[11.5px] text-[var(--pb-text-muted)] mt-1 leading-relaxed">
+                          {copy.desc}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             )}
           </div>
 
@@ -967,7 +1059,7 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                     onChange={(e) => {
                       const k = e.target.value as DockKind;
                       setExAxisA(k);
-                      setExValA(catalog[k][0]?.id ?? '');
+                      setExValA(catalog[k]?.[0]?.id ?? '');
                     }}
                     className="px-2 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px]"
                   >
@@ -978,11 +1070,11 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                     ))}
                   </select>
                   <select
-                    value={exValA}
+                    value={effectiveExValA}
                     onChange={(e) => setExValA(e.target.value)}
                     className="px-2 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px]"
                   >
-                    {catalog[exAxisA].map((a) => (
+                    {(catalog[exAxisA] ?? []).map((a) => (
                       <option key={a.id} value={a.id}>
                         {a.id}
                       </option>
@@ -995,7 +1087,7 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                     onChange={(e) => {
                       const k = e.target.value as DockKind;
                       setExAxisB(k);
-                      setExValB(catalog[k][0]?.id ?? '');
+                      setExValB(catalog[k]?.[0]?.id ?? '');
                     }}
                     className="px-2 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px]"
                   >
@@ -1006,11 +1098,11 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                     ))}
                   </select>
                   <select
-                    value={exValB}
+                    value={effectiveExValB}
                     onChange={(e) => setExValB(e.target.value)}
                     className="px-2 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px]"
                   >
-                    {catalog[exAxisB].map((a) => (
+                    {(catalog[exAxisB] ?? []).map((a) => (
                       <option key={a.id} value={a.id}>
                         {a.id}
                       </option>
@@ -1157,9 +1249,10 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                     stackedPrefix={t.builder.stackedPrefix}
                     onPick={() => setPickerDock('model')}
                   />
-                  <ExclusiveAssemblySlot
-                    kind="net_profile"
+                  <NetworkAssemblySlot
                     assets={selectedNets}
+                    hasFilteredEgress={hasFilteredEgress}
+                    netModules={effectiveNetModules}
                     emptyText={`${t.builder.selectPrompt} ${dockLabel('net_profile')}`}
                     stackedPrefix={t.builder.stackedPrefix}
                     onPick={() => setPickerDock('net_profile')}
@@ -1243,7 +1336,6 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
             </div>
           </div>
 
-          {/* Warnings */}
           {lock.warnings.length > 0 && (
             <div className="rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 p-3.5 space-y-1.5">
               {lock.warnings.map((w, idx) => (
@@ -1287,9 +1379,11 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
               </div>
 
               <div className="flex items-center gap-2.5">
-                <span className="hidden sm:inline font-mono text-[11.5px] text-[var(--pb-text-muted)]">
-                  {lock.lock_sha256.slice(0, 18)}…
-                </span>
+                {outputTab === 'lock' && (
+                  <span className="hidden sm:inline font-mono text-[11.5px] text-[var(--pb-text-muted)]">
+                    {lock.lock_sha256.slice(0, 18)}…
+                  </span>
+                )}
                 <button
                   onClick={handleCopy}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] text-[12px] font-medium cursor-pointer hover:border-blue-500"
@@ -1331,8 +1425,8 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
 };
 
 const ModelAssemblySlot: React.FC<{
-  assets: AnyAsset[];
-  allModels: AnyAsset[];
+  assets: AssetEnvelope[];
+  allModels: AssetEnvelope[];
   bySlotActive: boolean;
   declaredSlots: HarnessModelSlot[];
   modelSlots: Record<string, string[]>;
@@ -1349,7 +1443,7 @@ const ModelAssemblySlot: React.FC<{
   stackedPrefix,
   onPick,
 }) => {
-  const { t, locale, dockLabel } = useI18n();
+  const { t, dockLabel } = useI18n();
 
   if (bySlotActive) {
     const primaryIds = modelSlots.primary ?? [];
@@ -1385,7 +1479,6 @@ const ModelAssemblySlot: React.FC<{
           <div className="space-y-1">
             {declaredSlots.map((s) => {
               const list = modelSlots[s.slot] ?? [];
-              const lbl = locale === 'zh' ? s.labelZh : s.labelEn;
               const valText =
                 s.slot !== 'primary' && list.length === 0
                   ? t.builder.inheritsPrimary
@@ -1396,7 +1489,7 @@ const ModelAssemblySlot: React.FC<{
                   className="flex items-center justify-between gap-2 font-mono text-[11.5px]"
                 >
                   <span className="text-indigo-700 dark:text-indigo-300 font-semibold shrink-0">
-                    {lbl}
+                    {s.label}
                   </span>
                   <span className="text-[var(--pb-text-secondary)] truncate">→ {valText}</span>
                 </div>
@@ -1408,34 +1501,34 @@ const ModelAssemblySlot: React.FC<{
     );
   }
 
-  // Uniform mode — check if single selected asset has role_map
-  if (assets.length === 1 && assets[0].kind === 'model' && (assets[0].spec as ModelSpec).role_map) {
-    const roleMap = (assets[0].spec as ModelSpec).role_map!;
-    return (
-      <ContainerBlock
-        kind="model"
-        id={assets[0].id}
-        name={assets[0].name}
-        sha256={assets[0].sha256}
-        variant="deck-slot"
-        statusLabel="MULTI-ROLE"
-        locked
-        onClick={onPick}
-        footerSlot={
-          <div className="space-y-1">
-            {Object.entries(roleMap).map(([slot, mid]) => (
-              <div
-                key={slot}
-                className="flex items-center justify-between gap-2 font-mono text-[11.5px]"
-              >
-                <span className="text-indigo-700 dark:text-indigo-300 font-semibold">{slot}</span>
-                <span className="text-[var(--pb-text-secondary)] truncate">→ {mid}</span>
-              </div>
-            ))}
-          </div>
-        }
-      />
-    );
+  if (assets.length === 1) {
+    const roleMap = getModelRoleMap(assets[0]);
+    if (roleMap) {
+      return (
+        <ContainerBlock
+          kind="model"
+          id={assets[0].id}
+          name={assets[0].name}
+          sha256={assets[0].sha256}
+          variant="deck-slot"
+          locked
+          onClick={onPick}
+          footerSlot={
+            <div className="space-y-1">
+              {Object.entries(roleMap).map(([slot, mid]) => (
+                <div
+                  key={slot}
+                  className="flex items-center justify-between gap-2 font-mono text-[11.5px]"
+                >
+                  <span className="text-indigo-700 dark:text-indigo-300 font-semibold">{slot}</span>
+                  <span className="text-[var(--pb-text-secondary)] truncate">→ {mid}</span>
+                </div>
+              ))}
+            </div>
+          }
+        />
+      );
+    }
   }
 
   return (
@@ -1449,9 +1542,78 @@ const ModelAssemblySlot: React.FC<{
   );
 };
 
+const NetworkAssemblySlot: React.FC<{
+  assets: AssetEnvelope[];
+  hasFilteredEgress: boolean;
+  netModules: NetSwitches;
+  emptyText: string;
+  stackedPrefix: string;
+  onPick: () => void;
+}> = ({ assets, hasFilteredEgress, netModules, emptyText, stackedPrefix, onPick }) => {
+  const { t } = useI18n();
+  if (assets.length === 0) {
+    return (
+      <button
+        onClick={onPick}
+        className="w-full rounded-lg border border-dashed border-rose-300 dark:border-rose-700 bg-rose-50/50 dark:bg-rose-950/25 p-3.5 text-center text-[13px] font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-50 transition cursor-pointer"
+      >
+        + {emptyText}
+      </button>
+    );
+  }
+
+  const primary = assets[0];
+  const allIds = assets.map((a) => a.id).join(', ');
+  const ledItems: Array<{ key: keyof NetSwitches; code: string }> = [
+    { key: 'domain_url_filter', code: 'DOM' },
+    { key: 'time_cutoff', code: 'CUT' },
+    { key: 'content_guard', code: 'GRD' },
+    { key: 'snapshot_cache', code: 'VCR' },
+  ];
+
+  return (
+    <ContainerBlock
+      kind="net_profile"
+      id={primary.id}
+      name={primary.name}
+      subtitle={assets.length > 1 ? `${stackedPrefix}: ${allIds}` : primary.id}
+      sha256={primary.sha256}
+      variant="deck-slot"
+      stackCount={assets.length}
+      locked
+      onClick={onPick}
+      footerSlot={
+        hasFilteredEgress ? (
+          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px]">
+            {ledItems.map(({ key, code }) => {
+              const on = netModules[key];
+              return (
+                <span
+                  key={key}
+                  title={t.catalog.netSwitches[key].label}
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border ${
+                    on
+                      ? 'border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold'
+                      : 'border-[var(--pb-border)] text-[var(--pb-text-muted)] opacity-55'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${on ? 'bg-rose-600' : 'bg-slate-400'}`}
+                  />
+                  {code}
+                </span>
+              );
+            })}
+          </div>
+        ) : undefined
+      }
+    />
+  );
+};
+
 const ExclusiveAssemblySlot: React.FC<{
   kind: ExclusiveDockKind;
-  assets: AnyAsset[];
+  assets: AssetEnvelope[];
   emptyText: string;
   stackedPrefix: string;
   onPick: () => void;
@@ -1487,7 +1649,7 @@ const ExclusiveAssemblySlot: React.FC<{
 const ComposableAssemblySlot: React.FC<{
   kind: ComposableDockKind;
   cfg: ComposableDockConfig;
-  catalog: AnyAsset[];
+  catalog: AssetEnvelope[];
   onPick: () => void;
 }> = ({ kind, cfg, catalog, onPick }) => {
   const { t, dockLabel } = useI18n();
@@ -1512,9 +1674,8 @@ const ComposableAssemblySlot: React.FC<{
     );
   }
 
-  // mount_ablate mode
-  const mountAssets = cfg.mount.map(findAsset).filter(Boolean) as AnyAsset[];
-  const ablateAssets = cfg.ablate.map(findAsset).filter(Boolean) as AnyAsset[];
+  const mountAssets = cfg.mount.map(findAsset).filter(Boolean) as AssetEnvelope[];
+  const ablateAssets = cfg.ablate.map(findAsset).filter(Boolean) as AssetEnvelope[];
 
   if (mountAssets.length === 0 && ablateAssets.length === 0) {
     return (

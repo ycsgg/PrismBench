@@ -37,10 +37,8 @@ const TONE_CLASSES: Record<string, string> = {
 
 export const ContainerBlock: React.FC<ContainerBlockProps> = ({
   kind,
-  id,
   name,
   subtitle,
-  sha256,
   statusLabel,
   statusTone = 'spectral',
   badges = [],
@@ -57,8 +55,7 @@ export const ContainerBlock: React.FC<ContainerBlockProps> = ({
   className = '',
 }) => {
   const meta = DOCK_META[kind];
-  const serial = makeIsoSerial(kind, id, sha256);
-  const shortSha = sha256 ? sha256.replace('sha256:', '').slice(0, 7) : id.slice(0, 7);
+  const serial = makeIsoSerial(kind);
   const isCompact = variant === 'deck-slot';
   const showCountPill = Boolean(countLabel) || stackCount > 1;
 
@@ -146,9 +143,6 @@ export const ContainerBlock: React.FC<ContainerBlockProps> = ({
               }`}
             >
               {serial}
-            </span>
-            <span className="font-mono text-[11px] text-[var(--pb-text-muted)] tabular-nums truncate">
-              #{shortSha}
             </span>
           </div>
 

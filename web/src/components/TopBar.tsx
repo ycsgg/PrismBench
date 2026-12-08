@@ -1,25 +1,12 @@
 import React from 'react';
-import {
-  Activity,
-  FlaskConical,
-  Languages,
-  Moon,
-  Radio,
-  RefreshCw,
-  Sun,
-} from 'lucide-react';
-import type { ApiMode, NavView, ThemeMode } from '../types/prism';
-import type { HealthStatus } from '../utils/apiClient';
+import { Activity, Languages, Moon, Sun } from 'lucide-react';
+import type { NavView, ThemeMode } from '../types/prism';
 import { useI18n } from '../i18n';
 
 interface TopBarProps {
   activeView: NavView;
   theme: ThemeMode;
   onToggleTheme: () => void;
-  apiMode: ApiMode;
-  onToggleApiMode: (mode: ApiMode) => void;
-  health: HealthStatus;
-  onPingHealth: () => void;
   runningTrialsCount: number;
   onNavigate: (view: NavView) => void;
 }
@@ -28,10 +15,6 @@ export const TopBar: React.FC<TopBarProps> = ({
   activeView,
   theme,
   onToggleTheme,
-  apiMode,
-  onToggleApiMode,
-  health,
-  onPingHealth,
   runningTrialsCount,
   onNavigate,
 }) => {
@@ -40,7 +23,6 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   return (
     <header className="sticky top-0 z-30 border-b border-[var(--pb-border)] bg-[var(--pb-surface)]">
-      {/* Crisp 2px Engineering Blue Top Accent Line */}
       <div className="h-[2px] w-full bg-blue-600" />
 
       <div className="px-6 h-14 flex items-center justify-between gap-4">
@@ -51,10 +33,10 @@ export const TopBar: React.FC<TopBarProps> = ({
         </div>
 
         <div className="flex items-center gap-2.5 shrink-0">
-          {/* Running Trials Status */}
+          {/* Running Trials Live Indicator */}
           <button
             onClick={() => onNavigate('monitor')}
-            className="hidden md:inline-flex items-center gap-2 px-3 py-1.5 rounded-md border border-[var(--pb-border)] bg-[var(--pb-surface-2)] hover:border-blue-400 transition text-xs cursor-pointer"
+            className="hidden sm:inline-flex items-center gap-2 px-3 py-1.5 rounded-md border border-[var(--pb-border)] bg-[var(--pb-surface-2)] hover:border-blue-400 transition text-xs cursor-pointer"
           >
             <span
               className={`w-2 h-2 rounded-full ${
@@ -68,55 +50,6 @@ export const TopBar: React.FC<TopBarProps> = ({
                 : t.topbar.idle}
             </span>
           </button>
-
-          {/* Mock Lab / Live prismd Switch */}
-          <div className="inline-flex items-center rounded-md p-0.5 border border-[var(--pb-border)] bg-[var(--pb-surface-2)]">
-            <button
-              onClick={() => onToggleApiMode('mock')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium transition cursor-pointer ${
-                apiMode === 'mock'
-                  ? 'bg-blue-600 text-white'
-                  : 'text-[var(--pb-text-muted)] hover:text-[var(--pb-text)]'
-              }`}
-            >
-              <FlaskConical className="w-3.5 h-3.5" />
-              {t.topbar.mockLab}
-            </button>
-            <button
-              onClick={() => {
-                onToggleApiMode('live');
-                onPingHealth();
-              }}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium transition cursor-pointer ${
-                apiMode === 'live'
-                  ? 'bg-blue-600 text-white'
-                  : 'text-[var(--pb-text-muted)] hover:text-[var(--pb-text)]'
-              }`}
-            >
-              <Radio className="w-3.5 h-3.5" />
-              {t.topbar.livePrismd}
-            </button>
-          </div>
-
-          {apiMode === 'live' && (
-            <button
-              onClick={onPingHealth}
-              title={health.online ? `prismd ${health.version}` : health.error}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border font-mono text-[11.5px] cursor-pointer ${
-                health.online
-                  ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
-                  : 'border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300'
-              }`}
-            >
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  health.online ? 'bg-emerald-500' : 'bg-amber-500'
-                }`}
-              />
-              {health.online ? t.topbar.onlineOk : t.topbar.offlineFallback}
-              <RefreshCw className="w-3 h-3 opacity-70" />
-            </button>
-          )}
 
           {/* Language Toggle: 中文 / EN */}
           <button

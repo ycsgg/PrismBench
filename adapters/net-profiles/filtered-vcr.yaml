@@ -1,8 +1,8 @@
 id: filtered-vcr
 kind: net_profile
-name: Filtered Egress + VCR Snapshot
-description: Controlled internet egress via NetDock sidecar with independent domain/URL filter, time cutoff, and VCR snapshot replay.
-tags: ["filtered_egress", "vcr", "anti-spoiler", "g3", "g4"]
+name: Filtered Egress
+description: Controlled internet egress via NetDock proxy with independent domain/URL filter, time cutoff, content guard, and optional VCR snapshot cache.
+tags: ["filtered_egress", "anti-spoiler", "g3", "g4"]
 spec:
   mode: filtered_egress
   egress_sidecar: true
@@ -25,6 +25,6 @@ spec:
       silent_drop_status: 404
       inherit_fingerprints_from_task: true
     snapshot_cache:
-      enabled: true
+      enabled: false
       mode: "record_or_replay"
       cache_namespace: "shared-batch"

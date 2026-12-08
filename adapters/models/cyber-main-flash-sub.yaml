@@ -1,9 +1,0 @@
-id: cyber-main-flash-sub
-kind: model
-name: Cyber Primary + Flash Subagent Strategy
-description: Named multi-model routing strategy pairing deepseek-flash-cyber on the primary slot with deepseek-flash on the subagent slot
-tags: ["strategy", "multi-model", "deepseek", "magpie"]
-spec:
-  slots:
-    primary: deepseek-flash-cyber
-    subagent: deepseek-flash

@@ -164,6 +164,30 @@ func BuildNetDockConfig(trial *domain.Trial, netProfile *domain.Asset, benchmark
 	return cfg, true
 }
 
+// ApplyNetModuleOverrides applies per-experiment boolean overrides from experiment.extra.net_modules
+// (configured directly in Experiment Builder) onto a resolved NetDockConfig.
+func ApplyNetModuleOverrides(cfg *NetDockConfig, extra map[string]any) {
+	if cfg == nil || extra == nil {
+		return
+	}
+	overrides, ok := asMap(extra["net_modules"])
+	if !ok {
+		return
+	}
+	if b, ok := overrides["domain_url_filter"].(bool); ok {
+		cfg.Modules.DomainURLFilter.Enabled = b
+	}
+	if b, ok := overrides["time_cutoff"].(bool); ok {
+		cfg.Modules.TimeCutoff.Enabled = b
+	}
+	if b, ok := overrides["content_guard"].(bool); ok {
+		cfg.Modules.ContentGuard.Enabled = b
+	}
+	if b, ok := overrides["snapshot_cache"].(bool); ok {
+		cfg.Modules.SnapshotCache.Enabled = b
+	}
+}
+
 func asMap(v any) (map[string]any, bool) {
 	if v == nil {
 		return nil, false

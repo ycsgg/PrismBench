@@ -241,3 +241,31 @@ my-task/                          # 直接兼容 Harbor 标准目录结构
    - 调度器接入 ToolDock `shared` 无状态池实现高并发 Trial 调度。
    - 在 ToolDock 侧支持 MCP Pod 托管与 `toolbus -> MCP` 桥接，支持 CLI vs MCP 同源消融。
    - 接入更多公开 Benchmark 适配器与自动化失败归因分析报告。
+
+---
+
+## 7. 演进备忘与待实测设计记录
+
+### 7.1 BenchPod 自带环境的 A/B 双模式（候选设计，待实测排雷）
+
+当题目镜像（BenchPod）自带定制运行时（如 SWE-bench 的特定 `python3`/venv、`pytest`、`cargo`，或需改写 `/etc`、观测本机进程的 Terminal-Bench 任务）时，规划由 `prism.toml` 选择两种正交挂载模式（均不修改题库 Dockerfile）：
+
+- **模式 A（外挂隔离，默认）**：Harness 运行在独立容器；BenchPod 通过 ToolBus 接入或作为 `target` 服务，命令导出优先级固定为 `BenchPod > Exclusive Tools > Shared Tools`（同名命令优先路由进题目环境，通用池冲突项退让至 `toolrun <pod> <cmd>`）。
+- **模式 B（进驻 BenchPod + ToolDock `PATH` 后置补全）**：将 Harness 打包为只读镜像卷（`/opt/prism-harness:ro`）直接挂载进未修改的 BenchPod 容器运行，同时挂载 ToolDock 卷并采用 **`PATH=$PATH:/opt/tool-shims/bin`**（后置而非前置），使题目原生环境 100% 优先、缺失的重型外部工具透明 fallback 至 ToolDock。
+- **待实测核查的潜在隐患**：
+  1. Harness 只读卷注入异构发行版 BenchPod（如 Alpine musl vs Debian/Ubuntu glibc、老版本 libc / Node 运行时）时的 ABI 兼容性；
+  2. Harness 运行期写入 `HOME` / `/tmp` / 配置文件是否污染 BenchPod 根文件系统或影响事后 Isolated Grader 判题；
+  3. BenchPod 自身 `/etc/profile`、conda/venv 激活脚本与登录 Shell（`bash -lc`）对 `PATH` 后置顺序的覆盖问题。
+
+### 7.2 ToolDock 工具发现引导归属 `ContextDock`（Stage 3 待实现）
+
+- **职责边界**：`ToolDock` 保持完全中立，仅负责挂载 `/opt/tool-shims/bin`、`/run/toolbus`、`catalog.json` 与 `toolrun --list`，**不负责向 Agent 注入提示词**。
+- **PrismBench `ContextDock` 负责发现引导**（当前尚未实现，纳入 Stage 3）：
+  - 在 Trial 启动前读取已挂载的 ToolDock `catalog.json`，按实验消融配置决定向 Harness 的 `AGENTS.md` / `CLAUDE.md` / Skill 目录注入哪种发现层级：`none`（盲测对照）/ `catalog_hint`（自动注入精简可用工具清单）/ `skill`（完整 `SKILL.md` 使用指南）/ `mcp_schema`。
+  - **实测佐证**：Stage 2 真机测试中，未注入 ContextDock 引导时，Codex CLI（`node:22-slim`）在执行 `python3` 失败后并未主动发现 ToolDock 已挂载的 `crypto-python`；后续通用 Python 工具栈应以只读 Layer 形式合并导出自然命令名 `python3`，并配合 `ContextDock` 显式做“有工具 vs 有引导”消融。
+
+### 7.3 Stage 1–2 实战收口的架构补充
+
+- **互斥层 vs 可叠加层（v0.2 矩阵语义）**：`model` / `harness` / `net_profile` / `benchmark` 为互斥层（`sweep`）；`toolset` / `context` / `prompt` / `mcp` 为可叠加层（`compose`：支持 `mount` 常驻同时挂载 `×1`、`ablate` 单项 `关/开` 消融 `×2^k`、以及 `variants` 多方案对照 `×M`）。
+- **Harness 多模型角色槽位（`model_slots`）**：Harness Adapter 声明 `primary` / `subagent` / `review` 等槽位及可选 `config_template`，运行期经由 Model Gateway `slot/*` 路由表分流至不同上游模型与计费单价。
+- **NetDock 实战约束**：透传原始 `Accept-Encoding` 并原生解码 `gzip / deflate / br / zstd`；`time_cutoff` 与 `snapshot_cache` 默认关闭（在实验编排按需开启）；对搜索引擎采用引擎原生过滤参数与搜索结果数组单条精准剔除，避免整页误杀。

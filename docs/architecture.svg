@@ -1,0 +1,209 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 676" width="1160" height="676" role="img" aria-labelledby="prismbench-arch-title prismbench-arch-desc">
+  <title id="prismbench-arch-title">PrismBench Orthogonal Agent Evaluation Architecture</title>
+  <desc id="prismbench-arch-desc">PrismBench separates control plane orchestration, isolated Docker trial execution across /28 internal networks, dual-NIC Model Gateway and NetDock egress filtering, independent ToolDock and MCPDock projection, and Layer 7 grading with lossless export.</desc>
+
+  <defs>
+    <style>
+      .bg { fill: #f6f4ee; }
+      .frame { fill: none; stroke: #c9c3bc; stroke-width: 1; }
+      .rule { stroke: #c9c3bc; stroke-width: 1; }
+      .zone { fill: #efebe3; stroke: #706976; stroke-width: 1.25; stroke-dasharray: 6 5; }
+      .zone-head { fill: #e7e2d8; stroke: none; }
+      .box { fill: #f6f4ee; stroke: #706976; stroke-width: 1.25; }
+      .solid { fill: #1e1b20; stroke: #1e1b20; stroke-width: 1.25; }
+      .tinted { fill: #eae5f4; stroke: #4933a2; stroke-width: 1.25; }
+      .accepted { fill: #e5eee8; stroke: #1d634e; stroke-width: 1.25; }
+      .rust-box { fill: #f6ebe8; stroke: #953f2b; stroke-width: 1.25; }
+      .wire { fill: none; stroke: #706976; stroke-width: 1.5; stroke-linejoin: round; }
+      .ink-arrow { stroke: #706976; marker-end: url(#arrow-ink); }
+      .accent-arrow { stroke: #4933a2; marker-end: url(#arrow-accent); }
+      .green-arrow { stroke: #1d634e; marker-end: url(#arrow-green); }
+      .rust-arrow { stroke: #953f2b; marker-end: url(#arrow-rust); }
+      .dashed { stroke-dasharray: 6 5; }
+      text { font-family: Inter, "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif; fill: #1e1b20; }
+      .mono { font-family: "Cascadia Mono", "SFMono-Regular", Consolas, Menlo, monospace; }
+      .folio { fill: #514d57; font-size: 12.5px; letter-spacing: 0.02em; }
+      .zone-label { fill: #514d57; font-size: 11.5px; font-weight: 600; letter-spacing: 0.05em; }
+      .name { font-size: 16.5px; font-weight: 680; }
+      .subname { font-size: 14px; font-weight: 650; }
+      .detail { fill: #514d57; font-size: 12px; }
+      .detail-mono { fill: #514d57; font-size: 11px; }
+      .edge-label { fill: #514d57; font-size: 11px; }
+      .reverse { fill: #f6f4ee; }
+      .reverse-detail { fill: #d6d1cb; font-size: 12px; }
+      .reverse-mono { fill: #d6d1cb; font-size: 11px; }
+      .accent-text { fill: #4933a2; }
+      .green-text { fill: #1d634e; }
+      .rust-text { fill: #953f2b; }
+      .center { text-anchor: middle; }
+      .right { text-anchor: end; }
+    </style>
+
+    <marker id="arrow-ink" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#706976"/>
+    </marker>
+    <marker id="arrow-accent" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#4933a2"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#1d634e"/>
+    </marker>
+    <marker id="arrow-rust" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#953f2b"/>
+    </marker>
+  </defs>
+
+  <!-- Archival Paper Canvas -->
+  <rect class="bg" x="0" y="0" width="1160" height="676"/>
+  <rect class="frame" x="12" y="12" width="1136" height="652"/>
+
+  <!-- Top Editorial Folio -->
+  <text class="folio" x="36" y="38">PrismBench · Orthogonal AI Agent &amp; Harness Evaluation Platform</text>
+  <text class="folio mono right" x="1124" y="38">CONTROL PLANE / ISOLATED TRIAL / LAYER 7 GRADING</text>
+  <line class="rule" x1="36" y1="48" x2="1124" y2="48"/>
+
+  <!-- ==================== ROW 1: CONTROL PLANE ==================== -->
+  <!-- Wires Row 1 -->
+  <path class="wire ink-arrow" d="M300 108 H380"/>
+  <text class="edge-label center" x="340" y="99">HTTP / SSE</text>
+
+  <path class="wire ink-arrow" d="M860 108 H780"/>
+  <text class="edge-label center" x="820" y="99">Hot Sync</text>
+
+  <!-- WebUI & CLI -->
+  <rect class="box" x="36" y="68" width="264" height="80"/>
+  <text class="name center" x="168" y="99">WebUI &amp; CLI</text>
+  <text class="detail center" x="168" y="120">Builder · Monitor · Human Arena</text>
+  <text class="detail-mono mono center" x="168" y="138">prism / http://127.0.0.1:8420</text>
+
+  <!-- prismd Control Plane (Hero Solid) -->
+  <rect class="solid" x="386" y="68" width="388" height="80"/>
+  <text class="name reverse center" x="580" y="99">prismd Control Plane</text>
+  <text class="reverse-detail center" x="580" y="120">v0.2 Matrix Compiler · Scheduler · SQLite</text>
+  <text class="reverse-mono mono center" x="580" y="138">Global Model Leases · Dual-Tier Budgets</text>
+
+  <!-- Declarative Assets & Groups -->
+  <rect class="box" x="860" y="68" width="264" height="80"/>
+  <text class="name center" x="992" y="99">Assets &amp; Groups</text>
+  <text class="detail center" x="992" y="120">7+1 Orthogonal Layers · Free Groups</text>
+  <text class="detail-mono mono center" x="992" y="138">adapters/*.yaml · benchmarks/*</text>
+
+  <!-- ==================== ROW 2: ISOLATED TRIAL ZONE ==================== -->
+  <rect class="zone" x="36" y="190" width="1088" height="316"/>
+  <rect class="zone-head" x="37" y="191" width="1086" height="26"/>
+  <!-- Split zone labels cleanly across non-wire columns so zero wires cross text -->
+  <text class="zone-label mono" x="52" y="208">ISOLATED TRIAL NETWORK</text>
+  <text class="zone-label mono center" x="456" y="208">internal: true · /28 SUBNET POOL (10.200.0.0/14)</text>
+  <text class="zone-label mono right" x="1108" y="208">ZERO LEAK CLEANUP</text>
+
+  <!-- Dispatch & Feedback Wires between Control Plane and Trial Zone -->
+  <!-- prismd -> Harness Container (routed at x=242, right of left zone label) -->
+  <path class="wire accent-arrow" d="M480 148 V168 Q480 175 473 175 H249 Q242 175 242 182 V242"/>
+  <text class="edge-label accent-text" x="254" y="169">Dispatch Trial · Inject Config / Context</text>
+
+  <!-- Model Gateway -> prismd (routed at x=646, cleanly right of center zone label) -->
+  <path class="wire dashed accent-arrow" d="M646 248 V156"/>
+  <text class="edge-label accent-text" x="656" y="169">Global FIFO Leases · Live Trace SSE</text>
+
+  <!-- Harness Container (Hero Solid) -->
+  <rect class="solid" x="60" y="248" width="336" height="104"/>
+  <text class="name reverse center" x="228" y="279">Harness Container</text>
+  <text class="reverse-detail center" x="228" y="300">codex-cli · claude-code · lancer · custom</text>
+  <text class="reverse-mono mono center" x="228" y="319">Mode A (image) or Mode B (OCI layer :ro)</text>
+  <text class="reverse-mono mono center" x="228" y="337">Prompt · Context · MCP Projected</text>
+
+  <!-- Mounted Volumes under Harness -->
+  <path class="wire" d="M140 352 V384"/>
+  <path class="wire" d="M316 352 V384"/>
+
+  <rect class="box" x="60" y="384" width="160" height="88"/>
+  <text class="subname mono center" x="140" y="410">/workspace</text>
+  <text class="detail center" x="140" y="431">Seeded Task Files</text>
+  <text class="detail center" x="140" y="450">or BenchPod Rootfs</text>
+
+  <rect class="box" x="236" y="384" width="160" height="88"/>
+  <text class="subname mono center" x="316" y="410">harness-state</text>
+  <text class="detail center" x="316" y="431">/run/prism-harness</text>
+  <text class="detail center" x="316" y="450">-home (rw, isolated)</text>
+
+  <!-- Wires from Harness to Gateways -->
+  <!-- Harness -> Model Gateway -->
+  <path class="wire accent-arrow" d="M396 286 H488"/>
+  <text class="edge-label accent-text center" x="442" y="278">LLM API</text>
+  <text class="edge-label mono center" x="442" y="301">slot/*</text>
+
+  <!-- Harness -> NetDock -->
+  <path class="wire rust-arrow" d="M396 330 H442 Q450 330 450 338 V418 Q450 426 458 426 H488"/>
+  <text class="edge-label rust-text center" x="424" y="322">HTTP/S</text>
+
+  <!-- Model Gateway (Dual-NIC, Tinted Accent) -->
+  <rect class="tinted" x="496" y="248" width="298" height="104"/>
+  <text class="name accent-text center" x="645" y="277">Model Gateway</text>
+  <text class="detail center" x="645" y="298">Dual-NIC · 3×3 Wire Protocol Translation</text>
+  <text class="detail center" x="645" y="317">Native Pricing · FIFO Concurrency Cap</text>
+  <text class="detail-mono mono center" x="645" y="336">llm_trace.jsonl · TTFT / TPS / queued</text>
+
+  <!-- NetDock Egress Gateway (Dual-NIC, Rust Box) -->
+  <rect class="rust-box" x="496" y="378" width="298" height="94"/>
+  <text class="name rust-text center" x="645" y="405">NetDock Egress Gateway</text>
+  <text class="detail center" x="645" y="425">Dual-NIC · Domain/URL · VCR Cache</text>
+  <text class="detail center" x="645" y="444">TimeCutoff &amp; ContentGuard (rule | llm)</text>
+  <text class="detail-mono mono center" x="645" y="462">net_trace.jsonl · MITM CA</text>
+
+  <!-- ToolDock & MCPDock (Independent Sibling Integration) -->
+  <rect class="tinted" x="854" y="248" width="248" height="104"/>
+  <text class="name accent-text center" x="978" y="277">ToolDock &amp; MCPDock</text>
+  <text class="detail center" x="978" y="298">Isolated Tool Pods (/run/toolbus)</text>
+  <text class="detail center" x="978" y="317">CLI Shims + Standalone toolbus-mcp</text>
+  <text class="detail-mono mono center" x="978" y="336">tool_trace.jsonl · stdio / HTTP</text>
+
+  <!-- Upstream External Box -->
+  <rect class="box" x="854" y="378" width="248" height="94"/>
+  <text class="name center" x="978" y="406">Upstream &amp; Egress</text>
+  <text class="detail center" x="978" y="427">LLM Providers / Local magpie</text>
+  <text class="detail center" x="978" y="446">Filtered External Web Access</text>
+  <text class="detail-mono mono center" x="978" y="463">host.docker.internal / HTTPS</text>
+
+  <!-- ToolDock -> Harness via Unix socket / MCP stdio along clean top rail -->
+  <path class="wire dashed accent-arrow" d="M978 248 V234 Q978 228 972 228 H326 Q320 228 320 234 V242"/>
+  <text class="edge-label accent-text center" x="812" y="241">Unix Socket /run/toolbus · MCP stdio</text>
+
+  <!-- Model Gateway -> Upstream -->
+  <path class="wire ink-arrow" d="M794 316 H818 Q826 316 826 324 V398 Q826 406 834 406 H848"/>
+  <!-- NetDock -> Upstream -->
+  <path class="wire rust-arrow" d="M794 436 H848"/>
+  <text class="edge-label rust-text center" x="821" y="451">Egress</text>
+
+  <!-- ==================== ROW 3: LAYER 7 GRADING & EXPORT ==================== -->
+  <!-- /workspace -> Isolated Grader & Deliverables -->
+  <path class="wire green-arrow" d="M140 472 V548"/>
+  <text class="edge-label green-text" x="150" y="534">Commit / Collect Artifacts</text>
+
+  <!-- Isolated Grader -> Human Arena & LLM Judge -->
+  <path class="wire green-arrow" d="M376 596 H404"/>
+
+  <!-- Human Arena -> Lossless Export -->
+  <path class="wire green-arrow" d="M754 596 H782"/>
+
+  <!-- Model Gateway & NetDock traces -> Lossless Export -->
+  <path class="wire dashed green-arrow" d="M645 472 V524 H956 V548"/>
+  <text class="edge-label green-text" x="656" y="539">Merged 3-Stream Raw Telemetry</text>
+
+  <!-- Isolated Grader & Deliverables -->
+  <rect class="accepted" x="36" y="554" width="340" height="84"/>
+  <text class="name green-text center" x="206" y="582">Isolated Grader &amp; Deliverables</text>
+  <text class="detail center" x="206" y="603">Harbor tests/test.sh · CSP web_preview</text>
+  <text class="detail-mono mono center" x="206" y="622">reward.json · Observation (script)</text>
+
+  <!-- Human Arena & LLM-as-a-Judge -->
+  <rect class="accepted" x="410" y="554" width="344" height="84"/>
+  <text class="name green-text center" x="582" y="582">Human Arena &amp; LLM-as-a-Judge</text>
+  <text class="detail center" x="582" y="603">Blind 1v1 · Ranking Elo · Debiased Swap</text>
+  <text class="detail-mono mono center" x="582" y="622">Observation (human|llm) · Comparison</text>
+
+  <!-- Lossless Export Bundle -->
+  <rect class="tinted" x="788" y="554" width="336" height="84"/>
+  <text class="name accent-text center" x="956" y="582">Lossless Data Export</text>
+  <text class="detail center" x="956" y="603">Self-Contained Research Archive</text>
+  <text class="detail-mono mono center" x="956" y="622">prismbench.export.v1 (.zip / .csv / .json)</text>
+</svg>

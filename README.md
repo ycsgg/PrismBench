@@ -8,30 +8,7 @@ Each trial runs inside an isolated Docker environment (`internal: true` network 
 
 ## Architecture
 
-```
-                         ┌─────────────────────────────────────┐
-                         │         prismd + WebUI (:8420)      │
-                         │  Matrix Compiler · SQLite · SSE     │
-                         │  Global Model Leases · Blind Arena  │
-                         │  LLM-as-a-Judge · Export (.zip)     │
-                         └──────────────────┬──────────────────┘
-                                            │
-    ┌───────────────────────────────────────┴───────────────────────────────────────┐
-    │                    Isolated Trial Network (internal, /28)                     │
-    │                                                                               │
-    │  ┌──────────────────────┐   LLM API    ┌───────────────────────────────────┐  │
-    │  │   Harness Container  │─────────────▶│  Model Gateway (dual-NIC)         │  │
-    │  │  (codex / claude /   │              │  OpenAI Chat ⇄ Responses ⇄        │  │
-    │  │   custom / layer)    │   HTTP/S     │  Anthropic Messages · Budgets     │  │
-    │  │                      │─────────────▶│  Native Pricing · FIFO Concurrency│  │
-    │  │  /opt/prism-harness  │              └───────────────────────────────────┘  │
-    │  │  /run/prism-harness- │              ┌───────────────────────────────────┐  │
-    │  │    home (rw state)   │              │  NetDock Gateway (optional)       │  │
-    │  │  /workspace          │              │  Domain · TimeCutoff (rule|llm) · │  │
-    │  │  /run/toolbus (opt)  │              │  ContentGuard (rule|llm) · Cache  │  │
-    │  └──────────────────────┘              └───────────────────────────────────┘  │
-    └───────────────────────────────────────────────────────────────────────────────┘
-```
+![PrismBench Architecture](docs/architecture.svg)
 
 ### 7 + 1 Orthogonal Layers
 1. **`MODEL`**: Upstream endpoint, wire protocol (`openai_chat` / `openai_responses` / `anthropic_messages`), native-currency pricing (`input`, `output`, `cache_read`, `cache_write`, `cache_write_1h`), `max_concurrency` (cross-trial FIFO queue, `0` = unlimited), `max_output_tokens`, and multi-role `model_slots` (`primary`, `subagent`, `looper`, `review`, etc.).

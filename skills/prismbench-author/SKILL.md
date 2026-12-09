@@ -121,6 +121,10 @@ benchmarks/<id>/
     └── solve.sh       # Optional Oracle solution (verify with `prism oracle`)
 ```
 
+**CTF Interactive Flag Verification (Optional `scoreboard` Compose Service):**
+- Keep PrismBench's control plane domain-agnostic by adding a lightweight `scoreboard` service (`prismbench/ctf-scoreboard:local`, built from `deploy/ctf-scoreboard/`) directly into the CTF task's `environment/docker-compose.yaml` on the same `internal: true` agent network (`FLAG_SHA256` + `MAX_ATTEMPTS: "10"` — zero plaintext flag exposed to the agent).
+- Mention `POST http://scoreboard:8080/submit` (`{"flag": "..."}`) in `instruction.md` so agents can verify candidate flags and retry on decoy/typo flags before writing `/workspace/flag.txt`.
+
 **Verify every objective benchmark before running evaluations:**
 ```bash
 # Unsolved workspace must score 0.0; Oracle solve.sh must score 1.0:

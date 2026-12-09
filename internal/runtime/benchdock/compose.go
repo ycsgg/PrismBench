@@ -426,6 +426,12 @@ func sanitizeComposeService(
 	delete(svc, "ports")
 	delete(svc, "container_name")
 
+	// Resilience default: auto-restart target sidecar services on crash (e.g. unhandled exception / fuzzing payload)
+	// unless the task explicitly configures a restart policy.
+	if _, hasRestart := svc["restart"]; !hasRestart {
+		svc["restart"] = "on-failure:10"
+	}
+
 	// Sanitize depends_on (remove any reference to stripped 'main')
 	if dep, hasDep := svc["depends_on"]; hasDep && dep != nil {
 		switch d := dep.(type) {

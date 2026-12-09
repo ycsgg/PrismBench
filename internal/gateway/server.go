@@ -212,6 +212,7 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 				StatusCode:       http.StatusTooManyRequests,
 				BudgetTripped:    tripped,
 				RequestPreview:   buildRequestPreview(reqIR, s.cfg.PreviewMaxChars),
+				Request:          buildFullRequestTrace(reqIR),
 				Error:            trippedMsg,
 			})
 			return
@@ -243,6 +244,7 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 				DurationMs:       time.Since(start).Milliseconds(),
 				StatusCode:       faultDec.RejectStatus,
 				RequestPreview:   buildRequestPreview(reqIR, s.cfg.PreviewMaxChars),
+				Request:          buildFullRequestTrace(reqIR),
 				Error:            faultDec.RejectMessage,
 			})
 			return
@@ -308,6 +310,7 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 		}
 
 		reqPreview := buildRequestPreview(reqIR, s.cfg.PreviewMaxChars)
+		reqFull := buildFullRequestTrace(reqIR)
 
 		// Per-model FIFO concurrency limiter (waiting is NOT failing).
 		// Slot is held through full response / SSE stream completion via defer.
@@ -363,6 +366,7 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 				DurationMs:       time.Since(upstreamStart).Milliseconds(),
 				StatusCode:       http.StatusBadGateway,
 				RequestPreview:   reqPreview,
+				Request:          reqFull,
 				Error:            errMsg,
 			})
 			return
@@ -396,6 +400,7 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 				DurationMs:       time.Since(upstreamStart).Milliseconds(),
 				StatusCode:       upResp.StatusCode,
 				RequestPreview:   reqPreview,
+				Request:          reqFull,
 				Error:            errMsg,
 			})
 			return
@@ -419,6 +424,7 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 				promptMutations: promptMutations,
 				strippedTools:   strippedTools,
 				reqPreview:      reqPreview,
+				reqFull:         reqFull,
 				truncateAfter:   faultDec.TruncateAfterEvents,
 			})
 			return
@@ -452,10 +458,6 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 			clientBody = renderInboundResponse(clientProto, res, reqIR.Model)
 		}
 
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(clientBody)
-
 		durMs := max(time.Since(upstreamStart).Milliseconds(), 1)
 		servedModel := firstNonEmpty(res.Model, upstreamModel)
 		costNative, currency := EstimateCost(reqIR.Model, servedModel, res.Usage, s.cfg.Pricing)
@@ -465,6 +467,7 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 			costUSD = costNative
 		}
 		respPreview, toolCalls := buildResponsePreview(res, s.cfg.PreviewMaxChars)
+		respFull := buildFullResponseTrace(res)
 
 		_ = s.tracer.Write(TraceRecord{
 			TS:                 start.UTC().Format(time.RFC3339Nano),
@@ -495,8 +498,14 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 			StatusCode:         http.StatusOK,
 			RequestPreview:     reqPreview,
 			ResponsePreview:    respPreview,
+			Request:            reqFull,
+			Response:           respFull,
 			ToolCalls:          toolCalls,
 		})
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(clientBody)
 	}
 }
 
@@ -515,6 +524,7 @@ type streamContext struct {
 	promptMutations []string
 	strippedTools   []string
 	reqPreview      map[string]any
+	reqFull         map[string]any
 	truncateAfter   int
 }
 
@@ -574,6 +584,7 @@ func (s *Server) handleStreamingResponse(w http.ResponseWriter, body io.Reader, 
 		costUSD = costNative
 	}
 	respPreview, toolCalls := buildResponsePreview(&res, s.cfg.PreviewMaxChars)
+	respFull := buildFullResponseTrace(&res)
 
 	errStr := res.Error
 	if truncated {
@@ -611,6 +622,8 @@ func (s *Server) handleStreamingResponse(w http.ResponseWriter, body io.Reader, 
 		StatusCode:         http.StatusOK,
 		RequestPreview:     sc.reqPreview,
 		ResponsePreview:    respPreview,
+		Request:            sc.reqFull,
+		Response:           respFull,
 		ToolCalls:          toolCalls,
 		Error:              errStr,
 	})

@@ -1570,3 +1570,152 @@ sweep:
 		t.Fatalf("expected fallback to uncompared aaa-auto-graded after subjective pair compared, got %q", afterNext.TaskID)
 	}
 }
+
+func TestLargeLosslessTraceIncludeRawAndZipExport(t *testing.T) {
+	srv, sched, cleanup := newTestServer(t, 1*time.Millisecond)
+	defer cleanup()
+	h := srv.Handler()
+
+	expYAML := `
+version: "0.2"
+name: "large-lossless-trace-test"
+sweep:
+  model: ["m1"]
+  benchmark: ["b1"]
+`
+	payload, _ := json.Marshal(map[string]any{"yaml": expYAML, "mode": "dry_run"})
+	rec := doReq(h, http.MethodPost, "/api/v1/jobs", bytes.NewReader(payload), "application/json")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create job failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		ID     string         `json:"id"`
+		Trials []domain.Trial `json:"trials"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+	sched.Wait()
+
+	trialID := created.Trials[0].ID
+	hugeText := strings.Repeat("LOSSLESS_PAYLOAD_BLOCK_0123456789_", 7000) // ~238KB single JSONL line (>64KB scanner cap!)
+	hugeResp := strings.Repeat("FULL_ASSISTANT_REPLY_", 2000)                // ~42KB
+	bigEvent := domain.TraceEvent{
+		Seq:             999,
+		TS:              time.Now().UTC(),
+		TrialID:         trialID,
+		Stream:          domain.StreamLLM,
+		Turn:            9,
+		Model:           "m1",
+		RequestPreview:  map[string]any{"system_preview": "compact..."},
+		ResponsePreview: map[string]any{"text": "compact reply..."},
+		Request: map[string]any{
+			"system": hugeText,
+			"messages": []map[string]any{
+				{"role": "user", "parts": []map[string]any{{"kind": "text", "text": hugeText}}},
+			},
+			"tools": []map[string]any{{"name": "bash", "parameters": map[string]any{"type": "object"}}},
+		},
+		Response: map[string]any{
+			"text": hugeResp,
+		},
+		ToolCalls: []domain.ToolCallSummary{{
+			ID:               "tc_big",
+			Name:             "bash",
+			Arguments:        `{"cmd":"` + strings.Repeat("x", 3000) + `"}`,
+			ArgumentsPreview: `{"cmd":"xxx...`,
+		}},
+	}
+	if err := srv.artifacts.AppendTraceEvent(created.ID, trialID, bigEvent); err != nil {
+		t.Fatalf("AppendTraceEvent(>200KB): %v", err)
+	}
+
+	// 1. ArtifactStore.ReadMergedTraces reads >200KB JSONL line cleanly without bufio.Scanner error
+	merged, err := srv.artifacts.ReadMergedTraces(created.ID, trialID)
+	if err != nil {
+		t.Fatalf("ReadMergedTraces(>200KB): %v", err)
+	}
+	foundBig := false
+	for _, ev := range merged {
+		if ev.Seq == 999 && ev.Request != nil && ev.Request["system"] == hugeText && ev.Response["text"] == hugeResp {
+			foundBig = true
+		}
+	}
+	if !foundBig {
+		t.Fatalf("expected >200KB lossless event preserved by ReadMergedTraces")
+	}
+
+	// 2. GET /traces default omits heavy request/response blobs for fast WebUI loading
+	fastRec := doReq(h, http.MethodGet, "/api/v1/trials/"+trialID+"/traces?stream=llm", nil, "")
+	if fastRec.Code != http.StatusOK {
+		t.Fatalf("GET traces failed: %d", fastRec.Code)
+	}
+	var fastResp struct {
+		Items []domain.TraceEvent `json:"items"`
+	}
+	if err := json.Unmarshal(fastRec.Body.Bytes(), &fastResp); err != nil {
+		t.Fatal(err)
+	}
+	saw999 := false
+	for _, ev := range fastResp.Items {
+		if ev.Seq == 999 {
+			saw999 = true
+			if ev.Request != nil || ev.Response != nil {
+				t.Fatalf("default GET /traces must omit heavy request/response blobs")
+			}
+			if ev.RequestPreview["system_preview"] != "compact..." {
+				t.Fatalf("expected RequestPreview preserved on default GET /traces")
+			}
+		}
+	}
+	if !saw999 {
+		t.Fatalf("expected seq=999 event present in default GET /traces")
+	}
+
+	// 3. GET /traces?include_raw=true returns full untruncated request.messages, request.tools, and response
+	rawRec := doReq(h, http.MethodGet, "/api/v1/trials/"+trialID+"/traces?stream=llm&include_raw=true", nil, "")
+	if rawRec.Code != http.StatusOK {
+		t.Fatalf("GET traces include_raw failed: %d", rawRec.Code)
+	}
+	var rawResp struct {
+		Items []domain.TraceEvent `json:"items"`
+	}
+	if err := json.Unmarshal(rawRec.Body.Bytes(), &rawResp); err != nil {
+		t.Fatal(err)
+	}
+	sawFull := false
+	for _, ev := range rawResp.Items {
+		if ev.Seq == 999 && ev.Request != nil && ev.Request["system"] == hugeText && ev.Response != nil && ev.Response["text"] == hugeResp {
+			sawFull = true
+		}
+	}
+	if !sawFull {
+		t.Fatalf("GET /traces?include_raw=true must return full untruncated request & response")
+	}
+
+	// 4. ZIP export retains verbatim >200KB lossless llm_trace.jsonl
+	zipRec := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID+"/export?format=zip", nil, "")
+	if zipRec.Code != http.StatusOK {
+		t.Fatalf("zip export failed: %d", zipRec.Code)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipRec.Body.Bytes()), int64(zipRec.Body.Len()))
+	if err != nil {
+		t.Fatalf("open zip: %v", err)
+	}
+	targetName := "traces/" + trialID + "/llm_trace.jsonl"
+	foundInZip := false
+	for _, f := range zr.File {
+		if f.Name == targetName {
+			rc, err := f.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawBytes, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			if strings.Contains(string(rawBytes), hugeText) && strings.Contains(string(rawBytes), hugeResp) {
+				foundInZip = true
+			}
+		}
+	}
+	if !foundInZip {
+		t.Fatalf("ZIP export must retain verbatim >200KB lossless llm_trace.jsonl")
+	}
+}

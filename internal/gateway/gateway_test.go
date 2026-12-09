@@ -46,21 +46,23 @@ func readTraceRecords(t *testing.T, path string) []TraceRecord {
 	defer f.Close()
 
 	var out []TraceRecord
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
+	reader := bufio.NewReaderSize(f, 256*1024)
+	for {
+		rawLine, err := reader.ReadBytes('\n')
+		line := strings.TrimSpace(string(rawLine))
+		if line != "" {
+			var rec TraceRecord
+			if uErr := json.Unmarshal([]byte(line), &rec); uErr != nil {
+				t.Fatalf("unmarshal trace line: %v", uErr)
+			}
+			out = append(out, rec)
 		}
-		var rec TraceRecord
-		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			t.Fatalf("unmarshal trace line %q: %v", line, err)
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			t.Fatalf("read trace: %v", err)
 		}
-		out = append(out, rec)
-	}
-	if err := sc.Err(); err != nil {
-		t.Fatalf("scan trace: %v", err)
 	}
 	return out
 }
@@ -1882,5 +1884,144 @@ func TestDiscoverModelsAndProbeProtocols(t *testing.T) {
 	}
 	if probe.Results[2].Supported || probe.Results[2].StatusCode != http.StatusNotFound {
 		t.Fatalf("expected anthropic_messages unsupported 404: %+v", probe.Results[2])
+	}
+}
+
+func TestLosslessFullRequestResponseAndToolCallsInTrace(t *testing.T) {
+	longSystem := strings.Repeat("SYSTEM_PROMPT_SEGMENT_", 300) // ~6600 chars
+	longToolResult := strings.Repeat("TOOL_STDOUT_LINE_0123456789\n", 160) // ~4480 chars
+	longArgsVal := strings.Repeat("ARG_PAYLOAD_", 260) // ~3120 chars
+	longAssistantText := strings.Repeat("ASSISTANT_EXPLANATION_", 120) // ~2640 chars
+	fullArgsJSON, _ := json.Marshal(map[string]any{"script": longArgsVal})
+
+	mockUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-lossless",
+			"model": "gpt-5",
+			"choices": []map[string]any{{
+				"index": 0,
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": longAssistantText,
+					"tool_calls": []map[string]any{{
+						"id":   "call_big_1",
+						"type": "function",
+						"function": map[string]any{
+							"name":      "run_shell",
+							"arguments": string(fullArgsJSON),
+						},
+					}},
+				},
+				"finish_reason": "tool_calls",
+			}},
+			"usage": map[string]any{"prompt_tokens": 2500, "completion_tokens": 900},
+		})
+	}))
+	defer mockUp.Close()
+
+	tracePath := filepath.Join(t.TempDir(), "full_lossless_trace.jsonl")
+	gw, err := NewServer(&Config{
+		DefaultTrialID: "tr_full_lossless",
+		TracePath:      tracePath,
+		Upstream:       UpstreamConfig{Protocol: ProtocolOpenAIChat, BaseURL: mockUp.URL, Model: "gpt-5"},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer gw.Close()
+	gwSrv := httptest.NewServer(gw)
+	defer gwSrv.Close()
+
+	reqBody, _ := json.Marshal(map[string]any{
+		"model": "gpt-5",
+		"messages": []map[string]any{
+			{"role": "system", "content": longSystem},
+			{"role": "user", "content": "Inspect the binary"},
+			{
+				"role": "assistant",
+				"tool_calls": []map[string]any{{
+					"id":   "call_prev",
+					"type": "function",
+					"function": map[string]any{
+						"name":      "run_shell",
+						"arguments": `{"cmd":"strings /workspace/vault"}`,
+					},
+				}},
+			},
+			{"role": "tool", "tool_call_id": "call_prev", "name": "run_shell", "content": longToolResult},
+		},
+		"tools": []map[string]any{{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "run_shell",
+				"description": "Execute a shell command in sandbox",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"script": map[string]any{"type": "string"},
+					},
+					"required": []string{"script"},
+				},
+			},
+		}},
+	})
+
+	resp := postJSON(t, gwSrv.URL+"/v1/chat/completions", string(reqBody), nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+
+	recs := readTraceRecords(t, tracePath)
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 trace record, got %d", len(recs))
+	}
+	rec := recs[0]
+
+	// 1. Compact previews remain bounded (~512 chars)
+	if sysPrev, _ := rec.RequestPreview["system_preview"].(string); !strings.HasSuffix(sysPrev, "...") {
+		t.Fatalf("expected bounded RequestPreview.system_preview, got len=%d", len(sysPrev))
+	}
+	// 2. Lossless Request preserves full 6,600-char system prompt, 4,480-char tool_result, and full tools[] schema
+	if rec.Request == nil {
+		t.Fatalf("expected non-nil lossless rec.Request")
+	}
+	if gotSys, _ := rec.Request["system"].(string); gotSys != longSystem {
+		t.Fatalf("system prompt truncated/mismatched: got len=%d want len=%d", len(gotSys), len(longSystem))
+	}
+	msgs, _ := rec.Request["messages"].([]any)
+	foundFullToolResult := false
+	for _, m := range msgs {
+		mm, _ := m.(map[string]any)
+		parts, _ := mm["parts"].([]any)
+		for _, p := range parts {
+			pm, _ := p.(map[string]any)
+			if pm["kind"] == "tool_result" && pm["content"] == longToolResult {
+				foundFullToolResult = true
+			}
+		}
+	}
+	if !foundFullToolResult {
+		t.Fatalf("expected untruncated 4480-char tool_result in rec.Request.messages")
+	}
+	tools, _ := rec.Request["tools"].([]any)
+	if len(tools) != 1 {
+		t.Fatalf("expected 1 full tool schema in rec.Request.tools, got %v", rec.Request["tools"])
+	}
+	tool0, _ := tools[0].(map[string]any)
+	if tool0["name"] != "run_shell" || tool0["parameters"] == nil {
+		t.Fatalf("expected full tool schema with parameters, got %+v", tool0)
+	}
+
+	// 3. Lossless Response & ToolCallTrace.Arguments preserve full untruncated assistant text & 3,120-char args
+	if rec.Response == nil || rec.Response["text"] != longAssistantText {
+		t.Fatalf("expected untruncated assistant text in rec.Response, got len=%d", len(fmt.Sprint(rec.Response["text"])))
+	}
+	if len(rec.ToolCalls) != 1 || rec.ToolCalls[0].Arguments != string(fullArgsJSON) {
+		t.Fatalf("expected full untruncated ToolCallTrace.Arguments (len=%d), got %+v", len(fullArgsJSON), rec.ToolCalls)
+	}
+	if !strings.HasSuffix(rec.ToolCalls[0].ArgumentsPreview, "...") {
+		t.Fatalf("expected compact ArgumentsPreview with ellipsis")
 	}
 }

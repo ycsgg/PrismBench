@@ -321,10 +321,11 @@ const (
 	StreamNet  = "net"
 )
 
-// ToolCallSummary is a compact preview of a model-emitted tool call in llm_trace.jsonl.
+// ToolCallSummary is a compact preview (plus lossless full arguments) of a model-emitted tool call in llm_trace.jsonl.
 type ToolCallSummary struct {
 	ID               string `json:"id"`
 	Name             string `json:"name"`
+	Arguments        string `json:"arguments,omitempty"`
 	ArgumentsPreview string `json:"arguments_preview,omitempty"`
 }
 
@@ -365,6 +366,8 @@ type TraceEvent struct {
 	BudgetTripped    string            `json:"budget_tripped,omitempty"`
 	RequestPreview   map[string]any    `json:"request_preview,omitempty"`
 	ResponsePreview  map[string]any    `json:"response_preview,omitempty"`
+	Request          map[string]any    `json:"request,omitempty"`
+	Response         map[string]any    `json:"response,omitempty"`
 	ToolCalls        []ToolCallSummary `json:"tool_calls,omitempty"`
 	Error            string            `json:"error,omitempty"`
 

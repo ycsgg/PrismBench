@@ -2,8 +2,10 @@ package store
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -228,21 +230,24 @@ func readJSONLFile(path string) ([]domain.TraceEvent, error) {
 	defer f.Close()
 
 	var out []domain.TraceEvent
-	scanner := bufio.NewScanner(f)
-	// Allow up to 4MB per trace event line
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
+	reader := bufio.NewReaderSize(f, 256*1024)
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			var ev domain.TraceEvent
+			if err := json.Unmarshal(trimmed, &ev); err == nil {
+				out = append(out, ev)
+			}
 		}
-		var ev domain.TraceEvent
-		if err := json.Unmarshal(line, &ev); err != nil {
-			continue
+		if readErr != nil {
+			if readErr == io.EOF {
+				break
+			}
+			return out, readErr
 		}
-		out = append(out, ev)
 	}
-	return out, scanner.Err()
+	return out, nil
 }
 
 // ExportATIF converts a Trial and its merged three-stream telemetry into a
@@ -258,16 +263,22 @@ func ExportATIF(trial *domain.Trial, traces []domain.TraceEvent) *domain.ATIFTra
 		switch ev.Stream {
 		case domain.StreamLLM:
 			step.Source = "agent"
-			if msg, ok := ev.ResponsePreview["text"].(string); ok {
+			if msg, ok := ev.Response["text"].(string); ok && msg != "" {
+				step.Message = msg
+			} else if msg, ok := ev.ResponsePreview["text"].(string); ok {
 				step.Message = msg
 			} else if ev.StopReason != "" {
 				step.Message = fmt.Sprintf("LLM turn %d (%s)", ev.Turn, ev.StopReason)
 			}
 			for _, tc := range ev.ToolCalls {
+				args := tc.Arguments
+				if args == "" {
+					args = tc.ArgumentsPreview
+				}
 				step.ToolCalls = append(step.ToolCalls, map[string]any{
-					"tool_call_id": tc.ID,
+					"tool_call_id":  tc.ID,
 					"function_name": tc.Name,
-					"arguments":    tc.ArgumentsPreview,
+					"arguments":     args,
 				})
 			}
 			step.Metrics = map[string]any{

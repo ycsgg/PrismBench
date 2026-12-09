@@ -710,6 +710,14 @@ func (s *Server) handleGetTrialTraces(w http.ResponseWriter, r *http.Request) {
 		events = filtered
 	}
 
+	// Fast WebUI default: omit full raw Request/Response blobs unless ?include_raw=true is requested.
+	if strings.ToLower(strings.TrimSpace(r.URL.Query().Get("include_raw"))) != "true" {
+		for i := range events {
+			events[i].Request = nil
+			events[i].Response = nil
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"trial_id": trial.ID,
 		"job_id":   trial.JobID,

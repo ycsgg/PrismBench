@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -570,10 +572,12 @@ func buildResponsePreview(res *Result, maxChars int) (map[string]any, []ToolCall
 		case PartThinking:
 			thinkBuf.WriteString(p.Text)
 		case PartToolCall:
+			fullArgs := argsString(p)
 			toolCalls = append(toolCalls, ToolCallTrace{
 				ID:               p.ID,
 				Name:             p.Name,
-				ArgumentsPreview: truncatePreview(argsString(p), maxChars),
+				Arguments:        fullArgs,
+				ArgumentsPreview: truncatePreview(fullArgs, maxChars),
 			})
 		}
 	}
@@ -588,6 +592,180 @@ func buildResponsePreview(res *Result, maxChars int) (map[string]any, []ToolCall
 		preview["tool_call_count"] = len(toolCalls)
 	}
 	return preview, toolCalls
+}
+
+// buildFullRequestTrace builds the lossless, untruncated structured request payload for llm_trace.jsonl.
+// All text, system prompts, tool schemas, tool call arguments, and tool_result contents are preserved verbatim.
+// Binary image data is summarized by media_type, byte size, and sha256 prefix to avoid megabytes of raw base64.
+func buildFullRequestTrace(req *Request) map[string]any {
+	if req == nil {
+		return nil
+	}
+	out := map[string]any{
+		"stream": req.Stream,
+	}
+	if req.System != "" {
+		out["system"] = req.System
+	}
+	if req.MaxTokens > 0 {
+		out["max_tokens"] = req.MaxTokens
+	}
+	if req.Temperature != nil {
+		out["temperature"] = *req.Temperature
+	}
+	if req.TopP != nil {
+		out["top_p"] = *req.TopP
+	}
+	if req.ToolChoice != "" {
+		out["tool_choice"] = req.ToolChoice
+	}
+	if req.Thinking {
+		out["thinking"] = true
+	}
+	if req.ThinkingBudget > 0 {
+		out["thinking_budget"] = req.ThinkingBudget
+	}
+	if req.Effort != "" {
+		out["effort"] = req.Effort
+	}
+
+	msgs := make([]map[string]any, 0, len(req.Messages))
+	for _, m := range req.Messages {
+		parts := make([]map[string]any, 0, len(m.Parts))
+		for _, p := range m.Parts {
+			switch p.Kind {
+			case PartText:
+				parts = append(parts, map[string]any{
+					"kind": string(PartText),
+					"text": p.Text,
+				})
+			case PartThinking:
+				pm := map[string]any{
+					"kind": string(PartThinking),
+					"text": p.Text,
+				}
+				if p.Signature != "" {
+					pm["signature"] = p.Signature
+				}
+				parts = append(parts, pm)
+			case PartToolCall:
+				parts = append(parts, map[string]any{
+					"kind":      string(PartToolCall),
+					"id":        p.ID,
+					"name":      p.Name,
+					"arguments": argsString(p),
+				})
+			case PartToolResult:
+				pm := map[string]any{
+					"kind":         string(PartToolResult),
+					"tool_call_id": p.CallID,
+					"content":      p.Text,
+				}
+				if p.Name != "" {
+					pm["name"] = p.Name
+				}
+				if p.IsError {
+					pm["is_error"] = true
+				}
+				parts = append(parts, pm)
+			case PartImage:
+				pm := map[string]any{
+					"kind": string(PartImage),
+				}
+				if p.MediaType != "" {
+					pm["media_type"] = p.MediaType
+				}
+				if p.URL != "" {
+					pm["url"] = p.URL
+				}
+				if p.Data != "" {
+					sum := sha256.Sum256([]byte(p.Data))
+					pm["data_bytes"] = len(p.Data)
+					pm["data_sha256"] = hex.EncodeToString(sum[:8])
+				}
+				parts = append(parts, pm)
+			}
+		}
+		msgs = append(msgs, map[string]any{
+			"role":  m.Role,
+			"parts": parts,
+		})
+	}
+	out["messages"] = msgs
+
+	if len(req.Tools) > 0 {
+		tools := make([]map[string]any, 0, len(req.Tools))
+		for _, t := range req.Tools {
+			tm := map[string]any{
+				"type": firstNonEmpty(t.Type, "function"),
+			}
+			if t.Name != "" {
+				tm["name"] = t.Name
+			}
+			if t.Description != "" {
+				tm["description"] = t.Description
+			}
+			if len(t.Schema) > 0 {
+				var schemaObj any
+				if err := json.Unmarshal(t.Schema, &schemaObj); err == nil {
+					tm["parameters"] = schemaObj
+				} else {
+					tm["parameters"] = string(t.Schema)
+				}
+			}
+			if t.Strict {
+				tm["strict"] = true
+			}
+			if len(t.Raw) > 0 && t.Type != "function" {
+				var rawObj any
+				if err := json.Unmarshal(t.Raw, &rawObj); err == nil {
+					tm["raw"] = rawObj
+				}
+			}
+			tools = append(tools, tm)
+		}
+		out["tools"] = tools
+	}
+
+	return out
+}
+
+// buildFullResponseTrace builds the lossless, untruncated structured response payload for llm_trace.jsonl.
+func buildFullResponseTrace(res *Result) map[string]any {
+	if res == nil {
+		return nil
+	}
+	var textBuf strings.Builder
+	var thinkBuf strings.Builder
+	var toolCalls []map[string]any
+	for _, p := range res.Parts {
+		switch p.Kind {
+		case PartText:
+			textBuf.WriteString(p.Text)
+		case PartThinking:
+			thinkBuf.WriteString(p.Text)
+		case PartToolCall:
+			toolCalls = append(toolCalls, map[string]any{
+				"id":        p.ID,
+				"name":      p.Name,
+				"arguments": argsString(p),
+			})
+		}
+	}
+	out := map[string]any{}
+	if textBuf.Len() > 0 {
+		out["text"] = textBuf.String()
+	}
+	if thinkBuf.Len() > 0 {
+		out["thinking"] = thinkBuf.String()
+	}
+	if len(toolCalls) > 0 {
+		out["tool_calls"] = toolCalls
+	}
+	if sr := traceStopReason(res.Stop); sr != "" {
+		out["stop_reason"] = sr
+	}
+	return out
 }
 
 func truncatePreview(s string, maxChars int) string {

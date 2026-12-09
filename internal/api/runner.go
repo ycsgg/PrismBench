@@ -403,7 +403,12 @@ func (s *Scheduler) runSingleTrial(ctx context.Context, job *domain.Job, trial *
 			ev.TS = time.Now().UTC()
 		}
 		_ = s.artifacts.AppendTraceEvent(job.ID, trial.ID, ev)
-		s.bus.Publish(job.ID, "trace.event", ev)
+		// Strip heavy lossless Request/Response blobs from live SSE broadcasts so WebUI stays snappy,
+		// while disk llm_trace.jsonl keeps the complete 100% lossless record.
+		sseEv := ev
+		sseEv.Request = nil
+		sseEv.Response = nil
+		s.bus.Publish(job.ID, "trace.event", sseEv)
 
 		// Maintain live running trial telemetry counters so MonitorView shows real-time progress.
 		liveMu.Lock()

@@ -14,6 +14,7 @@ import (
 type ToolCallTrace struct {
 	ID               string `json:"id"`
 	Name             string `json:"name"`
+	Arguments        string `json:"arguments,omitempty"`
 	ArgumentsPreview string `json:"arguments_preview"`
 }
 
@@ -50,6 +51,8 @@ type TraceRecord struct {
 	BudgetTripped    string          `json:"budget_tripped"`
 	RequestPreview   map[string]any  `json:"request_preview"`
 	ResponsePreview  map[string]any  `json:"response_preview"`
+	Request          map[string]any  `json:"request,omitempty"`
+	Response         map[string]any  `json:"response,omitempty"`
 	ToolCalls        []ToolCallTrace `json:"tool_calls"`
 	Error            string          `json:"error"`
 }

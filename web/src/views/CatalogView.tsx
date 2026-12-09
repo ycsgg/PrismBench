@@ -11,7 +11,6 @@ import {
   Lock,
   Pencil,
   Plus,
-  RefreshCw,
   Search,
   Trash2,
   Upload,
@@ -20,7 +19,6 @@ import {
 } from 'lucide-react';
 import type {
   AssetEnvelope,
-  AssetsSyncResponse,
   BenchmarkGroup,
   BenchmarkGroupInput,
   DeclarativeAssetCreatePayload,
@@ -80,7 +78,9 @@ interface CatalogViewProps {
   ) => Promise<void>;
   onDeleteAnyAsset: (kind: DockKind, id: string) => Promise<void>;
   onRefreshCatalog: () => Promise<void>;
-  onSyncAssets: () => Promise<AssetsSyncResponse>;
+  uploadModalOpen: boolean;
+  onOpenUploadModal: () => void;
+  onCloseUploadModal: () => void;
 }
 
 export const CatalogView: React.FC<CatalogViewProps> = ({
@@ -95,7 +95,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   onSaveDeclarativeAsset,
   onDeleteAnyAsset,
   onRefreshCatalog,
-  onSyncAssets,
+  uploadModalOpen,
+  onOpenUploadModal,
+  onCloseUploadModal,
 }) => {
   const { t, dockShort } = useI18n();
   const items = catalog[activeDock] ?? [];
@@ -117,17 +119,12 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   const [probeByModelId, setProbeByModelId] = useState<Record<string, ModelProbeResponse>>({});
   const [deletingModelId, setDeletingModelId] = useState<string | null>(null);
 
-  // Workspace sync state
-  const [syncingAssets, setSyncingAssets] = useState(false);
-  const [syncNotice, setSyncNotice] = useState<string | null>(null);
-
   // Declarative asset editor & archive upload modals
   const [assetModalOpen, setAssetModalOpen] = useState(false);
   const [assetModalKind, setAssetModalKind] = useState<DeclarativeAssetKind>('prompt');
   const [editingDeclarativeAsset, setEditingDeclarativeAsset] = useState<AssetEnvelope | null>(
     null
   );
-  const [uploadModalOpen, setUploadModalOpen] = useState(false);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
   const [deletingAssetKey, setDeletingAssetKey] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -150,22 +147,6 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     setAssetModalKind(asset.kind);
     setEditingDeclarativeAsset(asset);
     setAssetModalOpen(true);
-  };
-
-  const handleSyncWorkspace = async () => {
-    setSyncingAssets(true);
-    setSyncNotice(null);
-    try {
-      const res = await onSyncAssets();
-      setSyncNotice(
-        `${t.catalog.syncedPrefix} ${res.assets_loaded} ${t.catalog.syncedAssetsUnit} · ${res.tasks_loaded} ${t.catalog.syncedTasksUnit}`
-      );
-      window.setTimeout(() => setSyncNotice(null), 6000);
-    } catch (err) {
-      setSyncNotice(err instanceof Error ? err.message : t.common.loadError);
-    } finally {
-      setSyncingAssets(false);
-    }
   };
 
   // Reset filters when switching dock category
@@ -344,9 +325,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* 8-Dock Single-Row Tab Rail + Workspace Asset Actions */}
-      <div className="surface-card rounded-xl p-2 flex items-center justify-between gap-2">
-        <div className="flex flex-nowrap items-center gap-1.5 overflow-x-auto min-w-0">
+      {/* 8-Dock Single-Row Tab Rail */}
+      <div className="surface-card rounded-xl p-2">
+        <div className="flex flex-nowrap items-center gap-2 overflow-x-auto">
           {DOCK_ORDER.map((kind) => {
             const m = DOCK_META[kind];
             const active = kind === activeDock;
@@ -355,20 +336,20 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 key={kind}
                 onClick={() => onChangeDock(kind)}
                 style={active ? { backgroundColor: m.hex, borderColor: m.hex } : undefined}
-                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[12.5px] font-semibold whitespace-nowrap shrink-0 transition cursor-pointer ${
+                className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border text-[13px] font-semibold whitespace-nowrap shrink-0 transition cursor-pointer ${
                   active
                     ? 'text-white'
                     : 'border-[var(--pb-border)] bg-[var(--pb-surface-2)] text-[var(--pb-text-secondary)] hover:border-slate-400 hover:text-[var(--pb-text)]'
                 }`}
               >
                 <span
-                  className="w-2 h-2 rounded-[2px] shrink-0"
+                  className="w-2.5 h-2.5 rounded-[2px] shrink-0"
                   style={{ backgroundColor: active ? '#FFFFFF' : m.hex }}
                 />
                 <span className="font-mono text-[11px] opacity-80">{m.isoPrefix}</span>
                 <span>{dockShort(kind)}</span>
                 <span
-                  className={`font-mono text-[10.5px] px-1.5 py-0.5 rounded tabular-nums ${
+                  className={`font-mono text-[11px] px-1.5 py-0.5 rounded tabular-nums ${
                     active ? 'bg-white/20 text-white' : 'bg-slate-200/70 dark:bg-slate-700'
                   }`}
                 >
@@ -377,35 +358,6 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               </button>
             );
           })}
-        </div>
-
-        <div className="flex flex-nowrap items-center gap-1.5 shrink-0">
-          {syncNotice && (
-            <span className="font-mono text-[11px] font-semibold px-2 py-1 rounded-md bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
-              {syncNotice}
-            </span>
-          )}
-          <button
-            type="button"
-            onClick={() => setUploadModalOpen(true)}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-semibold whitespace-nowrap transition cursor-pointer ${
-              activeDock === 'benchmark'
-                ? 'bg-sky-600 hover:bg-sky-700 text-white'
-                : 'border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 text-blue-700 dark:text-blue-300'
-            }`}
-          >
-            <Upload className="w-3.5 h-3.5" />
-            <span>{t.assetUpload.btnUpload}</span>
-          </button>
-          <button
-            type="button"
-            disabled={syncingAssets}
-            onClick={() => void handleSyncWorkspace()}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-400 disabled:opacity-50 text-[12px] font-semibold whitespace-nowrap text-[var(--pb-text-secondary)] transition cursor-pointer"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${syncingAssets ? 'animate-spin' : ''}`} />
-            <span>{syncingAssets ? t.catalog.syncingAssets : t.catalog.btnSyncAssets}</span>
-          </button>
         </div>
       </div>
 
@@ -441,7 +393,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             )}
             <button
               type="button"
-              onClick={() => setUploadModalOpen(true)}
+              onClick={onOpenUploadModal}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 text-blue-700 dark:text-blue-300 text-[13px] font-semibold cursor-pointer"
             >
               <Upload className="w-4 h-4" />
@@ -996,7 +948,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       <AssetUploadModal
         open={uploadModalOpen}
         defaultKind={defaultUploadKind}
-        onClose={() => setUploadModalOpen(false)}
+        onClose={onCloseUploadModal}
         onUploaded={onRefreshCatalog}
       />
     </div>

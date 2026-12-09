@@ -1,7 +1,15 @@
 import React from 'react';
-import { Activity, Languages, Moon, Sun } from 'lucide-react';
-import type { NavView, ThemeMode } from '../types/prism';
+import { Activity, Languages, Moon, RefreshCw, Sun, Upload } from 'lucide-react';
+import type { DockKind, NavView, ThemeMode } from '../types/prism';
 import { useI18n } from '../i18n';
+
+export interface CatalogTopBarActions {
+  activeDock: DockKind;
+  onOpenUpload: () => void;
+  onSyncAssets: () => void;
+  syncingAssets: boolean;
+  syncNotice: string | null;
+}
 
 interface TopBarProps {
   activeView: NavView;
@@ -9,6 +17,7 @@ interface TopBarProps {
   onToggleTheme: () => void;
   runningTrialsCount: number;
   onNavigate: (view: NavView) => void;
+  catalogActions?: CatalogTopBarActions;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -17,6 +26,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onToggleTheme,
   runningTrialsCount,
   onNavigate,
+  catalogActions,
 }) => {
   const { locale, toggleLocale, t } = useI18n();
   const meta = t.nav[activeView];
@@ -26,10 +36,43 @@ export const TopBar: React.FC<TopBarProps> = ({
       <div className="h-[2px] w-full bg-blue-600" />
 
       <div className="px-6 h-14 flex items-center justify-between gap-4">
-        <div className="min-w-0">
-          <h1 className="text-[16px] font-bold tracking-tight text-[var(--pb-text)] truncate">
+        <div className="min-w-0 flex items-center gap-3">
+          <h1 className="text-[16px] font-bold tracking-tight text-[var(--pb-text)] truncate shrink-0">
             {meta.title}
           </h1>
+
+          {activeView === 'catalog' && catalogActions && (
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={catalogActions.onOpenUpload}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[12px] font-semibold whitespace-nowrap transition cursor-pointer ${
+                  catalogActions.activeDock === 'benchmark'
+                    ? 'bg-sky-600 hover:bg-sky-700 text-white'
+                    : 'border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 text-blue-700 dark:text-blue-300'
+                }`}
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>{t.assetUpload.btnUpload}</span>
+              </button>
+              <button
+                type="button"
+                disabled={catalogActions.syncingAssets}
+                onClick={catalogActions.onSyncAssets}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-400 disabled:opacity-50 text-[12px] font-semibold whitespace-nowrap text-[var(--pb-text-secondary)] transition cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${catalogActions.syncingAssets ? 'animate-spin' : ''}`} />
+                <span>
+                  {catalogActions.syncingAssets ? t.catalog.syncingAssets : t.catalog.btnSyncAssets}
+                </span>
+              </button>
+              {catalogActions.syncNotice && (
+                <span className="font-mono text-[11px] font-semibold px-2 py-1 rounded-md bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
+                  {catalogActions.syncNotice}
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-2.5 shrink-0">

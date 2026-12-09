@@ -146,6 +146,9 @@ export const App: React.FC = () => {
   const [catalog, setCatalog] = useState<Record<DockKind, AssetEnvelope[]>>(EMPTY_CATALOG);
   const [benchmarkGroups, setBenchmarkGroups] = useState<BenchmarkGroup[]>([]);
   const [catalogDock, setCatalogDock] = useState<DockKind>('model');
+  const [catalogUploadOpen, setCatalogUploadOpen] = useState(false);
+  const [catalogSyncing, setCatalogSyncing] = useState(false);
+  const [catalogSyncNotice, setCatalogSyncNotice] = useState<string | null>(null);
 
   const [builderConfig, setBuilderConfig] = useState<ExperimentConfig>(() =>
     makeInitialBuilderConfig(EMPTY_CATALOG)
@@ -505,6 +508,20 @@ export const App: React.FC = () => {
     });
   }, []);
 
+  const handleTopBarSyncAssets = useCallback(async () => {
+    setCatalogSyncing(true);
+    setCatalogSyncNotice(null);
+    try {
+      const res = await handleSyncAssets();
+      setCatalogSyncNotice(`+${res.assets_loaded} · ${res.tasks_loaded} tasks`);
+      window.setTimeout(() => setCatalogSyncNotice(null), 5000);
+    } catch (err) {
+      setCatalogSyncNotice(err instanceof Error ? err.message : 'Sync failed');
+    } finally {
+      setCatalogSyncing(false);
+    }
+  }, [handleSyncAssets]);
+
   const runningTrialsCount = useMemo(() => {
     let total = 0;
     for (const j of jobs) {
@@ -541,6 +558,13 @@ export const App: React.FC = () => {
           onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
           runningTrialsCount={runningTrialsCount}
           onNavigate={setActiveView}
+          catalogActions={{
+            activeDock: catalogDock,
+            onOpenUpload: () => setCatalogUploadOpen(true),
+            onSyncAssets: () => void handleTopBarSyncAssets(),
+            syncingAssets: catalogSyncing,
+            syncNotice: catalogSyncNotice,
+          }}
         />
 
         <main className="flex-1 p-5 max-w-[1600px] w-full mx-auto">
@@ -592,7 +616,9 @@ export const App: React.FC = () => {
               onSaveDeclarativeAsset={handleSaveDeclarativeAsset}
               onDeleteAnyAsset={handleDeleteAnyAsset}
               onRefreshCatalog={handleRefreshCatalog}
-              onSyncAssets={handleSyncAssets}
+              uploadModalOpen={catalogUploadOpen}
+              onOpenUploadModal={() => setCatalogUploadOpen(true)}
+              onCloseUploadModal={() => setCatalogUploadOpen(false)}
             />
           )}
 

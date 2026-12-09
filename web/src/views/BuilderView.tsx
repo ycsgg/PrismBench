@@ -108,6 +108,7 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
     Record<ComposableDockKind, number>
   >({
     toolset: 0,
+    mcp: 0,
     context: 0,
     prompt: 0,
   });
@@ -2093,14 +2094,20 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                     catalog={catalog.toolset}
                     onPick={() => setPickerDock('toolset')}
                   />
-                  <ExclusiveAssemblySlot
-                    kind="benchmark"
-                    assets={selectedBenchmarks}
-                    emptyText={`${t.builder.selectPrompt} ${dockLabel('benchmark')}`}
-                    stackedPrefix={t.builder.stackedPrefix}
-                    onPick={() => setPickerDock('benchmark')}
+                  <ComposableAssemblySlot
+                    kind="mcp"
+                    cfg={config.compose.mcp}
+                    catalog={catalog.mcp}
+                    onPick={() => setPickerDock('mcp')}
                   />
                 </div>
+                <ExclusiveAssemblySlot
+                  kind="benchmark"
+                  assets={selectedBenchmarks}
+                  emptyText={`${t.builder.selectPrompt} ${dockLabel('benchmark')}`}
+                  stackedPrefix={t.builder.stackedPrefix}
+                  onPick={() => setPickerDock('benchmark')}
+                />
               </div>
             </div>
           </div>
@@ -2670,6 +2677,33 @@ const PickerAssetDetailPane: React.FC<{
             <span>{sharedTools.length} shared</span>
             <span>·</span>
             <span>{exclusivePods} exclusive</span>
+          </div>
+        )}
+
+        {dock === 'mcp' && (
+          <div className="space-y-1 font-mono">
+            <div className="flex justify-between gap-2">
+              <span className="text-[var(--pb-text-muted)]">{t.catalog.mcpFields.transport}</span>
+              <span className="font-semibold text-teal-700 dark:text-teal-300">
+                {asString(spec.transport, 'stdio')}
+              </span>
+            </div>
+            {asString(spec.command) && (
+              <div className="text-[11px] text-[var(--pb-text-secondary)] truncate">
+                $ {asString(spec.command)} {asStringArray(spec.args).join(' ')}
+              </div>
+            )}
+            {asString(spec.url) && (
+              <div className="text-[11px] text-[var(--pb-text-secondary)] break-all">
+                {asString(spec.url)}
+              </div>
+            )}
+            {asString(spec.tool_prefix) && (
+              <div className="flex justify-between gap-2">
+                <span className="text-[var(--pb-text-muted)]">{t.catalog.mcpFields.toolPrefix}</span>
+                <span>{asString(spec.tool_prefix)}</span>
+              </div>
+            )}
           </div>
         )}
 

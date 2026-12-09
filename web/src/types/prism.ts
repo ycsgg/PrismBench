@@ -4,11 +4,12 @@ export type DockKind =
   | 'prompt'
   | 'context'
   | 'toolset'
+  | 'mcp'
   | 'net_profile'
   | 'benchmark';
 
 export type ExclusiveDockKind = 'model' | 'harness' | 'net_profile' | 'benchmark';
-export type ComposableDockKind = 'toolset' | 'context' | 'prompt';
+export type ComposableDockKind = 'toolset' | 'mcp' | 'context' | 'prompt';
 
 export const EXCLUSIVE_DOCKS: ExclusiveDockKind[] = [
   'model',
@@ -17,10 +18,10 @@ export const EXCLUSIVE_DOCKS: ExclusiveDockKind[] = [
   'benchmark',
 ];
 
-export const COMPOSABLE_DOCKS: ComposableDockKind[] = ['toolset', 'context', 'prompt'];
+export const COMPOSABLE_DOCKS: ComposableDockKind[] = ['toolset', 'mcp', 'context', 'prompt'];
 
 export function isComposableDock(kind: DockKind): kind is ComposableDockKind {
-  return kind === 'toolset' || kind === 'context' || kind === 'prompt';
+  return kind === 'toolset' || kind === 'mcp' || kind === 'context' || kind === 'prompt';
 }
 
 export type ThemeMode = 'dark' | 'light';

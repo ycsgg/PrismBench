@@ -8,6 +8,7 @@ export const TRIAL_AXIS_PRIORITY = [
   'prompt',
   'context',
   'toolset',
+  'mcp',
   'net_profile',
 ];
 

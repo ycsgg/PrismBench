@@ -1,0 +1,143 @@
+# PrismBench
+
+PrismBench is an orthogonal evaluation and ablation platform for AI Agents, Harnesses, Models, Prompts, Contexts, Tools/MCP, and Network Egress policies.
+
+Each trial runs inside an isolated Docker environment (`internal: true` network + dedicated `/28` subnet pool) routed through PrismBench's **Model Gateway** (3×3 protocol translation, native-currency billing, per-model FIFO concurrency limits, and lossless turn-by-turn telemetry), with optional **ToolDock** isolated tool pods, **MCPDock** multi-harness MCP projection, **NetDock** anti-contamination egress filtering, and **BenchDock** Harbor-compatible grading + Blind Arena / LLM-as-a-Judge evaluation.
+
+---
+
+## Architecture
+
+```
+                         ┌─────────────────────────────────────┐
+                         │         prismd + WebUI (:8420)      │
+                         │  Matrix Compiler · SQLite · SSE     │
+                         │  Global Model Leases · Blind Arena  │
+                         │  LLM-as-a-Judge · Export (.zip)     │
+                         └──────────────────┬──────────────────┘
+                                            │
+    ┌───────────────────────────────────────┴───────────────────────────────────────┐
+    │                    Isolated Trial Network (internal, /28)                     │
+    │                                                                               │
+    │  ┌──────────────────────┐   LLM API    ┌───────────────────────────────────┐  │
+    │  │   Harness Container  │─────────────▶│  Model Gateway (dual-NIC)         │  │
+    │  │  (codex / claude /   │              │  OpenAI Chat ⇄ Responses ⇄        │  │
+    │  │   custom / layer)    │   HTTP/S     │  Anthropic Messages · Budgets     │  │
+    │  │                      │─────────────▶│  Native Pricing · FIFO Concurrency│  │
+    │  │  /opt/prism-harness  │              └───────────────────────────────────┘  │
+    │  │  /run/prism-harness- │              ┌───────────────────────────────────┐  │
+    │  │    home (rw state)   │              │  NetDock Gateway (optional)       │  │
+    │  │  /workspace          │              │  Domain · TimeCutoff (rule|llm) · │  │
+    │  │  /run/toolbus (opt)  │              │  ContentGuard (rule|llm) · Cache  │  │
+    │  └──────────────────────┘              └───────────────────────────────────┘  │
+    └───────────────────────────────────────────────────────────────────────────────┘
+```
+
+### 7 + 1 Orthogonal Layers
+1. **`MODEL`**: Upstream endpoint, wire protocol (`openai_chat` / `openai_responses` / `anthropic_messages`), native-currency pricing (`input`, `output`, `cache_read`, `cache_write`, `cache_write_1h`), `max_concurrency` (cross-trial FIFO queue, `0` = unlimited), `max_output_tokens`, and multi-role `model_slots` (`primary`, `subagent`, `looper`, `review`, etc.).
+2. **`HARNESS`**: Declarative adapter (`adapters/harnesses/*.yaml`) supporting read-only OCI `layer_image` injection (`/opt/prism-harness:ro`) or monolithic `image` fallback, with writable host-mounted runtime state (`/run/prism-harness-home:rw`).
+3. **`PROMPT`**: Gateway-level system prompt mutations (`append` / `prepend` / `patch` / `replace`) with auxiliary-request filtering and KV-cache protection.
+4. **`CONTEXT`**: Instruction projection (`AGENTS.md` / `CLAUDE.md`), ToolDock catalog discovery hints, and read-only corpus mounts (`/workspace/docs:ro`).
+5. **`TOOLS`** *(via independent sibling project `ToolDock`)*: Composable container tool pods mounted over Unix socket `/run/toolbus` + `/opt/tool-shims/bin`.
+6. **`MCP`**: Composable declarative MCP servers (`adapters/mcp/*.yaml`: `stdio`, `streamable_http`, or standalone ToolDock `toolbus-mcp`), automatically projected into each Harness's native config (`claude_json`, `codex_toml`, `lancer_json`).
+7. **`NETWORK`**: `offline`, `full`, or `filtered_egress` with 4 toggleable modules (`domain_url_filter`, `time_cutoff [rule|llm]`, `content_guard [rule|llm]`, `snapshot_cache`) and configurable `reviewer_llm`.
+8. **`BENCH` & Layer 7 Grading**: Harbor-compatible task directories (`task.toml`, `instruction.md`, `environment/`, `tests/test.sh`, `solution/solve.sh`, optional `prism.toml`) plus 3 universal grading primitives:
+   - **`Deliverables`** (`web_preview` rendered in CSP-sandboxed iframes, `markdown`, `text`, `code`, `diff`, `image`, `file`)
+   - **`Observation`** (pointwise `script`, `llm` Rubric Judge, and `human` scores)
+   - **`Comparison`** (single-blind 1v1 pairwise & listwise ranking with Elo leaderboard, plus position-swap debiased LLM pairwise judging)
+
+---
+
+## Quick Start
+
+### Prerequisites
+- Go 1.24+
+- Node.js 20+ & npm (for WebUI)
+- Docker Engine 26+ (Docker Desktop / OrbStack / Linux Docker; Docker 28+ recommended for Mode B OCI layer mounts)
+- Optional: sibling `../ToolDock` repository for isolated tool pods and `toolbus-mcp`
+
+### 1. Build Binaries, Sidecar Images, and WebUI
+
+```bash
+# Build Go control plane & CLI
+go build -o bin/prismd ./cmd/prismd
+go build -o bin/prism ./cmd/prism
+
+# Build WebUI static bundle
+cd web && npm ci && npm run build && cd ..
+
+# Build core sidecar images
+docker build -f deploy/Dockerfile.model-gateway -t prismbench/model-gateway:local .
+docker build -f deploy/Dockerfile.netdock-proxy -t prismbench/netdock-proxy:local .
+docker build -f deploy/Dockerfile.smoke-harness -t prismbench/harness-smoke:local .
+```
+
+Optional real harness images:
+```bash
+# Claude Code CLI (tool-free container)
+docker build -f deploy/Dockerfile.harness-claude-code -t prismbench/harness-claude-code:v0 .
+```
+
+### 2. Start `prismd`
+
+```bash
+./bin/prismd \
+  --addr 127.0.0.1:8420 \
+  --data-dir ./data \
+  --workspace . \
+  --web-dist ./web/dist \
+  --tooldock-bin ../ToolDock/bin/tooldock
+```
+
+Open `http://127.0.0.1:8420` in your browser:
+- **Catalog (`资产库`)**: Add models with one-click `/models` discovery, 3-protocol auto-detection & TTFT probe, configure `max_concurrency` / `max_output_tokens` / native pricing, manage custom Benchmark Groups, and hot-sync local YAML/task assets.
+- **Experiment Builder (`实验编排`)**: Compose `sweep` (exclusive) and `compose` (`mount` / `ablate` / `variants`) matrices, assign multi-role `model_slots`, configure dual-tier budgets (`trial_budget` + `job_budget`, `0` = unlimited), and launch high-concurrency Docker runs (`concurrency: 0` = unlimited).
+- **Monitor (`运行监控`)**: Live per-model concurrency pool bar (`busy / limit · queued`), real-time per-trial counters, single-trial live trace viewer, slide-over Deliverables & Human Grading drawer, single-trial cancel, retry-failed, and job cleanup.
+- **Human & AI Evaluation (`人工测评`)**: Single-blind 1v1 & listwise ranking Arena (prioritizing `pending_evaluation` subjective tasks), Elo leaderboard, and LLM-as-a-Judge (Rubric & position-swap debiased 1v1).
+- **Results Analysis (`结果分析`)**: Pivot matrix (Pass@1, Wall Clock, Native Cost, Tokens/Cache%, TTFT/TPS, Elo), side-by-side Trial Diff, Execution Trace, and lossless `.zip` / `.csv` / `.json` data export.
+
+---
+
+## Integrating Any Open-Source Harness (Zero Source Modifications)
+
+PrismBench integrates external Harnesses without modifying their upstream source code:
+
+1. **Single-shot CLI Harnesses** (e.g., `codex-cli`, `claude-code`):
+   - Package a lean, tool-free container image (or read-only OCI `layer_image` at `/opt/prism-harness`).
+   - Declare `adapters/harnesses/<name>.yaml` mapping `model_binding` (`protocol`, `base_url_env`, `api_key_env`, `model_slots`, optional `config_path` + `config_template`), `context_projection` (`instruction_file`, `mcp_config_path`, `mcp_config_format`), and `invoke_cmd`.
+2. **Daemon / SDK-Based Orchestrators**:
+   - Keep upstream source untouched; wrap its public Python/JS/Go session API in a small external headless entrypoint shim that reads `config_path`, starts the task in `/workspace`, stores internal runtime state under `/run/prism-harness-home` (host-mounted `harness-state/`), waits for root completion, and exits.
+
+---
+
+## External Benchmark Converters
+
+Core `prism` / `prismd` stays strictly decoupled from third-party benchmark formats. Standalone converter scripts live under [scripts/converters/](scripts/converters/README.md):
+
+- `scripts/converters/jsonl_to_prism.py` — converts JSONL prompt lists (UI / writing / coding) into Harbor task directories with `[deliverables]`.
+- `scripts/converters/swebench_to_prism.py` — converts SWE-bench JSONL rows into Harbor task directories (`task.toml`, `instruction.md`, `environment/Dockerfile`, `tests/test.sh`, `solution/solve.sh`).
+
+Place converted tasks in `./benchmarks/<task-id>/` and click **Sync Assets** (`POST /api/v1/assets/sync`).
+
+---
+
+## Lossless Export Format (`prismbench.export.v1`)
+
+`GET /api/v1/jobs/{id}/export?format=zip` produces a self-contained archive for standalone external analytics modules (DuckDB / Pandas / Jupyter):
+
+- `schema.json` — export schema metadata & file inventory
+- `job.json`, `manifest.lock.json`, `experiment.yaml` — immutable experiment specification & asset SHA-256 digests
+- `trials.csv`, `trials.jsonl` — flat & structured per-trial metrics (`axis.*`, `duration_ms`, `avg_ttft_ms`, `tps`, token & cache breakdown, native currency cost, reward)
+- `ablation.json`, `arena_leaderboard.json` — aggregated group metrics & Elo ratings
+- `observations.jsonl`, `comparisons.jsonl`, `deliverables.jsonl` — all script/LLM/human evaluations
+- `traces/<trial_id>/{llm,tool,net}_trace.jsonl`, `reward.json` — verbatim turn-by-turn raw telemetry (`ttft_ms`, `queued_ms`, `duration_ms`, `tps`, `input_tokens`, `output_tokens`, `cached_tokens`, `cache_write_tokens`, `reasoning_tokens`, `cost_native`, tool calls, previews)
+
+---
+
+## Running Tests
+
+```bash
+go vet ./...
+go test -race -count=1 ./...
+cd web && npm run typecheck && npm run build
+```

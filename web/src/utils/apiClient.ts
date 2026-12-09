@@ -76,6 +76,7 @@ export async function fetchAllAssets(): Promise<Record<DockKind, AssetEnvelope[]
     prompt: [],
     context: [],
     toolset: [],
+    mcp: [],
     net_profile: [],
     benchmark: [],
   };

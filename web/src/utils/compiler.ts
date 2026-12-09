@@ -1,6 +1,7 @@
 import yaml from 'js-yaml';
 import {
   COMPOSABLE_DOCKS,
+  isComposableDock,
   type AssetEnvelope,
   type CompiledTrial,
   type ComposableDockConfig,
@@ -381,6 +382,7 @@ export function compileExperimentMatrix(
 
   const composableOptions: Record<ComposableDockKind, ComposableOption[]> = {
     toolset: expandComposableOptions(config.compose.toolset),
+    mcp: expandComposableOptions(config.compose.mcp),
     context: expandComposableOptions(config.compose.context),
     prompt: expandComposableOptions(config.compose.prompt),
   };
@@ -421,7 +423,7 @@ export function compileExperimentMatrix(
         slotFactors: modelExpansion.slotFactors,
       };
     }
-    if (kind === 'toolset' || kind === 'context' || kind === 'prompt') {
+    if (isComposableDock(kind)) {
       const cfg = config.compose[kind];
       const opts = composableOptions[kind];
       return {
@@ -459,7 +461,7 @@ export function compileExperimentMatrix(
   let combos: PartialCombo[] = [
     {
       axes: {} as Record<DockKind, string>,
-      mounted: { toolset: [], context: [], prompt: [] },
+      mounted: { toolset: [], mcp: [], context: [], prompt: [] },
     },
   ];
 
@@ -480,7 +482,7 @@ export function compileExperimentMatrix(
         }
       }
       combos = next;
-    } else if (kind === 'toolset' || kind === 'context' || kind === 'prompt') {
+    } else if (isComposableDock(kind)) {
       const opts = composableOptions[kind];
       if (opts.length === 0) {
         combos = [];
@@ -529,7 +531,7 @@ export function compileExperimentMatrix(
       if (entries.length === 0) return false;
       return entries.every(([k, val]) => {
         const dock = k as DockKind;
-        if (dock === 'toolset' || dock === 'context' || dock === 'prompt') {
+        if (isComposableDock(dock)) {
           const items = combo.mounted[dock];
           if (val === 'empty' || val === 'default') {
             return items.length === 0 || items.includes(val);
@@ -563,7 +565,7 @@ export function compileExperimentMatrix(
           slotDigestParts.push(`${slotName}=${d}`);
         }
         resolvedDigests.model = `sha256:${fastHash(slotDigestParts.join('|')).slice(0, 32)}`;
-      } else if (kind === 'toolset' || kind === 'context' || kind === 'prompt') {
+      } else if (isComposableDock(kind)) {
         const items = combo.mounted[kind];
         if (items.length === 0) {
           resolvedDigests[kind] = 'sha256:0000000000000000';
@@ -599,6 +601,7 @@ export function compileExperimentMatrix(
         axes: { ...combo.axes },
         mounted: {
           toolset: [...combo.mounted.toolset],
+          mcp: [...combo.mounted.mcp],
           context: [...combo.mounted.context],
           prompt: [...combo.mounted.prompt],
         },

@@ -51,6 +51,7 @@ const EMPTY_CATALOG: Record<DockKind, AssetEnvelope[]> = {
   prompt: [],
   context: [],
   toolset: [],
+  mcp: [],
   net_profile: [],
   benchmark: [],
 };
@@ -103,6 +104,12 @@ function makeInitialBuilderConfig(
         mount: firstToolset ? [firstToolset] : [],
         ablate: [],
         variants: [{ id: 'v1', name: '方案 1', items: firstToolset ? [firstToolset] : [] }],
+      },
+      mcp: {
+        mode: 'mount_ablate',
+        mount: [],
+        ablate: [],
+        variants: [{ id: 'v1', name: '方案 1', items: [] }],
       },
       context: {
         mode: 'mount_ablate',

@@ -3,6 +3,7 @@ package gateway
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -1600,5 +1601,286 @@ func TestLosslessRawTraceCacheWriteReasoningAndTPS(t *testing.T) {
 	}
 	if recs[1].CacheWriteTokens != 600 || recs[1].CacheWrite1hTokens != 300 || recs[1].CachedTokens != 400 || recs[1].TPS <= 0 {
 		t.Fatalf("expected cache_write_tokens=600, cache_write_1h_tokens=300, cached=400, tps>0 on rec1, got %+v", recs[1])
+	}
+}
+
+func TestConcurrencyLanesFIFOCapCancelAndUnlimited(t *testing.T) {
+	lanes := NewConcurrencyLanes()
+	ctx := context.Background()
+
+	// 1. limit == 0 is strictly unlimited
+	q0, rel0, err := lanes.Acquire(ctx, "unlim", 0)
+	if err != nil || q0 != 0 {
+		t.Fatalf("unlimited acquire failed: q=%d err=%v", q0, err)
+	}
+	rel0()
+
+	// 2. Strict FIFO ordering + cancelled waiter cleanly leaves queue
+	_, rel1, err := lanes.Acquire(ctx, "m1", 1)
+	if err != nil {
+		t.Fatalf("acquire 1: %v", err)
+	}
+	var orderMu sync.Mutex
+	var order []int
+	record := func(id int) {
+		orderMu.Lock()
+		order = append(order, id)
+		orderMu.Unlock()
+	}
+
+	var wg sync.WaitGroup
+	// Waiter 2
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		q, rel, err := lanes.Acquire(ctx, "m1", 1)
+		if err != nil || q <= 0 {
+			t.Errorf("waiter 2: q=%d err=%v", q, err)
+			return
+		}
+		record(2)
+		time.Sleep(15 * time.Millisecond)
+		rel()
+	}()
+	// Wait until waiter 2 is queued
+	for lanes.Queued("m1") < 1 {
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Waiter 3 (cancels while queued)
+	ctx3, cancel3 := context.WithCancel(ctx)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, _, err := lanes.Acquire(ctx3, "m1", 1); err == nil {
+			t.Errorf("expected waiter 3 to be cancelled")
+		}
+	}()
+	for lanes.Queued("m1") < 2 {
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Waiter 4 (queued behind waiter 3)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		q, rel, err := lanes.Acquire(ctx, "m1", 1)
+		if err != nil || q <= 0 {
+			t.Errorf("waiter 4: q=%d err=%v", q, err)
+			return
+		}
+		record(4)
+		rel()
+	}()
+	for lanes.Queued("m1") < 3 {
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Snapshot should show busy=1, limit=1, queued=3
+	snap := lanes.Snapshot()
+	if len(snap) != 1 || snap[0].ModelKey != "m1" || snap[0].Busy != 1 || snap[0].Limit != 1 || snap[0].Queued != 3 {
+		t.Fatalf("unexpected lane snapshot: %+v", snap)
+	}
+
+	// Cancel waiter 3 before releasing slot 1
+	cancel3()
+	for lanes.Queued("m1") != 2 {
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	time.Sleep(10 * time.Millisecond)
+	rel1()
+	wg.Wait()
+
+	if len(order) != 2 || order[0] != 2 || order[1] != 4 {
+		t.Fatalf("expected strict FIFO order [2 4], got %v", order)
+	}
+	if lanes.InFlight("m1") != 0 || lanes.Queued("m1") != 0 || len(lanes.Snapshot()) != 0 {
+		t.Fatalf("expected clean zero state after completion: inFlight=%d queued=%d snap=%+v", lanes.InFlight("m1"), lanes.Queued("m1"), lanes.Snapshot())
+	}
+
+	// 3. Stress test: 16 concurrent acquires with limit=3 -> maxObservedInFlight <= 3
+	var activeMu sync.Mutex
+	active, maxActive := 0, 0
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, rel, err := lanes.Acquire(ctx, "stress", 3)
+			if err != nil {
+				t.Errorf("stress acquire: %v", err)
+				return
+			}
+			activeMu.Lock()
+			active++
+			if active > maxActive {
+				maxActive = active
+			}
+			activeMu.Unlock()
+
+			time.Sleep(12 * time.Millisecond)
+
+			activeMu.Lock()
+			active--
+			activeMu.Unlock()
+			rel()
+		}()
+	}
+	wg.Wait()
+	if maxActive > 3 || maxActive == 0 {
+		t.Fatalf("expected 1 <= maxActive <= 3, got %d", maxActive)
+	}
+}
+
+func TestGatewayMaxConcurrencyStreamingAndQueuedMsTrace(t *testing.T) {
+	var inFlightMu sync.Mutex
+	inFlight, maxInFlight := 0, 0
+
+	mockUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inFlightMu.Lock()
+		inFlight++
+		if inFlight > maxInFlight {
+			maxInFlight = inFlight
+		}
+		inFlightMu.Unlock()
+		defer func() {
+			inFlightMu.Lock()
+			inFlight--
+			inFlightMu.Unlock()
+		}()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"cmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"m-capped\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":null}]}\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		time.Sleep(40 * time.Millisecond)
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"cmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"m-capped\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer mockUp.Close()
+
+	tracePath := filepath.Join(t.TempDir(), "conc_trace.jsonl")
+	gw, err := NewServer(&Config{
+		DefaultTrialID: "tr_conc",
+		TracePath:      tracePath,
+		Upstream: UpstreamConfig{
+			Protocol:       ProtocolOpenAIChat,
+			BaseURL:        mockUp.URL,
+			Model:          "m-capped",
+			MaxConcurrency: 1,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer gw.Close()
+	gwSrv := httptest.NewServer(gw)
+	defer gwSrv.Close()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp := postJSON(t, gwSrv.URL+"/v1/chat/completions", `{"model":"m-capped","stream":true,"messages":[{"role":"user","content":"hi"}]}`, nil)
+			_, _ = io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("expected 200, got %d", resp.StatusCode)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if maxInFlight != 1 {
+		t.Fatalf("expected upstream max in-flight == 1 under max_concurrency=1, got %d", maxInFlight)
+	}
+	recs := readTraceRecords(t, tracePath)
+	if len(recs) != 3 {
+		t.Fatalf("expected 3 trace records, got %d", len(recs))
+	}
+	queuedCount := 0
+	for _, r := range recs {
+		if r.QueuedMs > 0 {
+			queuedCount++
+		}
+	}
+	if queuedCount < 2 {
+		t.Fatalf("expected >=2 queued turns with queued_ms>0, got %d (%+v)", queuedCount, recs)
+	}
+}
+
+func TestDiscoverModelsAndProbeProtocols(t *testing.T) {
+	mockProvider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			// Require Anthropic x-api-key header to verify Bearer -> x-api-key fallback!
+			if r.Header.Get("x-api-key") != "secret-key" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"message":"use x-api-key"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"deepseek-r1","owned_by":"deepseek","display_name":"DeepSeek R1"},{"id":"gpt-5","owned_by":"openai"}]}`))
+
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"deepseek-r1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+
+		case "/v1/responses":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"thinking\"}\n\n")
+			_, _ = fmt.Fprint(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n")
+			_, _ = fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":10,\"output_tokens_details\":{\"reasoning_tokens\":6}}}}\n\n")
+
+		case "/v1/messages":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"message":"anthropic endpoint not enabled"}}`))
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockProvider.Close()
+
+	// 1. DiscoverModels with Anthropic auth fallback
+	disc := DiscoverModels(context.Background(), mockProvider.Client(), DiscoverModelsRequest{
+		BaseURL: mockProvider.URL + "/v1",
+		APIKey:  "secret-key",
+	})
+	if !disc.OK || len(disc.Models) != 2 || disc.Models[0].ID != "deepseek-r1" {
+		t.Fatalf("unexpected discover result: %+v", disc)
+	}
+
+	// 2. ProbeProtocols auto across all 3 protocols in parallel
+	probe := ProbeProtocols(context.Background(), mockProvider.Client(), ProbeRequest{
+		BaseURL:       mockProvider.URL + "/v1",
+		APIKey:        "secret-key",
+		UpstreamModel: "deepseek-r1",
+		Protocol:      "auto",
+	})
+	if !probe.OK || probe.RecommendedProtocol != "openai_chat" {
+		t.Fatalf("unexpected probe summary: %+v", probe)
+	}
+	if len(probe.SupportedProtocols) != 2 || probe.SupportedProtocols[0] != "openai_chat" || probe.SupportedProtocols[1] != "openai_responses" {
+		t.Fatalf("unexpected supported protocols: %+v", probe.SupportedProtocols)
+	}
+	if len(probe.Results) != 3 {
+		t.Fatalf("expected 3 protocol probe results, got %d", len(probe.Results))
+	}
+	if !probe.Results[0].Supported || probe.Results[0].TTFTMS <= 0 {
+		t.Fatalf("expected openai_chat supported with ttft>0: %+v", probe.Results[0])
+	}
+	if !probe.Results[1].Supported || !probe.Results[1].HasReasoning {
+		t.Fatalf("expected openai_responses supported with has_reasoning=true: %+v", probe.Results[1])
+	}
+	if probe.Results[2].Supported || probe.Results[2].StatusCode != http.StatusNotFound {
+		t.Fatalf("expected anthropic_messages unsupported 404: %+v", probe.Results[2])
 	}
 }

@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -276,6 +277,7 @@ func resolveSlotUpstream(
 			baseURL = "https://api.openai.com/v1"
 		}
 	}
+	baseURL = rewriteLoopbackForDocker(baseURL)
 
 	inlineAPIKey := getString(spec, "api_key")
 	apiKeyEnv := getString(spec, "api_key_env")
@@ -317,15 +319,42 @@ func resolveSlotUpstream(
 	}
 
 	stripPatterns = getStringSlice(spec, "strip_server_tools")
+	maxConcurrency := getInt(spec, "max_concurrency")
 
 	upstream = gateway.UpstreamConfig{
-		Protocol:  proto,
-		BaseURL:   baseURL,
-		APIKey:    inlineAPIKey,
-		APIKeyEnv: apiKeyEnv,
-		Model:     upstreamModel,
+		Protocol:       proto,
+		BaseURL:        baseURL,
+		APIKey:         inlineAPIKey,
+		APIKeyEnv:      apiKeyEnv,
+		Model:          upstreamModel,
+		MaxConcurrency: maxConcurrency,
 	}
 	return upstream, pricing, provider, secretEnvName, secretEnvVal, stripPatterns, nil
+}
+
+// rewriteLoopbackForDocker rewrites 127.0.0.1 / localhost hostnames to host.docker.internal
+// so user-entered loopback URLs (e.g. http://127.0.0.1:3425/v1) work transparently from
+// both host probes and Docker model-gateway sidecar containers.
+func rewriteLoopbackForDocker(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return trimmed
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "127.0.0.1" && host != "localhost" {
+		return trimmed
+	}
+	port := u.Port()
+	if port != "" {
+		u.Host = "host.docker.internal:" + port
+	} else {
+		u.Host = "host.docker.internal"
+	}
+	return u.String()
 }
 
 func parseModelPricingMap(pMap map[string]any) gateway.ModelPricing {
@@ -389,4 +418,19 @@ func orderedSlotKeys(a map[string]*domain.Asset, b map[string]string) []string {
 	}
 	sort.Strings(rest)
 	return append(out, rest...)
+}
+
+func gatewayHasConcurrencyLimit(cfg *gateway.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	if cfg.Upstream.MaxConcurrency > 0 {
+		return true
+	}
+	for _, r := range cfg.Routes {
+		if r.MaxConcurrency > 0 {
+			return true
+		}
+	}
+	return false
 }

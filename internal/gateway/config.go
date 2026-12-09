@@ -33,6 +33,7 @@ func (p Protocol) Valid() bool {
 type Config struct {
 	ListenAddr      string                    `yaml:"listen_addr" json:"listen_addr"`
 	DefaultTrialID  string                    `yaml:"default_trial_id" json:"default_trial_id"`
+	CoordinatorURL  string                    `yaml:"coordinator_url,omitempty" json:"coordinator_url,omitempty"`
 	TracePath       string                    `yaml:"trace_path" json:"trace_path"`
 	TraceDir        string                    `yaml:"trace_dir" json:"trace_dir"`
 	PreviewMaxChars int                       `yaml:"preview_max_chars" json:"preview_max_chars"`
@@ -57,6 +58,7 @@ type UpstreamConfig struct {
 	AnthropicVersion string            `yaml:"anthropic_version" json:"anthropic_version"`
 	Headers          map[string]string `yaml:"headers" json:"headers"`
 	TimeoutSec       int               `yaml:"timeout_sec" json:"timeout_sec"`
+	MaxConcurrency   int               `yaml:"max_concurrency,omitempty" json:"max_concurrency,omitempty"`
 }
 
 // ResolvedAPIKey returns the effective API key, expanding environment variables if needed.

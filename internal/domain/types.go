@@ -348,6 +348,7 @@ type TraceEvent struct {
 	IsAuxiliary      bool              `json:"is_auxiliary,omitempty"`
 	PromptMutations  []string          `json:"prompt_mutations,omitempty"`
 	StrippedTools    []string          `json:"stripped_tools,omitempty"`
+	QueuedMS         int64             `json:"queued_ms,omitempty"`
 	TTFTMS             int64             `json:"ttft_ms,omitempty"`
 	TPS                float64           `json:"tps,omitempty"`
 	InputTokens        int               `json:"input_tokens,omitempty"`

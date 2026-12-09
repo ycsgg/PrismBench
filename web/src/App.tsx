@@ -6,6 +6,7 @@ import type {
   DockKind,
   ExperimentConfig,
   Job,
+  ModelAssetPayload,
   NavView,
   RunMode,
   ThemeMode,
@@ -16,7 +17,9 @@ import {
   cancelJob,
   createBenchmarkGroup,
   createJob,
+  createModelAsset,
   deleteBenchmarkGroup,
+  deleteModelAsset,
   fetchAllAssets,
   fetchJobDetail,
   fetchJobs,
@@ -26,6 +29,7 @@ import {
   listBenchmarkGroups,
   subscribeJobEvents,
   updateBenchmarkGroup,
+  updateModelAsset,
 } from './utils/apiClient';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
@@ -196,6 +200,44 @@ export const App: React.FC = () => {
   const handleDeleteBenchmarkGroup = useCallback(async (id: string) => {
     await deleteBenchmarkGroup(id);
     setBenchmarkGroups((prev) => prev.filter((g) => g.id !== id));
+  }, []);
+
+  const handleSaveModelAsset = useCallback(
+    async (payload: ModelAssetPayload, editingId?: string) => {
+      if (editingId) {
+        const updated = await updateModelAsset(editingId, payload);
+        setCatalog((prev) => ({
+          ...prev,
+          model: prev.model.map((m) => (m.id === updated.id ? updated : m)),
+        }));
+      } else {
+        const created = await createModelAsset(payload);
+        setCatalog((prev) => ({
+          ...prev,
+          model: [created, ...prev.model.filter((m) => m.id !== created.id)],
+        }));
+      }
+      // Background re-sync for authoritative catalog order & digests
+      void fetchAllAssets()
+        .then((assetsData) => setCatalog(assetsData))
+        .catch(() => {});
+    },
+    []
+  );
+
+  const handleDeleteModelAsset = useCallback(async (id: string) => {
+    await deleteModelAsset(id);
+    setCatalog((prev) => ({
+      ...prev,
+      model: prev.model.filter((m) => m.id !== id),
+    }));
+    setBuilderConfig((prev) => ({
+      ...prev,
+      sweep: {
+        ...prev.sweep,
+        model: prev.sweep.model.filter((mid) => mid !== id),
+      },
+    }));
   }, []);
 
   useEffect(() => {
@@ -421,6 +463,8 @@ export const App: React.FC = () => {
               benchmarkGroups={benchmarkGroups}
               onSaveBenchmarkGroup={handleSaveBenchmarkGroup}
               onDeleteBenchmarkGroup={handleDeleteBenchmarkGroup}
+              onSaveModelAsset={handleSaveModelAsset}
+              onDeleteModelAsset={handleDeleteModelAsset}
             />
           )}
 
@@ -435,6 +479,7 @@ export const App: React.FC = () => {
               benchmarkGroups={benchmarkGroups}
               onSaveBenchmarkGroup={handleSaveBenchmarkGroup}
               onDeleteBenchmarkGroup={handleDeleteBenchmarkGroup}
+              onSaveModelAsset={handleSaveModelAsset}
             />
           )}
 

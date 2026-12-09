@@ -42,12 +42,58 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {/* Brand Header: ONLY Logo + PrismBench */}
         <div className="px-4 h-[58px] border-b border-[var(--pb-border)] flex items-center gap-3">
           <div className="w-9 h-9 rounded-lg bg-blue-600 flex items-center justify-center shrink-0">
-            <svg viewBox="0 0 32 32" className="w-5 h-5">
+            <svg viewBox="0 0 32 32" className="w-8 h-8" aria-hidden="true">
+              {/* Subtle internal refracted beam */}
               <polygon
-                points="16,5 26,24 6,24"
+                points="9.7,16.25 18.9,14.4 20.6,17.5"
+                fill="#ffffff"
+                fillOpacity="0.22"
+              />
+              {/* Incoming light ray */}
+              <line
+                x1="2.8"
+                y1="18.6"
+                x2="9.7"
+                y2="16.25"
+                stroke="#ffffff"
+                strokeOpacity="0.95"
+                strokeWidth="1.55"
+                strokeLinecap="round"
+              />
+              {/* Dispersed outgoing rays */}
+              <line
+                x1="18.9"
+                y1="14.4"
+                x2="29.0"
+                y2="12.6"
+                stroke="#ffffff"
+                strokeWidth="1.45"
+                strokeLinecap="round"
+              />
+              <line
+                x1="19.7"
+                y1="16.0"
+                x2="29.2"
+                y2="16.6"
+                stroke="#bae6fd"
+                strokeWidth="1.45"
+                strokeLinecap="round"
+              />
+              <line
+                x1="20.6"
+                y1="17.5"
+                x2="28.8"
+                y2="20.6"
+                stroke="#7dd3fc"
+                strokeWidth="1.45"
+                strokeLinecap="round"
+              />
+              {/* Crisp white prism */}
+              <polygon
+                points="14.8,7.2 23.6,22.8 6.0,22.8"
                 fill="none"
                 stroke="#ffffff"
-                strokeWidth="2.4"
+                strokeWidth="2.15"
                 strokeLinejoin="round"
               />
             </svg>

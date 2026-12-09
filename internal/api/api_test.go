@@ -1123,3 +1123,352 @@ sweep:
 		t.Fatalf("unexpected json export snapshot: %+v", snap)
 	}
 }
+
+type apiRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f apiRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestModelCRUDYAMLAndKeepExistingAPIKey(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.OpenSQLite(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	art, err := store.NewArtifactStore(filepath.Join(dir, "runs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bus := NewEventBus()
+	sched := NewScheduler(st, art, bus, NewDryRunRunner(1*time.Millisecond))
+	srv := NewServer(ServerConfig{
+		Version:      "test",
+		WorkspaceDir: dir,
+		Store:        st,
+		Artifacts:    art,
+		Scheduler:    sched,
+		Bus:          bus,
+	})
+	h := srv.Handler()
+
+	// 1. Invalid ID -> 400
+	badRec := doReq(h, http.MethodPost, "/api/v1/models", strings.NewReader(`{"id":"../bad"}`), "application/json")
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid model id, got %d", badRec.Code)
+	}
+
+	// 2. Create model -> 201 + YAML file written + visible in GET /models & GET /assets?kind=model
+	createBody := `{
+		"id": "custom-deepseek",
+		"name": "Custom DeepSeek",
+		"description": "Local gateway",
+		"tags": ["local", "deepseek"],
+		"spec": {
+			"provider": "openai-compatible",
+			"upstream_protocol": "openai_chat",
+			"base_url": "http://127.0.0.1:3425/v1",
+			"api_key": "sk-super-secret",
+			"upstream_model": "deepseek-chat",
+			"max_concurrency": 4
+		}
+	}`
+	cRec := doReq(h, http.MethodPost, "/api/v1/models", strings.NewReader(createBody), "application/json")
+	if cRec.Code != http.StatusCreated {
+		t.Fatalf("create model failed: %d %s", cRec.Code, cRec.Body.String())
+	}
+	yamlPath := filepath.Join(dir, "adapters", "models", "custom-deepseek.yaml")
+	if _, err := os.Stat(yamlPath); err != nil {
+		t.Fatalf("expected model YAML written at %s: %v", yamlPath, err)
+	}
+
+	listRec := doReq(h, http.MethodGet, "/api/v1/models", nil, "")
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), "custom-deepseek") {
+		t.Fatalf("list models missing created model: %d %s", listRec.Code, listRec.Body.String())
+	}
+
+	// 3. Update model with keep_existing_api_key=true & empty api_key -> preserves sk-super-secret
+	updBody := `{
+		"name": "Custom DeepSeek v2",
+		"keep_existing_api_key": true,
+		"spec": {
+			"provider": "openai-compatible",
+			"upstream_protocol": "openai_responses",
+			"base_url": "http://127.0.0.1:3425/v1",
+			"api_key": "",
+			"upstream_model": "deepseek-chat",
+			"max_concurrency": 6
+		}
+	}`
+	uRec := doReq(h, http.MethodPut, "/api/v1/models/custom-deepseek", strings.NewReader(updBody), "application/json")
+	if uRec.Code != http.StatusOK {
+		t.Fatalf("update model failed: %d %s", uRec.Code, uRec.Body.String())
+	}
+	var updated domain.Asset
+	_ = json.Unmarshal(uRec.Body.Bytes(), &updated)
+	if updated.Spec["api_key"] != "sk-super-secret" {
+		t.Fatalf("expected existing api_key preserved, got %+v", updated.Spec["api_key"])
+	}
+
+	// 4. Update/Delete missing -> 404
+	if rec := doReq(h, http.MethodPut, "/api/v1/models/no-such-model", strings.NewReader(`{"name":"X"}`), "application/json"); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 updating missing model, got %d", rec.Code)
+	}
+	if rec := doReq(h, http.MethodDelete, "/api/v1/models/no-such-model", nil, ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 deleting missing model, got %d", rec.Code)
+	}
+
+	// 5. Delete model -> 200 + removes YAML & SQLite
+	dRec := doReq(h, http.MethodDelete, "/api/v1/models/custom-deepseek", nil, "")
+	if dRec.Code != http.StatusOK {
+		t.Fatalf("delete model failed: %d %s", dRec.Code, dRec.Body.String())
+	}
+	if _, err := os.Stat(yamlPath); !os.IsNotExist(err) {
+		t.Fatalf("expected YAML removed on delete, err=%v", err)
+	}
+}
+
+func TestModelDiscoverAndProbeEndpoints(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.OpenSQLite(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	art, err := store.NewArtifactStore(filepath.Join(dir, "runs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bus := NewEventBus()
+	sched := NewScheduler(st, art, bus, NewDryRunRunner(1*time.Millisecond))
+
+	mockClient := &http.Client{
+		Transport: apiRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			hdr := make(http.Header)
+			switch r.URL.Path {
+			case "/v1/models":
+				hdr.Set("Content-Type", "application/json")
+				return &http.Response{StatusCode: 200, Header: hdr, Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"demo-model","owned_by":"local"}]}`))}, nil
+			case "/v1/chat/completions":
+				hdr.Set("Content-Type", "text/event-stream")
+				return &http.Response{StatusCode: 200, Header: hdr, Body: io.NopCloser(strings.NewReader("data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"demo-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))}, nil
+			default:
+				hdr.Set("Content-Type", "application/json")
+				return &http.Response{StatusCode: 404, Header: hdr, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"not found"}}`))}, nil
+			}
+		}),
+	}
+	srv := NewServer(ServerConfig{
+		Version:         "test",
+		Store:           st,
+		Artifacts:       art,
+		Scheduler:       sched,
+		Bus:             bus,
+		ProbeHTTPClient: mockClient,
+	})
+	h := srv.Handler()
+
+	discRec := doReq(h, http.MethodPost, "/api/v1/models/discover", strings.NewReader(`{"base_url":"http://mock.local/v1","api_key":"k"}`), "application/json")
+	if discRec.Code != http.StatusOK || !strings.Contains(discRec.Body.String(), `"demo-model"`) {
+		t.Fatalf("discover endpoint failed: %d %s", discRec.Code, discRec.Body.String())
+	}
+
+	probeRec := doReq(h, http.MethodPost, "/api/v1/models/probe", strings.NewReader(`{"base_url":"http://mock.local/v1","api_key":"k","upstream_model":"demo-model","protocol":"auto"}`), "application/json")
+	if probeRec.Code != http.StatusOK || !strings.Contains(probeRec.Body.String(), `"recommended_protocol":"openai_chat"`) {
+		t.Fatalf("probe endpoint failed: %d %s", probeRec.Code, probeRec.Body.String())
+	}
+}
+
+func TestModelLeasesCrossTrialStressCancelAndTrialCleanup(t *testing.T) {
+	srv, _, cleanup := newTestServer(t, 1*time.Millisecond)
+	defer cleanup()
+	h := srv.Handler()
+
+	// Empty status returns [] (never null)
+	emptyStatus := doReq(h, http.MethodGet, "/api/v1/runtime/model-leases/status", nil, "")
+	if emptyStatus.Code != http.StatusOK || strings.Contains(emptyStatus.Body.String(), `"items":null`) {
+		t.Fatalf("unexpected empty lease status: %d %s", emptyStatus.Code, emptyStatus.Body.String())
+	}
+
+	// 1. Stress test: 16 concurrent acquires with limit=3 via HTTP endpoints -> maxObservedInFlight <= 3
+	var mu sync.Mutex
+	inFlight, maxInFlight := 0, 0
+	var wg sync.WaitGroup
+
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			body, _ := json.Marshal(map[string]any{
+				"model_key": "deepseek-flash",
+				"limit":     3,
+				"trial_id":  "tr_stress",
+			})
+			rec := doReq(h, http.MethodPost, "/api/v1/runtime/model-leases/acquire", bytes.NewReader(body), "application/json")
+			if rec.Code != http.StatusOK {
+				t.Errorf("acquire %d failed: %d %s", idx, rec.Code, rec.Body.String())
+				return
+			}
+			var acq struct {
+				LeaseID string `json:"lease_id"`
+			}
+			_ = json.Unmarshal(rec.Body.Bytes(), &acq)
+
+			mu.Lock()
+			inFlight++
+			if inFlight > maxInFlight {
+				maxInFlight = inFlight
+			}
+			mu.Unlock()
+
+			time.Sleep(15 * time.Millisecond)
+
+			mu.Lock()
+			inFlight--
+			mu.Unlock()
+
+			relBody, _ := json.Marshal(map[string]any{"lease_id": acq.LeaseID})
+			relRec := doReq(h, http.MethodPost, "/api/v1/runtime/model-leases/release", bytes.NewReader(relBody), "application/json")
+			if relRec.Code != http.StatusOK {
+				t.Errorf("release %d failed: %d", idx, relRec.Code)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if maxInFlight > 3 || maxInFlight == 0 {
+		t.Fatalf("expected 1 <= maxInFlight <= 3, got %d", maxInFlight)
+	}
+	if srv.LeaseManager().ActiveCount() != 0 {
+		t.Fatalf("expected 0 active leases after stress test, got %d", srv.LeaseManager().ActiveCount())
+	}
+
+	// 2. Verify ReleaseTrialLeases immediately wakes a queued waiter + cancelled waiter unblocks cleanly
+	lease1, _, err := srv.LeaseManager().Acquire(context.Background(), "m-crash", 1, "tr_crashed", 60)
+	if err != nil || lease1 == "" {
+		t.Fatalf("acquire crashed trial lease: %v", err)
+	}
+
+	cancelCtx, cancelWaiter := context.WithCancel(context.Background())
+	cancelledDone := make(chan error, 1)
+	go func() {
+		_, _, err := srv.LeaseManager().Acquire(cancelCtx, "m-crash", 1, "tr_cancelled", 60)
+		cancelledDone <- err
+	}()
+
+	woken := make(chan string, 1)
+	go func() {
+		id, _, err := srv.LeaseManager().Acquire(context.Background(), "m-crash", 1, "tr_next", 60)
+		if err == nil {
+			woken <- id
+		}
+	}()
+
+	// Wait until both are queued and check /status endpoint
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := srv.LeaseManager().Snapshot()
+		if len(snap) == 1 && snap[0].Busy == 1 && snap[0].Queued == 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	statusRec := doReq(h, http.MethodGet, "/api/v1/runtime/model-leases/status", nil, "")
+	if statusRec.Code != http.StatusOK || !strings.Contains(statusRec.Body.String(), `"m-crash"`) || !strings.Contains(statusRec.Body.String(), `"queued":2`) {
+		t.Fatalf("expected live status showing busy=1 queued=2, got %s", statusRec.Body.String())
+	}
+
+	// Cancel middle waiter
+	cancelWaiter()
+	select {
+	case err := <-cancelledDone:
+		if err == nil {
+			t.Fatalf("expected cancelled waiter to return error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("cancelled waiter did not unblock")
+	}
+
+	// Crash cleanup releases tr_crashed's lease -> tr_next immediately wakes up!
+	if n := srv.LeaseManager().ReleaseTrialLeases("tr_crashed"); n != 1 {
+		t.Fatalf("expected 1 lease released for tr_crashed, got %d", n)
+	}
+	select {
+	case nextID := <-woken:
+		srv.LeaseManager().Release(nextID)
+	case <-time.After(2 * time.Second):
+		t.Fatalf("queued waiter tr_next did not wake up after ReleaseTrialLeases")
+	}
+}
+
+type liveCountersRunner struct {
+	emittedReady chan struct{}
+	unblock      chan struct{}
+}
+
+func (r *liveCountersRunner) RunTrial(_ context.Context, _ *domain.Job, trial *domain.Trial, emit func(domain.TraceEvent)) (*TrialRunResult, error) {
+	emit(domain.TraceEvent{
+		Seq: 1, Stream: domain.StreamLLM, Turn: 1,
+		InputTokens: 1000, OutputTokens: 200, CachedTokens: 300,
+		CostNative: 0.05, Currency: "USD", CostUSD: 0.05,
+		TTFTMS: 120, DurationMS: 1120,
+		ToolCalls: []domain.ToolCallSummary{{ID: "tc1", Name: "bash"}},
+	})
+	emit(domain.TraceEvent{
+		Seq: 2, Stream: domain.StreamNet, Action: "allow", DurationMS: 20,
+	})
+	emit(domain.TraceEvent{
+		Seq: 3, Stream: domain.StreamLLM, Turn: 2,
+		InputTokens: 1500, OutputTokens: 300, CachedTokens: 500,
+		CostNative: 0.07, Currency: "USD", CostUSD: 0.07,
+		TTFTMS: 180, DurationMS: 1180,
+	})
+	close(r.emittedReady)
+	<-r.unblock
+	return &TrialRunResult{
+		Turns: 2, InputTokens: 2500, OutputTokens: 500, CachedTokens: 800,
+		CostNative: 0.12, Currency: "USD", CostUSD: 0.12,
+		DurationMS: 2500, AvgTTFTMS: 150, TPS: 250, ToolCalls: 1, NetRequests: 1,
+		Reward: &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
+	}, nil
+}
+
+func TestLiveRunningTrialTelemetryCounters(t *testing.T) {
+	srv, sched, cleanup := newTestServer(t, 1*time.Millisecond)
+	defer cleanup()
+	h := srv.Handler()
+
+	runner := &liveCountersRunner{
+		emittedReady: make(chan struct{}),
+		unblock:      make(chan struct{}),
+	}
+	sched.RegisterRunner("live_counters", runner)
+
+	payload := []byte(`{"mode":"live_counters","spec":{"version":"0.2","name":"live-tally","sweep":{"model":["m1"]}}}`)
+	rec := doReq(h, http.MethodPost, "/api/v1/jobs", bytes.NewReader(payload), "application/json")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create job failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		ID     string         `json:"id"`
+		Trials []domain.Trial `json:"trials"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+
+	// Wait for mid-trial events to be emitted while trial is STILL RUNNING!
+	<-runner.emittedReady
+
+	liveRec := doReq(h, http.MethodGet, "/api/v1/trials/"+created.Trials[0].ID, nil, "")
+	if liveRec.Code != http.StatusOK {
+		t.Fatalf("get running trial failed: %d", liveRec.Code)
+	}
+	var liveTrial domain.Trial
+	_ = json.Unmarshal(liveRec.Body.Bytes(), &liveTrial)
+	if liveTrial.Status != domain.StatusRunning {
+		t.Fatalf("expected trial still running, got %q", liveTrial.Status)
+	}
+	if liveTrial.Turns != 2 || liveTrial.InputTokens != 2500 || liveTrial.OutputTokens != 500 || liveTrial.NetRequests != 1 || liveTrial.CostNative <= 0 || liveTrial.AvgTTFTMS != 150 || liveTrial.TPS != 250 {
+		t.Fatalf("expected live running trial counters populated before completion, got %+v", liveTrial)
+	}
+
+	close(runner.unblock)
+	sched.Wait()
+}

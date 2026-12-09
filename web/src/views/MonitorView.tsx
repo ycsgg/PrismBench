@@ -26,6 +26,7 @@ import type {
   Deliverable,
   DisplayTrialStatus,
   Job,
+  ModelLeaseStatus,
   Observation,
   TraceEvent,
   Trial,
@@ -34,6 +35,7 @@ import {
   createTrialObservation,
   fetchTrialTraces,
   formatNativeCost,
+  getModelLeaseStatus,
   getTrialDeliverables,
   getTrialDisplayStatus,
   getTrialObservations,
@@ -143,7 +145,41 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   const [submittingObs, setSubmittingObs] = useState(false);
   const [obsError, setObsError] = useState<string | null>(null);
 
+  // Model Gateway concurrency lease pool status
+  const [modelLeases, setModelLeases] = useState<ModelLeaseStatus[]>([]);
+
   const job = jobs.find((j) => j.id === selectedJobId) ?? jobs[0] ?? null;
+  const anyJobRunning = useMemo(
+    () => jobs.some((j) => j.status === 'running' || j.status === 'pending'),
+    [jobs]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const pollLeases = async () => {
+      try {
+        const items = await getModelLeaseStatus();
+        if (!cancelled) {
+          setModelLeases(items.filter((it) => it.busy > 0 || it.queued > 0));
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    };
+    void pollLeases();
+    if (!anyJobRunning) {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = window.setInterval(() => {
+      void pollLeases();
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [anyJobRunning, job?.id]);
 
   const drawerTrial = useMemo(
     () => (drawerTrialId ? trials.find((tr) => tr.id === drawerTrialId) ?? null : null),
@@ -363,6 +399,34 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
 
   return (
     <div className="space-y-4">
+      {/* Compact Model Concurrency Pool Status Strip (only shown when models have active/queued leases) */}
+      {modelLeases.length > 0 && (
+        <div className="surface-card rounded-xl px-4 py-2.5 flex flex-wrap items-center gap-2.5 text-[12px]">
+          <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-700 dark:text-indigo-300 shrink-0">
+            <Cpu className="w-3.5 h-3.5" />
+            {t.monitor.modelPoolTitle}:
+          </span>
+          {modelLeases.map((lease) => (
+            <span
+              key={lease.model_key}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-indigo-200 dark:border-indigo-800 bg-indigo-50/60 dark:bg-indigo-950/40 font-mono text-[11.5px] tabular-nums"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-indigo-600 animate-pulse shrink-0" />
+              <span className="font-semibold text-[var(--pb-text)]">{lease.model_key}:</span>
+              <span className="text-indigo-700 dark:text-indigo-300 font-semibold">
+                {lease.busy} / {lease.limit > 0 ? lease.limit : t.monitor.unlimitedShort}{' '}
+                {t.monitor.inFlightSuffix}
+              </span>
+              {lease.queued > 0 && (
+                <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/70 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 font-semibold text-[10.5px]">
+                  {t.monitor.queuedPrefix} {lease.queued}
+                </span>
+              )}
+            </span>
+          ))}
+        </div>
+      )}
+
       {/* Job Selector & Stacked Progress Bar */}
       <div className="surface-card rounded-xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">

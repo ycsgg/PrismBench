@@ -24,13 +24,16 @@ type OracleRunnerFunc func(ctx context.Context, taskDir string) (any, error)
 
 // ServerConfig configures the PrismBench HTTP API & SSE server.
 type ServerConfig struct {
-	Version      string
-	WebDistDir   string
-	Store        *store.Store
-	Artifacts    *store.ArtifactStore
-	Scheduler    *Scheduler
-	Bus          *EventBus
-	OracleRunner OracleRunnerFunc
+	Version         string
+	WebDistDir      string
+	WorkspaceDir    string
+	Store           *store.Store
+	Artifacts       *store.ArtifactStore
+	Scheduler       *Scheduler
+	Bus             *EventBus
+	LeaseManager    *LeaseManager
+	ProbeHTTPClient *http.Client
+	OracleRunner    OracleRunnerFunc
 }
 
 // Server exposes the PrismBench v1 REST + SSE API and optional static WebUI assets.
@@ -38,10 +41,13 @@ type Server struct {
 	version      string
 	startedAt    time.Time
 	webDistDir   string
+	workspaceDir string
 	store        *store.Store
 	artifacts    *store.ArtifactStore
 	scheduler    *Scheduler
 	bus          *EventBus
+	leases       *LeaseManager
+	probeClient  *http.Client
 	oracleRunner OracleRunnerFunc
 	mux          *http.ServeMux
 }
@@ -52,19 +58,31 @@ func NewServer(cfg ServerConfig) *Server {
 	if ver == "" {
 		ver = "0.1.0-phase0"
 	}
+	leases := cfg.LeaseManager
+	if leases == nil {
+		leases = NewLeaseManager()
+	}
 	s := &Server{
 		version:      ver,
 		startedAt:    time.Now().UTC(),
 		webDistDir:   cfg.WebDistDir,
+		workspaceDir: cfg.WorkspaceDir,
 		store:        cfg.Store,
 		artifacts:    cfg.Artifacts,
 		scheduler:    cfg.Scheduler,
 		bus:          cfg.Bus,
+		leases:       leases,
+		probeClient:  cfg.ProbeHTTPClient,
 		oracleRunner: cfg.OracleRunner,
 		mux:          http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
+}
+
+// LeaseManager exposes the cross-trial model concurrency lease coordinator.
+func (s *Server) LeaseManager() *LeaseManager {
+	return s.leases
 }
 
 // Handler returns the root http.Handler wrapped with CORS headers.
@@ -82,6 +100,19 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/assets/{kind}/{id}", s.handleGetAsset)
 	s.mux.HandleFunc("PUT /api/v1/assets/{kind}/{id}", s.handleUpdateAsset)
 	s.mux.HandleFunc("DELETE /api/v1/assets/{kind}/{id}", s.handleDeleteAsset)
+
+	// Web-editable Model Gateway Management (CRUD + Discovery + Protocol Probe)
+	s.mux.HandleFunc("GET /api/v1/models", s.handleListModels)
+	s.mux.HandleFunc("POST /api/v1/models", s.handleCreateModel)
+	s.mux.HandleFunc("PUT /api/v1/models/{id}", s.handleUpdateModel)
+	s.mux.HandleFunc("DELETE /api/v1/models/{id}", s.handleDeleteModel)
+	s.mux.HandleFunc("POST /api/v1/models/discover", s.handleDiscoverModels)
+	s.mux.HandleFunc("POST /api/v1/models/probe", s.handleProbeModels)
+
+	// Cross-Trial Model Concurrency Lease Coordinator
+	s.mux.HandleFunc("POST /api/v1/runtime/model-leases/acquire", s.handleAcquireModelLease)
+	s.mux.HandleFunc("POST /api/v1/runtime/model-leases/release", s.handleReleaseModelLease)
+	s.mux.HandleFunc("GET /api/v1/runtime/model-leases/status", s.handleModelLeaseStatus)
 
 	// PrismBench-managed Benchmark Groups (stored in SQLite, independent of task.toml)
 	s.mux.HandleFunc("GET /api/v1/benchmark-groups", s.handleListBenchmarkGroups)

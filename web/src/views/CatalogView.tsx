@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   CheckCircle2,
   Cpu,
   FileCode2,
@@ -11,13 +12,17 @@ import {
   Pencil,
   Plus,
   Search,
+  Trash2,
   X,
+  XCircle,
 } from 'lucide-react';
 import type {
   AssetEnvelope,
   BenchmarkGroup,
   BenchmarkGroupInput,
   DockKind,
+  ModelAssetPayload,
+  ModelProbeResponse,
 } from '../types/prism';
 import { DOCK_META, DOCK_ORDER } from '../data/dockMeta';
 import {
@@ -32,9 +37,11 @@ import {
   getModelSlotsFromHarness,
   getNetProfileMode,
   getNetSwitches,
+  probeModelProtocol,
 } from '../utils/apiClient';
 import { extractTagCounts, filterAssets } from '../utils/assetGroups';
 import { BenchmarkGroupModal } from '../components/BenchmarkGroupModal';
+import { ModelEditorModal } from '../components/ModelEditorModal';
 import { ContainerBlock } from '../components/ContainerBlock';
 import { useI18n } from '../i18n';
 
@@ -45,6 +52,8 @@ interface CatalogViewProps {
   benchmarkGroups: BenchmarkGroup[];
   onSaveBenchmarkGroup: (payload: BenchmarkGroupInput, editingId?: string) => Promise<void>;
   onDeleteBenchmarkGroup: (id: string) => Promise<void>;
+  onSaveModelAsset: (payload: ModelAssetPayload, editingId?: string) => Promise<void>;
+  onDeleteModelAsset: (id: string) => Promise<void>;
 }
 
 export const CatalogView: React.FC<CatalogViewProps> = ({
@@ -54,6 +63,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   benchmarkGroups,
   onSaveBenchmarkGroup,
   onDeleteBenchmarkGroup,
+  onSaveModelAsset,
+  onDeleteModelAsset,
 }) => {
   const { t, dockShort } = useI18n();
   const items = catalog[activeDock] ?? [];
@@ -67,6 +78,13 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   const [viewModeByDock, setViewModeByDock] = useState<Partial<Record<DockKind, 'compact' | 'cards'>>>({});
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   const [editingGroup, setEditingGroup] = useState<BenchmarkGroup | null>(null);
+
+  // Model editor & live connectivity probe state
+  const [modelModalOpen, setModelModalOpen] = useState(false);
+  const [editingModel, setEditingModel] = useState<AssetEnvelope | null>(null);
+  const [probingModelId, setProbingModelId] = useState<string | null>(null);
+  const [probeByModelId, setProbeByModelId] = useState<Record<string, ModelProbeResponse>>({});
+  const [deletingModelId, setDeletingModelId] = useState<string | null>(null);
 
   // Reset filters when switching dock category
   useEffect(() => {
@@ -128,7 +146,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       case 'model': {
         const pricing = getModelPricing(asset);
         const provider = asString(spec.provider);
-        const proto = asString(spec.upstream_protocol);
+        const proto = asString(spec.protocol) || asString(spec.upstream_protocol);
         return {
           statusLabel: provider ? provider.toUpperCase() : undefined,
           badges: [
@@ -264,8 +282,21 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       </div>
 
       {items.length === 0 ? (
-        <div className="surface-card rounded-xl p-10 text-center text-[13.5px] text-[var(--pb-text-muted)]">
-          {t.catalog.noAssets}
+        <div className="surface-card rounded-xl p-10 text-center space-y-3">
+          <div className="text-[13.5px] text-[var(--pb-text-muted)]">{t.catalog.noAssets}</div>
+          {activeDock === 'model' && (
+            <button
+              type="button"
+              onClick={() => {
+                setEditingModel(null);
+                setModelModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-semibold cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              {t.modelEditor.btnAddModel}
+            </button>
+          )}
         </div>
       ) : (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
@@ -273,8 +304,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           <div className="xl:col-span-5 space-y-3">
             {/* Search & Filter Toolbar */}
             <div className="surface-card rounded-xl p-3 space-y-2.5">
-              <div className="flex items-center gap-2">
-                <div className="relative flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[140px]">
                   <Search className="w-3.5 h-3.5 text-[var(--pb-text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     type="text"
@@ -293,6 +324,19 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                     </button>
                   )}
                 </div>
+                {activeDock === 'model' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingModel(null);
+                      setModelModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[12px] font-semibold cursor-pointer shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    {t.modelEditor.btnAddModel}
+                  </button>
+                )}
                 <span className="font-mono text-[11.5px] px-2 py-1 rounded-md bg-[var(--pb-surface-2)] border border-[var(--pb-border)] text-[var(--pb-text-secondary)] shrink-0 tabular-nums">
                   {t.catalog.showingCount} {filteredItems.length} / {items.length}
                 </span>
@@ -553,9 +597,94 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                       </p>
                     )}
                   </div>
+
+                  {selectedAsset.kind === 'model' && (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={probingModelId === selectedAsset.id}
+                        onClick={async () => {
+                          const sp = asRecord(selectedAsset.spec);
+                          const bUrl = asString(sp.base_url);
+                          const upModel = asString(sp.upstream_model);
+                          if (!bUrl || !upModel) return;
+                          setProbingModelId(selectedAsset.id);
+                          try {
+                            const res = await probeModelProtocol({
+                              base_url: bUrl,
+                              upstream_model: upModel,
+                              api_key: asString(sp.api_key) || undefined,
+                              api_key_env: asString(sp.api_key_env) || undefined,
+                              model_id: selectedAsset.id,
+                              protocol: 'auto',
+                            });
+                            setProbeByModelId((prev) => ({
+                              ...prev,
+                              [selectedAsset.id]: res,
+                            }));
+                          } catch (err) {
+                            setProbeByModelId((prev) => ({
+                              ...prev,
+                              [selectedAsset.id]: {
+                                ok: false,
+                                results: [],
+                                error: err instanceof Error ? err.message : t.common.loadError,
+                              },
+                            }));
+                          } finally {
+                            setProbingModelId(null);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 disabled:opacity-50 text-blue-700 dark:text-blue-300 text-[12px] font-semibold cursor-pointer"
+                      >
+                        <Activity
+                          className={`w-3.5 h-3.5 ${
+                            probingModelId === selectedAsset.id ? 'animate-pulse' : ''
+                          }`}
+                        />
+                        {probingModelId === selectedAsset.id
+                          ? t.modelEditor.testing
+                          : t.modelEditor.btnTestConnectivity}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingModel(selectedAsset);
+                          setModelModalOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-indigo-500 text-[12px] font-semibold text-[var(--pb-text-secondary)] hover:text-indigo-700 cursor-pointer"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        {t.modelEditor.btnEdit}
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={deletingModelId === selectedAsset.id}
+                        onClick={async () => {
+                          setDeletingModelId(selectedAsset.id);
+                          try {
+                            await onDeleteModelAsset(selectedAsset.id);
+                          } finally {
+                            setDeletingModelId(null);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 disabled:opacity-50 text-rose-700 dark:text-rose-300 text-[12px] font-semibold cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        {t.modelEditor.btnDelete}
+                      </button>
+                    </div>
+                  )}
                 </div>
 
-                {selectedAsset.kind === 'model' && <ModelSpecInspector asset={selectedAsset} />}
+                {selectedAsset.kind === 'model' && (
+                  <ModelSpecInspector
+                    asset={selectedAsset}
+                    probeResult={probeByModelId[selectedAsset.id] ?? null}
+                  />
+                )}
                 {selectedAsset.kind === 'harness' && <HarnessSpecInspector asset={selectedAsset} />}
                 {selectedAsset.kind === 'prompt' && <PromptSpecInspector asset={selectedAsset} />}
                 {selectedAsset.kind === 'context' && <ContextSpecInspector asset={selectedAsset} />}
@@ -583,6 +712,13 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         onSave={onSaveBenchmarkGroup}
         onDelete={onDeleteBenchmarkGroup}
       />
+      <ModelEditorModal
+        open={modelModalOpen}
+        editingModel={editingModel}
+        onClose={() => setModelModalOpen(false)}
+        onSave={onSaveModelAsset}
+        onDelete={onDeleteModelAsset}
+      />
     </div>
   );
 };
@@ -591,16 +727,79 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 // Live Spec Inspectors (Defensive against Open YAML/JSON Shapes)
 // =========================================================================
 
-const ModelSpecInspector: React.FC<{ asset: AssetEnvelope }> = ({ asset }) => {
+const ModelSpecInspector: React.FC<{
+  asset: AssetEnvelope;
+  probeResult?: ModelProbeResponse | null;
+}> = ({ asset, probeResult }) => {
   const { t } = useI18n();
   const spec = asRecord(asset.spec);
+  const caps = asRecord(spec.capabilities);
   const pricing = getModelPricing(asset);
   const stripped = asStringArray(spec.strip_server_tools);
   const roleMap = getModelRoleMap(asset);
+  const protocol = asString(spec.protocol) || asString(spec.upstream_protocol) || '—';
+  const maxConc = asNumber(spec.max_concurrency, 0);
+  const supportedProtocols = asStringArray(caps.supported_protocols);
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+      {/* Inline Connectivity Probe Result */}
+      {probeResult && (
+        <div
+          className={`rounded-lg border p-3.5 space-y-2 ${
+            probeResult.ok
+              ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/50 dark:bg-emerald-950/30'
+              : 'border-amber-300 dark:border-amber-800 bg-amber-50/50 dark:bg-amber-950/30'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 text-[12.5px] font-bold">
+            <span
+              className={
+                probeResult.ok
+                  ? 'text-emerald-800 dark:text-emerald-300'
+                  : 'text-amber-900 dark:text-amber-200'
+              }
+            >
+              {probeResult.ok
+                ? t.modelEditor.probePassSummary
+                : probeResult.error || t.modelEditor.probeFailSummary}
+            </span>
+            {probeResult.recommended_protocol && (
+              <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-emerald-600 text-white">
+                {t.modelEditor.recommendedBadge}: {probeResult.recommended_protocol}
+              </span>
+            )}
+          </div>
+          {probeResult.results.length > 0 && (
+            <div className="flex flex-wrap gap-2 font-mono text-[11.5px]">
+              {probeResult.results.map((r) => (
+                <span
+                  key={r.protocol}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border ${
+                    r.supported
+                      ? 'bg-white dark:bg-slate-900 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-white/60 dark:bg-slate-900/60 border-[var(--pb-border)] text-[var(--pb-text-muted)]'
+                  }`}
+                >
+                  {r.supported ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                  ) : (
+                    <XCircle className="w-3.5 h-3.5 text-slate-400" />
+                  )}
+                  <span>{r.protocol}</span>
+                  {r.supported && (
+                    <span className="font-semibold">
+                      {r.ttft_ms ?? r.latency_ms ?? 0}ms
+                    </span>
+                  )}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         <div className="surface-panel rounded-lg p-3.5">
           <div className="text-[11.5px] text-[var(--pb-text-muted)]">{t.catalog.modelFields.provider}</div>
           <div className="font-mono text-[12.5px] font-bold mt-1">
@@ -609,9 +808,7 @@ const ModelSpecInspector: React.FC<{ asset: AssetEnvelope }> = ({ asset }) => {
         </div>
         <div className="surface-panel rounded-lg p-3.5">
           <div className="text-[11.5px] text-[var(--pb-text-muted)]">{t.catalog.modelFields.protocol}</div>
-          <div className="font-mono text-[12.5px] font-bold mt-1">
-            {asString(spec.upstream_protocol, '—')}
-          </div>
+          <div className="font-mono text-[12.5px] font-bold mt-1">{protocol}</div>
         </div>
         <div className="surface-panel rounded-lg p-3.5">
           <div className="text-[11.5px] text-[var(--pb-text-muted)]">{t.catalog.modelFields.upstream}</div>
@@ -619,7 +816,37 @@ const ModelSpecInspector: React.FC<{ asset: AssetEnvelope }> = ({ asset }) => {
             {asString(spec.upstream_model, '—')}
           </div>
         </div>
+        <div className="surface-panel rounded-lg p-3.5">
+          <div className="text-[11.5px] text-[var(--pb-text-muted)]">
+            {t.catalog.modelFields.maxConcurrency}
+          </div>
+          <div className="text-[12px] font-bold mt-1 text-indigo-700 dark:text-indigo-300">
+            {maxConc > 0
+              ? `${t.catalog.modelFields.concurrencyQueuedPrefix} ${maxConc} ${t.catalog.modelFields.concurrencyQueuedSuffix}`
+              : t.catalog.modelFields.concurrencyUnlimited}
+          </div>
+        </div>
       </div>
+
+      {supportedProtocols.length > 0 && (
+        <div className="surface-panel rounded-lg p-3.5 flex flex-wrap items-center gap-2">
+          <span className="text-[12px] font-semibold text-[var(--pb-text-muted)]">
+            {t.catalog.modelFields.supportedProtocols}:
+          </span>
+          {supportedProtocols.map((p) => (
+            <span
+              key={p}
+              className={`font-mono text-[11.5px] px-2 py-0.5 rounded border ${
+                p === protocol
+                  ? 'bg-indigo-50 dark:bg-indigo-950/60 border-indigo-300 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 font-semibold'
+                  : 'bg-[var(--pb-surface)] border-[var(--pb-border)] text-[var(--pb-text-secondary)]'
+              }`}
+            >
+              {p}
+            </span>
+          ))}
+        </div>
+      )}
 
       {/* Native Currency Pricing Breakdown */}
       {pricing && (

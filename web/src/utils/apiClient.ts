@@ -11,7 +11,11 @@ import type {
   DockKind,
   HarnessModelSlot,
   Job,
+  ModelAssetPayload,
+  ModelDiscoverResponse,
+  ModelLeaseStatus,
   ModelPricing,
+  ModelProbeResponse,
   NetMode,
   NetModulesConfig,
   NetSwitches,
@@ -371,6 +375,74 @@ export async function deleteBenchmarkGroup(
       method: 'DELETE',
     }
   );
+}
+
+// =========================================================================
+// Web Model Gateway Configuration (Discover, Probe & CRUD)
+// =========================================================================
+
+export async function discoverModels(payload: {
+  base_url: string;
+  api_key?: string;
+  api_key_env?: string;
+}): Promise<ModelDiscoverResponse> {
+  return apiJson<ModelDiscoverResponse>('/api/v1/models/discover', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function probeModelProtocol(payload: {
+  base_url: string;
+  api_key?: string;
+  api_key_env?: string;
+  upstream_model: string;
+  protocol?: 'auto' | 'openai_chat' | 'openai_responses' | 'anthropic_messages';
+  model_id?: string;
+}): Promise<ModelProbeResponse> {
+  return apiJson<ModelProbeResponse>('/api/v1/models/probe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function createModelAsset(payload: ModelAssetPayload): Promise<AssetEnvelope> {
+  return apiJson<AssetEnvelope>('/api/v1/models', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateModelAsset(
+  id: string,
+  payload: ModelAssetPayload
+): Promise<AssetEnvelope> {
+  return apiJson<AssetEnvelope>(`/api/v1/models/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteModelAsset(
+  id: string
+): Promise<{ deleted: boolean; id: string }> {
+  return apiJson<{ deleted: boolean; id: string }>(
+    `/api/v1/models/${encodeURIComponent(id)}`,
+    {
+      method: 'DELETE',
+    }
+  );
+}
+
+export async function getModelLeaseStatus(): Promise<ModelLeaseStatus[]> {
+  const data = await apiJson<{ items?: ModelLeaseStatus[] }>(
+    '/api/v1/runtime/model-leases/status'
+  );
+  return Array.isArray(data.items) ? data.items : [];
 }
 
 export interface JobEventHandlers {

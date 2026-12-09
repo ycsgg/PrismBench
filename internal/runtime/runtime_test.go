@@ -1080,3 +1080,34 @@ func TestLiveTraceTailerStreamsIncrementallyWithoutDuplicates(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildGatewayConfigMaxConcurrencyAndLoopbackRewrite(t *testing.T) {
+	modelAsset := &domain.Asset{
+		ID:   "local-deepseek",
+		Kind: domain.AssetKindModel,
+		Spec: map[string]any{
+			"provider":          "openai-compatible",
+			"upstream_protocol": "openai_chat",
+			"base_url":          "http://127.0.0.1:3425/v1",
+			"api_key":           "magpie",
+			"upstream_model":    "deepseek-flash",
+			"max_concurrency":   3,
+		},
+	}
+	cfg, _, err := BuildGatewayConfig(nil, &domain.Trial{ID: "tr_mc", Axes: map[string]string{domain.AssetKindModel: "local-deepseek"}}, modelAsset, nil, "offline")
+	if err != nil {
+		t.Fatalf("BuildGatewayConfig: %v", err)
+	}
+	if cfg.Upstream.BaseURL != "http://host.docker.internal:3425/v1" {
+		t.Fatalf("expected 127.0.0.1 rewritten to host.docker.internal, got %q", cfg.Upstream.BaseURL)
+	}
+	if cfg.Upstream.MaxConcurrency != 3 || cfg.Routes["slot/primary"].MaxConcurrency != 3 {
+		t.Fatalf("expected max_concurrency=3 propagated, got upstream=%d route=%d", cfg.Upstream.MaxConcurrency, cfg.Routes["slot/primary"].MaxConcurrency)
+	}
+	if got := rewriteLoopbackForDocker("http://localhost:8000/v1"); got != "http://host.docker.internal:8000/v1" {
+		t.Fatalf("expected localhost rewritten, got %q", got)
+	}
+	if got := rewriteLoopbackForDocker("https://api.openai.com/v1"); got != "https://api.openai.com/v1" {
+		t.Fatalf("expected remote URL untouched, got %q", got)
+	}
+}

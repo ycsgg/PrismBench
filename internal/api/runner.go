@@ -273,6 +273,17 @@ func (s *Scheduler) runSingleTrial(ctx context.Context, job *domain.Job, trial *
 	_ = s.store.UpdateTrial(bg, trial)
 	s.bus.Publish(job.ID, "trial.updated", *trial)
 
+	var (
+		liveMu          sync.Mutex
+		lastPersist     time.Time
+		ttftSum         int64
+		ttftCount       int
+		tpsOutSum       int
+		tpsGenMSSum     int64
+		toolStreamCalls int
+		llmToolCalls    int
+	)
+
 	emit := func(ev domain.TraceEvent) {
 		if ev.TrialID == "" {
 			ev.TrialID = trial.ID
@@ -282,11 +293,84 @@ func (s *Scheduler) runSingleTrial(ctx context.Context, job *domain.Job, trial *
 		}
 		_ = s.artifacts.AppendTraceEvent(job.ID, trial.ID, ev)
 		s.bus.Publish(job.ID, "trace.event", ev)
+
+		// Maintain live running trial telemetry counters so MonitorView shows real-time progress.
+		liveMu.Lock()
+		isLLMTurn := false
+		switch ev.Stream {
+		case domain.StreamLLM:
+			if !ev.IsAuxiliary {
+				trial.Turns++
+				isLLMTurn = true
+			}
+			trial.InputTokens += ev.InputTokens
+			trial.OutputTokens += ev.OutputTokens
+			trial.CachedTokens += ev.CachedTokens
+			evCost := ev.CostNative
+			evCur := strings.ToUpper(strings.TrimSpace(ev.Currency))
+			if evCost == 0 && ev.CostUSD > 0 {
+				evCost = ev.CostUSD
+				if evCur == "" {
+					evCur = "USD"
+				}
+			}
+			trial.CostNative = math.Round((trial.CostNative+evCost)*1e6) / 1e6
+			if evCur != "" {
+				if trial.Currency == "" {
+					trial.Currency = evCur
+				} else if trial.Currency != evCur {
+					trial.Currency = "MIXED"
+				}
+			}
+			if evCur == "USD" {
+				trial.CostUSD = math.Round((trial.CostUSD+evCost)*1e6) / 1e6
+			}
+			if ev.TTFTMS > 0 {
+				ttftSum += ev.TTFTMS
+				ttftCount++
+				trial.AvgTTFTMS = math.Round((float64(ttftSum)/float64(ttftCount))*100) / 100
+			}
+			if ev.OutputTokens > 0 && ev.DurationMS > 0 {
+				genMS := ev.DurationMS - ev.TTFTMS
+				if ev.TTFTMS <= 0 || genMS <= 0 {
+					genMS = ev.DurationMS
+				}
+				tpsOutSum += ev.OutputTokens
+				tpsGenMSSum += genMS
+				trial.TPS = math.Round((float64(tpsOutSum)/(float64(tpsGenMSSum)/1000.0))*100) / 100
+			}
+			llmToolCalls += len(ev.ToolCalls)
+			if toolStreamCalls == 0 {
+				trial.ToolCalls = llmToolCalls
+			}
+		case domain.StreamTool:
+			toolStreamCalls++
+			trial.ToolCalls = toolStreamCalls
+		case domain.StreamNet:
+			trial.NetRequests++
+		}
+		trial.DurationMS = time.Since(start).Milliseconds()
+
+		now := time.Now()
+		shouldPersist := isLLMTurn || now.Sub(lastPersist) >= 800*time.Millisecond
+		var snapshot domain.Trial
+		if shouldPersist {
+			lastPersist = now
+			snapshot = *trial
+		}
+		liveMu.Unlock()
+
+		if shouldPersist {
+			_ = s.store.UpdateTrial(bg, &snapshot)
+			s.bus.Publish(job.ID, "trial.updated", snapshot)
+		}
 	}
 
 	res, err := runner.RunTrial(ctx, job, trial, emit)
+	liveMu.Lock()
 	fin := time.Now().UTC()
 	trial.FinishedAt = &fin
+	liveMu.Unlock()
 
 	if ctx.Err() != nil {
 		trial.Status = domain.StatusCancelled

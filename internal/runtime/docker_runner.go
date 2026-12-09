@@ -40,6 +40,8 @@ type DockerRunnerConfig struct {
 	SidecarReadyTimeout time.Duration
 	DefaultWallTimeout  time.Duration
 	HealthCheckClient   *http.Client
+	CoordinatorURL      string
+	OnTrialCleanup      func(trialID string)
 }
 
 // DockerTrialRunner executes trials inside real isolated Docker sandboxes following
@@ -61,6 +63,8 @@ type DockerTrialRunner struct {
 	sidecarReadyTimeout time.Duration
 	defaultWallTimeout  time.Duration
 	healthClient        *http.Client
+	coordinatorURL      string
+	onTrialCleanup      func(trialID string)
 }
 
 // NewDockerTrialRunner constructs a DockerTrialRunner implementing api.TrialRunner.
@@ -107,6 +111,8 @@ func NewDockerTrialRunner(cfg DockerRunnerConfig) *DockerTrialRunner {
 		sidecarReadyTimeout: readyTimeout,
 		defaultWallTimeout:  wallTimeout,
 		healthClient:        cfg.HealthCheckClient,
+		coordinatorURL:      strings.TrimRight(strings.TrimSpace(cfg.CoordinatorURL), "/"),
+		onTrialCleanup:      cfg.OnTrialCleanup,
 	}
 }
 
@@ -183,6 +189,9 @@ func (r *DockerTrialRunner) RunTrial(
 	if err != nil {
 		return nil, fmt.Errorf("build gateway config: %w", err)
 	}
+	if r.coordinatorURL != "" && gatewayHasConcurrencyLimit(gwCfg) {
+		gwCfg.CoordinatorURL = r.coordinatorURL
+	}
 
 	gwConfigPath := filepath.Join(configsDir, "gateway.yaml")
 	gwYAML, err := yaml.Marshal(gwCfg)
@@ -235,6 +244,9 @@ func (r *DockerTrialRunner) RunTrial(
 		}
 		if networkCreated {
 			_ = r.docker.RemoveNetwork(cleanCtx, netName)
+		}
+		if r.onTrialCleanup != nil {
+			r.onTrialCleanup(trial.ID)
 		}
 	}()
 

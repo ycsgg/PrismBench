@@ -32,6 +32,7 @@ type TraceRecord struct {
 	IsAuxiliary      bool            `json:"is_auxiliary"`
 	PromptMutations  []string        `json:"prompt_mutations"`
 	StrippedTools    []string        `json:"stripped_tools"`
+	QueuedMs         int64           `json:"queued_ms,omitempty"`
 	TTFTMs             int64           `json:"ttft_ms"`
 	DurationMs         int64           `json:"duration_ms"`
 	TPS                float64         `json:"tps,omitempty"`

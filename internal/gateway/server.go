@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,15 +18,17 @@ import (
 
 // Server is the PrismBench Model Gateway Sidecar HTTP server.
 type Server struct {
-	cfg       *Config
-	client    *http.Client
-	rewriter  *PromptRewriter
-	stripper  *ToolStripper
-	budget    *BudgetTracker
-	tracer    *TraceWriter
-	faults    *FaultInjector
-	startedAt time.Time
-	mux       *http.ServeMux
+	cfg         *Config
+	client      *http.Client
+	coordClient *http.Client
+	rewriter    *PromptRewriter
+	stripper    *ToolStripper
+	budget      *BudgetTracker
+	lanes       *ConcurrencyLanes
+	tracer      *TraceWriter
+	faults      *FaultInjector
+	startedAt   time.Time
+	mux         *http.ServeMux
 }
 
 // NewServer constructs a ready-to-serve Model Gateway Sidecar from cfg.
@@ -46,13 +49,15 @@ func NewServer(cfg *Config) (*Server, error) {
 		client: &http.Client{
 			Timeout: time.Duration(cfg.Upstream.TimeoutSec) * time.Second,
 		},
-		rewriter:  rewriter,
-		stripper:  NewToolStripper(cfg.ToolStrip),
-		budget:    NewBudgetTracker(cfg.Budget),
-		tracer:    NewTraceWriter(cfg.TracePath, cfg.TraceDir),
-		faults:    NewFaultInjector(cfg.FaultInjection),
-		startedAt: time.Now(),
-		mux:       http.NewServeMux(),
+		coordClient: &http.Client{}, // no hard timeout; relies on caller ctx for FIFO wait
+		rewriter:    rewriter,
+		stripper:    NewToolStripper(cfg.ToolStrip),
+		budget:      NewBudgetTracker(cfg.Budget),
+		lanes:       NewConcurrencyLanes(),
+		tracer:      NewTraceWriter(cfg.TracePath, cfg.TraceDir),
+		faults:      NewFaultInjector(cfg.FaultInjection),
+		startedAt:   time.Now(),
+		mux:         http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s, nil
@@ -286,6 +291,22 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 
 		reqPreview := buildRequestPreview(reqIR, s.cfg.PreviewMaxChars)
 
+		// Per-model FIFO concurrency limiter (waiting is NOT failing).
+		// Slot is held through full response / SSE stream completion via defer.
+		var queuedMs int64
+		if upstream.MaxConcurrency > 0 {
+			laneKey := firstNonEmpty(upstreamModel, reqIR.Model, "default")
+			var releaseSlot func()
+			var acqErr error
+			queuedMs, releaseSlot, acqErr = s.acquireConcurrencySlot(r.Context(), laneKey, upstream.MaxConcurrency, trialID)
+			if acqErr != nil {
+				// Client cancelled/disconnected while queued.
+				return
+			}
+			defer releaseSlot()
+		}
+		upstreamStart := time.Now()
+
 		// Send HTTP request to upstream provider.
 		upURL := upstreamEndpointURL(upstream.BaseURL, upstreamProto)
 		upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upURL, bytes.NewReader(outboundBody))
@@ -320,7 +341,8 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 				IsAuxiliary:      isAuxiliary,
 				PromptMutations:  promptMutations,
 				StrippedTools:    strippedTools,
-				DurationMs:       time.Since(start).Milliseconds(),
+				QueuedMs:         queuedMs,
+				DurationMs:       time.Since(upstreamStart).Milliseconds(),
 				StatusCode:       http.StatusBadGateway,
 				RequestPreview:   reqPreview,
 				Error:            errMsg,
@@ -352,7 +374,8 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 				IsAuxiliary:      isAuxiliary,
 				PromptMutations:  promptMutations,
 				StrippedTools:    strippedTools,
-				DurationMs:       time.Since(start).Milliseconds(),
+				QueuedMs:         queuedMs,
+				DurationMs:       time.Since(upstreamStart).Milliseconds(),
 				StatusCode:       upResp.StatusCode,
 				RequestPreview:   reqPreview,
 				Error:            errMsg,
@@ -364,7 +387,8 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 		isStreamResp := reqIR.Stream && strings.Contains(strings.ToLower(upResp.Header.Get("Content-Type")), "text/event-stream")
 		if isStreamResp {
 			s.handleStreamingResponse(w, upResp.Body, streamContext{
-				start:           start,
+				start:           upstreamStart,
+				queuedMs:        queuedMs,
 				trialID:         trialID,
 				turn:            turn,
 				requestID:       requestID,
@@ -414,7 +438,7 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(clientBody)
 
-		durMs := max(time.Since(start).Milliseconds(), 1)
+		durMs := max(time.Since(upstreamStart).Milliseconds(), 1)
 		servedModel := firstNonEmpty(res.Model, upstreamModel)
 		costNative, currency := EstimateCost(reqIR.Model, servedModel, res.Usage, s.cfg.Pricing)
 		s.budget.RecordUsageNative(trialID, res.Usage, costNative, currency)
@@ -436,6 +460,7 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 			IsAuxiliary:        isAuxiliary,
 			PromptMutations:    promptMutations,
 			StrippedTools:      strippedTools,
+			QueuedMs:           queuedMs,
 			TTFTMs:             durMs,
 			DurationMs:         durMs,
 			TPS:                calcTurnTPS(res.Usage.Output, durMs, durMs),
@@ -459,6 +484,7 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 
 type streamContext struct {
 	start           time.Time
+	queuedMs        int64
 	trialID         string
 	turn            int
 	requestID       string
@@ -550,6 +576,7 @@ func (s *Server) handleStreamingResponse(w http.ResponseWriter, body io.Reader, 
 		IsAuxiliary:        sc.isAuxiliary,
 		PromptMutations:    sc.promptMutations,
 		StrippedTools:      sc.strippedTools,
+		QueuedMs:           sc.queuedMs,
 		TTFTMs:             ttftMs,
 		DurationMs:         durMs,
 		TPS:                calcTurnTPS(res.Usage.Output, durMs, ttftMs),
@@ -789,4 +816,70 @@ func ShutdownServer(srv *http.Server, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	return srv.Shutdown(ctx)
+}
+
+func (s *Server) acquireConcurrencySlot(ctx context.Context, modelKey string, limit int, trialID string) (int64, func(), error) {
+	if limit <= 0 {
+		return 0, func() {}, nil
+	}
+	coordURL := strings.TrimRight(strings.TrimSpace(s.cfg.CoordinatorURL), "/")
+	if coordURL != "" {
+		queuedMS, rel, err := s.acquireCoordinatorLease(ctx, coordURL, modelKey, limit, trialID)
+		if err == nil {
+			return queuedMS, rel, nil
+		}
+		if ctx.Err() != nil {
+			return queuedMS, nil, ctx.Err()
+		}
+		// Graceful fallback to local FIFO lanes if coordinator is unreachable.
+	}
+	return s.lanes.Acquire(ctx, modelKey, limit)
+}
+
+func (s *Server) acquireCoordinatorLease(ctx context.Context, coordURL, modelKey string, limit int, trialID string) (int64, func(), error) {
+	body, _ := json.Marshal(map[string]any{
+		"model_key": modelKey,
+		"limit":     limit,
+		"trial_id":  trialID,
+		"ttl_sec":   600,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, coordURL+"/api/v1/runtime/model-leases/acquire", bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.coordClient.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, nil, fmt.Errorf("coordinator lease acquire HTTP %d", resp.StatusCode)
+	}
+	var out struct {
+		LeaseID  string `json:"lease_id"`
+		QueuedMS int64  `json:"queued_ms"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || out.LeaseID == "" {
+		return 0, nil, fmt.Errorf("invalid coordinator lease response")
+	}
+
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			relBody, _ := json.Marshal(map[string]any{"lease_id": out.LeaseID})
+			relReq, err := http.NewRequestWithContext(relCtx, http.MethodPost, coordURL+"/api/v1/runtime/model-leases/release", bytes.NewReader(relBody))
+			if err != nil {
+				return
+			}
+			relReq.Header.Set("Content-Type", "application/json")
+			if rResp, err := s.coordClient.Do(relReq); err == nil {
+				_, _ = io.Copy(io.Discard, rResp.Body)
+				_ = rResp.Body.Close()
+			}
+		})
+	}
+	return out.QueuedMS, release, nil
 }

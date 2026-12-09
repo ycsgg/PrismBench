@@ -452,3 +452,71 @@ export interface BenchmarkGroupInput {
   description?: string;
   task_ids: string[];
 }
+
+export type ModelProtocol =
+  | 'openai_chat'
+  | 'openai_responses'
+  | 'anthropic_messages';
+
+export interface DiscoveredModel {
+  id: string;
+  owned_by?: string;
+  display_name?: string;
+}
+
+export interface ModelDiscoverResponse {
+  ok: boolean;
+  models: DiscoveredModel[];
+  latency_ms: number;
+  error?: string;
+}
+
+export interface ProtocolProbeResult {
+  protocol: ModelProtocol | string;
+  supported: boolean;
+  status_code?: number;
+  ttft_ms?: number;
+  latency_ms?: number;
+  has_reasoning?: boolean;
+  error?: string;
+}
+
+export interface ModelProbeResponse {
+  ok: boolean;
+  recommended_protocol?: string;
+  supported_protocols?: string[];
+  results: ProtocolProbeResult[];
+  error?: string;
+}
+
+export interface ModelAssetPayload {
+  id?: string;
+  name: string;
+  description?: string;
+  tags?: string[];
+  keep_existing_api_key?: boolean;
+  spec: {
+    base_url: string;
+    protocol: ModelProtocol;
+    upstream_protocol?: ModelProtocol;
+    upstream_model: string;
+    provider?: string;
+    api_key?: string;
+    api_key_env?: string;
+    max_concurrency: number;
+    reasoning_effort?: string;
+    pricing?: ModelPricing;
+    capabilities?: {
+      supported_protocols?: string[];
+      reasoning?: boolean;
+      tool_calling?: boolean;
+    };
+  };
+}
+
+export interface ModelLeaseStatus {
+  model_key: string;
+  busy: number;
+  limit: number;
+  queued: number;
+}

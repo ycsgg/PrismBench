@@ -33,6 +33,7 @@ import {
   type ExperimentConfig,
   type FormulaFactor,
   type HarnessModelSlot,
+  type ModelAssetPayload,
   type NetFilterEngine,
   type NetModulesConfig,
   type NetSwitches,
@@ -59,6 +60,7 @@ import {
 } from '../utils/apiClient';
 import { extractTagCounts, filterAssets } from '../utils/assetGroups';
 import { BenchmarkGroupModal } from '../components/BenchmarkGroupModal';
+import { ModelEditorModal } from '../components/ModelEditorModal';
 import { ContainerBlock, type SelectionState } from '../components/ContainerBlock';
 import { NumericInput } from '../components/NumericInput';
 import { useI18n } from '../i18n';
@@ -73,6 +75,7 @@ interface BuilderViewProps {
   benchmarkGroups: BenchmarkGroup[];
   onSaveBenchmarkGroup: (payload: BenchmarkGroupInput, editingId?: string) => Promise<void>;
   onDeleteBenchmarkGroup: (id: string) => Promise<void>;
+  onSaveModelAsset: (payload: ModelAssetPayload, editingId?: string) => Promise<void>;
 }
 
 export const BuilderView: React.FC<BuilderViewProps> = ({
@@ -85,6 +88,7 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
   benchmarkGroups,
   onSaveBenchmarkGroup,
   onDeleteBenchmarkGroup,
+  onSaveModelAsset,
 }) => {
   const { t, dockShort, dockLabel } = useI18n();
   const [pickerDock, setPickerDock] = useState<DockKind>('model');
@@ -99,6 +103,7 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   const [editingGroup, setEditingGroup] = useState<BenchmarkGroup | null>(null);
   const [modalInitialTaskIds, setModalInitialTaskIds] = useState<string[] | undefined>(undefined);
+  const [modelModalOpen, setModelModalOpen] = useState(false);
   const [activeVariantIdxByDock, setActiveVariantIdxByDock] = useState<
     Record<ComposableDockKind, number>
   >({
@@ -722,8 +727,20 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                 <h3 className="text-[14px] font-bold">{t.builder.pickerTitle}</h3>
               </div>
 
-              {/* Model Role Mode Switch (only when selected Harness declares >1 model_slots) */}
-              {pickerDock === 'model' && declaredModelSlots.length > 1 && (
+              <div className="flex flex-wrap items-center gap-2">
+                {pickerDock === 'model' && (
+                  <button
+                    type="button"
+                    onClick={() => setModelModalOpen(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[12px] font-semibold cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    {t.modelEditor.btnAddModel}
+                  </button>
+                )}
+
+                {/* Model Role Mode Switch (only when selected Harness declares >1 model_slots) */}
+                {pickerDock === 'model' && declaredModelSlots.length > 1 && (
                 <div className="inline-flex items-center rounded-lg p-0.5 border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)]">
                   <button
                     onClick={() => switchModelMode('uniform')}
@@ -810,6 +827,7 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                   </button>
                 </div>
               )}
+              </div>
             </div>
 
             {/* 7 Dock Tabs */}
@@ -2181,6 +2199,12 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
         onClose={() => setGroupModalOpen(false)}
         onSave={onSaveBenchmarkGroup}
         onDelete={onDeleteBenchmarkGroup}
+      />
+      <ModelEditorModal
+        open={modelModalOpen}
+        editingModel={null}
+        onClose={() => setModelModalOpen(false)}
+        onSave={onSaveModelAsset}
       />
     </div>
   );

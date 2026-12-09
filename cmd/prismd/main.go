@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -57,16 +58,21 @@ func main() {
 	}
 
 	bus := api.NewEventBus()
+	leaseMgr := api.NewLeaseManager()
 	dryRunner := api.NewDryRunRunner(time.Duration(*stepDelayMS) * time.Millisecond)
 	dockerRunner := runtime.NewDockerTrialRunner(runtime.DockerRunnerConfig{
-		Store:         st,
-		Artifacts:     art,
-		DataDir:       *dataDir,
-		WorkspaceDir:  *workspace,
-		GatewayImage:  *gatewayImage,
-		NetDockImage:  *netDockImage,
-		ToolDockBin:   *toolDockBin,
-		ToolDockStack: *toolDockStack,
+		Store:          st,
+		Artifacts:      art,
+		DataDir:        *dataDir,
+		WorkspaceDir:   *workspace,
+		GatewayImage:   *gatewayImage,
+		NetDockImage:   *netDockImage,
+		ToolDockBin:    *toolDockBin,
+		ToolDockStack:  *toolDockStack,
+		CoordinatorURL: coordinatorURLForAddr(*addr),
+		OnTrialCleanup: func(trialID string) {
+			leaseMgr.ReleaseTrialLeases(trialID)
+		},
 	})
 
 	defaultMode := strings.ToLower(strings.TrimSpace(*defaultRunnerMode))
@@ -84,12 +90,14 @@ func main() {
 	}
 
 	srv := api.NewServer(api.ServerConfig{
-		Version:    version,
-		WebDistDir: *webDist,
-		Store:      st,
-		Artifacts:  art,
-		Scheduler:  scheduler,
-		Bus:        bus,
+		Version:      version,
+		WebDistDir:   *webDist,
+		WorkspaceDir: *workspace,
+		Store:        st,
+		Artifacts:    art,
+		Scheduler:    scheduler,
+		Bus:          bus,
+		LeaseManager: leaseMgr,
 		OracleRunner: func(ctx context.Context, taskDir string) (any, error) {
 			return dockerRunner.BenchDock().RunOracle(ctx, taskDir)
 		},
@@ -135,4 +143,12 @@ func envIntOr(key string, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+func coordinatorURLForAddr(addr string) string {
+	_, port, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil || port == "" {
+		return ""
+	}
+	return "http://host.docker.internal:" + port
 }

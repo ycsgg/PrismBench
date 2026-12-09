@@ -74,8 +74,28 @@ func resolveProbeAPIKey(apiKey, apiKeyEnv string) string {
 	return ""
 }
 
+func rewriteDockerHostForHostProbe(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	if strings.EqualFold(u.Hostname(), "host.docker.internal") {
+		if port := u.Port(); port != "" {
+			u.Host = "127.0.0.1:" + port
+		} else {
+			u.Host = "127.0.0.1"
+		}
+		return u.String()
+	}
+	return trimmed
+}
+
 func normalizeModelsEndpointURL(baseURL string) string {
-	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	base := strings.TrimRight(rewriteDockerHostForHostProbe(baseURL), "/")
 	if base == "" {
 		return ""
 	}
@@ -205,7 +225,7 @@ func ProbeProtocols(ctx context.Context, client *http.Client, req ProbeRequest) 
 		SupportedProtocols: []string{},
 		Results:            []ProtocolProbeResult{},
 	}
-	baseURL := strings.TrimSpace(req.BaseURL)
+	baseURL := rewriteDockerHostForHostProbe(req.BaseURL)
 	model := strings.TrimSpace(req.UpstreamModel)
 	if baseURL == "" || model == "" {
 		out.Results = []ProtocolProbeResult{{

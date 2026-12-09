@@ -355,8 +355,11 @@ export interface Observation {
 
 export interface ArenaCandidate {
   blind_id: string; // e.g. "A", "B", "C", "D"
+  slot?: string;
+  label?: string;
   token?: string;
-  trial_id?: string;
+  trial_id: string;
+  status?: string;
   deliverables: Deliverable[];
   summary?: string;
 }
@@ -378,6 +381,7 @@ export interface RevealedCandidate {
   trial_id: string;
   group_key?: string;
   axes: Record<string, string>;
+  model_slots?: Record<string, string>;
   cost_native?: number;
   currency?: string;
   cost_usd?: number;
@@ -389,11 +393,17 @@ export interface ComparisonRecord {
   job_id: string;
   task_id: string;
   mode: 'pairwise' | 'ranking' | string;
+  winner?: 'a' | 'b' | 'tie' | 'both_bad' | string;
   outcome?: 'a_better' | 'b_better' | 'tie' | 'both_bad' | string;
+  trial_a_id?: string;
+  trial_b_id?: string;
   winner_trial_id?: string;
+  ranking?: string[];
   ranked_trial_ids?: string[];
   candidates?: RevealedCandidate[];
   rationale?: string;
+  judge_kind?: string;
+  judge_id?: string;
   rater?: string;
   created_at?: string;
 }

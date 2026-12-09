@@ -164,12 +164,12 @@ func (s *Server) handleListAssets(w http.ResponseWriter, r *http.Request) {
 		filtered := make([]domain.Asset, 0, len(items))
 		for _, a := range items {
 			if q != "" {
-				haystack := strings.ToLower(a.ID + " " + a.Name + " " + a.Description + " " + a.Kind)
+				haystack := strings.ToLower(a.ID + " " + a.Name + " " + a.Description + " " + a.Kind + " " + strings.Join(a.Tags, " "))
 				if !strings.Contains(haystack, q) {
 					continue
 				}
 			}
-			if tagFilter != "" && !containsString(a.Tags, tagFilter) {
+			if tagFilter != "" && !containsStringFold(a.Tags, tagFilter) {
 				continue
 			}
 			filtered = append(filtered, a)
@@ -739,9 +739,9 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"error": msg})
 }
 
-func containsString(list []string, target string) bool {
+func containsStringFold(list []string, target string) bool {
 	for _, s := range list {
-		if s == target {
+		if strings.EqualFold(s, target) {
 			return true
 		}
 	}

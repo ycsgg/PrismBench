@@ -621,10 +621,15 @@ export function compileExperimentMatrix(
   );
 
   const currency = inferExperimentCurrency(config, catalog);
-  const perTrialCap = config.budget.max_cost || config.budget.max_cost_usd || 0;
-  const rawMaxCost = trials.length * perTrialCap;
-  const jobCap = config.job_budget?.total_max_cost ?? 0;
-  const estimatedMaxCost = jobCap > 0 ? Math.min(rawMaxCost, jobCap) : rawMaxCost;
+  const perTrialCap = Math.max(0, config.budget.max_cost ?? 0);
+  const jobCap = Math.max(0, config.job_budget?.total_max_cost ?? 0);
+  let estimatedMaxCost = 0;
+  if (perTrialCap > 0) {
+    const rawMaxCost = trials.length * perTrialCap;
+    estimatedMaxCost = jobCap > 0 ? Math.min(rawMaxCost, jobCap) : rawMaxCost;
+  } else if (jobCap > 0) {
+    estimatedMaxCost = jobCap;
+  }
 
   return {
     lock_version: '0.2',

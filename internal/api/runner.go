@@ -151,8 +151,12 @@ func (s *Scheduler) executeJob(ctx context.Context, jobCancel context.CancelFunc
 	}
 
 	concurrency := 4
-	if job.Manifest != nil && job.Manifest.Concurrency > 0 {
-		concurrency = job.Manifest.Concurrency
+	if job.Manifest != nil {
+		if job.Manifest.Concurrency == 0 {
+			concurrency = len(trials)
+		} else if job.Manifest.Concurrency > 0 {
+			concurrency = job.Manifest.Concurrency
+		}
 	}
 	if concurrency > len(trials) && len(trials) > 0 {
 		concurrency = len(trials)

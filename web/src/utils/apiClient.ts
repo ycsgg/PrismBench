@@ -194,12 +194,26 @@ export async function getArenaNext(
   const raw = await apiJson<Record<string, unknown>>(
     `/api/v1/jobs/${encodeURIComponent(jobId)}/arena/next?${params.toString()}`
   );
-  const candidates = Array.isArray(raw.candidates)
-    ? (raw.candidates as ArenaNextResponse['candidates'])
-    : [];
+  const rawList = Array.isArray(raw.candidates) ? raw.candidates : [];
+  const candidates: ArenaNextResponse['candidates'] = rawList.map((entry, idx) => {
+    const c = asRecord(entry);
+    const fallbackLetter = String.fromCharCode(65 + idx);
+    const blindId = asString(c.blind_id) || asString(c.slot) || fallbackLetter;
+    const label = asString(c.label) || asString(c.slot) || fallbackLetter;
+    return {
+      blind_id: blindId,
+      slot: asString(c.slot) || blindId,
+      label,
+      token: asString(c.token) || undefined,
+      trial_id: asString(c.trial_id),
+      status: asString(c.status) || undefined,
+      deliverables: Array.isArray(c.deliverables) ? (c.deliverables as Deliverable[]) : [],
+      summary: asString(c.summary) || undefined,
+    };
+  });
   return {
     job_id: asString(raw.job_id, jobId),
-    mode: (asString(raw.mode, mode) as 'pairwise' | 'ranking'),
+    mode: asString(raw.mode, mode) as 'pairwise' | 'ranking',
     task_id: asString(raw.task_id),
     task_name: asString(raw.task_name) || undefined,
     instruction: asString(raw.instruction) || undefined,
@@ -213,9 +227,10 @@ export async function getArenaNext(
 
 export async function submitComparison(
   jobId: string,
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  slotByTrialId?: Record<string, string>
 ): Promise<SubmitComparisonResponse> {
-  const raw = await apiJson<SubmitComparisonResponse>(
+  const raw = await apiJson<Record<string, unknown>>(
     `/api/v1/jobs/${encodeURIComponent(jobId)}/comparisons`,
     {
       method: 'POST',
@@ -223,9 +238,72 @@ export async function submitComparison(
       body: JSON.stringify(payload),
     }
   );
+
+  const normalizeAxes = (v: unknown): Record<string, string> => {
+    const rec = asRecord(v);
+    const out: Record<string, string> = {};
+    for (const [k, val] of Object.entries(rec)) {
+      if (typeof val === 'string') out[k] = val;
+    }
+    return out;
+  };
+
+  let revealed: SubmitComparisonResponse['revealed'] = [];
+  const rawRev = raw.revealed;
+  if (Array.isArray(rawRev)) {
+    revealed = rawRev.map((entry, idx) => {
+      const r = asRecord(entry);
+      const trialId = asString(r.trial_id);
+      const blindId =
+        asString(r.blind_id) ||
+        asString(r.slot) ||
+        (trialId && slotByTrialId?.[trialId]) ||
+        String.fromCharCode(65 + idx);
+      return {
+        blind_id: blindId,
+        trial_id: trialId,
+        group_key: asString(r.group_key) || undefined,
+        axes: normalizeAxes(r.axes),
+        model_slots: Object.keys(asRecord(r.model_slots)).length > 0
+          ? normalizeAxes(r.model_slots)
+          : undefined,
+        cost_native: typeof r.cost_native === 'number' ? r.cost_native : undefined,
+        currency: asString(r.currency) || undefined,
+        cost_usd: typeof r.cost_usd === 'number' ? r.cost_usd : undefined,
+        turns: typeof r.turns === 'number' ? r.turns : undefined,
+      };
+    });
+  } else if (rawRev && typeof rawRev === 'object') {
+    const entries = Object.entries(asRecord(rawRev));
+    revealed = entries.map(([keyTrialId, val], idx) => {
+      const r = asRecord(val);
+      const trialId = asString(r.trial_id) || keyTrialId;
+      const blindId =
+        asString(r.blind_id) ||
+        asString(r.slot) ||
+        slotByTrialId?.[trialId] ||
+        String.fromCharCode(65 + idx);
+      return {
+        blind_id: blindId,
+        trial_id: trialId,
+        group_key: asString(r.group_key) || undefined,
+        axes: normalizeAxes(r.axes),
+        model_slots: Object.keys(asRecord(r.model_slots)).length > 0
+          ? normalizeAxes(r.model_slots)
+          : undefined,
+        cost_native: typeof r.cost_native === 'number' ? r.cost_native : undefined,
+        currency: asString(r.currency) || undefined,
+        cost_usd: typeof r.cost_usd === 'number' ? r.cost_usd : undefined,
+        turns: typeof r.turns === 'number' ? r.turns : undefined,
+      };
+    });
+    // Sort by blind_id (A, B, C, D) for consistent banner order
+    revealed.sort((a, b) => a.blind_id.localeCompare(b.blind_id));
+  }
+
   return {
-    comparison: raw.comparison,
-    revealed: Array.isArray(raw.revealed) ? raw.revealed : [],
+    comparison: (raw.comparison ?? raw) as ComparisonRecord,
+    revealed,
   };
 }
 

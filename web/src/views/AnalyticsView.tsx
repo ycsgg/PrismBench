@@ -9,19 +9,22 @@ import {
   GitCompare,
   Globe,
   Layers,
+  Package,
   Sparkles,
   Terminal,
   XCircle,
   Zap,
 } from 'lucide-react';
-import type { ArenaLeaderboardRow, Job, TraceEvent, Trial } from '../types/prism';
+import type { ArenaLeaderboardRow, Deliverable, Job, TraceEvent, Trial } from '../types/prism';
 import {
   downloadTrialAtif,
   fetchTrialTraces,
   formatNativeCost,
   getArenaLeaderboard,
+  getTrialDeliverables,
   getTrialDisplayStatus,
 } from '../utils/apiClient';
+import { DeliverablePreview } from '../components/DeliverablePreview';
 import { useI18n } from '../i18n';
 
 export type AnalyticsSubTab = 'matrix' | 'trace' | 'diff';
@@ -230,6 +233,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     net: true,
   });
   const [activeTraces, setActiveTraces] = useState<TraceEvent[]>([]);
+  const [activeDeliverables, setActiveDeliverables] = useState<Deliverable[]>([]);
   const [tracesLoading, setTracesLoading] = useState(false);
   const [selectedSpanSeq, setSelectedSpanSeq] = useState<number | null>(null);
 
@@ -246,12 +250,15 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     let cancelled = false;
     setTracesLoading(true);
     setSelectedSpanSeq(null);
-    fetchTrialTraces(activeTrial.id)
-      .then((items) => {
-        if (!cancelled) setActiveTraces(items);
-      })
-      .catch(() => {
-        if (!cancelled) setActiveTraces([]);
+    Promise.all([
+      fetchTrialTraces(activeTrial.id).catch(() => []),
+      getTrialDeliverables(activeTrial.id).catch(() => []),
+    ])
+      .then(([items, delivs]) => {
+        if (!cancelled) {
+          setActiveTraces(items);
+          setActiveDeliverables(delivs);
+        }
       })
       .finally(() => {
         if (!cancelled) setTracesLoading(false);
@@ -991,6 +998,20 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
                 {selectedSpan && <SpanDetailInspector ev={selectedSpan} />}
               </div>
+            </div>
+          )}
+
+          {/* Trial Deliverables Preview (when available) */}
+          {activeDeliverables.length > 0 && (
+            <div className="surface-card rounded-xl p-5 space-y-3">
+              <div className="flex items-center gap-2 text-[14px] font-bold">
+                <Package className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <span>{t.monitor.deliverablesTitle}</span>
+                <span className="font-mono text-[11.5px] text-[var(--pb-text-muted)]">
+                  ({activeDeliverables.length})
+                </span>
+              </div>
+              <DeliverablePreview deliverables={activeDeliverables} heightClass="h-[380px]" />
             </div>
           )}
         </div>

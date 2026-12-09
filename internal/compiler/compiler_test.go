@@ -571,10 +571,75 @@ exclude:
 }
 
 func TestCompileDualTierBudgetsAndPerTaskDefaultBudget(t *testing.T) {
-	raw := `
+	resolver := &MapResolver{
+		Assets: map[string]map[string]*domain.Asset{
+			domain.AssetKindModel:   {"deepseek-flash": {ID: "deepseek-flash", Kind: domain.AssetKindModel, SHA256: "sha_m"}},
+			domain.AssetKindHarness: {"codex-cli": {ID: "codex-cli", Kind: domain.AssetKindHarness, SHA256: "sha_h", Spec: map[string]any{"layer_image": "prismbench/harness-layer-codex:local"}}},
+			domain.AssetKindBenchmark: {
+				"saas-pricing-ui": {
+					ID: "saas-pricing-ui", Kind: domain.AssetKindBenchmark, SHA256: "sha_b1",
+					Spec: map[string]any{
+						"prism_toml": map[string]any{
+							"budget": map[string]any{
+								"max_turns":        15,
+								"max_tokens":       60000,
+								"max_cost":         1.5,
+								"wall_timeout_sec": 300,
+							},
+						},
+					},
+				},
+				"re-vault-challenge": {
+					ID: "re-vault-challenge", Kind: domain.AssetKindBenchmark, SHA256: "sha_b2",
+					Spec: map[string]any{
+						"prism_toml": map[string]any{
+							"budget": map[string]any{
+								"max_turns":        40,
+								"max_tokens":       180000,
+								"max_cost":         4.0,
+								"wall_timeout_sec": 900,
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	// 1. Omitted budget & trial_budget -> inherits full per-task prism.toml [budget]
+	rawInherit := `
 version: "0.2"
-name: "dual-budget-test"
-trial_budget:
+name: "inherit-task-budget"
+sweep:
+  model: ["deepseek-flash"]
+  harness: ["codex-cli"]
+  benchmark: ["saas-pricing-ui", "re-vault-challenge"]
+`
+	specInherit, err := ParseExperimentYAML([]byte(rawInherit))
+	if err != nil {
+		t.Fatalf("ParseExperimentYAML inherit: %v", err)
+	}
+	resInherit, err := Compile(context.Background(), specInherit, resolver, CompileOptions{Strict: true})
+	if err != nil {
+		t.Fatalf("Compile inherit: %v", err)
+	}
+	if resInherit.EstimatedMaxCostUSD != 5.5 {
+		t.Fatalf("expected sum of per-task max_cost 1.5+4.0=5.5, got %v", resInherit.EstimatedMaxCostUSD)
+	}
+	for _, tr := range resInherit.Manifest.Trials {
+		if tr.Axes["benchmark"] == "saas-pricing-ui" && (tr.Budget.MaxTurns != 15 || tr.Budget.MaxTokens != 60000 || tr.Budget.WallTimeoutSec != 300) {
+			t.Fatalf("expected full task default on saas-pricing-ui, got %+v", tr.Budget)
+		}
+		if tr.Axes["benchmark"] == "re-vault-challenge" && (tr.Budget.MaxTurns != 40 || tr.Budget.MaxTokens != 180000 || tr.Budget.WallTimeoutSec != 900) {
+			t.Fatalf("expected full task default on re-vault-challenge, got %+v", tr.Budget)
+		}
+	}
+
+	// 2. Legacy `budget` (no `trial_budget`) -> partial merge over task defaults
+	rawLegacy := `
+version: "0.2"
+name: "legacy-partial-budget"
+budget:
   max_turns: 25
   token_accounting: "billable"
 job_budget:
@@ -586,65 +651,121 @@ sweep:
   harness: ["codex-cli"]
   benchmark: ["saas-pricing-ui", "re-vault-challenge"]
 `
-	spec, err := ParseExperimentYAML([]byte(raw))
+	specLegacy, err := ParseExperimentYAML([]byte(rawLegacy))
 	if err != nil {
-		t.Fatalf("ParseExperimentYAML: %v", err)
+		t.Fatalf("ParseExperimentYAML legacy: %v", err)
 	}
-	resolver := &MapResolver{
-		Assets: map[string]map[string]*domain.Asset{
-			domain.AssetKindModel:   {"deepseek-flash": {ID: "deepseek-flash", Kind: domain.AssetKindModel, SHA256: "sha_m"}},
-			domain.AssetKindHarness: {"codex-cli": {ID: "codex-cli", Kind: domain.AssetKindHarness, SHA256: "sha_h", Spec: map[string]any{"layer_image": "prismbench/harness-layer-codex:local"}}},
-			domain.AssetKindBenchmark: {
-				"saas-pricing-ui": {
-					ID: "saas-pricing-ui", Kind: domain.AssetKindBenchmark, SHA256: "sha_b1",
-					Spec: map[string]any{
-						"prism_toml": map[string]any{
-							"budget": map[string]any{
-								"max_turns":  15,
-								"max_tokens": 60000,
-								"max_cost":   1.5,
-							},
-						},
-					},
-				},
-				"re-vault-challenge": {
-					ID: "re-vault-challenge", Kind: domain.AssetKindBenchmark, SHA256: "sha_b2",
-					Spec: map[string]any{
-						"prism_toml": map[string]any{
-							"budget": map[string]any{
-								"max_turns":  40,
-								"max_tokens": 180000,
-								"max_cost":   4.0,
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	res, err := Compile(context.Background(), spec, resolver, CompileOptions{Strict: true})
+	resLegacy, err := Compile(context.Background(), specLegacy, resolver, CompileOptions{Strict: true})
 	if err != nil {
-		t.Fatalf("Compile: %v", err)
+		t.Fatalf("Compile legacy: %v", err)
 	}
-	if res.Manifest.JobBudget.TotalMaxTokens != 500000 || res.Manifest.JobBudget.TotalMaxCost != 12.5 {
-		t.Fatalf("unexpected JobBudget: %+v", res.Manifest.JobBudget)
+	if resLegacy.Manifest.JobBudget.TotalMaxTokens != 500000 || resLegacy.Manifest.JobBudget.TotalMaxCost != 12.5 {
+		t.Fatalf("unexpected JobBudget: %+v", resLegacy.Manifest.JobBudget)
 	}
-	// Experiment trial_budget overrides max_turns=25 & token_accounting="billable",
-	// while each task keeps its own prism.toml max_tokens & max_cost!
-	if res.EstimatedMaxCostUSD != 5.5 {
-		t.Fatalf("expected sum of per-task max_cost 1.5+4.0=5.5, got %v", res.EstimatedMaxCostUSD)
-	}
-	for _, tr := range res.Manifest.Trials {
+	for _, tr := range resLegacy.Manifest.Trials {
 		if tr.Budget.MaxTurns != 25 || tr.Budget.TokenAccounting != "billable" {
-			t.Fatalf("expected experiment trial_budget override on trial %s: %+v", tr.Axes["benchmark"], tr.Budget)
+			t.Fatalf("expected legacy budget partial override on %s: %+v", tr.Axes["benchmark"], tr.Budget)
 		}
 		if tr.Axes["benchmark"] == "saas-pricing-ui" && tr.Budget.MaxTokens != 60000 {
-			t.Fatalf("expected task default max_tokens=60000, got %+v", tr.Budget)
+			t.Fatalf("expected task default max_tokens=60000 preserved under legacy budget, got %+v", tr.Budget)
 		}
 		if tr.Axes["benchmark"] == "re-vault-challenge" && tr.Budget.MaxTokens != 180000 {
-			t.Fatalf("expected task default max_tokens=180000, got %+v", tr.Budget)
+			t.Fatalf("expected task default max_tokens=180000 preserved under legacy budget, got %+v", tr.Budget)
 		}
+	}
+
+	// 3. Explicit `trial_budget` with 0 fields -> AUTHORITATIVE override (0 = UNLIMITED, does NOT fall back to task defaults!)
+	rawUnlimited := `
+version: "0.2"
+name: "explicit-trial-budget-unlimited"
+trial_budget:
+  max_turns: 0
+  max_tokens: 0
+  max_cost: 0
+  wall_timeout_sec: 0
+  token_accounting: "billable"
+sweep:
+  model: ["deepseek-flash"]
+  harness: ["codex-cli"]
+  benchmark: ["saas-pricing-ui", "re-vault-challenge"]
+`
+	specUnlimited, err := ParseExperimentYAML([]byte(rawUnlimited))
+	if err != nil {
+		t.Fatalf("ParseExperimentYAML unlimited: %v", err)
+	}
+	resUnlimited, err := Compile(context.Background(), specUnlimited, resolver, CompileOptions{Strict: true})
+	if err != nil {
+		t.Fatalf("Compile unlimited: %v", err)
+	}
+	for _, tr := range resUnlimited.Manifest.Trials {
+		if tr.Budget.MaxTurns != 0 || tr.Budget.MaxTokens != 0 || tr.Budget.MaxCost != 0 || tr.Budget.WallTimeoutSec != 0 || tr.Budget.TokenAccounting != "billable" {
+			t.Fatalf("expected explicit trial_budget 0 fields to override task defaults to unlimited on %s, got %+v", tr.Axes["benchmark"], tr.Budget)
+		}
+	}
+}
+
+func TestCompileConcurrencyOmittedVsExplicitZero(t *testing.T) {
+	// 1. Omitted concurrency in YAML -> defaults to 4
+	specOmittedYAML, err := ParseExperimentYAML([]byte(`
+version: "0.2"
+name: "conc-omitted-yaml"
+sweep:
+  model: ["m1"]
+`))
+	if err != nil {
+		t.Fatalf("ParseExperimentYAML omitted: %v", err)
+	}
+	resOmittedYAML, err := Compile(context.Background(), specOmittedYAML, nil, CompileOptions{})
+	if err != nil {
+		t.Fatalf("Compile omitted YAML: %v", err)
+	}
+	if resOmittedYAML.Manifest.Concurrency != 4 {
+		t.Fatalf("expected omitted YAML concurrency to default to 4, got %d", resOmittedYAML.Manifest.Concurrency)
+	}
+
+	// 2. Explicit concurrency: 0 in YAML -> compiles as 0 (unlimited)
+	specZeroYAML, err := ParseExperimentYAML([]byte(`
+version: "0.2"
+name: "conc-zero-yaml"
+concurrency: 0
+sweep:
+  model: ["m1", "m2"]
+`))
+	if err != nil {
+		t.Fatalf("ParseExperimentYAML zero: %v", err)
+	}
+	resZeroYAML, err := Compile(context.Background(), specZeroYAML, nil, CompileOptions{})
+	if err != nil {
+		t.Fatalf("Compile zero YAML: %v", err)
+	}
+	if resZeroYAML.Manifest.Concurrency != 0 {
+		t.Fatalf("expected explicit YAML concurrency: 0 to compile as 0, got %d", resZeroYAML.Manifest.Concurrency)
+	}
+
+	// 3. Explicit "concurrency": 0 in JSON -> compiles as 0 (unlimited)
+	specZeroJSON, err := ParseExperimentJSON([]byte(`{"version":"0.2","name":"conc-zero-json","concurrency":0,"sweep":{"model":["m1","m2"]}}`))
+	if err != nil {
+		t.Fatalf("ParseExperimentJSON zero: %v", err)
+	}
+	resZeroJSON, err := Compile(context.Background(), specZeroJSON, nil, CompileOptions{})
+	if err != nil {
+		t.Fatalf("Compile zero JSON: %v", err)
+	}
+	if resZeroJSON.Manifest.Concurrency != 0 {
+		t.Fatalf("expected explicit JSON concurrency: 0 to compile as 0, got %d", resZeroJSON.Manifest.Concurrency)
+	}
+
+	// 4. Omitted concurrency in JSON -> defaults to 4
+	specOmittedJSON, err := ParseExperimentJSON([]byte(`{"version":"0.2","name":"conc-omitted-json","sweep":{"model":["m1"]}}`))
+	if err != nil {
+		t.Fatalf("ParseExperimentJSON omitted: %v", err)
+	}
+	resOmittedJSON, err := Compile(context.Background(), specOmittedJSON, nil, CompileOptions{})
+	if err != nil {
+		t.Fatalf("Compile omitted JSON: %v", err)
+	}
+	if resOmittedJSON.Manifest.Concurrency != 4 {
+		t.Fatalf("expected omitted JSON concurrency to default to 4, got %d", resOmittedJSON.Manifest.Concurrency)
 	}
 }
 

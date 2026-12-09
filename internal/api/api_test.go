@@ -580,3 +580,159 @@ sweep:
 		t.Fatalf("expected Elo and ArenaMatches populated on ablation groups, got %+v", abl.Groups)
 	}
 }
+
+type barrierTrialRunner struct {
+	mu           sync.Mutex
+	active       int
+	maxActive    int
+	target       int
+	allReached   chan struct{}
+	closed       bool
+}
+
+func newBarrierTrialRunner(target int) *barrierTrialRunner {
+	return &barrierTrialRunner{
+		target:     target,
+		allReached: make(chan struct{}),
+	}
+}
+
+func (b *barrierTrialRunner) RunTrial(ctx context.Context, _ *domain.Job, _ *domain.Trial, _ func(domain.TraceEvent)) (*TrialRunResult, error) {
+	b.mu.Lock()
+	b.active++
+	if b.active > b.maxActive {
+		b.maxActive = b.active
+	}
+	if b.active >= b.target && !b.closed {
+		b.closed = true
+		close(b.allReached)
+	}
+	b.mu.Unlock()
+
+	select {
+	case <-b.allReached:
+	case <-time.After(3 * time.Second):
+	case <-ctx.Done():
+	}
+
+	b.mu.Lock()
+	b.active--
+	b.mu.Unlock()
+
+	return &TrialRunResult{
+		DurationMS: 5,
+		Reward:     &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
+	}, nil
+}
+
+func TestConcurrencyZeroRunsAllTrialsConcurrently(t *testing.T) {
+	srv, sched, cleanup := newTestServer(t, 1*time.Millisecond)
+	defer cleanup()
+	h := srv.Handler()
+
+	// 1. Test via YAML with concurrency: 0 and 6 trials (> default 4!)
+	runnerYAML := newBarrierTrialRunner(6)
+	sched.RegisterRunner("barrier_yaml", runnerYAML)
+	yamlBody := `
+version: "0.2"
+name: "unlimited-conc-yaml"
+concurrency: 0
+sweep:
+  benchmark: ["t1", "t2", "t3", "t4", "t5", "t6"]
+`
+	payloadYAML, _ := json.Marshal(map[string]any{"yaml": yamlBody, "mode": "barrier_yaml"})
+	rec := doReq(h, http.MethodPost, "/api/v1/jobs", bytes.NewReader(payloadYAML), "application/json")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create yaml job failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var createdYAML struct {
+		ID  string      `json:"id"`
+		Job *domain.Job `json:"job"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &createdYAML); err != nil {
+		t.Fatal(err)
+	}
+	if createdYAML.Job == nil || createdYAML.Job.Manifest == nil || createdYAML.Job.Manifest.Concurrency != 0 {
+		t.Fatalf("expected compiled manifest concurrency=0 for YAML, got %+v", createdYAML.Job)
+	}
+	sched.Wait()
+	if runnerYAML.maxActive != 6 {
+		t.Fatalf("expected all 6 trials to execute simultaneously under concurrency: 0, peak active=%d", runnerYAML.maxActive)
+	}
+
+	// 2. Test via JSON {"spec": {"concurrency": 0, ...}} with 5 trials (> default 4!)
+	runnerJSON := newBarrierTrialRunner(5)
+	sched.RegisterRunner("barrier_json", runnerJSON)
+	payloadJSON := []byte(`{
+		"mode": "barrier_json",
+		"spec": {
+			"version": "0.2",
+			"name": "unlimited-conc-json",
+			"concurrency": 0,
+			"sweep": { "benchmark": ["b1", "b2", "b3", "b4", "b5"] }
+		}
+	}`)
+	rec2 := doReq(h, http.MethodPost, "/api/v1/jobs", bytes.NewReader(payloadJSON), "application/json")
+	if rec2.Code != http.StatusCreated {
+		t.Fatalf("create json job failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+	var createdJSON struct {
+		ID  string      `json:"id"`
+		Job *domain.Job `json:"job"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &createdJSON); err != nil {
+		t.Fatal(err)
+	}
+	if createdJSON.Job == nil || createdJSON.Job.Manifest == nil || createdJSON.Job.Manifest.Concurrency != 0 {
+		t.Fatalf("expected compiled manifest concurrency=0 for JSON spec, got %+v", createdJSON.Job)
+	}
+	sched.Wait()
+	if runnerJSON.maxActive != 5 {
+		t.Fatalf("expected all 5 trials to execute simultaneously under JSON concurrency: 0, peak active=%d", runnerJSON.maxActive)
+	}
+}
+
+func TestListAssetsFilterByQueryAndTag(t *testing.T) {
+	srv, _, cleanup := newTestServer(t, 1*time.Millisecond)
+	defer cleanup()
+	h := srv.Handler()
+
+	assets := []domain.Asset{
+		{ID: "bench-re-01", Kind: domain.AssetKindBenchmark, Name: "Vault Binary", Description: "ELF reversing", Tags: []string{"reversing", "ctf-2025"}},
+		{ID: "bench-web-01", Kind: domain.AssetKindBenchmark, Name: "Pricing Page", Description: "SaaS frontend", Tags: []string{"frontend", "subjective"}},
+	}
+	for _, a := range assets {
+		b, _ := json.Marshal(a)
+		rec := doReq(h, http.MethodPost, "/api/v1/assets", bytes.NewReader(b), "application/json")
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create asset failed: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	// ?q matches tag case-insensitively
+	rec := doReq(h, http.MethodGet, "/api/v1/assets?kind=benchmark&q=CTF-2025", nil, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list assets q failed: %d", rec.Code)
+	}
+	var resp struct {
+		Items []domain.Asset `json:"items"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	if len(resp.Items) != 1 || resp.Items[0].ID != "bench-re-01" {
+		t.Fatalf("expected ?q=CTF-2025 to match tag on bench-re-01, got %+v", resp.Items)
+	}
+
+	// ?tag matches case-insensitively
+	recTag := doReq(h, http.MethodGet, "/api/v1/assets?kind=benchmark&tag=Subjective", nil, "")
+	_ = json.Unmarshal(recTag.Body.Bytes(), &resp)
+	if len(resp.Items) != 1 || resp.Items[0].ID != "bench-web-01" {
+		t.Fatalf("expected ?tag=Subjective to match bench-web-01, got %+v", resp.Items)
+	}
+
+	// Omitted q/tag returns both
+	recAll := doReq(h, http.MethodGet, "/api/v1/assets?kind=benchmark", nil, "")
+	_ = json.Unmarshal(recAll.Body.Bytes(), &resp)
+	if len(resp.Items) != 2 {
+		t.Fatalf("expected 2 benchmarks without filter, got %d", len(resp.Items))
+	}
+}

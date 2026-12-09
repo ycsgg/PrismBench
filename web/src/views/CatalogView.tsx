@@ -1,11 +1,15 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Cpu,
   FileCode2,
   Globe,
   HardDrive,
+  LayoutGrid,
+  List,
   Lock,
+  Search,
+  X,
 } from 'lucide-react';
 import type { AssetEnvelope, DockKind } from '../types/prism';
 import { DOCK_META, DOCK_ORDER } from '../data/dockMeta';
@@ -22,6 +26,12 @@ import {
   getNetProfileMode,
   getNetSwitches,
 } from '../utils/apiClient';
+import {
+  deriveBenchmarkGroups,
+  extractTagCounts,
+  filterAssets,
+  type BenchmarkGroupId,
+} from '../utils/assetGroups';
 import { ContainerBlock } from '../components/ContainerBlock';
 import { useI18n } from '../i18n';
 
@@ -36,16 +46,59 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   activeDock,
   onChangeDock,
 }) => {
-  const { t, dockLabel, dockShort, dockDesc } = useI18n();
+  const { t, locale, dockLabel, dockShort, dockDesc } = useI18n();
   const items = catalog[activeDock] ?? [];
   const [selectedIdByDock, setSelectedIdByDock] = useState<Partial<Record<DockKind, string>>>({});
   const [benchDocTab, setBenchDocTab] = useState<'instruction' | 'task_toml' | 'prism_toml'>(
     'instruction'
   );
+  const [searchQuery, setSearchQuery] = useState('');
+  const [activeGroupId, setActiveGroupId] = useState<BenchmarkGroupId | null>(null);
+  const [activeTag, setActiveTag] = useState<string | null>(null);
+  const [viewModeByDock, setViewModeByDock] = useState<Partial<Record<DockKind, 'compact' | 'cards'>>>({});
 
-  const selectedId = selectedIdByDock[activeDock] ?? items[0]?.id;
-  const selectedAsset = items.find((a) => a.id === selectedId) ?? items[0];
+  // Reset filters when switching dock category
+  useEffect(() => {
+    setSearchQuery('');
+    setActiveGroupId(null);
+    setActiveTag(null);
+  }, [activeDock]);
+
+  const effectiveViewMode: 'compact' | 'cards' =
+    viewModeByDock[activeDock] ?? (items.length > 8 ? 'compact' : 'cards');
+
+  const benchGroups = useMemo(
+    () => (activeDock === 'benchmark' ? deriveBenchmarkGroups(items) : []),
+    [activeDock, items]
+  );
+
+  const activeGroupAssetIds = useMemo(() => {
+    if (!activeGroupId) return null;
+    const grp = benchGroups.find((g) => g.id === activeGroupId);
+    return grp ? new Set(grp.assetIds) : null;
+  }, [activeGroupId, benchGroups]);
+
+  const tagCounts = useMemo(() => extractTagCounts(items), [items]);
+
+  const filteredItems = useMemo(
+    () =>
+      filterAssets(items, {
+        query: searchQuery,
+        activeTag,
+        activeGroupAssetIds,
+      }),
+    [items, searchQuery, activeTag, activeGroupAssetIds]
+  );
+
+  const selectedId = selectedIdByDock[activeDock] ?? filteredItems[0]?.id ?? items[0]?.id;
+  const selectedAsset =
+    filteredItems.find((a) => a.id === selectedId) ??
+    items.find((a) => a.id === selectedId) ??
+    filteredItems[0] ??
+    items[0];
   const meta = DOCK_META[activeDock];
+
+  const hasFilters = Boolean(searchQuery.trim() || activeGroupId || activeTag);
 
   const handleSelect = (id: string) => {
     setSelectedIdByDock((prev) => ({ ...prev, [activeDock]: id }));
@@ -141,14 +194,15 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         };
       }
       case 'benchmark': {
-        const fmt = asString(spec.format, 'harbor');
         const hasTests = asBool(spec.has_tests);
         const hasOracle = asBool(spec.has_oracle_solution);
+        const tags = (asset.tags ?? []).slice(0, 3);
         return {
-          statusLabel: fmt.toUpperCase(),
+          statusLabel: tags[0] ? tags[0].toUpperCase() : 'TASK',
           badges: [
             ...(hasTests ? [{ label: 'tests/', tone: 'good' as const }] : []),
             ...(hasOracle ? [{ label: 'solve.sh', tone: 'spectral' as const }] : []),
+            ...tags.slice(1).map((tg) => ({ label: tg, tone: 'neutral' as const })),
           ],
         };
       }
@@ -206,32 +260,243 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         </div>
       ) : (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-          {/* Left Asset List */}
+          {/* Left Asset List with Search, Suite/Tag Filters & Bounded Scroll */}
           <div className="xl:col-span-5 space-y-3">
-            {items.map((asset) => {
-              const info = getBadgesAndStatus(asset);
-              const isSelected = asset.id === selectedAsset?.id;
-              return (
-                <ContainerBlock
-                  key={asset.id}
-                  kind={asset.kind}
-                  id={asset.id}
-                  name={asset.name}
-                  subtitle={asset.description}
-                  sha256={asset.sha256}
-                  statusLabel={info.statusLabel}
-                  statusTone={info.statusTone ?? 'spectral'}
-                  badges={info.badges}
-                  selected={isSelected}
-                  selectable
-                  onClick={() => handleSelect(asset.id)}
-                />
-              );
-            })}
+            {/* Search & Filter Toolbar */}
+            <div className="surface-card rounded-xl p-3 space-y-2.5">
+              <div className="flex items-center gap-2">
+                <div className="relative flex-1">
+                  <Search className="w-3.5 h-3.5 text-[var(--pb-text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder={t.catalog.searchPlaceholder}
+                    className="w-full pl-8 pr-7 py-1.5 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-blue-600"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--pb-text-muted)] hover:text-[var(--pb-text)] cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+                <span className="font-mono text-[11.5px] px-2 py-1 rounded-md bg-[var(--pb-surface-2)] border border-[var(--pb-border)] text-[var(--pb-text-secondary)] shrink-0 tabular-nums">
+                  {t.catalog.showingCount} {filteredItems.length} / {items.length}
+                </span>
+                <div className="inline-flex items-center rounded-md p-0.5 border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] shrink-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setViewModeByDock((prev) => ({ ...prev, [activeDock]: 'compact' }))
+                    }
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold transition cursor-pointer ${
+                      effectiveViewMode === 'compact'
+                        ? 'bg-blue-600 text-white'
+                        : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+                    }`}
+                  >
+                    <List className="w-3 h-3" />
+                    {t.catalog.viewCompact}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setViewModeByDock((prev) => ({ ...prev, [activeDock]: 'cards' }))
+                    }
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold transition cursor-pointer ${
+                      effectiveViewMode === 'cards'
+                        ? 'bg-blue-600 text-white'
+                        : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+                    }`}
+                  >
+                    <LayoutGrid className="w-3 h-3" />
+                    {t.catalog.viewCards}
+                  </button>
+                </div>
+                {hasFilters && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setActiveGroupId(null);
+                      setActiveTag(null);
+                    }}
+                    className="px-2 py-1 rounded-md text-[11.5px] font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 cursor-pointer shrink-0"
+                  >
+                    {t.catalog.clearFilters}
+                  </button>
+                )}
+              </div>
+
+              {/* Benchmark Suite Pills */}
+              {activeDock === 'benchmark' && benchGroups.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setActiveGroupId(null)}
+                    style={
+                      activeGroupId === null
+                        ? { backgroundColor: meta.hex, borderColor: meta.hex }
+                        : undefined
+                    }
+                    className={`px-2 py-0.5 rounded-md border text-[11.5px] font-semibold transition cursor-pointer ${
+                      activeGroupId === null
+                        ? 'text-white'
+                        : 'border-[var(--pb-border)] bg-[var(--pb-surface-2)] text-[var(--pb-text-secondary)] hover:border-slate-400'
+                    }`}
+                  >
+                    {t.catalog.allGroups} ({items.length})
+                  </button>
+                  {benchGroups.map((grp) => {
+                    const isAct = activeGroupId === grp.id;
+                    return (
+                      <button
+                        key={grp.id}
+                        type="button"
+                        onClick={() => setActiveGroupId(isAct ? null : grp.id)}
+                        style={
+                          isAct
+                            ? { backgroundColor: meta.hex, borderColor: meta.hex }
+                            : undefined
+                        }
+                        className={`px-2 py-0.5 rounded-md border text-[11.5px] font-semibold transition cursor-pointer ${
+                          isAct
+                            ? 'text-white'
+                            : 'border-[var(--pb-border)] bg-[var(--pb-surface-2)] text-[var(--pb-text-secondary)] hover:border-slate-400'
+                        }`}
+                      >
+                        {locale === 'zh' ? grp.shortZh : grp.shortEn} ({grp.assetIds.length})
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Tag Filter Chips */}
+              {tagCounts.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-1 border-t border-[var(--pb-border)]">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTag(null)}
+                    className={`px-2 py-0.5 rounded font-mono text-[11px] border transition cursor-pointer ${
+                      activeTag === null
+                        ? 'bg-blue-600 border-blue-600 text-white font-semibold'
+                        : 'border-[var(--pb-border)] bg-[var(--pb-surface-2)] text-[var(--pb-text-muted)] hover:border-slate-400'
+                    }`}
+                  >
+                    {t.catalog.allTags}
+                  </button>
+                  {tagCounts.slice(0, 14).map(({ tag, count }) => {
+                    const isAct = activeTag === tag;
+                    return (
+                      <button
+                        key={tag}
+                        type="button"
+                        onClick={() => setActiveTag(isAct ? null : tag)}
+                        className={`px-2 py-0.5 rounded font-mono text-[11px] border transition cursor-pointer ${
+                          isAct
+                            ? 'bg-blue-600 border-blue-600 text-white font-semibold'
+                            : 'border-[var(--pb-border)] bg-[var(--pb-surface-2)] text-[var(--pb-text-secondary)] hover:border-blue-400'
+                        }`}
+                      >
+                        {tag} <span className="opacity-70">{count}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Bounded Scrollable Asset List (Compact Single-Line OR Cards) */}
+            <div
+              className={`max-h-[calc(100vh-220px)] overflow-y-auto pr-1 ${
+                effectiveViewMode === 'compact'
+                  ? 'rounded-xl border border-[var(--pb-border)] bg-[var(--pb-surface)] divide-y divide-[var(--pb-border)]'
+                  : 'space-y-2.5'
+              }`}
+            >
+              {filteredItems.length === 0 ? (
+                <div className="p-8 text-center text-[13px] text-[var(--pb-text-muted)]">
+                  {t.catalog.noMatchingAssets}
+                </div>
+              ) : effectiveViewMode === 'compact' ? (
+                filteredItems.map((asset) => {
+                  const isSelected = asset.id === selectedAsset?.id;
+                  const diffTag = (asset.tags ?? []).find((tg) =>
+                    ['hard', 'medium', 'easy'].includes(tg.toLowerCase())
+                  );
+                  const primaryTag = diffTag ?? asset.tags?.[0];
+                  return (
+                    <button
+                      key={asset.id}
+                      type="button"
+                      onClick={() => handleSelect(asset.id)}
+                      className={`w-full h-[36px] px-3 flex items-center gap-2 text-left transition cursor-pointer ${
+                        isSelected
+                          ? meta.selectedSurfaceClass
+                          : 'bg-[var(--pb-surface)] hover:bg-[var(--pb-surface-2)]'
+                      }`}
+                    >
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{
+                          backgroundColor: isSelected ? meta.hex : 'transparent',
+                          border: isSelected ? `1px solid ${meta.hex}` : '1px solid #CBD5E1',
+                        }}
+                      />
+                      <span className="text-[12.5px] font-semibold text-[var(--pb-text)] truncate min-w-0 flex-1">
+                        {asset.name}
+                      </span>
+                      <span className="font-mono text-[11px] text-[var(--pb-text-muted)] truncate max-w-[140px] shrink-0">
+                        {asset.id}
+                      </span>
+                      {primaryTag && (
+                        <span
+                          className={`font-mono text-[10px] px-1.5 py-0.5 rounded shrink-0 ${
+                            primaryTag.toLowerCase() === 'hard'
+                              ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
+                              : primaryTag.toLowerCase() === 'medium'
+                                ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
+                                : 'bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-secondary)] border border-[var(--pb-border)]'
+                          }`}
+                        >
+                          {primaryTag}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })
+              ) : (
+                filteredItems.map((asset) => {
+                  const info = getBadgesAndStatus(asset);
+                  const isSelected = asset.id === selectedAsset?.id;
+                  return (
+                    <ContainerBlock
+                      key={asset.id}
+                      kind={asset.kind}
+                      id={asset.id}
+                      name={asset.name}
+                      subtitle={asset.description}
+                      sha256={asset.sha256}
+                      statusLabel={info.statusLabel}
+                      statusTone={info.statusTone ?? 'spectral'}
+                      badges={info.badges}
+                      selected={isSelected}
+                      selectable
+                      onClick={() => handleSelect(asset.id)}
+                    />
+                  );
+                })
+              )}
+            </div>
           </div>
 
           {/* Right Inspector */}
-          <div className="xl:col-span-7 surface-card rounded-xl p-5">
+          <div className="xl:col-span-7 xl:sticky xl:top-20 surface-card rounded-xl p-5">
             {selectedAsset && (
               <div className="space-y-5">
                 <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-[var(--pb-border)]">
@@ -264,7 +529,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   <NetProfileInspector asset={selectedAsset} />
                 )}
                 {selectedAsset.kind === 'benchmark' && (
-                  <BenchmarkHarborInspector
+                  <BenchmarkSpecInspector
                     asset={selectedAsset}
                     activeTab={benchDocTab}
                     onChangeTab={setBenchDocTab}
@@ -824,7 +1089,7 @@ const NetProfileInspector: React.FC<{
   );
 };
 
-const BenchmarkHarborInspector: React.FC<{
+const BenchmarkSpecInspector: React.FC<{
   asset: AssetEnvelope;
   activeTab: 'instruction' | 'task_toml' | 'prism_toml';
   onChangeTab: (tab: 'instruction' | 'task_toml' | 'prism_toml') => void;

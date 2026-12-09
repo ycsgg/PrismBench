@@ -1,0 +1,28 @@
+# Clean, tool-free Harness image for Anthropic Claude Code CLI (@anthropic-ai/claude-code).
+# Tools (reverse, web, crypto, pwn, browser, etc.) are NOT bundled here;
+# PrismBench mounts them orthogonally via Layer 5 (ToolDock).
+#
+# Build:
+#   docker build -f deploy/Dockerfile.harness-claude-code -t prismbench/harness-claude-code:v0 .
+FROM node:20-bookworm-slim
+
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    NPM_CONFIG_REGISTRY=${NPM_REGISTRY} \
+    DISABLE_AUTOUPDATER=1 \
+    DISABLE_TELEMETRY=1 \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+    IS_SANDBOX=1
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash ca-certificates curl git procps python3 python3-pip jq file \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN npm install -g @anthropic-ai/claude-code \
+    && claude --version
+
+WORKDIR /workspace
+ENTRYPOINT []
+CMD ["claude", "--version"]

@@ -62,7 +62,7 @@ function makeInitialBuilderConfig(
     name: 'prism-experiment',
     description: '',
     repeats: 1,
-    concurrency: 2,
+    concurrency: 4,
     budget: {
       max_turns: 20,
       max_tokens: 150000,
@@ -317,11 +317,12 @@ export const App: React.FC = () => {
     };
   }, [activeMonitorJobId, monitorJob?.status, loadJobDetail]);
 
-  // Submit real job to POST /api/v1/jobs
-  const handleLaunchJob = useCallback(async (yamlText: string, mode: RunMode) => {
+  // Submit real job to POST /api/v1/jobs (always real Docker execution)
+  const handleLaunchJob = useCallback(async (yamlText: string) => {
     setSubmittingJob(true);
     setSubmitError(null);
     try {
+      const mode: RunMode = 'docker';
       const res = await createJob(yamlText, mode);
       setJobs((prev) => [res.job, ...prev.filter((j) => j.id !== res.job.id)]);
       setTrialsByJobId((prev) => ({

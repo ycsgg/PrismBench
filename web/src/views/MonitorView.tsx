@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  ArrowUpRight,
   CheckCircle2,
   Clock,
   ExternalLink,
@@ -364,9 +365,18 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                         }`}
                       >
                         <td className="py-3 px-3.5 font-mono">
-                          <div className="font-semibold text-[12.5px] text-[var(--pb-text)]">
-                            {tr.id}
-                          </div>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onInspectTrial(job.id, tr.id);
+                            }}
+                            title={t.monitor.btnInspect}
+                            className="group inline-flex items-center gap-1 font-semibold text-[12.5px] text-blue-600 dark:text-blue-400 hover:underline cursor-pointer text-left"
+                          >
+                            <span>{tr.id}</span>
+                            <ArrowUpRight className="w-3.5 h-3.5 opacity-65 group-hover:opacity-100 shrink-0 transition" />
+                          </button>
                           {tr.repeat_index > 1 && (
                             <div className="text-[11px] text-[var(--pb-text-muted)]">
                               r{tr.repeat_index}

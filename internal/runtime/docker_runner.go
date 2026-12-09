@@ -536,11 +536,16 @@ func (r *DockerTrialRunner) RunTrial(
 		})
 	}
 
-	wallTimeout := r.defaultWallTimeout
+	var wallTimeout time.Duration
+	var runCtx context.Context
+	var runCancel context.CancelFunc
 	if gwCfg.Budget.WallTimeoutSec > 0 {
 		wallTimeout = time.Duration(gwCfg.Budget.WallTimeoutSec) * time.Second
+		runCtx, runCancel = context.WithTimeout(ctx, wallTimeout)
+	} else {
+		// WallTimeoutSec <= 0 means unlimited wall-clock time (cancelled only when parent context cancels).
+		runCtx, runCancel = context.WithCancel(ctx)
 	}
-	runCtx, runCancel := context.WithTimeout(ctx, wallTimeout)
 	defer runCancel()
 
 	hLabels := cloneLabels(labels, "prismbench.role", "harness")

@@ -168,16 +168,21 @@ type fakeDockerExec struct {
 	mu          sync.Mutex
 	calls       [][]string
 	onRunCalled func(args []string)
+	onRunCtx    func(ctx context.Context, args []string)
 }
 
-func (f *fakeDockerExec) Run(_ context.Context, args ...string) (string, string, int, error) {
+func (f *fakeDockerExec) Run(ctx context.Context, args ...string) (string, string, int, error) {
 	f.mu.Lock()
 	cp := make([]string, len(args))
 	copy(cp, args)
 	f.calls = append(f.calls, cp)
 	cb := f.onRunCalled
+	cbCtx := f.onRunCtx
 	f.mu.Unlock()
 
+	if cbCtx != nil {
+		cbCtx(ctx, cp)
+	}
 	if cb != nil {
 		cb(cp)
 	}
@@ -905,4 +910,84 @@ func TestDockerTrialRunnerSingleModeLayerOnlyAndSubjectiveTask(t *testing.T) {
 	if !sawStateMount || !sawDefaultBase {
 		t.Fatalf("expected writable harness-state mount (%v) and debian:bookworm-slim base (%v)", sawStateMount, sawDefaultBase)
 	}
+}
+
+func TestDockerTrialRunnerWallTimeoutZeroIsUnlimited(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.OpenSQLite(filepath.Join(dir, "prism.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	art, err := store.NewArtifactStore(filepath.Join(dir, "runs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID: "deepseek-flash", Kind: domain.AssetKindModel,
+		Spec: map[string]any{"provider": "openai-compatible", "base_url": "https://api.example.com/v1", "upstream_model": "deepseek-chat"},
+	})
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID: "smoke-agent", Kind: domain.AssetKindHarness,
+		Spec: map[string]any{"image": "prismbench/smoke-harness:local", "invoke": map[string]any{"cmd": []any{"/usr/local/bin/smoke"}}},
+	})
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID: "offline", Kind: domain.AssetKindNetProfile,
+		Spec: map[string]any{"mode": "offline"},
+	})
+
+	healthClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"status":"ok"}`))}, nil
+		}),
+	}
+
+	checkDeadline := func(t *testing.T, trialID string, wallTimeoutSec int, expectDeadline bool) {
+		t.Helper()
+		var waitHadDeadline bool
+		var sawWait bool
+		fx := &fakeDockerExec{
+			onRunCtx: func(runCtx context.Context, args []string) {
+				if len(args) >= 2 && args[0] == "wait" && strings.Contains(args[1], trialID) {
+					_, waitHadDeadline = runCtx.Deadline()
+					sawWait = true
+				}
+			},
+		}
+		runner := NewDockerTrialRunner(DockerRunnerConfig{
+			Store:               st,
+			Artifacts:           art,
+			DataDir:             dir,
+			WorkspaceDir:        dir,
+			Docker:              docker.NewClientWithExecutor(fx),
+			DefaultWallTimeout:  10 * time.Minute, // must NOT be applied when WallTimeoutSec == 0!
+			SidecarReadyTimeout: 2 * time.Second,
+			HealthCheckClient:   healthClient,
+		})
+		trial := &domain.Trial{
+			ID:          trialID,
+			JobID:       "job_wt",
+			ArtifactDir: art.TrialDir("job_wt", trialID),
+			Budget:      domain.BudgetPolicy{WallTimeoutSec: wallTimeoutSec},
+			Axes: map[string]string{
+				domain.AssetKindModel:      "deepseek-flash",
+				domain.AssetKindHarness:    "smoke-agent",
+				domain.AssetKindNetProfile: "offline",
+			},
+		}
+		if _, err := runner.RunTrial(ctx, &domain.Job{ID: "job_wt"}, trial, nil); err != nil {
+			t.Fatalf("RunTrial(%d): %v", wallTimeoutSec, err)
+		}
+		if !sawWait {
+			t.Fatalf("expected docker wait call for %s", trialID)
+		}
+		if waitHadDeadline != expectDeadline {
+			t.Fatalf("WallTimeoutSec=%d: waitHadDeadline=%v, want %v", wallTimeoutSec, waitHadDeadline, expectDeadline)
+		}
+	}
+
+	checkDeadline(t, "tr_unlimited", 0, false)
+	checkDeadline(t, "tr_bounded", 45, true)
 }

@@ -5,6 +5,11 @@ description: Declarative HarnessDock adapter for Anthropic Claude Code CLI (non-
 tags: ["cli", "blackbox", "anthropic"]
 spec:
   image: "prismbench/harness-claude-code:v0"
+  env:
+    IS_SANDBOX: "1"
+    DISABLE_AUTOUPDATER: "1"
+    DISABLE_TELEMETRY: "1"
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
   model_binding:
     protocol: anthropic_messages
     base_url_env: ANTHROPIC_BASE_URL

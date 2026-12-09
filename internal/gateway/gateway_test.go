@@ -1491,3 +1491,23 @@ func TestTokenAccountingBillableVsTotal(t *testing.T) {
 		t.Fatalf("expected billable accounting (5500 >= 5000) to trip max_tokens, got %q", reason)
 	}
 }
+
+func TestZeroBudgetIsStrictlyUnlimited(t *testing.T) {
+	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	bt := NewBudgetTracker(BudgetConfig{
+		MaxTurns:       0,
+		MaxTokens:      0,
+		MaxCost:        0,
+		MaxCostUSD:     0,
+		WallTimeoutSec: 0,
+	})
+	bt.nowFn = func() time.Time { return now }
+
+	for i := 0; i < 200; i++ {
+		now = now.Add(time.Hour)
+		if _, reason, msg := bt.CheckAndBegin("tr_unlim", false); reason != "" {
+			t.Fatalf("all-zero budget must never trip (iter %d): %s %s", i, reason, msg)
+		}
+		bt.RecordUsageNative("tr_unlim", Usage{UncachedInput: 1_000_000, Output: 500_000}, 500.0, "USD")
+	}
+}

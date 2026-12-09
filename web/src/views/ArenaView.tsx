@@ -137,24 +137,34 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
       try {
         const candA = nextRound.candidates[0];
         const candB = nextRound.candidates[1];
-        const resp = await submitComparison(job.id, {
-          mode: 'pairwise',
-          task_id: nextRound.task_id,
-          session_token: nextRound.session_token,
-          candidate_a: candA.blind_id,
-          candidate_b: candB.blind_id,
-          trial_a_id: candA.trial_id,
-          trial_b_id: candB.trial_id,
-          candidates: nextRound.candidates.map((c) => ({
-            blind_id: c.blind_id,
-            token: c.token,
-            trial_id: c.trial_id,
-          })),
-          outcome,
-          rationale: rationale.trim() || undefined,
-        });
+        const winnerMap: Record<'a_better' | 'b_better' | 'tie' | 'both_bad', 'a' | 'b' | 'tie' | 'both_bad'> = {
+          a_better: 'a',
+          b_better: 'b',
+          tie: 'tie',
+          both_bad: 'both_bad',
+        };
+        const winner = winnerMap[outcome];
+        const slotByTrialId: Record<string, string> = {};
+        for (const c of nextRound.candidates) {
+          if (c.trial_id) slotByTrialId[c.trial_id] = c.blind_id;
+        }
+        const resp = await submitComparison(
+          job.id,
+          {
+            mode: 'pairwise',
+            task_id: nextRound.task_id,
+            trial_a_id: candA.trial_id,
+            trial_b_id: candB.trial_id,
+            winner,
+            judge_kind: 'human',
+            judge_id: 'webui',
+            blind: true,
+            rationale: rationale.trim() || undefined,
+          },
+          slotByTrialId
+        );
         setRevealed(resp.revealed);
-        setLastOutcome(outcome);
+        setLastOutcome(winner);
       } catch (err) {
         setRoundError(err instanceof Error ? err.message : 'Vote failed');
       } finally {
@@ -216,20 +226,24 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
     try {
       const orderedCandidates = rankOrder
         .map((bid) => nextRound.candidates.find((c) => c.blind_id === bid))
-        .filter(Boolean);
-      const resp = await submitComparison(job.id, {
-        mode: 'ranking',
-        task_id: nextRound.task_id,
-        session_token: nextRound.session_token,
-        ranking: rankOrder,
-        ranked_trial_ids: orderedCandidates.map((c) => c!.trial_id).filter(Boolean),
-        candidates: nextRound.candidates.map((c) => ({
-          blind_id: c.blind_id,
-          token: c.token,
-          trial_id: c.trial_id,
-        })),
-        rationale: rationale.trim() || undefined,
-      });
+        .filter((c): c is NonNullable<typeof c> => Boolean(c));
+      const slotByTrialId: Record<string, string> = {};
+      for (const c of nextRound.candidates) {
+        if (c.trial_id) slotByTrialId[c.trial_id] = c.blind_id;
+      }
+      const resp = await submitComparison(
+        job.id,
+        {
+          mode: 'ranking',
+          task_id: nextRound.task_id,
+          ranking: orderedCandidates.map((c) => c.trial_id),
+          judge_kind: 'human',
+          judge_id: 'webui',
+          blind: true,
+          rationale: rationale.trim() || undefined,
+        },
+        slotByTrialId
+      );
       setRevealed(resp.revealed);
       setLastOutcome('ranking');
     } catch (err) {
@@ -677,36 +691,50 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
             <div className="surface-card rounded-xl p-5 space-y-3">
               <h3 className="text-[14.5px] font-bold">{t.arena.recentComparisons}</h3>
               <div className="divide-y divide-[var(--pb-border)] border border-[var(--pb-border)] rounded-lg overflow-hidden">
-                {comparisons.slice(0, 20).map((cmp) => (
-                  <div
-                    key={cmp.id}
-                    className="p-3.5 bg-[var(--pb-surface)] flex flex-wrap items-center justify-between gap-2 text-[12.5px]"
-                  >
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2 font-mono">
-                        <span className="font-semibold text-blue-700 dark:text-blue-400">
-                          {cmp.task_id}
-                        </span>
-                        <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[11px] uppercase">
-                          {cmp.mode}
-                        </span>
-                        {cmp.outcome && (
-                          <span className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 text-[11px] font-bold uppercase">
-                            {cmp.outcome}
+                {comparisons.slice(0, 20).map((cmp) => {
+                  const rawWinner = cmp.winner ?? cmp.outcome ?? (cmp.mode === 'ranking' ? 'ranking' : '');
+                  const winnerLabel = formatArenaOutcomeLabel(rawWinner, t);
+                  return (
+                    <div
+                      key={cmp.id}
+                      className="p-3.5 bg-[var(--pb-surface)] flex flex-wrap items-center justify-between gap-2 text-[12.5px]"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2 font-mono">
+                          <span className="font-semibold text-blue-700 dark:text-blue-400">
+                            {cmp.task_id}
                           </span>
+                          <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[11px] uppercase">
+                            {cmp.mode}
+                          </span>
+                          {winnerLabel && (
+                            <span className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 text-[11px] font-bold">
+                              {winnerLabel}
+                            </span>
+                          )}
+                          {cmp.trial_a_id && cmp.trial_b_id && (
+                            <span className="text-[11px] text-[var(--pb-text-muted)]">
+                              {cmp.trial_a_id} vs {cmp.trial_b_id}
+                            </span>
+                          )}
+                          {cmp.ranking && cmp.ranking.length > 0 && (
+                            <span className="text-[11px] text-[var(--pb-text-muted)]">
+                              {cmp.ranking.join(' > ')}
+                            </span>
+                          )}
+                        </div>
+                        {cmp.rationale && (
+                          <div className="text-[var(--pb-text-secondary)]">{cmp.rationale}</div>
                         )}
                       </div>
-                      {cmp.rationale && (
-                        <div className="text-[var(--pb-text-secondary)]">{cmp.rationale}</div>
+                      {cmp.created_at && (
+                        <span className="font-mono text-[11.5px] text-[var(--pb-text-muted)]">
+                          {new Date(cmp.created_at).toLocaleString()}
+                        </span>
                       )}
                     </div>
-                    {cmp.created_at && (
-                      <span className="font-mono text-[11.5px] text-[var(--pb-text-muted)]">
-                        {new Date(cmp.created_at).toLocaleString()}
-                      </span>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -740,21 +768,44 @@ const AxesChips: React.FC<{ axes: Record<string, string> }> = ({ axes }) => {
   );
 };
 
+function formatArenaOutcomeLabel(
+  raw: string | null | undefined,
+  t: ReturnType<typeof useI18n>['t']
+): string {
+  switch (raw) {
+    case 'a':
+    case 'a_better':
+      return t.arena.outcomeA;
+    case 'b':
+    case 'b_better':
+      return t.arena.outcomeB;
+    case 'tie':
+      return t.arena.outcomeTie;
+    case 'both_bad':
+      return t.arena.outcomeBothBad;
+    case 'ranking':
+      return t.arena.outcomeRanking;
+    default:
+      return raw || '';
+  }
+}
+
 const RevealedBanner: React.FC<{
   revealed: RevealedCandidate[];
   lastOutcome: string | null;
   onNext: () => void;
 }> = ({ revealed, lastOutcome, onNext }) => {
   const { t } = useI18n();
+  const outcomeLabel = formatArenaOutcomeLabel(lastOutcome, t);
   return (
     <div className="rounded-xl border border-emerald-300 dark:border-emerald-700 bg-emerald-50/70 dark:bg-emerald-950/35 p-4 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-[14px] font-bold text-emerald-800 dark:text-emerald-300">
           <Award className="w-4 h-4" />
           <span>{t.arena.revealedTitle}</span>
-          {lastOutcome && (
-            <span className="font-mono text-[11.5px] px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800 uppercase">
-              {lastOutcome}
+          {outcomeLabel && (
+            <span className="font-mono text-[11.5px] px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800">
+              {outcomeLabel}
             </span>
           )}
         </div>

@@ -164,7 +164,7 @@ type ExperimentSpec struct {
 	Name        string                 `json:"name" yaml:"name"`
 	Description string                 `json:"description,omitempty" yaml:"description,omitempty"`
 	Repeats     int                    `json:"repeats,omitempty" yaml:"repeats,omitempty"`
-	Concurrency int                    `json:"concurrency,omitempty" yaml:"concurrency,omitempty"`
+	Concurrency *int                   `json:"concurrency,omitempty" yaml:"concurrency,omitempty"`
 	Budget      BudgetPolicy           `json:"budget,omitempty" yaml:"budget,omitempty"`
 	TrialBudget *BudgetPolicy          `json:"trial_budget,omitempty" yaml:"trial_budget,omitempty"`
 	JobBudget   JobBudgetPolicy        `json:"job_budget,omitempty" yaml:"job_budget,omitempty"`

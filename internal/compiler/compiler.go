@@ -143,9 +143,13 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 	if repeats <= 0 {
 		repeats = 1
 	}
-	concurrency := spec.Concurrency
-	if concurrency <= 0 {
-		concurrency = 4
+	concurrency := 4
+	if spec.Concurrency != nil {
+		if *spec.Concurrency == 0 {
+			concurrency = 0 // explicit 0 = unlimited
+		} else if *spec.Concurrency > 0 {
+			concurrency = *spec.Concurrency
+		}
 	}
 
 	nowFn := opts.Now
@@ -404,8 +408,27 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 		}
 	}
 
-	// Effective experiment-level trial budget (merges legacy `budget` + explicit `trial_budget`).
-	expTrialBudget := mergeBudgetPolicies(spec.Budget, spec.TrialBudget)
+	// Effective experiment-level trial budget.
+	// When explicit `trial_budget` is provided, its 0 fields mean UNLIMITED and authoritatively override task defaults.
+	var expTrialBudget domain.BudgetPolicy
+	if spec.TrialBudget != nil {
+		expTrialBudget = *spec.TrialBudget
+		if strings.TrimSpace(expTrialBudget.TokenAccounting) == "" && strings.TrimSpace(spec.Budget.TokenAccounting) != "" {
+			expTrialBudget.TokenAccounting = strings.TrimSpace(spec.Budget.TokenAccounting)
+		}
+		if len(spec.Budget.Extra) > 0 {
+			mergedExtra := make(map[string]any, len(spec.Budget.Extra)+len(expTrialBudget.Extra))
+			for k, v := range spec.Budget.Extra {
+				mergedExtra[k] = v
+			}
+			for k, v := range expTrialBudget.Extra {
+				mergedExtra[k] = v
+			}
+			expTrialBudget.Extra = mergedExtra
+		}
+	} else {
+		expTrialBudget = spec.Budget
+	}
 
 	// 7. Expand Cartesian product across axis choices.
 	combos := cartesianChoices(expandOrder, choicesByAxis)
@@ -434,11 +457,21 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 			continue
 		}
 
-		// Per-task default budget from benchmark's prism.toml [budget], overridden by experiment budget/trial_budget.
+		// Per-task default budget from benchmark's prism.toml [budget].
+		// - If explicit `trial_budget` is set on the experiment, it is authoritative (0 = unlimited, does NOT fall back to task defaults).
+		// - If `trial_budget` is omitted, inherit task defaults with optional partial overrides from legacy `budget`.
 		benchAsset := resolvedFullAssets[domain.AssetKindBenchmark][combo.Axes[domain.AssetKindBenchmark]]
 		harnessAsset := resolvedFullAssets[domain.AssetKindHarness][combo.Axes[domain.AssetKindHarness]]
 		taskDefaultBudget := extractBenchmarkBudget(benchAsset)
-		trialBudget := mergeBudgetPolicies(taskDefaultBudget, &expTrialBudget)
+		var trialBudget domain.BudgetPolicy
+		if spec.TrialBudget != nil {
+			trialBudget = expTrialBudget
+			if strings.TrimSpace(trialBudget.TokenAccounting) == "" && strings.TrimSpace(taskDefaultBudget.TokenAccounting) != "" {
+				trialBudget.TokenAccounting = strings.TrimSpace(taskDefaultBudget.TokenAccounting)
+			}
+		} else {
+			trialBudget = mergeBudgetPolicies(taskDefaultBudget, &expTrialBudget)
+		}
 
 		// Compatibility check: rootfs-injection benchmark paired with monolithic-only harness.
 		if benchmarkRequiresRootfs(benchAsset) && harnessAsset != nil && !harnessHasLayerImage(harnessAsset) {

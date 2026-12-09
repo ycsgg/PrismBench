@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Anchor,
@@ -7,9 +7,12 @@ import {
   FileCode,
   GitBranch,
   Layers,
+  LayoutGrid,
+  List,
   Lock,
   Plus,
   Rocket,
+  Search,
   Shield,
   Sliders,
   Trash2,
@@ -29,7 +32,6 @@ import {
   type NetFilterEngine,
   type NetModulesConfig,
   type NetSwitches,
-  type RunMode,
   type TokenAccounting,
 } from '../types/prism';
 import { DOCK_META, DOCK_ORDER } from '../data/dockMeta';
@@ -40,12 +42,24 @@ import {
   serializeExperimentYaml,
 } from '../utils/compiler';
 import {
+  asBool,
+  asRecord,
+  asString,
+  asStringArray,
   formatNativeCost,
   getDefaultNetModulesConfig,
+  getModelPricing,
   getModelRoleMap,
+  getModelSlotsFromHarness,
   getNetProfileMode,
 } from '../utils/apiClient';
+import {
+  deriveBenchmarkGroups,
+  extractTagCounts,
+  filterAssets,
+} from '../utils/assetGroups';
 import { ContainerBlock, type SelectionState } from '../components/ContainerBlock';
+import { NumericInput } from '../components/NumericInput';
 import { useI18n } from '../i18n';
 
 interface BuilderViewProps {
@@ -54,7 +68,7 @@ interface BuilderViewProps {
   onChangeConfig: (next: ExperimentConfig) => void;
   submitting: boolean;
   submitError: string | null;
-  onLaunchJob: (yamlText: string, mode: RunMode) => Promise<void>;
+  onLaunchJob: (yamlText: string) => Promise<void>;
 }
 
 export const BuilderView: React.FC<BuilderViewProps> = ({
@@ -65,9 +79,16 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
   submitError,
   onLaunchJob,
 }) => {
-  const { t, dockShort, dockLabel } = useI18n();
+  const { t, locale, dockShort, dockLabel } = useI18n();
   const [pickerDock, setPickerDock] = useState<DockKind>('model');
-  const [runMode, setRunMode] = useState<RunMode>('docker');
+  const [pickerSearch, setPickerSearch] = useState('');
+  const [pickerTag, setPickerTag] = useState<string | null>(null);
+  const [pickerViewModeByDock, setPickerViewModeByDock] = useState<
+    Partial<Record<DockKind, 'compact' | 'cards'>>
+  >({});
+  const [focusedAssetIdByDock, setFocusedAssetIdByDock] = useState<
+    Partial<Record<DockKind, string>>
+  >({});
   const [activeVariantIdxByDock, setActiveVariantIdxByDock] = useState<
     Record<ComposableDockKind, number>
   >({
@@ -77,6 +98,12 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
   });
   const [outputTab, setOutputTab] = useState<'yaml' | 'lock'>('yaml');
   const [copied, setCopied] = useState(false);
+
+  // Reset search/tag filter when switching picker dock
+  useEffect(() => {
+    setPickerSearch('');
+    setPickerTag(null);
+  }, [pickerDock]);
 
   const [exAxisA, setExAxisA] = useState<DockKind>('net_profile');
   const [exValA, setExValA] = useState<string>('');
@@ -320,6 +347,127 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
     }));
   };
 
+  // --- Batch Selection Helpers (Filtered / Benchmark Groups) ---
+  const setExclusiveBatch = (kind: ExclusiveDockKind, ids: string[], select: boolean) => {
+    const curr = config.sweep[kind];
+    const idSet = new Set(ids);
+    const nextList = select
+      ? Array.from(new Set([...curr, ...ids]))
+      : curr.filter((x) => !idSet.has(x));
+
+    let nextNetModules = config.net_modules;
+    if (kind === 'net_profile') {
+      const firstFiltered = nextList
+        .map((nid) => catalog.net_profile.find((a) => a.id === nid))
+        .find((a) => a && getNetProfileMode(a) === 'filtered_egress');
+      if (firstFiltered && !nextNetModules) {
+        nextNetModules = getDefaultNetModulesConfig(firstFiltered);
+      } else if (!firstFiltered) {
+        nextNetModules = undefined;
+      }
+    }
+
+    onChangeConfig({
+      ...config,
+      net_modules: nextNetModules,
+      sweep: {
+        ...config.sweep,
+        [kind]: nextList,
+      },
+    });
+  };
+
+  const applyFilteredBatch = (select: boolean) => {
+    const ids = filteredPickerAssets.map((a) => a.id);
+    if (ids.length === 0) return;
+
+    if (!isComposableDock(pickerDock)) {
+      setExclusiveBatch(pickerDock, ids, select);
+      return;
+    }
+
+    const cfg = config.compose[pickerDock];
+    const idSet = new Set(ids);
+    if (cfg.mode === 'variants') {
+      const activeIdx = Math.min(
+        activeVariantIdxByDock[pickerDock],
+        Math.max(0, cfg.variants.length - 1)
+      );
+      updateComposable(pickerDock, (prev) => ({
+        ...prev,
+        variants: prev.variants.map((v, idx) =>
+          idx !== activeIdx
+            ? v
+            : {
+                ...v,
+                items: select
+                  ? Array.from(new Set([...v.items, ...ids]))
+                  : v.items.filter((x) => !idSet.has(x)),
+              }
+        ),
+      }));
+      return;
+    }
+
+    updateComposable(pickerDock, (prev) => {
+      if (select) {
+        const ablateSet = new Set(prev.ablate);
+        const toMount = ids.filter((id) => !ablateSet.has(id));
+        return {
+          ...prev,
+          mount: Array.from(new Set([...prev.mount, ...toMount])),
+        };
+      }
+      return {
+        ...prev,
+        mount: prev.mount.filter((x) => !idSet.has(x)),
+        ablate: prev.ablate.filter((x) => !idSet.has(x)),
+      };
+    });
+  };
+
+  const toggleBenchmarkGroup = (assetIds: string[]) => {
+    const selectedSet = new Set(config.sweep.benchmark);
+    const allSelected = assetIds.length > 0 && assetIds.every((id) => selectedSet.has(id));
+    setExclusiveBatch('benchmark', assetIds, !allSelected);
+  };
+
+  const currentDockAssets = catalog[pickerDock] ?? [];
+  const benchGroups = useMemo(
+    () => (pickerDock === 'benchmark' ? deriveBenchmarkGroups(currentDockAssets) : []),
+    [pickerDock, currentDockAssets]
+  );
+  const pickerTagCounts = useMemo(
+    () => extractTagCounts(currentDockAssets),
+    [currentDockAssets]
+  );
+  const filteredPickerAssets = useMemo(
+    () =>
+      filterAssets(currentDockAssets, {
+        query: pickerSearch,
+        activeTag: pickerTag,
+      }),
+    [currentDockAssets, pickerSearch, pickerTag]
+  );
+
+  const effectivePickerViewMode: 'compact' | 'cards' =
+    pickerViewModeByDock[pickerDock] ??
+    (pickerDock === 'benchmark' || currentDockAssets.length > 8 ? 'compact' : 'cards');
+
+  const focusedPickerAsset = useMemo(() => {
+    const wanted = focusedAssetIdByDock[pickerDock];
+    return (
+      filteredPickerAssets.find((a) => a.id === wanted) ??
+      currentDockAssets.find((a) => a.id === wanted) ??
+      filteredPickerAssets[0] ??
+      currentDockAssets[0] ??
+      null
+    );
+  }, [focusedAssetIdByDock, pickerDock, filteredPickerAssets, currentDockAssets]);
+
+  const isCostUnlimited =
+    (config.budget.max_cost ?? 0) <= 0 && (config.job_budget?.total_max_cost ?? 0) <= 0;
+
   // --- Exclude Rules ---
   const addExcludeRule = () => {
     if (exAxisA === exAxisB || !effectiveExValA || !effectiveExValB) return;
@@ -473,43 +621,25 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
             </span>
           </div>
 
-          {/* Right: Budget Summary + Docker/Dry-Run Switch + Submit */}
+          {/* Right: Budget & Concurrency Summary + Submit */}
           <div className="flex flex-wrap items-center gap-3 shrink-0">
-            <div className="text-right font-mono text-[11.5px] tabular-nums">
+            <div className="flex flex-wrap items-center gap-2 font-mono text-[11.5px] tabular-nums">
+              {config.concurrency === 0 && (
+                <span className="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 font-semibold">
+                  {t.builder.concurrencyShort}: {t.builder.unlimitedBadge}
+                </span>
+              )}
               <div className="text-amber-700 dark:text-amber-400 font-semibold">
                 {t.builder.maxCeiling}:{' '}
-                {formatNativeCost(lock.estimated_max_cost, lock.currency, 2)}
+                {isCostUnlimited
+                  ? t.builder.unlimitedBadge
+                  : formatNativeCost(lock.estimated_max_cost, lock.currency, 2)}
               </div>
-            </div>
-
-            <div className="inline-flex items-center rounded-lg p-0.5 border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)]">
-              <button
-                type="button"
-                onClick={() => setRunMode('docker')}
-                className={`px-2.5 py-1.5 rounded-md font-mono text-[12px] font-semibold transition cursor-pointer ${
-                  runMode === 'docker'
-                    ? 'bg-blue-600 text-white'
-                    : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
-                }`}
-              >
-                {t.builder.modeDocker}
-              </button>
-              <button
-                type="button"
-                onClick={() => setRunMode('dry_run')}
-                className={`px-2.5 py-1.5 rounded-md font-mono text-[12px] font-semibold transition cursor-pointer ${
-                  runMode === 'dry_run'
-                    ? 'bg-slate-700 text-white'
-                    : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
-                }`}
-              >
-                {t.builder.modeDryRun}
-              </button>
             </div>
 
             <button
               disabled={lock.trial_count === 0 || submitting}
-              onClick={() => void onLaunchJob(yamlText, runMode)}
+              onClick={() => void onLaunchJob(yamlText)}
               className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white text-[13px] font-semibold transition cursor-pointer"
             >
               <Rocket className="w-4 h-4" />
@@ -548,33 +678,26 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                   <label className="block text-[12px] font-semibold text-[var(--pb-text-muted)] mb-1.5">
                     {t.builder.repeats}
                   </label>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={1}
-                    max={10}
+                    max={50}
                     value={config.repeats}
-                    onChange={(e) =>
-                      onChangeConfig({ ...config, repeats: Math.max(1, Number(e.target.value) || 1) })
-                    }
-                    className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
+                    onChange={(v) => onChangeConfig({ ...config, repeats: v })}
+                    className="py-2 rounded-lg"
                   />
                 </div>
                 <div>
                   <label className="block text-[12px] font-semibold text-[var(--pb-text-muted)] mb-1.5">
                     {t.builder.concurrency}
                   </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={32}
+                  <NumericInput
+                    min={0}
+                    max={256}
                     value={config.concurrency}
-                    onChange={(e) =>
-                      onChangeConfig({
-                        ...config,
-                        concurrency: Math.max(1, Number(e.target.value) || 1),
-                      })
-                    }
-                    className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
+                    zeroMeansUnlimited
+                    unlimitedLabel={t.builder.unlimitedBadge}
+                    onChange={(v) => onChangeConfig({ ...config, concurrency: v })}
+                    className="py-2 rounded-lg"
                   />
                 </div>
               </div>
@@ -819,7 +942,7 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                 </div>
               )}
 
-            {/* Model By-Role Allocator OR Standard Dock Cards */}
+            {/* Model By-Role Allocator OR Standard Dock Picker (Search + Groups + Tags + Compact/Card) */}
             {pickerDock === 'model' && bySlotActive ? (
               <div className="space-y-3">
                 {declaredModelSlots.map((slotDef) => {
@@ -901,96 +1024,457 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                 })}
               </div>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {(catalog[pickerDock] ?? []).map((asset) => {
-                  if (!isComposableDock(pickerDock)) {
-                    const isSelected = config.sweep[pickerDock].includes(asset.id);
-                    return (
-                      <ContainerBlock
-                        key={asset.id}
-                        kind={pickerDock}
-                        id={asset.id}
-                        name={asset.name}
-                        subtitle={asset.description}
-                        sha256={asset.sha256}
-                        selectionState={isSelected ? 'mounted' : 'unselected'}
-                        selectable
-                        statusLabel={isSelected ? t.builder.dockedTag : t.builder.inYardTag}
-                        statusTone={isSelected ? 'spectral' : 'neutral'}
-                        onClick={() => toggleExclusiveAsset(pickerDock, asset.id)}
+              <div className="space-y-3">
+                {/* Search + Count + Batch Select + Compact/Card Toggle */}
+                <div className="rounded-lg border border-[var(--pb-border)] bg-[var(--pb-surface-2)] p-2.5 space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative flex-1 min-w-[180px]">
+                      <Search className="w-3.5 h-3.5 text-[var(--pb-text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={pickerSearch}
+                        onChange={(e) => setPickerSearch(e.target.value)}
+                        placeholder={t.builder.searchPlaceholder}
+                        className="w-full pl-8 pr-7 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-blue-600"
                       />
-                    );
-                  }
+                      {pickerSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setPickerSearch('')}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--pb-text-muted)] hover:text-[var(--pb-text)] cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
 
-                  const cfg = config.compose[pickerDock];
-                  if (cfg.mode === 'variants') {
-                    const inVar = activeVariant?.items.includes(asset.id) ?? false;
-                    return (
-                      <ContainerBlock
-                        key={asset.id}
-                        kind={pickerDock}
-                        id={asset.id}
-                        name={asset.name}
-                        subtitle={asset.description}
-                        sha256={asset.sha256}
-                        selectionState={inVar ? 'mounted' : 'unselected'}
-                        selectable
-                        statusLabel={inVar ? t.builder.mountedTag : t.builder.inYardTag}
-                        statusTone={inVar ? 'spectral' : 'neutral'}
-                        onClick={() => handleComposableCardClick(pickerDock, asset.id)}
-                      />
-                    );
-                  }
+                    <span className="font-mono text-[11.5px] px-2 py-1 rounded bg-[var(--pb-surface)] border border-[var(--pb-border)] text-[var(--pb-text-secondary)] tabular-nums shrink-0">
+                      {filteredPickerAssets.length} / {currentDockAssets.length}
+                    </span>
 
-                  const isMounted = cfg.mount.includes(asset.id);
-                  const isAblated = cfg.ablate.includes(asset.id);
-                  const selState: SelectionState = isAblated
-                    ? 'ablated'
-                    : isMounted
-                      ? 'mounted'
-                      : 'unselected';
-                  const statusText = isAblated
-                    ? t.builder.ablatedTag
-                    : isMounted
-                      ? t.builder.mountedTag
-                      : t.builder.inYardTag;
+                    <button
+                      type="button"
+                      disabled={filteredPickerAssets.length === 0}
+                      onClick={() => applyFilteredBatch(true)}
+                      className="px-2 py-1 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-blue-500 text-[11.5px] font-semibold text-blue-700 dark:text-blue-400 disabled:opacity-40 cursor-pointer shrink-0"
+                    >
+                      {t.builder.selectAllFiltered}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={filteredPickerAssets.length === 0}
+                      onClick={() => applyFilteredBatch(false)}
+                      className="px-2 py-1 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-rose-400 text-[11.5px] font-semibold text-[var(--pb-text-secondary)] hover:text-rose-600 disabled:opacity-40 cursor-pointer shrink-0"
+                    >
+                      {t.builder.clearFiltered}
+                    </button>
 
-                  return (
-                    <ContainerBlock
-                      key={asset.id}
-                      kind={pickerDock}
-                      id={asset.id}
-                      name={asset.name}
-                      subtitle={asset.description}
-                      sha256={asset.sha256}
-                      selectionState={selState}
-                      selectable
-                      statusLabel={statusText}
-                      statusTone={selState === 'unselected' ? 'neutral' : 'spectral'}
-                      onClick={() => handleComposableCardClick(pickerDock, asset.id)}
-                      footerSlot={
-                        selState !== 'unselected' ? (
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-mono text-[11px] text-[var(--pb-text-muted)]">
-                              {isAblated ? 'off / on (×2)' : 'stacked (×1)'}
-                            </span>
+                    <div className="inline-flex items-center rounded-md p-0.5 border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPickerViewModeByDock((prev) => ({
+                            ...prev,
+                            [pickerDock]: 'compact',
+                          }))
+                        }
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold transition cursor-pointer ${
+                          effectivePickerViewMode === 'compact'
+                            ? 'bg-blue-600 text-white'
+                            : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+                        }`}
+                      >
+                        <List className="w-3 h-3" />
+                        {t.builder.viewCompact}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPickerViewModeByDock((prev) => ({
+                            ...prev,
+                            [pickerDock]: 'cards',
+                          }))
+                        }
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold transition cursor-pointer ${
+                          effectivePickerViewMode === 'cards'
+                            ? 'bg-blue-600 text-white'
+                            : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+                        }`}
+                      >
+                        <LayoutGrid className="w-3 h-3" />
+                        {t.builder.viewCards}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Benchmark Suite Quick-Toggle Pills */}
+                  {pickerDock === 'benchmark' && benchGroups.length > 0 && (
+                    <div className="pt-2 border-t border-[var(--pb-border)] space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--pb-text-muted)]">
+                        <span className="font-semibold text-[var(--pb-text-secondary)]">
+                          {t.builder.suiteQuickSelect}
+                        </span>
+                        <span>{t.builder.suiteHint}</span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {benchGroups.map((grp) => {
+                          const selectedCount = grp.assetIds.filter((id) =>
+                            config.sweep.benchmark.includes(id)
+                          ).length;
+                          const allSel =
+                            grp.assetIds.length > 0 && selectedCount === grp.assetIds.length;
+                          const partialSel = selectedCount > 0 && !allSel;
+
+                          return (
+                            <button
+                              key={grp.id}
+                              type="button"
+                              title={locale === 'zh' ? grp.labelZh : grp.labelEn}
+                              onClick={() => toggleBenchmarkGroup(grp.assetIds)}
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11.5px] font-semibold transition cursor-pointer ${
+                                allSel
+                                  ? 'bg-sky-600 border-sky-600 text-white'
+                                  : partialSel
+                                    ? 'bg-sky-50 dark:bg-sky-950/60 border-sky-400 text-sky-800 dark:text-sky-200'
+                                    : 'bg-[var(--pb-surface)] border-[var(--pb-border)] text-[var(--pb-text-secondary)] hover:border-sky-400'
+                              }`}
+                            >
+                              <span>{locale === 'zh' ? grp.shortZh : grp.shortEn}</span>
+                              <span
+                                className={`font-mono text-[10.5px] px-1 py-0.2 rounded tabular-nums ${
+                                  allSel
+                                    ? 'bg-white/20 text-white'
+                                    : partialSel
+                                      ? 'bg-sky-200/70 dark:bg-sky-800 text-sky-900 dark:text-sky-100'
+                                      : 'bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-muted)]'
+                                }`}
+                              >
+                                {allSel
+                                  ? `✓ ${selectedCount}/${grp.assetIds.length}`
+                                  : partialSel
+                                    ? `${selectedCount}/${grp.assetIds.length}`
+                                    : `+${grp.assetIds.length}`}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Tag Filter Chips */}
+                  {pickerTagCounts.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[var(--pb-border)]">
+                      <button
+                        type="button"
+                        onClick={() => setPickerTag(null)}
+                        className={`px-2 py-0.5 rounded font-mono text-[11px] border transition cursor-pointer ${
+                          pickerTag === null
+                            ? 'bg-blue-600 border-blue-600 text-white font-semibold'
+                            : 'bg-[var(--pb-surface)] border-[var(--pb-border)] text-[var(--pb-text-muted)] hover:border-slate-400'
+                        }`}
+                      >
+                        {t.builder.allTags}
+                      </button>
+                      {pickerTagCounts.slice(0, 14).map(({ tag, count }) => {
+                        const active = pickerTag === tag;
+                        return (
+                          <button
+                            key={tag}
+                            type="button"
+                            onClick={() => setPickerTag(active ? null : tag)}
+                            className={`px-2 py-0.5 rounded font-mono text-[11px] border transition cursor-pointer ${
+                              active
+                                ? 'bg-blue-600 border-blue-600 text-white font-semibold'
+                                : 'bg-[var(--pb-surface)] border-[var(--pb-border)] text-[var(--pb-text-secondary)] hover:border-blue-400'
+                            }`}
+                          >
+                            {tag} <span className="opacity-70">{count}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Picker Body: Compact 2-Col Split OR Bounded Card Grid */}
+                {filteredPickerAssets.length === 0 ? (
+                  <div className="rounded-xl border border-[var(--pb-border)] bg-[var(--pb-surface-2)] p-8 text-center text-[13px] text-[var(--pb-text-muted)]">
+                    {t.builder.noMatchingCards}
+                  </div>
+                ) : effectivePickerViewMode === 'compact' ? (
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
+                    {/* Compact Left: Single-Line Rows */}
+                    <div className="lg:col-span-7 max-h-[440px] overflow-y-auto rounded-xl border border-[var(--pb-border)] bg-[var(--pb-surface)] divide-y divide-[var(--pb-border)]">
+                      {filteredPickerAssets.map((asset) => {
+                        const dockMeta = DOCK_META[pickerDock];
+                        const isFocused = focusedPickerAsset?.id === asset.id;
+
+                        let selState: SelectionState = 'unselected';
+                        if (!isComposableDock(pickerDock)) {
+                          selState = config.sweep[pickerDock].includes(asset.id)
+                            ? 'mounted'
+                            : 'unselected';
+                        } else {
+                          const cfg = config.compose[pickerDock];
+                          if (cfg.mode === 'variants') {
+                            selState = activeVariant?.items.includes(asset.id)
+                              ? 'mounted'
+                              : 'unselected';
+                          } else if (cfg.ablate.includes(asset.id)) {
+                            selState = 'ablated';
+                          } else if (cfg.mount.includes(asset.id)) {
+                            selState = 'mounted';
+                          }
+                        }
+
+                        const handleRowToggle = () => {
+                          setFocusedAssetIdByDock((prev) => ({
+                            ...prev,
+                            [pickerDock]: asset.id,
+                          }));
+                          if (!isComposableDock(pickerDock)) {
+                            toggleExclusiveAsset(pickerDock, asset.id);
+                          } else {
+                            handleComposableCardClick(pickerDock, asset.id);
+                          }
+                        };
+
+                        const visibleTags = (asset.tags ?? []).slice(0, 2);
+
+                        return (
+                          <div
+                            key={asset.id}
+                            onMouseEnter={() =>
+                              setFocusedAssetIdByDock((prev) => ({
+                                ...prev,
+                                [pickerDock]: asset.id,
+                              }))
+                            }
+                            className={`h-[36px] px-2.5 flex items-center gap-2 transition ${
+                              selState === 'ablated'
+                                ? 'bg-amber-50/75 dark:bg-amber-950/30'
+                                : selState === 'mounted'
+                                  ? dockMeta.selectedSurfaceClass.split(' ').slice(0, 2).join(' ')
+                                  : isFocused
+                                    ? 'bg-[var(--pb-surface-2)]'
+                                    : 'bg-[var(--pb-surface)] hover:bg-[var(--pb-surface-2)]'
+                            } ${isFocused ? 'ring-1 ring-inset ring-blue-400/70' : ''}`}
+                          >
                             <button
                               type="button"
-                              onClick={() => toggleMountVsAblate(pickerDock, asset.id)}
-                              className="px-2.5 py-1 rounded-md text-[11.5px] font-semibold border transition cursor-pointer bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800"
-                              style={{
-                                borderColor: DOCK_META[pickerDock].hex,
-                                color: DOCK_META[pickerDock].hex,
-                              }}
+                              onClick={handleRowToggle}
+                              className="flex items-center gap-2 flex-1 min-w-0 text-left cursor-pointer"
                             >
-                              {isAblated ? t.builder.btnSetMounted : t.builder.btnSetAblate}
+                              <span
+                                className={`inline-flex items-center justify-center w-4 h-4 rounded border shrink-0 transition ${
+                                  selState === 'ablated'
+                                    ? 'bg-amber-500 border-amber-500 text-white'
+                                    : selState === 'mounted'
+                                      ? 'text-white border-transparent'
+                                      : 'border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900'
+                                }`}
+                                style={
+                                  selState === 'mounted'
+                                    ? { backgroundColor: dockMeta.hex }
+                                    : undefined
+                                }
+                              >
+                                {selState === 'mounted' && (
+                                  <Check className="w-2.5 h-2.5 stroke-[3]" />
+                                )}
+                                {selState === 'ablated' && (
+                                  <span className="font-mono text-[10px] font-bold leading-none">
+                                    ±
+                                  </span>
+                                )}
+                              </span>
+                              <span className="text-[12.5px] font-semibold text-[var(--pb-text)] truncate min-w-0 flex-1">
+                                {asset.name}
+                              </span>
+                              <span className="font-mono text-[10.5px] text-[var(--pb-text-muted)] truncate max-w-[125px] shrink-0">
+                                {asset.id}
+                              </span>
                             </button>
+
+                            {visibleTags.map((tg) => (
+                              <span
+                                key={tg}
+                                className={`hidden sm:inline-block font-mono text-[10px] px-1.5 py-0.5 rounded shrink-0 ${
+                                  tg.toLowerCase() === 'hard'
+                                    ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
+                                    : 'bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-muted)] border border-[var(--pb-border)]'
+                                }`}
+                              >
+                                {tg}
+                              </span>
+                            ))}
+
+                            {isComposableDock(pickerDock) &&
+                              activeComposableCfg?.mode === 'mount_ablate' &&
+                              selState !== 'unselected' && (
+                                <button
+                                  type="button"
+                                  title={
+                                    selState === 'ablated'
+                                      ? t.builder.btnSetMounted
+                                      : t.builder.btnSetAblate
+                                  }
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    toggleMountVsAblate(pickerDock, asset.id);
+                                  }}
+                                  className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold border bg-white dark:bg-slate-900 cursor-pointer shrink-0"
+                                  style={{
+                                    borderColor: dockMeta.hex,
+                                    color: dockMeta.hex,
+                                  }}
+                                >
+                                  {selState === 'ablated' ? '±' : '×1'}
+                                </button>
+                              )}
                           </div>
-                        ) : undefined
+                        );
+                      })}
+                    </div>
+
+                    {/* Compact Right: Live Detail Inspector */}
+                    <div className="lg:col-span-5 max-h-[440px] overflow-y-auto rounded-xl border border-[var(--pb-border)] bg-[var(--pb-surface-2)] p-3.5">
+                      <PickerAssetDetailPane
+                        asset={focusedPickerAsset}
+                        dock={pickerDock}
+                        selectionState={(() => {
+                          if (!focusedPickerAsset) return 'unselected';
+                          if (!isComposableDock(pickerDock)) {
+                            return config.sweep[pickerDock].includes(focusedPickerAsset.id)
+                              ? 'mounted'
+                              : 'unselected';
+                          }
+                          const cfg = config.compose[pickerDock];
+                          if (cfg.mode === 'variants') {
+                            return activeVariant?.items.includes(focusedPickerAsset.id)
+                              ? 'mounted'
+                              : 'unselected';
+                          }
+                          if (cfg.ablate.includes(focusedPickerAsset.id)) return 'ablated';
+                          if (cfg.mount.includes(focusedPickerAsset.id)) return 'mounted';
+                          return 'unselected';
+                        })()}
+                        isMountAblate={
+                          isComposableDock(pickerDock) &&
+                          activeComposableCfg?.mode === 'mount_ablate'
+                        }
+                        onToggleSelect={() => {
+                          if (!focusedPickerAsset) return;
+                          if (!isComposableDock(pickerDock)) {
+                            toggleExclusiveAsset(pickerDock, focusedPickerAsset.id);
+                          } else {
+                            handleComposableCardClick(pickerDock, focusedPickerAsset.id);
+                          }
+                        }}
+                        onToggleAblate={() => {
+                          if (!focusedPickerAsset || !isComposableDock(pickerDock)) return;
+                          toggleMountVsAblate(pickerDock, focusedPickerAsset.id);
+                        }}
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="max-h-[460px] overflow-y-auto pr-1 grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {filteredPickerAssets.map((asset) => {
+                      if (!isComposableDock(pickerDock)) {
+                        const isSelected = config.sweep[pickerDock].includes(asset.id);
+                        return (
+                          <ContainerBlock
+                            key={asset.id}
+                            kind={pickerDock}
+                            id={asset.id}
+                            name={asset.name}
+                            subtitle={asset.description}
+                            sha256={asset.sha256}
+                            selectionState={isSelected ? 'mounted' : 'unselected'}
+                            selectable
+                            statusLabel={isSelected ? t.builder.dockedTag : t.builder.inYardTag}
+                            statusTone={isSelected ? 'spectral' : 'neutral'}
+                            badges={(asset.tags ?? [])
+                              .slice(0, 3)
+                              .map((tg) => ({ label: tg, tone: 'neutral' as const }))}
+                            onClick={() => toggleExclusiveAsset(pickerDock, asset.id)}
+                          />
+                        );
                       }
-                    />
-                  );
-                })}
+
+                      const cfg = config.compose[pickerDock];
+                      if (cfg.mode === 'variants') {
+                        const inVar = activeVariant?.items.includes(asset.id) ?? false;
+                        return (
+                          <ContainerBlock
+                            key={asset.id}
+                            kind={pickerDock}
+                            id={asset.id}
+                            name={asset.name}
+                            subtitle={asset.description}
+                            sha256={asset.sha256}
+                            selectionState={inVar ? 'mounted' : 'unselected'}
+                            selectable
+                            statusLabel={inVar ? t.builder.mountedTag : t.builder.inYardTag}
+                            statusTone={inVar ? 'spectral' : 'neutral'}
+                            onClick={() => handleComposableCardClick(pickerDock, asset.id)}
+                          />
+                        );
+                      }
+
+                      const isMounted = cfg.mount.includes(asset.id);
+                      const isAblated = cfg.ablate.includes(asset.id);
+                      const selState: SelectionState = isAblated
+                        ? 'ablated'
+                        : isMounted
+                          ? 'mounted'
+                          : 'unselected';
+                      const statusText = isAblated
+                        ? t.builder.ablatedTag
+                        : isMounted
+                          ? t.builder.mountedTag
+                          : t.builder.inYardTag;
+
+                      return (
+                        <ContainerBlock
+                          key={asset.id}
+                          kind={pickerDock}
+                          id={asset.id}
+                          name={asset.name}
+                          subtitle={asset.description}
+                          sha256={asset.sha256}
+                          selectionState={selState}
+                          selectable
+                          statusLabel={statusText}
+                          statusTone={selState === 'unselected' ? 'neutral' : 'spectral'}
+                          onClick={() => handleComposableCardClick(pickerDock, asset.id)}
+                          footerSlot={
+                            selState !== 'unselected' ? (
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-mono text-[11px] text-[var(--pb-text-muted)]">
+                                  {isAblated ? 'off / on (×2)' : 'stacked (×1)'}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => toggleMountVsAblate(pickerDock, asset.id)}
+                                  className="px-2.5 py-1 rounded-md text-[11.5px] font-semibold border transition cursor-pointer bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800"
+                                  style={{
+                                    borderColor: DOCK_META[pickerDock].hex,
+                                    color: DOCK_META[pickerDock].hex,
+                                  }}
+                                >
+                                  {isAblated ? t.builder.btnSetMounted : t.builder.btnSetAblate}
+                                </button>
+                              </div>
+                            ) : undefined
+                          }
+                        />
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
 
@@ -1258,74 +1742,69 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                     <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
                       {t.builder.maxTurnsLabel}
                     </label>
-                    <input
-                      type="number"
+                    <NumericInput
+                      min={0}
                       value={config.budget.max_turns}
-                      onChange={(e) =>
+                      zeroMeansUnlimited
+                      unlimitedLabel={t.builder.unlimitedBadge}
+                      onChange={(v) =>
                         onChangeConfig({
                           ...config,
-                          budget: { ...config.budget, max_turns: Number(e.target.value) || 10 },
+                          budget: { ...config.budget, max_turns: v },
                         })
                       }
-                      className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
                     />
                   </div>
                   <div>
                     <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
                       {t.builder.maxTokensLabel}
                     </label>
-                    <input
-                      type="number"
-                      step={10000}
+                    <NumericInput
+                      min={0}
                       value={config.budget.max_tokens}
-                      onChange={(e) =>
+                      zeroMeansUnlimited
+                      unlimitedLabel={t.builder.unlimitedBadge}
+                      onChange={(v) =>
                         onChangeConfig({
                           ...config,
-                          budget: {
-                            ...config.budget,
-                            max_tokens: Number(e.target.value) || 50000,
-                          },
+                          budget: { ...config.budget, max_tokens: v },
                         })
                       }
-                      className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
                     />
                   </div>
                   <div>
                     <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
                       {t.builder.maxCostLabel} ({lock.currency})
                     </label>
-                    <input
-                      type="number"
-                      step={0.5}
+                    <NumericInput
+                      min={0}
+                      allowFloat
                       value={config.budget.max_cost}
-                      onChange={(e) => {
-                        const v = Number(e.target.value) || 0;
+                      zeroMeansUnlimited
+                      unlimitedLabel={t.builder.unlimitedBadge}
+                      onChange={(v) =>
                         onChangeConfig({
                           ...config,
                           budget: { ...config.budget, max_cost: v, max_cost_usd: v },
-                        });
-                      }}
-                      className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
+                        })
+                      }
                     />
                   </div>
                   <div>
                     <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
                       {t.builder.wallTimeoutLabel}
                     </label>
-                    <input
-                      type="number"
-                      step={60}
+                    <NumericInput
+                      min={0}
                       value={config.budget.wall_timeout_sec}
-                      onChange={(e) =>
+                      zeroMeansUnlimited
+                      unlimitedLabel={t.builder.unlimitedBadge}
+                      onChange={(v) =>
                         onChangeConfig({
                           ...config,
-                          budget: {
-                            ...config.budget,
-                            wall_timeout_sec: Number(e.target.value) || 300,
-                          },
+                          budget: { ...config.budget, wall_timeout_sec: v },
                         })
                       }
-                      className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
                     />
                   </div>
                 </div>
@@ -1374,42 +1853,41 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                     <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
                       {t.builder.jobMaxTokensLabel}
                     </label>
-                    <input
-                      type="number"
+                    <NumericInput
                       min={0}
-                      step={50000}
                       value={config.job_budget.total_max_tokens}
-                      onChange={(e) =>
+                      zeroMeansUnlimited
+                      unlimitedLabel={t.builder.unlimitedBadge}
+                      onChange={(v) =>
                         onChangeConfig({
                           ...config,
                           job_budget: {
                             ...config.job_budget,
-                            total_max_tokens: Math.max(0, Number(e.target.value) || 0),
+                            total_max_tokens: v,
                           },
                         })
                       }
-                      className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
                     />
                   </div>
                   <div>
                     <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
                       {t.builder.jobMaxCostLabel} ({lock.currency})
                     </label>
-                    <input
-                      type="number"
+                    <NumericInput
                       min={0}
-                      step={1}
+                      allowFloat
                       value={config.job_budget.total_max_cost}
-                      onChange={(e) =>
+                      zeroMeansUnlimited
+                      unlimitedLabel={t.builder.unlimitedBadge}
+                      onChange={(v) =>
                         onChangeConfig({
                           ...config,
                           job_budget: {
                             ...config.job_budget,
-                            total_max_cost: Math.max(0, Number(e.target.value) || 0),
+                            total_max_cost: v,
                           },
                         })
                       }
-                      className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
                     />
                   </div>
                 </div>
@@ -1951,5 +2429,224 @@ const ComposableAssemblySlot: React.FC<{
       locked
       onClick={onPick}
     />
+  );
+};
+
+const PickerAssetDetailPane: React.FC<{
+  asset: AssetEnvelope | null;
+  dock: DockKind;
+  selectionState: SelectionState;
+  isMountAblate: boolean;
+  onToggleSelect: () => void;
+  onToggleAblate: () => void;
+}> = ({ asset, dock, selectionState, isMountAblate, onToggleSelect, onToggleAblate }) => {
+  const { t } = useI18n();
+  const meta = DOCK_META[dock];
+
+  if (!asset) {
+    return (
+      <div className="py-12 text-center text-[12.5px] text-[var(--pb-text-muted)]">
+        {t.builder.detailEmpty}
+      </div>
+    );
+  }
+
+  const spec = asRecord(asset.spec);
+  const pricing = dock === 'model' ? getModelPricing(asset) : null;
+  const slots = dock === 'harness' ? getModelSlotsFromHarness(asset) : [];
+  const netMode = dock === 'net_profile' ? getNetProfileMode(asset) : null;
+  const instruction = dock === 'benchmark' ? asString(spec.instruction) : '';
+  const corpus = dock === 'context' ? asStringArray(spec.preloaded_corpus) : [];
+  const skills = dock === 'context' ? asStringArray(spec.skills) : [];
+  const sharedTools = dock === 'toolset' ? asStringArray(spec.shared_stateless_tools) : [];
+  const exclusivePods =
+    dock === 'toolset' && Array.isArray(spec.exclusive_pods) ? spec.exclusive_pods.length : 0;
+
+  const isSelected = selectionState !== 'unselected';
+
+  return (
+    <div className="space-y-3">
+      {/* Header */}
+      <div className="space-y-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className={`font-mono text-[10.5px] px-1.5 py-0.5 rounded font-semibold ${meta.badgeClass}`}>
+            {meta.isoPrefix}
+          </span>
+          <span className="font-mono text-[11px] text-[var(--pb-text-muted)] break-all">
+            {asset.id}
+          </span>
+        </div>
+        <h4 className="text-[14px] font-bold text-[var(--pb-text)] leading-snug">
+          {asset.name}
+        </h4>
+      </div>
+
+      {/* Primary Action Bar */}
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={onToggleSelect}
+          style={!isSelected ? { backgroundColor: meta.hex } : undefined}
+          className={`flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-semibold transition cursor-pointer ${
+            isSelected
+              ? 'border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 hover:bg-rose-100'
+              : 'text-white hover:opacity-90'
+          }`}
+        >
+          {isSelected ? t.builder.detailDeselect : t.builder.detailSelect}
+        </button>
+
+        {isMountAblate && isSelected && (
+          <button
+            type="button"
+            onClick={onToggleAblate}
+            className="px-2.5 py-1.5 rounded-lg text-[11.5px] font-semibold border bg-[var(--pb-surface)] hover:bg-slate-50 dark:hover:bg-slate-800 transition cursor-pointer"
+            style={{ borderColor: meta.hex, color: meta.hex }}
+          >
+            {selectionState === 'ablated' ? t.builder.btnSetMounted : t.builder.btnSetAblate}
+          </button>
+        )}
+      </div>
+
+      {/* Description */}
+      {asset.description && (
+        <p className="text-[12px] text-[var(--pb-text-secondary)] leading-relaxed">
+          {asset.description}
+        </p>
+      )}
+
+      {/* Dock-Specific Summary */}
+      <div className="rounded-lg border border-[var(--pb-border)] bg-[var(--pb-surface)] p-2.5 space-y-1.5 text-[11.5px]">
+        {dock === 'model' && (
+          <>
+            <div className="flex justify-between gap-2">
+              <span className="text-[var(--pb-text-muted)]">{t.catalog.modelFields.provider}</span>
+              <span className="font-mono font-semibold">{asString(spec.provider, '—')}</span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-[var(--pb-text-muted)]">{t.catalog.modelFields.protocol}</span>
+              <span className="font-mono">{asString(spec.upstream_protocol, '—')}</span>
+            </div>
+            {pricing && (
+              <div className="flex justify-between gap-2">
+                <span className="text-[var(--pb-text-muted)]">{t.catalog.modelFields.pricing}</span>
+                <span className="font-mono font-semibold tabular-nums">
+                  {formatNativeCost(pricing.input, pricing.currency, 2)} /{' '}
+                  {formatNativeCost(pricing.output, pricing.currency, 2)}
+                </span>
+              </div>
+            )}
+          </>
+        )}
+
+        {dock === 'harness' && (
+          <>
+            <div className="flex justify-between gap-2">
+              <span className="text-[var(--pb-text-muted)]">{t.catalog.harnessFields.image}</span>
+              <span className="font-mono truncate max-w-[170px]">{asString(spec.image, '—')}</span>
+            </div>
+            {slots.length > 0 && (
+              <div className="flex justify-between gap-2">
+                <span className="text-[var(--pb-text-muted)]">{t.catalog.harnessFields.modelSlots}</span>
+                <span className="font-mono">{slots.map((s) => s.slot).join(', ')}</span>
+              </div>
+            )}
+          </>
+        )}
+
+        {dock === 'prompt' && (
+          <>
+            <div className="flex justify-between gap-2">
+              <span className="text-[var(--pb-text-muted)]">{t.catalog.promptFields.strategy}</span>
+              <span className="font-mono font-semibold">{asString(spec.strategy, 'none')}</span>
+            </div>
+            {asString(spec.layer) && (
+              <div className="flex justify-between gap-2">
+                <span className="text-[var(--pb-text-muted)]">{t.catalog.promptFields.layer}</span>
+                <span className="font-mono">{asString(spec.layer)}</span>
+              </div>
+            )}
+          </>
+        )}
+
+        {dock === 'context' && (
+          <div className="flex flex-wrap gap-2 font-mono">
+            <span>{t.catalog.contextFields.corpus}: {corpus.length}</span>
+            <span>·</span>
+            <span>{t.catalog.contextFields.skills}: {skills.length}</span>
+          </div>
+        )}
+
+        {dock === 'toolset' && (
+          <div className="flex flex-wrap gap-2 font-mono">
+            <span>{asString(spec.exposure_mode, 'cli').toUpperCase()}</span>
+            <span>·</span>
+            <span>{sharedTools.length} shared</span>
+            <span>·</span>
+            <span>{exclusivePods} exclusive</span>
+          </div>
+        )}
+
+        {dock === 'net_profile' && netMode && (
+          <div className="flex justify-between gap-2">
+            <span className="text-[var(--pb-text-muted)]">Mode</span>
+            <span className="font-mono font-semibold">{netMode}</span>
+          </div>
+        )}
+
+        {dock === 'benchmark' && (
+          <>
+            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+              {asBool(spec.has_environment) && (
+                <span className="px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
+                  env
+                </span>
+              )}
+              {asBool(spec.has_tests) && (
+                <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                  tests/
+                </span>
+              )}
+              {asBool(spec.has_oracle_solution) && (
+                <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                  solve.sh
+                </span>
+              )}
+            </div>
+            {instruction && (
+              <pre className="mt-1.5 p-2 rounded bg-[var(--pb-surface-2)] text-[11px] font-mono text-[var(--pb-text-secondary)] whitespace-pre-wrap line-clamp-6 border border-[var(--pb-border)]">
+                {instruction.slice(0, 360)}
+              </pre>
+            )}
+          </>
+        )}
+      </div>
+
+      {/* Tags */}
+      {asset.tags && asset.tags.length > 0 && (
+        <div className="space-y-1">
+          <div className="text-[11px] font-semibold text-[var(--pb-text-muted)]">
+            {t.builder.detailTags}
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {asset.tags.map((tg) => (
+              <span
+                key={tg}
+                className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--pb-surface)] border border-[var(--pb-border)] text-[var(--pb-text-secondary)]"
+              >
+                {tg}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Source Path */}
+      {asset.source_path && (
+        <div className="text-[11px] text-[var(--pb-text-muted)] font-mono break-all pt-1 border-t border-[var(--pb-border)]">
+          {t.builder.detailSource}: {asset.source_path}
+        </div>
+      )}
+    </div>
   );
 };

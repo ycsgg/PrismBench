@@ -21,6 +21,8 @@ type TrialRunResult struct {
 	InputTokens         int
 	OutputTokens        int
 	CachedTokens        int
+	CostNative          float64
+	Currency            string
 	CostUSD             float64
 	DurationMS          int64
 	ToolCalls           int
@@ -248,6 +250,8 @@ func (s *Scheduler) runSingleTrial(ctx context.Context, job *domain.Job, trial *
 			trial.InputTokens = res.InputTokens
 			trial.OutputTokens = res.OutputTokens
 			trial.CachedTokens = res.CachedTokens
+			trial.CostNative = res.CostNative
+			trial.Currency = res.Currency
 			trial.CostUSD = res.CostUSD
 			trial.DurationMS = res.DurationMS
 			trial.ToolCalls = res.ToolCalls
@@ -381,6 +385,8 @@ func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domai
 		InputTokens:      in1,
 		OutputTokens:     out1,
 		CachedTokens:     cache1,
+		CostNative:       cost1,
+		Currency:         "USD",
 		CostUSD:          cost1,
 		StopReason:       "tool_use",
 		StatusCode:       200,
@@ -438,6 +444,8 @@ func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domai
 			InputTokens:      in2,
 			OutputTokens:     out2,
 			CachedTokens:     cache2,
+			CostNative:       cost2,
+			Currency:         "USD",
 			CostUSD:          cost2,
 			StopReason:       "tool_use",
 			StatusCode:       200,
@@ -534,6 +542,8 @@ func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domai
 			InputTokens:      in3,
 			OutputTokens:     out3,
 			CachedTokens:     cache3,
+			CostNative:       cost3,
+			Currency:         "USD",
 			CostUSD:          cost3,
 			StopReason:       "end_turn",
 			StatusCode:       200,
@@ -558,6 +568,8 @@ func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domai
 			InputTokens:      in3,
 			OutputTokens:     out3,
 			CachedTokens:     cache3,
+			CostNative:       cost3,
+			Currency:         "USD",
 			CostUSD:          cost3,
 			StopReason:       "tool_use",
 			StatusCode:       200,
@@ -593,6 +605,8 @@ func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domai
 	}
 
 	res.CostUSD = math.Round(res.CostUSD*10000) / 10000
+	res.CostNative = res.CostUSD
+	res.Currency = "USD"
 	score := 0.0
 	status := "fail"
 	verifierOut := "tests/test.sh exited 1 (simulated dry_run)"

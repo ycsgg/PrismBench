@@ -182,6 +182,9 @@ exclude:
 	if len(ablation.Groups) != 3 {
 		t.Fatalf("expected 3 ablation groups, got %d", len(ablation.Groups))
 	}
+	if ablation.Overall.Currency != "USD" || ablation.Overall.TotalCostNative <= 0 {
+		t.Fatalf("expected native currency cost aggregated in ablation report, got %+v", ablation.Overall)
+	}
 
 	// 5. Trial detail + merged three-stream traces + ATIF export
 	var netTrialID string

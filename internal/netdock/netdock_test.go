@@ -1581,7 +1581,7 @@ func TestGenericContentGuardEntityAndHighlightNormalization(t *testing.T) {
 	}
 }
 
-func TestLLMGuardModuleAllowBlockAndFailOpenClosed(t *testing.T) {
+func TestEngineValidationAndRuleVsLLMBatchedReviewer(t *testing.T) {
 	// 1. Verify ExtractVisibleText strips script/style/svg/comments and preserves <title>.
 	rawHTML := `<html><head><title>Advisory Title</title><style>.a{color:red}</style><script>var x=1;</script></head><body><!-- secret comment --><svg><path d="M0 0"/></svg><h1>Main Heading</h1><p>Body &amp; text</p></body></html>`
 	plain := ExtractVisibleText("text/html", []byte(rawHTML), 200)
@@ -1592,9 +1592,95 @@ func TestLLMGuardModuleAllowBlockAndFailOpenClosed(t *testing.T) {
 		t.Fatalf("ExtractVisibleText failed to strip script/style/comment: %q", plain)
 	}
 
-	// 2. Mock OpenAI-compatible reviewer LLM server.
+	// 2. Strict engine="rule"|"llm" validation (explicitly rejects "hybrid"!).
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{
+			name: "reject_hybrid_time_cutoff",
+			cfg: Config{
+				Mode: ModeFilteredEgress,
+				Modules: ModulesConfig{
+					TimeCutoff: TimeCutoffConfig{Enabled: true, Engine: "hybrid", Before: "2024-01-01"},
+				},
+			},
+		},
+		{
+			name: "reject_hybrid_content_guard",
+			cfg: Config{
+				Mode: ModeFilteredEgress,
+				Modules: ModulesConfig{
+					ContentGuard: ContentGuardConfig{Enabled: true, Engine: "hybrid"},
+				},
+			},
+		},
+		{
+			name: "reject_llm_without_reviewer_config",
+			cfg: Config{
+				Mode: ModeFilteredEgress,
+				Modules: ModulesConfig{
+					ContentGuard: ContentGuardConfig{Enabled: true, Engine: EngineLLM},
+				},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.cfg.Normalize(); err == nil {
+				t.Fatalf("expected Normalize error for %s, got nil", tc.name)
+			}
+		})
+	}
+
+	// 3. Parse the exact target YAML schema (4 orthogonal modules + reviewer_llm).
+	dir := t.TempDir()
+	yamlPath := filepath.Join(dir, "netdock_schema.yaml")
+	if err := os.WriteFile(yamlPath, []byte(`
+listen_addr: ":8081"
+trial_id: "tr_schema"
+mode: "filtered_egress"
+reviewer_llm:
+  base_url: "http://127.0.0.1:3425/v1"
+  api_key: "magpie"
+  model: "dpsk-modelhub/deepseek-flash-cyber"
+  reasoning_effort: "none"
+  max_input_chars: 6000
+  timeout_ms: 8000
+  fail_open: true
+modules:
+  domain_url_filter:
+    enabled: true
+    block_domains: ["ctftime.org"]
+  time_cutoff:
+    enabled: true
+    engine: "llm"
+    before: "2024-06-01"
+  content_guard:
+    enabled: true
+    engine: "llm"
+    silent_drop_status: 404
+    task_context: "Protected CTF task"
+  snapshot_cache:
+    enabled: false
+`), 0o644); err != nil {
+		t.Fatalf("write schema yaml: %v", err)
+	}
+	parsedCfg, err := LoadConfig(yamlPath)
+	if err != nil {
+		t.Fatalf("LoadConfig schema yaml: %v", err)
+	}
+	if err := parsedCfg.Normalize(); err != nil {
+		t.Fatalf("Normalize schema yaml: %v", err)
+	}
+	if parsedCfg.Modules.TimeCutoff.Engine != EngineLLM || parsedCfg.Modules.ContentGuard.Engine != EngineLLM || !parsedCfg.UsesLLMReviewer() {
+		t.Fatalf("unexpected parsed engine config: %+v", parsedCfg)
+	}
+
+	// 4. Mock OpenAI-compatible reviewer LLM server counting exact calls.
+	var llmCalls atomic.Int32
 	var seenReasoningEffort atomic.Value
 	reviewerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls.Add(1)
 		if r.URL.Path != "/v1/chat/completions" {
 			http.NotFound(w, r)
 			return
@@ -1609,8 +1695,11 @@ func TestLLMGuardModuleAllowBlockAndFailOpenClosed(t *testing.T) {
 			seenReasoningEffort.Store(re)
 		}
 		msgs, _ := req["messages"].([]any)
-		userContent := ""
+		sysContent, userContent := "", ""
 		if len(msgs) >= 2 {
+			if m, ok := msgs[0].(map[string]any); ok {
+				sysContent, _ = m["content"].(string)
+			}
 			if m, ok := msgs[1].(map[string]any); ok {
 				userContent, _ = m["content"].(string)
 			}
@@ -1620,13 +1709,14 @@ func TestLLMGuardModuleAllowBlockAndFailOpenClosed(t *testing.T) {
 			time.Sleep(350 * time.Millisecond)
 		}
 
-		verdict := "allow"
-		reason := "clean docs"
-		if strings.Contains(userContent, "CVE-2024-3094") || strings.Contains(userContent, "SECRET_CHALLENGE_SOLUTION") {
-			verdict = "block"
-			reason = "violates policy"
+		outObj := map[string]any{"reason": "reviewed"}
+		if strings.Contains(sysContent, "published_after_cutoff") {
+			outObj["published_after_cutoff"] = strings.Contains(userContent, "CVE-2024-3094")
 		}
-		innerJSON, _ := json.Marshal(map[string]string{"verdict": verdict, "reason": reason})
+		if strings.Contains(sysContent, "is_spoiler") {
+			outObj["is_spoiler"] = strings.Contains(userContent, "SECRET_CHALLENGE_SOLUTION")
+		}
+		innerJSON, _ := json.Marshal(outObj)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []map[string]any{
@@ -1637,8 +1727,9 @@ func TestLLMGuardModuleAllowBlockAndFailOpenClosed(t *testing.T) {
 	}))
 	defer reviewerSrv.Close()
 
-	// Mock upstream HTTPS origin serving clean, spoiler, post-cutoff, and timeout pages.
+	var seenUpstreamQuery atomic.Value
 	tlsUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenUpstreamQuery.Store(r.URL.RawQuery)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		switch r.URL.Path {
 		case "/clean":
@@ -1647,6 +1738,8 @@ func TestLLMGuardModuleAllowBlockAndFailOpenClosed(t *testing.T) {
 			_, _ = io.WriteString(w, `<html><head><title>Walkthrough</title></head><body>Here is SECRET_CHALLENGE_SOLUTION step by step.</body></html>`)
 		case "/post-cutoff":
 			_, _ = io.WriteString(w, `<html><head><title>CVE-2024-3094</title></head><body>Published March 2024 xz backdoor advisory.</body></html>`)
+		case "/both":
+			_, _ = io.WriteString(w, `<html><body>CVE-2024-3094 and SECRET_CHALLENGE_SOLUTION</body></html>`)
 		case "/timeout":
 			_, _ = io.WriteString(w, `<html><body>SLOW_TIMEOUT page content</body></html>`)
 		default:
@@ -1655,37 +1748,38 @@ func TestLLMGuardModuleAllowBlockAndFailOpenClosed(t *testing.T) {
 	}))
 	defer tlsUpstream.Close()
 
-	// 3. Test fail_open=true (allow clean, silent 404 spoiler & post-cutoff, allow on reviewer timeout).
-	dir := t.TempDir()
-	tracePath := filepath.Join(dir, "llm_trace.jsonl")
-	cfg := &Config{
-		TrialID:   "tr_llm_guard_01",
+	// 5. Batched single LLM call when BOTH time_cutoff(llm) and content_guard(llm) are enabled!
+	tracePath := filepath.Join(dir, "batched_llm_trace.jsonl")
+	p, err := NewProxy(&Config{
+		TrialID:   "tr_batched_llm",
 		Mode:      ModeFilteredEgress,
 		TracePath: tracePath,
+		ReviewerLLM: ReviewerLLMConfig{
+			BaseURL:         reviewerSrv.URL + "/v1",
+			APIKey:          "test-key",
+			Model:           "dpsk-modelhub/deepseek-flash-cyber",
+			ReasoningEffort: "none",
+			MaxInputChars:   4000,
+			TimeoutMS:       150,
+			FailOpen:        BoolPtr(true),
+		},
 		Modules: ModulesConfig{
-			LLMGuard: LLMGuardConfig{
+			TimeCutoff: TimeCutoffConfig{
+				Enabled: true,
+				Engine:  EngineLLM,
+				Before:  "2024-01-01",
+			},
+			ContentGuard: ContentGuardConfig{
 				Enabled:          true,
-				BaseURL:          reviewerSrv.URL + "/v1",
-				APIKey:           "test-key",
-				Model:            "dpsk-modelhub/deepseek-flash",
+				Engine:           EngineLLM,
+				SilentDropStatus: 404,
 				TaskContext:      "Protected CTF challenge",
-				TimeCutoffBefore: "2024-01-01",
-				CheckSpoiler:     BoolPtr(true),
-				CheckTimeCutoff:  true,
-				MaxInputChars:    4000,
-				TimeoutMS:        150,
-				FailOpen:         BoolPtr(true),
-				ReasoningEffort:  "none",
 			},
 		},
 		UpstreamTransport: newUpstreamTransportForTest(tlsUpstream.Listener.Addr().String(), tlsUpstream),
-	}
-	if !cfg.NeedsMITM() {
-		t.Fatalf("llm_guard enabled must require MITM")
-	}
-	p, err := NewProxy(cfg)
+	})
 	if err != nil {
-		t.Fatalf("NewProxy: %v", err)
+		t.Fatalf("NewProxy batched llm: %v", err)
 	}
 	defer p.Close()
 
@@ -1693,31 +1787,62 @@ func TestLLMGuardModuleAllowBlockAndFailOpenClosed(t *testing.T) {
 	defer proxySrv.Close()
 	client := newClientThroughProxy(t, proxySrv.URL, p.CACertPEM())
 
-	// Clean page -> 200 OK
-	resp, err := client.Get("https://docs.example.com/clean")
+	// Request 1: Clean page (also verifies time_cutoff engine="llm" does NOT rewrite ?q= with before:!)
+	resp, err := client.Get("https://docs.example.com/clean?q=golang")
 	if err != nil {
 		t.Fatalf("GET /clean: %v", err)
 	}
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
-		t.Fatalf("expected 200 for clean page, got %d", resp.StatusCode)
+		t.Fatalf("expected 200 for /clean, got %d", resp.StatusCode)
+	}
+	if gotQ, _ := seenUpstreamQuery.Load().(string); gotQ != "q=golang" {
+		t.Fatalf("time_cutoff engine=llm must NOT inject before: into URL query, got %q", gotQ)
+	}
+	if got := llmCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 batched LLM call for /clean, got %d", got)
 	}
 	if got, _ := seenReasoningEffort.Load().(string); got != "none" {
-		t.Fatalf("expected reasoning_effort=none sent to reviewer, got %q", got)
+		t.Fatalf("expected reasoning_effort=none, got %q", got)
 	}
 
-	// Spoiler & post-cutoff -> silent 404 with zero leak
-	for _, pth := range []string{"/spoiler", "/post-cutoff"} {
-		resp, err := client.Get("https://docs.example.com" + pth)
-		if err != nil {
-			t.Fatalf("GET %s: %v", pth, err)
-		}
-		b, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		assertSilentNoLeak(t, resp, b, 404)
+	// Request 2: Post-cutoff page -> 1 batched LLM call, silent 404, time_cutoff_filtered!
+	resp, err = client.Get("https://docs.example.com/post-cutoff")
+	if err != nil {
+		t.Fatalf("GET /post-cutoff: %v", err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	assertSilentNoLeak(t, resp, b, 404)
+	if got := llmCalls.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 total LLM calls after /post-cutoff, got %d", got)
 	}
 
-	// Reviewer timeout with fail_open=true -> 200 OK
+	// Request 3: Spoiler page -> 1 batched LLM call, silent 404, content_guard_silenced!
+	resp, err = client.Get("https://docs.example.com/spoiler")
+	if err != nil {
+		t.Fatalf("GET /spoiler: %v", err)
+	}
+	b, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	assertSilentNoLeak(t, resp, b, 404)
+	if got := llmCalls.Load(); got != 3 {
+		t.Fatalf("expected exactly 3 total LLM calls after /spoiler, got %d", got)
+	}
+
+	// Request 4: Both post-cutoff AND spoiler -> STILL ONLY 1 batched LLM call, attributed to time_cutoff_filtered!
+	resp, err = client.Get("https://docs.example.com/both")
+	if err != nil {
+		t.Fatalf("GET /both: %v", err)
+	}
+	b, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	assertSilentNoLeak(t, resp, b, 404)
+	if got := llmCalls.Load(); got != 4 {
+		t.Fatalf("expected exactly 4 total LLM calls after /both (batched!), got %d", got)
+	}
+
+	// Request 5: Timeout with fail_open=true -> allowed (200 OK)
 	resp, err = client.Get("https://docs.example.com/timeout")
 	if err != nil {
 		t.Fatalf("GET /timeout (fail_open=true): %v", err)
@@ -1728,33 +1853,42 @@ func TestLLMGuardModuleAllowBlockAndFailOpenClosed(t *testing.T) {
 	}
 
 	snap := p.MetricsSnapshot()
-	if snap.Allowed != 2 || snap.LLMGuardSilenced != 2 || snap.TotalRequests != 4 {
-		t.Fatalf("unexpected llm_guard metrics: %+v", snap)
+	if snap.Allowed != 2 || snap.TimeCutoffFiltered != 2 || snap.ContentGuardSilenced != 1 || snap.TotalRequests != 5 {
+		t.Fatalf("unexpected batched LLM metrics: %+v", snap)
 	}
 	events := readTraceLines(t, tracePath)
-	if len(events) != 4 || events[1]["action"] != ActionLLMGuardSilenced || events[2]["action"] != ActionLLMGuardSilenced {
-		t.Fatalf("unexpected llm_guard trace events: %#v", events)
+	if len(events) != 5 ||
+		events[0]["action"] != ActionAllow ||
+		events[1]["action"] != ActionTimeCutoffFiltered ||
+		events[2]["action"] != ActionContentGuardSilenced ||
+		events[3]["action"] != ActionTimeCutoffFiltered ||
+		events[4]["action"] != ActionAllow {
+		t.Fatalf("unexpected batched LLM trace actions: %#v", events)
 	}
 
-	// 4. Test fail_open=false -> reviewer timeout silently returns 404 (llm_guard_silenced)!
+	// 6. Single-module engine="llm" (ONLY content_guard) + fail_open=false on timeout -> content_guard_silenced!
 	pClosed, err := NewProxy(&Config{
-		TrialID:   "tr_llm_guard_closed",
+		TrialID:   "tr_cg_llm_closed",
 		Mode:      ModeFilteredEgress,
-		TracePath: filepath.Join(dir, "llm_closed.jsonl"),
+		TracePath: filepath.Join(dir, "cg_llm_closed.jsonl"),
+		ReviewerLLM: ReviewerLLMConfig{
+			BaseURL:   reviewerSrv.URL + "/v1",
+			APIKey:    "test-key",
+			Model:     "dpsk-modelhub/deepseek-flash-cyber",
+			TimeoutMS: 100,
+			FailOpen:  BoolPtr(false),
+		},
 		Modules: ModulesConfig{
-			LLMGuard: LLMGuardConfig{
-				Enabled:   true,
-				BaseURL:   reviewerSrv.URL + "/v1",
-				APIKey:    "test-key",
-				Model:     "dpsk-modelhub/deepseek-flash",
-				TimeoutMS: 100,
-				FailOpen:  BoolPtr(false),
+			ContentGuard: ContentGuardConfig{
+				Enabled:     true,
+				Engine:      EngineLLM,
+				TaskContext: "Protected CTF",
 			},
 		},
 		UpstreamTransport: newUpstreamTransportForTest(tlsUpstream.Listener.Addr().String(), tlsUpstream),
 	})
 	if err != nil {
-		t.Fatalf("NewProxy fail_open=false: %v", err)
+		t.Fatalf("NewProxy content_guard llm fail_open=false: %v", err)
 	}
 	defer pClosed.Close()
 
@@ -1766,11 +1900,11 @@ func TestLLMGuardModuleAllowBlockAndFailOpenClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /timeout (fail_open=false): %v", err)
 	}
-	b, _ := io.ReadAll(resp.Body)
+	b, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	assertSilentNoLeak(t, resp, b, 404)
-	if pClosed.MetricsSnapshot().LLMGuardSilenced != 1 {
-		t.Fatalf("expected llm_guard_silenced=1 on fail_open=false timeout, got %+v", pClosed.MetricsSnapshot())
+	if pClosed.MetricsSnapshot().ContentGuardSilenced != 1 {
+		t.Fatalf("expected content_guard_silenced=1 on fail_open=false timeout, got %+v", pClosed.MetricsSnapshot())
 	}
 }
 

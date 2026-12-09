@@ -100,6 +100,8 @@ CREATE TABLE IF NOT EXISTS jobs (
 	completed_trials    INTEGER NOT NULL DEFAULT 0,
 	passed_trials       INTEGER NOT NULL DEFAULT 0,
 	failed_trials       INTEGER NOT NULL DEFAULT 0,
+	total_cost_native   REAL NOT NULL DEFAULT 0,
+	currency            TEXT NOT NULL DEFAULT '',
 	total_cost_usd      REAL NOT NULL DEFAULT 0,
 	total_input_tokens  INTEGER NOT NULL DEFAULT 0,
 	total_output_tokens INTEGER NOT NULL DEFAULT 0,
@@ -130,6 +132,8 @@ CREATE TABLE IF NOT EXISTS trials (
 	input_tokens          INTEGER NOT NULL DEFAULT 0,
 	output_tokens         INTEGER NOT NULL DEFAULT 0,
 	cached_tokens         INTEGER NOT NULL DEFAULT 0,
+	cost_native           REAL NOT NULL DEFAULT 0,
+	currency              TEXT NOT NULL DEFAULT '',
 	cost_usd              REAL NOT NULL DEFAULT 0,
 	duration_ms           INTEGER NOT NULL DEFAULT 0,
 	tool_calls            INTEGER NOT NULL DEFAULT 0,
@@ -148,9 +152,13 @@ CREATE INDEX IF NOT EXISTS idx_trials_group_key ON trials(job_id, group_key);
 	if _, err := s.db.Exec(ddl); err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)
 	}
-	// Backfill mounted_json / model_slots_json columns on existing databases if upgrading in place.
+	// Backfill newer columns on existing databases if upgrading in place.
+	_, _ = s.db.Exec(`ALTER TABLE jobs ADD COLUMN total_cost_native REAL NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE jobs ADD COLUMN currency TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE trials ADD COLUMN mounted_json TEXT NOT NULL DEFAULT '{}'`)
 	_, _ = s.db.Exec(`ALTER TABLE trials ADD COLUMN model_slots_json TEXT NOT NULL DEFAULT '{}'`)
+	_, _ = s.db.Exec(`ALTER TABLE trials ADD COLUMN cost_native REAL NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE trials ADD COLUMN currency TEXT NOT NULL DEFAULT ''`)
 	return nil
 }
 
@@ -274,14 +282,14 @@ func (s *Store) CreateJob(ctx context.Context, job *domain.Job, trials []domain.
 INSERT INTO jobs (
 	id, name, description, status, mode, manifest_digest, experiment_yaml, manifest_json,
 	total_trials, completed_trials, passed_trials, failed_trials,
-	total_cost_usd, total_input_tokens, total_output_tokens,
+	total_cost_native, currency, total_cost_usd, total_input_tokens, total_output_tokens,
 	created_at, started_at, finished_at, error, extra_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
 		job.ID, job.Name, job.Description, job.Status, job.Mode, job.ManifestDigest, job.ExperimentYAML,
 		mustJSON(job.Manifest, "{}"),
 		job.TotalTrials, job.CompletedTrials, job.PassedTrials, job.FailedTrials,
-		job.TotalCostUSD, job.TotalInputTokens, job.TotalOutputTokens,
+		job.TotalCostNative, job.Currency, job.TotalCostUSD, job.TotalInputTokens, job.TotalOutputTokens,
 		job.CreatedAt.UTC().Format(time.RFC3339Nano),
 		formatNullableTime(job.StartedAt), formatNullableTime(job.FinishedAt),
 		job.Error, mustJSON(job.Extra, "{}"),
@@ -321,14 +329,14 @@ INSERT INTO trials (
 	id, job_id, lock_trial_id, group_key, repeat_index, status,
 	axes_json, mounted_json, model_slots_json, digests_json, budget_json, reward_json,
 	passed, score, turns, input_tokens, output_tokens, cached_tokens,
-	cost_usd, duration_ms, tool_calls, net_requests, post_search_abandoned,
+	cost_native, currency, cost_usd, duration_ms, tool_calls, net_requests, post_search_abandoned,
 	artifact_dir, started_at, finished_at, error, extra_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
 		tr.ID, tr.JobID, tr.LockTrialID, tr.GroupKey, tr.RepeatIndex, tr.Status,
 		mustJSON(tr.Axes, "{}"), mustJSON(tr.Mounted, "{}"), mustJSON(tr.ModelSlots, "{}"), mustJSON(tr.ResolvedDigests, "{}"), mustJSON(tr.Budget, "{}"), rewardJSON,
 		passed, score, tr.Turns, tr.InputTokens, tr.OutputTokens, tr.CachedTokens,
-		tr.CostUSD, tr.DurationMS, tr.ToolCalls, tr.NetRequests, abandoned,
+		tr.CostNative, tr.Currency, tr.CostUSD, tr.DurationMS, tr.ToolCalls, tr.NetRequests, abandoned,
 		tr.ArtifactDir, formatNullableTime(tr.StartedAt), formatNullableTime(tr.FinishedAt),
 		tr.Error, mustJSON(tr.Extra, "{}"),
 	)
@@ -343,6 +351,8 @@ UPDATE jobs SET
 	completed_trials    = ?,
 	passed_trials       = ?,
 	failed_trials       = ?,
+	total_cost_native   = ?,
+	currency            = ?,
 	total_cost_usd      = ?,
 	total_input_tokens  = ?,
 	total_output_tokens = ?,
@@ -353,7 +363,7 @@ UPDATE jobs SET
 WHERE id = ?
 `,
 		job.Status, job.TotalTrials, job.CompletedTrials, job.PassedTrials, job.FailedTrials,
-		job.TotalCostUSD, job.TotalInputTokens, job.TotalOutputTokens,
+		job.TotalCostNative, job.Currency, job.TotalCostUSD, job.TotalInputTokens, job.TotalOutputTokens,
 		formatNullableTime(job.StartedAt), formatNullableTime(job.FinishedAt),
 		job.Error, mustJSON(job.Extra, "{}"), job.ID,
 	)
@@ -364,7 +374,7 @@ func (s *Store) GetJob(ctx context.Context, id string) (*domain.Job, error) {
 	row := s.db.QueryRowContext(ctx, `
 SELECT id, name, description, status, mode, manifest_digest, experiment_yaml, manifest_json,
 	total_trials, completed_trials, passed_trials, failed_trials,
-	total_cost_usd, total_input_tokens, total_output_tokens,
+	total_cost_native, currency, total_cost_usd, total_input_tokens, total_output_tokens,
 	created_at, started_at, finished_at, error, extra_json
 FROM jobs WHERE id = ?
 `, id)
@@ -379,7 +389,7 @@ func (s *Store) ListJobs(ctx context.Context) ([]domain.Job, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id, name, description, status, mode, manifest_digest, experiment_yaml, manifest_json,
 	total_trials, completed_trials, passed_trials, failed_trials,
-	total_cost_usd, total_input_tokens, total_output_tokens,
+	total_cost_native, currency, total_cost_usd, total_input_tokens, total_output_tokens,
 	created_at, started_at, finished_at, error, extra_json
 FROM jobs ORDER BY created_at DESC
 `)
@@ -430,6 +440,8 @@ UPDATE trials SET
 	input_tokens          = ?,
 	output_tokens         = ?,
 	cached_tokens         = ?,
+	cost_native           = ?,
+	currency              = ?,
 	cost_usd              = ?,
 	duration_ms           = ?,
 	tool_calls            = ?,
@@ -444,7 +456,7 @@ WHERE id = ?
 `,
 		tr.Status, rewardJSON, passed, score,
 		tr.Turns, tr.InputTokens, tr.OutputTokens, tr.CachedTokens,
-		tr.CostUSD, tr.DurationMS, tr.ToolCalls, tr.NetRequests, abandoned,
+		tr.CostNative, tr.Currency, tr.CostUSD, tr.DurationMS, tr.ToolCalls, tr.NetRequests, abandoned,
 		tr.ArtifactDir, formatNullableTime(tr.StartedAt), formatNullableTime(tr.FinishedAt),
 		tr.Error, mustJSON(tr.Extra, "{}"), tr.ID,
 	)
@@ -456,7 +468,7 @@ func (s *Store) GetTrial(ctx context.Context, id string) (*domain.Trial, error) 
 SELECT id, job_id, lock_trial_id, group_key, repeat_index, status,
 	axes_json, mounted_json, model_slots_json, digests_json, budget_json, reward_json,
 	turns, input_tokens, output_tokens, cached_tokens,
-	cost_usd, duration_ms, tool_calls, net_requests, post_search_abandoned,
+	cost_native, currency, cost_usd, duration_ms, tool_calls, net_requests, post_search_abandoned,
 	artifact_dir, started_at, finished_at, error, extra_json
 FROM trials WHERE id = ?
 `, id)
@@ -472,7 +484,7 @@ func (s *Store) ListTrialsByJob(ctx context.Context, jobID string) ([]domain.Tri
 SELECT id, job_id, lock_trial_id, group_key, repeat_index, status,
 	axes_json, mounted_json, model_slots_json, digests_json, budget_json, reward_json,
 	turns, input_tokens, output_tokens, cached_tokens,
-	cost_usd, duration_ms, tool_calls, net_requests, post_search_abandoned,
+	cost_native, currency, cost_usd, duration_ms, tool_calls, net_requests, post_search_abandoned,
 	artifact_dir, started_at, finished_at, error, extra_json
 FROM trials WHERE job_id = ? ORDER BY group_key ASC, repeat_index ASC, id ASC
 `, jobID)
@@ -503,7 +515,8 @@ func (s *Store) RecalculateJobSummary(ctx context.Context, jobID string) (*domai
 		return nil, err
 	}
 	var completed, passed, failed, inTok, outTok int
-	var totalCost float64
+	var totalCostNative, totalCostUSD float64
+	jobCurrency := ""
 	for _, tr := range trials {
 		switch tr.Status {
 		case domain.StatusCompleted:
@@ -517,7 +530,12 @@ func (s *Store) RecalculateJobSummary(ctx context.Context, jobID string) (*domai
 		case domain.StatusCancelled:
 			completed++
 		}
-		totalCost += tr.CostUSD
+		cn, cur := effectiveTrialCost(tr)
+		totalCostNative += cn
+		jobCurrency = mergeCurrency(jobCurrency, cur)
+		if cur == "USD" {
+			totalCostUSD += cn
+		}
 		inTok += tr.InputTokens
 		outTok += tr.OutputTokens
 	}
@@ -525,7 +543,9 @@ func (s *Store) RecalculateJobSummary(ctx context.Context, jobID string) (*domai
 	job.CompletedTrials = completed
 	job.PassedTrials = passed
 	job.FailedTrials = failed
-	job.TotalCostUSD = round4(totalCost)
+	job.TotalCostNative = round4(totalCostNative)
+	job.Currency = jobCurrency
+	job.TotalCostUSD = round4(totalCostUSD)
 	job.TotalInputTokens = inTok
 	job.TotalOutputTokens = outTok
 	if err := s.UpdateJob(ctx, job); err != nil {
@@ -557,7 +577,9 @@ func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes [
 		completed       int
 		passed          int
 		scoreSum        float64
-		costSum         float64
+		costNativeSum   float64
+		currency        string
+		costUSDSum      float64
 		inTokSum        int
 		outTokSum       int
 		turnsSum        int
@@ -619,7 +641,12 @@ func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes [
 				overall.PassedTrials++
 			}
 		}
-		b.costSum += tr.CostUSD
+		cn, cur := effectiveTrialCost(tr)
+		b.costNativeSum += cn
+		b.currency = mergeCurrency(b.currency, cur)
+		if cur == "USD" {
+			b.costUSDSum += cn
+		}
 		b.inTokSum += tr.InputTokens
 		b.outTokSum += tr.OutputTokens
 		b.turnsSum += tr.Turns
@@ -635,7 +662,11 @@ func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes [
 			overallAbandoned++
 		}
 
-		overall.TotalCostUSD += tr.CostUSD
+		overall.TotalCostNative += cn
+		overall.Currency = mergeCurrency(overall.Currency, cur)
+		if cur == "USD" {
+			overall.TotalCostUSD += cn
+		}
 		overall.TotalTokens += tr.InputTokens + tr.OutputTokens
 		overallTurns += tr.Turns
 	}
@@ -666,8 +697,11 @@ func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes [
 			PassedTrials:              b.passed,
 			PassRate:                  round4(passRate),
 			AvgScore:                  round4(b.scoreSum / denom),
-			AvgCostUSD:                round4(b.costSum / denom),
-			TotalCostUSD:              round4(b.costSum),
+			AvgCostNative:             round4(b.costNativeSum / denom),
+			TotalCostNative:           round4(b.costNativeSum),
+			Currency:                  b.currency,
+			AvgCostUSD:                round4(b.costUSDSum / denom),
+			TotalCostUSD:              round4(b.costUSDSum),
 			AvgInputTokens:            round2(float64(b.inTokSum) / denom),
 			AvgOutputTokens:           round2(float64(b.outTokSum) / denom),
 			AvgTurns:                  round2(float64(b.turnsSum) / denom),
@@ -685,6 +719,7 @@ func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes [
 	if overallSearch > 0 {
 		overall.PostSearchAbandonmentRate = round4(float64(overallAbandoned) / float64(overallSearch))
 	}
+	overall.TotalCostNative = round4(overall.TotalCostNative)
 	overall.TotalCostUSD = round4(overall.TotalCostUSD)
 
 	return &domain.AblationReport{
@@ -733,7 +768,7 @@ func scanJob(r rowScanner) (*domain.Job, error) {
 		&j.ID, &j.Name, &j.Description, &j.Status, &j.Mode, &j.ManifestDigest,
 		&j.ExperimentYAML, &manifestJSON,
 		&j.TotalTrials, &j.CompletedTrials, &j.PassedTrials, &j.FailedTrials,
-		&j.TotalCostUSD, &j.TotalInputTokens, &j.TotalOutputTokens,
+		&j.TotalCostNative, &j.Currency, &j.TotalCostUSD, &j.TotalInputTokens, &j.TotalOutputTokens,
 		&createdAt, &startedAt, &finishedAt, &j.Error, &extraJSON,
 	); err != nil {
 		return nil, err
@@ -765,7 +800,7 @@ func scanTrial(r rowScanner) (*domain.Trial, error) {
 		&tr.ID, &tr.JobID, &tr.LockTrialID, &tr.GroupKey, &tr.RepeatIndex, &tr.Status,
 		&axesJSON, &mountedJSON, &modelSlotsJSON, &digestsJSON, &budgetJSON, &rewardJSON,
 		&tr.Turns, &tr.InputTokens, &tr.OutputTokens, &tr.CachedTokens,
-		&tr.CostUSD, &tr.DurationMS, &tr.ToolCalls, &tr.NetRequests, &abandoned,
+		&tr.CostNative, &tr.Currency, &tr.CostUSD, &tr.DurationMS, &tr.ToolCalls, &tr.NetRequests, &abandoned,
 		&tr.ArtifactDir, &startedAt, &finishedAt, &tr.Error, &extraJSON,
 	); err != nil {
 		return nil, err
@@ -824,6 +859,32 @@ func parseNullableTime(ns sql.NullString) *time.Time {
 		return nil
 	}
 	return &t
+}
+
+func effectiveTrialCost(tr domain.Trial) (float64, string) {
+	cn := tr.CostNative
+	cur := strings.ToUpper(strings.TrimSpace(tr.Currency))
+	if cn == 0 && tr.CostUSD > 0 {
+		cn = tr.CostUSD
+		if cur == "" {
+			cur = "USD"
+		}
+	}
+	return cn, cur
+}
+
+func mergeCurrency(existing, next string) string {
+	n := strings.ToUpper(strings.TrimSpace(next))
+	if n == "" {
+		return existing
+	}
+	if existing == "" {
+		return n
+	}
+	if existing != n {
+		return "MIXED"
+	}
+	return existing
 }
 
 func round4(v float64) float64 { return math.Round(v*10000) / 10000 }

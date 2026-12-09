@@ -37,7 +37,9 @@ type TraceRecord struct {
 	InputTokens      int             `json:"input_tokens"`
 	OutputTokens     int             `json:"output_tokens"`
 	CachedTokens     int             `json:"cached_tokens"`
-	CostUSD          float64         `json:"cost_usd"`
+	CostNative       float64         `json:"cost_native"`
+	Currency         string          `json:"currency,omitempty"`
+	CostUSD          float64         `json:"cost_usd,omitempty"`
 	StopReason       string          `json:"stop_reason"`
 	StatusCode       int             `json:"status_code"`
 	BudgetTripped    string          `json:"budget_tripped"`

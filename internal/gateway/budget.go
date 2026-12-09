@@ -8,49 +8,84 @@ import (
 	"time"
 )
 
-// DefaultModelPricing provides reasonable fallback USD/1M token rates for common benchmark models.
-// Users can override or add any model in config.Pricing.
+// DefaultModelPricing provides reasonable fallback native-currency rates per 1M tokens
+// for common benchmark models. Users can override or add any model in config.Pricing.
 var DefaultModelPricing = map[string]ModelPricing{
-	"claude-sonnet-4":  {InputPerMillion: 3.0, OutputPerMillion: 15.0, CachedInputPerMillion: 0.30, CacheWritePerMillion: 3.75},
-	"claude-opus-4":    {InputPerMillion: 15.0, OutputPerMillion: 75.0, CachedInputPerMillion: 1.50, CacheWritePerMillion: 18.75},
-	"claude-haiku-4":   {InputPerMillion: 0.80, OutputPerMillion: 4.0, CachedInputPerMillion: 0.08, CacheWritePerMillion: 1.0},
-	"claude-3-5-sonnet": {InputPerMillion: 3.0, OutputPerMillion: 15.0, CachedInputPerMillion: 0.30, CacheWritePerMillion: 3.75},
-	"claude-3-5-haiku":  {InputPerMillion: 0.80, OutputPerMillion: 4.0, CachedInputPerMillion: 0.08, CacheWritePerMillion: 1.0},
-	"gpt-5":            {InputPerMillion: 2.0, OutputPerMillion: 10.0, CachedInputPerMillion: 0.50},
-	"gpt-4.1":          {InputPerMillion: 2.0, OutputPerMillion: 8.0, CachedInputPerMillion: 0.50},
-	"gpt-4o":           {InputPerMillion: 2.5, OutputPerMillion: 10.0, CachedInputPerMillion: 1.25},
-	"gpt-4o-mini":      {InputPerMillion: 0.15, OutputPerMillion: 0.60, CachedInputPerMillion: 0.075},
-	"o3":               {InputPerMillion: 2.0, OutputPerMillion: 8.0, CachedInputPerMillion: 0.50},
-	"o4-mini":          {InputPerMillion: 1.1, OutputPerMillion: 4.4, CachedInputPerMillion: 0.275},
-	"deepseek-chat":    {InputPerMillion: 0.27, OutputPerMillion: 1.10, CachedInputPerMillion: 0.07},
-	"deepseek-reasoner": {InputPerMillion: 0.55, OutputPerMillion: 2.19, CachedInputPerMillion: 0.14},
+	"claude-sonnet-4":   {Currency: "USD", Input: 3.0, Output: 15.0, CacheRead: 0.30, CacheWrite: 3.75, CacheWrite1h: 6.0},
+	"claude-opus-4":     {Currency: "USD", Input: 15.0, Output: 75.0, CacheRead: 1.50, CacheWrite: 18.75, CacheWrite1h: 30.0},
+	"claude-haiku-4":    {Currency: "USD", Input: 0.80, Output: 4.0, CacheRead: 0.08, CacheWrite: 1.0, CacheWrite1h: 1.6},
+	"claude-3-5-sonnet": {Currency: "USD", Input: 3.0, Output: 15.0, CacheRead: 0.30, CacheWrite: 3.75},
+	"claude-3-5-haiku":  {Currency: "USD", Input: 0.80, Output: 4.0, CacheRead: 0.08, CacheWrite: 1.0},
+	"gpt-5":             {Currency: "USD", Input: 2.0, Output: 10.0, CacheRead: 0.50},
+	"gpt-4.1":           {Currency: "USD", Input: 2.0, Output: 8.0, CacheRead: 0.50},
+	"gpt-4o":            {Currency: "USD", Input: 2.5, Output: 10.0, CacheRead: 1.25},
+	"gpt-4o-mini":       {Currency: "USD", Input: 0.15, Output: 0.60, CacheRead: 0.075},
+	"o3":                {Currency: "USD", Input: 2.0, Output: 8.0, CacheRead: 0.50},
+	"o4-mini":           {Currency: "USD", Input: 1.1, Output: 4.4, CacheRead: 0.275},
+	"deepseek-chat":     {Currency: "USD", Input: 0.27, Output: 1.10, CacheRead: 0.07},
+	"deepseek-reasoner": {Currency: "USD", Input: 0.55, Output: 2.19, CacheRead: 0.14},
 }
 
-// EstimateCostUSD computes request cost in USD from normalized token usage.
-func EstimateCostUSD(model, upstreamModel string, u Usage, custom map[string]ModelPricing) float64 {
+// EstimateCost computes request cost in the model's native currency (NO FX conversion!)
+// supporting prompt cache reads, 5m/1h cache writes, and long-context step-up tiers.
+func EstimateCost(model, upstreamModel string, u Usage, custom map[string]ModelPricing) (float64, string) {
 	p, ok := lookupPricing(upstreamModel, custom)
 	if !ok {
 		p, ok = lookupPricing(model, custom)
 	}
-	if !ok {
+	if !ok && custom != nil {
 		p, ok = custom["default"]
 	}
 	if !ok {
+		return 0, ""
+	}
+	p = p.Normalize()
+
+	inputRate := p.Input
+	outputRate := p.Output
+	cacheReadRate := p.CacheRead
+	cacheWriteRate := p.CacheWrite
+	cacheWrite1hRate := p.CacheWrite1h
+
+	// Step-up tier pricing (matching magpie): whole request billed at highest tier
+	// where total request input tokens exceed tier.Above.
+	totalInput := u.TotalInput()
+	for _, tier := range p.Tiers {
+		if totalInput > tier.Above {
+			inputRate = tier.Input
+			outputRate = tier.Output
+			cacheReadRate = tier.CacheRead
+			cacheWriteRate = tier.CacheWrite
+			cacheWrite1hRate = tier.CacheWrite1h
+		}
+	}
+
+	if cacheReadRate == 0 && inputRate > 0 {
+		cacheReadRate = inputRate * 0.1
+	}
+	if cacheWriteRate == 0 && inputRate > 0 {
+		cacheWriteRate = inputRate * 1.25
+	}
+	if cacheWrite1hRate == 0 {
+		cacheWrite1hRate = cacheWriteRate
+	}
+
+	cost := (float64(u.UncachedInput)*inputRate +
+		float64(u.CacheRead)*cacheReadRate +
+		float64(u.CacheWrite)*cacheWriteRate +
+		float64(u.CacheWrite1h)*cacheWrite1hRate +
+		float64(u.Output)*outputRate) / float64(p.PerTokens)
+	return math.Round(cost*1e6) / 1e6, p.Currency
+}
+
+// EstimateCostUSD returns the estimated cost if and only if the model is priced in USD.
+// For non-USD models (e.g. CNY), returns 0 instead of performing fake FX conversion.
+func EstimateCostUSD(model, upstreamModel string, u Usage, custom map[string]ModelPricing) float64 {
+	cost, cur := EstimateCost(model, upstreamModel, u, custom)
+	if cur != "USD" {
 		return 0
 	}
-	cachedRate := p.CachedInputPerMillion
-	if cachedRate == 0 && p.InputPerMillion > 0 {
-		cachedRate = p.InputPerMillion * 0.1
-	}
-	cacheWriteRate := p.CacheWritePerMillion
-	if cacheWriteRate == 0 && p.InputPerMillion > 0 {
-		cacheWriteRate = p.InputPerMillion * 1.25
-	}
-	cost := (float64(u.UncachedInput)*p.InputPerMillion +
-		float64(u.CacheRead)*cachedRate +
-		float64(u.CacheWrite)*cacheWriteRate +
-		float64(u.Output)*p.OutputPerMillion) / 1_000_000.0
-	return math.Round(cost*1e6) / 1e6
+	return cost
 }
 
 func lookupPricing(model string, custom map[string]ModelPricing) (ModelPricing, bool) {
@@ -105,7 +140,9 @@ type TrialBudgetSnapshot struct {
 	OutputTokens     int       `json:"output_tokens"`
 	CachedTokens     int       `json:"cached_tokens"`
 	TotalTokens      int       `json:"total_tokens"`
-	CostUSD          float64   `json:"cost_usd"`
+	CostNative       float64   `json:"cost_native"`
+	Currency         string    `json:"currency,omitempty"`
+	CostUSD          float64   `json:"cost_usd,omitempty"`
 	BudgetTripped    string    `json:"budget_tripped,omitempty"`
 	RejectedRequests int       `json:"rejected_requests"`
 }
@@ -118,6 +155,8 @@ type trialBudgetState struct {
 	inputTokens      int
 	outputTokens     int
 	cachedTokens     int
+	costNative       float64
+	currency         string
 	costUSD          float64
 	lastTripped      string
 	rejectedRequests int
@@ -173,10 +212,19 @@ func (b *BudgetTracker) CheckAndBegin(trialID string, isAuxiliary bool) (turn in
 		return st.turns, "max_tokens", fmt.Sprintf("trial %q exceeded max_tokens limit (%d/%d)", trialID, totalTokens, b.cfg.MaxTokens)
 	}
 
-	if b.cfg.MaxCostUSD > 0 && st.costUSD >= b.cfg.MaxCostUSD {
-		st.lastTripped = "max_cost_usd"
+	maxCost := b.cfg.EffectiveMaxCost()
+	if maxCost > 0 && st.costNative >= maxCost {
+		reason := "max_cost"
+		if b.cfg.MaxCost == 0 && b.cfg.MaxCostUSD > 0 {
+			reason = "max_cost_usd"
+		}
+		st.lastTripped = reason
 		st.rejectedRequests++
-		return st.turns, "max_cost_usd", fmt.Sprintf("trial %q exceeded max_cost_usd limit ($%.4f/$%.4f)", trialID, st.costUSD, b.cfg.MaxCostUSD)
+		cur := st.currency
+		if cur == "" {
+			cur = "USD"
+		}
+		return st.turns, reason, fmt.Sprintf("trial %q exceeded %s limit (%.4f/%.4f %s)", trialID, reason, st.costNative, maxCost, cur)
 	}
 
 	st.requests++
@@ -189,8 +237,13 @@ func (b *BudgetTracker) CheckAndBegin(trialID string, isAuxiliary bool) (turn in
 	return st.turns, "", ""
 }
 
-// RecordUsage settles token and cost usage after a request completes.
+// RecordUsage settles token and USD cost usage after a request completes (legacy helper).
 func (b *BudgetTracker) RecordUsage(trialID string, u Usage, costUSD float64) {
+	b.RecordUsageNative(trialID, u, costUSD, "USD")
+}
+
+// RecordUsageNative settles token and native-currency cost usage after a request completes.
+func (b *BudgetTracker) RecordUsageNative(trialID string, u Usage, costNative float64, currency string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -202,7 +255,18 @@ func (b *BudgetTracker) RecordUsage(trialID string, u Usage, costUSD float64) {
 	st.inputTokens += u.TotalInput()
 	st.outputTokens += u.Output
 	st.cachedTokens += u.CacheRead
-	st.costUSD = math.Round((st.costUSD+costUSD)*1e6) / 1e6
+	st.costNative = math.Round((st.costNative+costNative)*1e6) / 1e6
+	cur := strings.ToUpper(strings.TrimSpace(currency))
+	if cur != "" {
+		if st.currency == "" {
+			st.currency = cur
+		} else if st.currency != cur {
+			st.currency = "MIXED"
+		}
+	}
+	if cur == "USD" {
+		st.costUSD = math.Round((st.costUSD+costNative)*1e6) / 1e6
+	}
 }
 
 // Snapshots returns current budget and usage metrics for all tracked trials.
@@ -224,6 +288,8 @@ func (b *BudgetTracker) Snapshots() map[string]TrialBudgetSnapshot {
 			OutputTokens:     st.outputTokens,
 			CachedTokens:     st.cachedTokens,
 			TotalTokens:      st.inputTokens + st.outputTokens,
+			CostNative:       st.costNative,
+			Currency:         st.currency,
 			CostUSD:          st.costUSD,
 			BudgetTripped:    st.lastTripped,
 			RejectedRequests: st.rejectedRequests,

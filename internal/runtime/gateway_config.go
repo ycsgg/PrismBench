@@ -166,6 +166,9 @@ func BuildMultiSlotGatewayConfig(
 		if trial.Budget.MaxTokens > 0 {
 			budget.MaxTokens = trial.Budget.MaxTokens
 		}
+		if trial.Budget.MaxCost > 0 {
+			budget.MaxCost = trial.Budget.MaxCost
+		}
 		if trial.Budget.MaxCostUSD > 0 {
 			budget.MaxCostUSD = trial.Budget.MaxCostUSD
 		}
@@ -195,6 +198,7 @@ func BuildMultiSlotGatewayConfig(
 		Budget: gateway.BudgetConfig{
 			MaxTurns:       budget.MaxTurns,
 			MaxTokens:      budget.MaxTokens,
+			MaxCost:        budget.MaxCost,
 			MaxCostUSD:     budget.MaxCostUSD,
 			WallTimeoutSec: budget.WallTimeoutSec,
 		},
@@ -289,13 +293,22 @@ func resolveSlotUpstream(
 		}
 	}
 
-	if pMap, ok := asMap(spec["pricing_per_1m_usd"]); ok {
+	if pMap, ok := asMap(spec["pricing"]); ok {
+		mp := parseModelPricingMap(pMap)
+		pricing = &mp
+	} else if pMap, ok := asMap(spec["pricing_per_1m_usd"]); ok {
 		mp := gateway.ModelPricing{
+			Currency:              "USD",
+			PerTokens:             1_000_000,
+			Input:                 getFloat(pMap, "input"),
+			Output:                getFloat(pMap, "output"),
+			CacheRead:             getFloat(pMap, "cached_input"),
+			CacheWrite:            getFloat(pMap, "cache_write"),
 			InputPerMillion:       getFloat(pMap, "input"),
 			OutputPerMillion:      getFloat(pMap, "output"),
 			CachedInputPerMillion: getFloat(pMap, "cached_input"),
 			CacheWritePerMillion:  getFloat(pMap, "cache_write"),
-		}
+		}.Normalize()
 		pricing = &mp
 	}
 
@@ -309,6 +322,45 @@ func resolveSlotUpstream(
 		Model:     upstreamModel,
 	}
 	return upstream, pricing, provider, secretEnvName, secretEnvVal, stripPatterns, nil
+}
+
+func parseModelPricingMap(pMap map[string]any) gateway.ModelPricing {
+	perTokens := int64(getInt(pMap, "per_tokens"))
+	if perTokens <= 0 {
+		perTokens = 1_000_000
+	}
+	cacheRead := getFloat(pMap, "cache_read")
+	if cacheRead == 0 {
+		cacheRead = getFloat(pMap, "cached_input")
+	}
+	mp := gateway.ModelPricing{
+		Currency:              getString(pMap, "currency"),
+		PerTokens:             perTokens,
+		Input:                 getFloat(pMap, "input"),
+		Output:                getFloat(pMap, "output"),
+		CacheRead:             cacheRead,
+		CacheWrite:            getFloat(pMap, "cache_write"),
+		CacheWrite1h:          getFloat(pMap, "cache_write_1h"),
+		InputPerMillion:       getFloat(pMap, "input_per_million"),
+		OutputPerMillion:      getFloat(pMap, "output_per_million"),
+		CachedInputPerMillion: getFloat(pMap, "cached_input_per_million"),
+		CacheWritePerMillion:  getFloat(pMap, "cache_write_per_million"),
+	}
+	if rawTiers, ok := pMap["tiers"].([]any); ok {
+		for _, item := range rawTiers {
+			if tm, ok := asMap(item); ok {
+				mp.Tiers = append(mp.Tiers, gateway.PriceTier{
+					Above:        getInt(tm, "above"),
+					Input:        getFloat(tm, "input"),
+					Output:       getFloat(tm, "output"),
+					CacheRead:    getFloat(tm, "cache_read"),
+					CacheWrite:   getFloat(tm, "cache_write"),
+					CacheWrite1h: getFloat(tm, "cache_write_1h"),
+				})
+			}
+		}
+	}
+	return mp.Normalize()
 }
 
 func orderedSlotKeys(a map[string]*domain.Asset, b map[string]string) []string {

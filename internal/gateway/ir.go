@@ -88,13 +88,14 @@ type Usage struct {
 	UncachedInput int `json:"uncached_input"`
 	CacheRead     int `json:"cache_read"`
 	CacheWrite    int `json:"cache_write"`
+	CacheWrite1h  int `json:"cache_write_1h,omitempty"`
 	Output        int `json:"output"`
 	Reasoning     int `json:"reasoning,omitempty"`
 }
 
 // TotalInput returns total prompt input tokens (OpenAI convention).
 func (u Usage) TotalInput() int {
-	return u.UncachedInput + u.CacheRead + u.CacheWrite
+	return u.UncachedInput + u.CacheRead + u.CacheWrite + u.CacheWrite1h
 }
 
 // Total returns total input + output tokens.
@@ -112,6 +113,9 @@ func (u *Usage) Merge(v Usage) {
 	}
 	if v.CacheWrite > 0 {
 		u.CacheWrite = v.CacheWrite
+	}
+	if v.CacheWrite1h > 0 {
+		u.CacheWrite1h = v.CacheWrite1h
 	}
 	if v.Output > 0 {
 		u.Output = v.Output

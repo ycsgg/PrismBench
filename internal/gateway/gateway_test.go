@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1266,5 +1267,203 @@ models:
 		if int(obj["seq"].(float64)) != i+1 {
 			t.Errorf("line %d expected monotonic seq=%d, got %v", i, i+1, obj["seq"])
 		}
+	}
+}
+
+// ---- 8. Native Currency Pricing, 5m/1h Cache Writes, & Long-Context Tiers --
+
+func TestNativeCurrencyCNYZeroFXConversion(t *testing.T) {
+	pricing := map[string]ModelPricing{
+		"glm-5-cn": {
+			Currency:   "CNY",
+			PerTokens:  1_000_000,
+			Input:      4.0,
+			Output:     16.0,
+			CacheRead:  0.8,
+			CacheWrite: 5.0,
+		},
+	}
+
+	u := Usage{
+		UncachedInput: 500_000, // 2.0 CNY
+		CacheRead:     500_000, // 0.4 CNY
+		CacheWrite:    200_000, // 1.0 CNY
+		Output:        250_000, // 4.0 CNY
+	}
+	cost, cur := EstimateCost("glm-5-cn", "glm-5-cn", u, pricing)
+	if cur != "CNY" {
+		t.Fatalf("expected currency=CNY, got %q", cur)
+	}
+	if math.Abs(cost-7.4) > 1e-6 {
+		t.Fatalf("expected native CNY cost 7.4, got %.6f", cost)
+	}
+	// EstimateCostUSD must NOT fake-convert CNY to USD
+	if usd := EstimateCostUSD("glm-5-cn", "glm-5-cn", u, pricing); usd != 0 {
+		t.Fatalf("expected EstimateCostUSD=0 for CNY model (no FX conversion), got %.6f", usd)
+	}
+
+	// Verify end-to-end trace + budget snapshot records native CNY with zero FX conversion
+	mockUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-cny",
+			"model": "glm-5-cn",
+			"choices": []map[string]any{{
+				"index":         0,
+				"message":       map[string]any{"role": "assistant", "content": "ok"},
+				"finish_reason": "stop",
+			}},
+			"usage": map[string]any{
+				"prompt_tokens":     1_000_000,
+				"completion_tokens": 250_000,
+				"prompt_tokens_details": map[string]any{
+					"cached_tokens": 500_000,
+				},
+			},
+		})
+	}))
+	defer mockUp.Close()
+
+	tracePath := filepath.Join(t.TempDir(), "cny_trace.jsonl")
+	gw, err := NewServer(&Config{
+		DefaultTrialID: "tr_cny",
+		TracePath:      tracePath,
+		Upstream:       UpstreamConfig{Protocol: ProtocolOpenAIChat, BaseURL: mockUp.URL},
+		Pricing:        pricing,
+		Budget:         BudgetConfig{MaxCost: 10.0},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer gw.Close()
+	gwSrv := httptest.NewServer(gw)
+	defer gwSrv.Close()
+
+	resp := postJSON(t, gwSrv.URL+"/v1/chat/completions", `{"model":"glm-5-cn","messages":[{"role":"user","content":"hi"}]}`, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+
+	// 500k uncached (2.0) + 500k cache_read (0.4) + 250k output (4.0) = 6.4 CNY
+	recs := readTraceRecords(t, tracePath)
+	if len(recs) != 1 || recs[0].Currency != "CNY" || math.Abs(recs[0].CostNative-6.4) > 1e-6 || recs[0].CostUSD != 0 {
+		t.Fatalf("unexpected CNY trace record: %+v", recs)
+	}
+	snap := gw.Budget().Snapshots()["tr_cny"]
+	if snap.Currency != "CNY" || math.Abs(snap.CostNative-6.4) > 1e-6 || snap.CostUSD != 0 {
+		t.Fatalf("unexpected CNY budget snapshot: %+v", snap)
+	}
+}
+
+func TestCacheReadWrite5mAnd1hBilling(t *testing.T) {
+	pricing := map[string]ModelPricing{
+		"claude-sonnet-4-5": {
+			Currency:     "USD",
+			PerTokens:    1_000_000,
+			Input:        3.0,
+			Output:       15.0,
+			CacheRead:    0.30,
+			CacheWrite:   3.75,
+			CacheWrite1h: 6.00,
+		},
+	}
+
+	// Verify Anthropic wire parsing of ephemeral_5m_input_tokens vs ephemeral_1h_input_tokens
+	body := []byte(`{
+		"id": "msg_cache_1h",
+		"type": "message",
+		"role": "assistant",
+		"model": "claude-sonnet-4-5",
+		"stop_reason": "end_turn",
+		"content": [{"type": "text", "text": "ok"}],
+		"usage": {
+			"input_tokens": 100000,
+			"output_tokens": 100000,
+			"cache_read_input_tokens": 500000,
+			"cache_creation_input_tokens": 300000,
+			"cache_creation": {
+				"ephemeral_5m_input_tokens": 200000,
+				"ephemeral_1h_input_tokens": 100000
+			}
+		}
+	}`)
+	res, err := parseAnthropicResponse(body)
+	if err != nil {
+		t.Fatalf("parseAnthropicResponse: %v", err)
+	}
+	if res.Usage.CacheWrite != 200_000 || res.Usage.CacheWrite1h != 100_000 || res.Usage.TotalInput() != 900_000 {
+		t.Fatalf("unexpected parsed Anthropic cache usage: %+v", res.Usage)
+	}
+
+	// Expected cost:
+	// uncached: 0.1M * 3.00 = 0.30
+	// cache_read: 0.5M * 0.30 = 0.15
+	// cache_write (5m): 0.2M * 3.75 = 0.75
+	// cache_write_1h: 0.1M * 6.00 = 0.60
+	// output: 0.1M * 15.00 = 1.50
+	// total = 3.30 USD
+	cost, cur := EstimateCost("claude-sonnet-4-5", "claude-sonnet-4-5", res.Usage, pricing)
+	if cur != "USD" || math.Abs(cost-3.30) > 1e-6 {
+		t.Fatalf("expected 3.30 USD, got %.6f %s", cost, cur)
+	}
+
+	// Verify CacheWrite1h falls back to CacheWrite when omitted (0)
+	pricingNo1h := map[string]ModelPricing{
+		"claude-sonnet-4-5": {
+			Currency:   "USD",
+			Input:      3.0,
+			Output:     15.0,
+			CacheRead:  0.30,
+			CacheWrite: 3.75,
+		},
+	}
+	// With 1h fallback to 3.75: 0.30 + 0.15 + 0.75 + 0.375 + 1.50 = 3.075 USD
+	costFb, _ := EstimateCost("claude-sonnet-4-5", "claude-sonnet-4-5", res.Usage, pricingNo1h)
+	if math.Abs(costFb-3.075) > 1e-6 {
+		t.Fatalf("expected 3.075 USD with CacheWrite1h fallback, got %.6f", costFb)
+	}
+}
+
+func TestLongContextTierStepUpPricing(t *testing.T) {
+	pricing := map[string]ModelPricing{
+		"claude-sonnet-long": {
+			Currency:     "USD",
+			PerTokens:    1_000_000,
+			Input:        3.0,
+			Output:       15.0,
+			CacheRead:    0.30,
+			CacheWrite:   3.75,
+			CacheWrite1h: 6.00,
+			// Intentionally unsorted to verify Normalize sorts ascending by Above
+			Tiers: []PriceTier{
+				{Above: 500_000, Input: 9.0, Output: 30.0, CacheRead: 0.90, CacheWrite: 11.25, CacheWrite1h: 18.0},
+				{Above: 200_000, Input: 6.0, Output: 22.5, CacheRead: 0.60, CacheWrite: 7.50, CacheWrite1h: 12.0},
+			},
+		},
+	}
+
+	// 1. At threshold (total input == 200,000 -> NOT > 200,000): base tier applies
+	uBase := Usage{UncachedInput: 100_000, CacheRead: 100_000, Output: 100_000}
+	// 0.1*3.0 + 0.1*0.30 + 0.1*15.0 = 0.30 + 0.03 + 1.50 = 1.83
+	cBase, cur := EstimateCost("claude-sonnet-long", "", uBase, pricing)
+	if cur != "USD" || math.Abs(cBase-1.83) > 1e-6 {
+		t.Fatalf("below/at threshold expected 1.83 USD, got %.6f %s", cBase, cur)
+	}
+
+	// 2. Above 200k tier (total input == 250,000): whole request billed at tier 1 (6.0 / 22.5 / 0.60)
+	uTier1 := Usage{UncachedInput: 150_000, CacheRead: 100_000, Output: 100_000}
+	// 0.15*6.0 + 0.10*0.60 + 0.10*22.5 = 0.90 + 0.06 + 2.25 = 3.21
+	cTier1, _ := EstimateCost("claude-sonnet-long", "", uTier1, pricing)
+	if math.Abs(cTier1-3.21) > 1e-6 {
+		t.Fatalf("above 200k tier expected 3.21 USD, got %.6f", cTier1)
+	}
+
+	// 3. Above 500k tier (total input == 600,000 including CacheWrite1h): whole request billed at tier 2
+	uTier2 := Usage{UncachedInput: 200_000, CacheRead: 200_000, CacheWrite: 100_000, CacheWrite1h: 100_000, Output: 100_000}
+	// 0.2*9.0 + 0.2*0.9 + 0.1*11.25 + 0.1*18.0 + 0.1*30.0 = 1.8 + 0.18 + 1.125 + 1.8 + 3.0 = 7.905
+	cTier2, _ := EstimateCost("claude-sonnet-long", "", uTier2, pricing)
+	if math.Abs(cTier2-7.905) > 1e-6 {
+		t.Fatalf("above 500k tier expected 7.905 USD, got %.6f", cTier2)
 	}
 }

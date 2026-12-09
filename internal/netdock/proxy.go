@@ -29,7 +29,7 @@ type Proxy struct {
 	filter       *DomainURLFilter
 	timeCutoff   *TimeCutoff
 	contentGuard *ContentGuard
-	llmGuard     *LLMGuard
+	llmReviewer  *LLMReviewer
 	cache        *SnapshotCache
 	transport    http.RoundTripper
 	dialContext  func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -64,7 +64,7 @@ func NewProxy(cfg *Config) (*Proxy, error) {
 	if err != nil {
 		return nil, err
 	}
-	llmGuard, err := NewLLMGuard(cfgCopy.Modules.LLMGuard, cfgCopy.LLMGuardHTTPClient)
+	llmReviewer, err := NewLLMReviewer(cfgCopy.UsesLLMReviewer(), cfgCopy.ReviewerLLM, cfgCopy.ReviewerLLMHTTPClient)
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +113,7 @@ func NewProxy(cfg *Config) (*Proxy, error) {
 		filter:       NewDomainURLFilter(cfgCopy.Modules.DomainURLFilter),
 		timeCutoff:   timeCutoff,
 		contentGuard: contentGuard,
-		llmGuard:     llmGuard,
+		llmReviewer:  llmReviewer,
 		cache:        cache,
 		transport:    transport,
 		dialContext:  dialFn,
@@ -450,20 +450,22 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 		return
 	}
 
-	// Module 2 (request URL phase): time_cutoff query injection on GET/URL query params.
+	// Module 2 (request URL phase): generic rule-engine time_cutoff query injection.
+	timeCutoffRule := filteredMode && p.timeCutoff.Enabled() && p.cfg.Modules.TimeCutoff.Engine == EngineRule
+	contentGuardRule := filteredMode && p.contentGuard.HasFingerprints() && p.cfg.Modules.ContentGuard.Engine == EngineRule
 	isSearch := false
-	if filteredMode && p.timeCutoff.Enabled() {
+	if timeCutoffRule {
 		isSearch, _ = p.timeCutoff.RewriteURL(targetURL)
 	}
 
-	// Buffer small request bodies (<= 1 MiB) for POST/PUT/PATCH when time_cutoff or snapshot_cache is enabled.
+	// Buffer small request bodies (<= 1 MiB) for POST/PUT/PATCH when rule time_cutoff or snapshot_cache is enabled.
 	var (
 		reqBody            []byte
 		reqBodyComplete    = true
 		restoredBody       io.ReadCloser
 		traceQueryOverride string
 	)
-	needReqBody := ((filteredMode && p.timeCutoff.Enabled()) || p.cache.Enabled()) &&
+	needReqBody := (timeCutoffRule || p.cache.Enabled()) &&
 		r.Body != nil && r.Body != http.NoBody &&
 		(r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.ContentLength > 0)
 
@@ -475,7 +477,7 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 				reqBodyComplete = true
 				_ = r.Body.Close()
 
-				if filteredMode && p.timeCutoff.Enabled() {
+				if timeCutoffRule {
 					rewritten, extractedQ, jsonSearch, _ := p.timeCutoff.RewriteJSONBody(r.Header.Get("Content-Type"), reqBody)
 					if jsonSearch {
 						isSearch = true
@@ -508,7 +510,7 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 		if err == nil && hit {
 			if body, decErr := entry.BodyBytes(); decErr == nil {
 				hdr := http.Header(entry.Header)
-				if filteredMode && p.contentGuard.HasFingerprints() {
+				if contentGuardRule {
 					decoded := decodeBodyForInspection(hdr, body, p.contentGuard.MaxInspectBytes())
 					if cgBody, isSearchJSON, cgRemoved := p.contentGuard.FilterSearchResults(decoded); isSearchJSON {
 						if cgRemoved {
@@ -683,7 +685,7 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 
 	// Responses with no body (HEAD, 204 No Content, 304 Not Modified, 1xx): pass through cleanly.
 	if !canHaveResponseBody(r.Method, resp.StatusCode) {
-		if filteredMode && p.timeCutoff.Enabled() && p.timeCutoff.ShouldFilterResponse(resp.Header, nil, isSearch) {
+		if timeCutoffRule && p.timeCutoff.ShouldFilterResponse(resp.Header, nil, isSearch) {
 			n := writeSilentNotFound(w, http.StatusNotFound)
 			p.record(start, r.Method, targetURL, domain, traceQueryOverride, http.StatusNotFound, ActionTimeCutoffFiltered, false, int64(n))
 			return
@@ -698,12 +700,12 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 	}
 
 	// Non-text binary responses (image/*, application/octet-stream, application/wasm, application/pdf, etc.):
-	// stream directly without buffering into content_guard/time_cutoff/llm_guard unless snapshot_cache is recording.
+	// stream directly without buffering into content_guard/time_cutoff unless snapshot_cache is recording.
 	inspectable := isTextInspectable(resp.Header.Get("Content-Type"))
 	needBuffer := (p.cache.ShouldRecord() && reqBodyComplete) ||
-		(filteredMode && inspectable && (p.timeCutoff.Enabled() || p.contentGuard.HasFingerprints() || p.llmGuard.Enabled()))
+		(filteredMode && inspectable && (timeCutoffRule || contentGuardRule || p.llmReviewer.Enabled()))
 	if !needBuffer {
-		if filteredMode && p.timeCutoff.Enabled() && p.timeCutoff.ShouldFilterResponse(resp.Header, nil, isSearch) {
+		if timeCutoffRule && p.timeCutoff.ShouldFilterResponse(resp.Header, nil, isSearch) {
 			n := writeSilentNotFound(w, http.StatusNotFound)
 			p.record(start, r.Method, targetURL, domain, traceQueryOverride, http.StatusNotFound, ActionTimeCutoffFiltered, false, int64(n))
 			return
@@ -829,7 +831,12 @@ func (p *Proxy) evaluateBufferedResponse(
 		action:     ActionAllow,
 	}
 
-	if !filteredMode || (!p.timeCutoff.Enabled() && !p.contentGuard.HasFingerprints() && !p.llmGuard.Enabled()) {
+	timeCutoffRule := filteredMode && p.timeCutoff.Enabled() && p.cfg.Modules.TimeCutoff.Engine == EngineRule
+	timeCutoffLLM := filteredMode && p.cfg.Modules.TimeCutoff.Enabled && p.cfg.Modules.TimeCutoff.Engine == EngineLLM
+	contentGuardRule := filteredMode && p.contentGuard.HasFingerprints() && p.cfg.Modules.ContentGuard.Engine == EngineRule
+	contentGuardLLM := filteredMode && p.cfg.Modules.ContentGuard.Enabled && p.cfg.Modules.ContentGuard.Engine == EngineLLM
+
+	if !timeCutoffRule && !timeCutoffLLM && !contentGuardRule && !contentGuardLLM {
 		return res
 	}
 
@@ -837,8 +844,8 @@ func (p *Proxy) evaluateBufferedResponse(
 	workingBody := decoded
 	bodyWasMutated := false
 
-	// Module 2 (response phase): generic standard publish-metadata time_cutoff.
-	if p.timeCutoff.Enabled() {
+	// Module 2 (rule engine): generic standard publish-metadata time_cutoff.
+	if timeCutoffRule {
 		if tcBody, tcIsSearchJSON, tcRemoved := p.timeCutoff.FilterSearchResults(workingBody); tcIsSearchJSON {
 			if tcRemoved {
 				workingBody = tcBody
@@ -854,8 +861,8 @@ func (p *Proxy) evaluateBufferedResponse(
 		}
 	}
 
-	// Module 3: generic deterministic content_guard (substring/regex + generic JSON search array stripping).
-	if p.contentGuard.HasFingerprints() {
+	// Module 3 (rule engine): generic deterministic content_guard (substring/regex + generic JSON search array stripping).
+	if contentGuardRule {
 		if cgBody, cgIsSearchJSON, cgRemoved := p.contentGuard.FilterSearchResults(workingBody); cgIsSearchJSON {
 			if cgRemoved {
 				workingBody = cgBody
@@ -871,12 +878,29 @@ func (p *Proxy) evaluateBufferedResponse(
 		}
 	}
 
-	// Module 5 (optional): semantic small-LLM review on text-inspectable 2xx responses.
-	if p.llmGuard.Enabled() && statusCode >= 200 && statusCode < 300 && isTextInspectable(respHeader.Get("Content-Type")) {
-		if blocked, _ := p.llmGuard.ShouldBlock(ctx, targetURL, respHeader.Get("Content-Type"), workingBody); blocked {
+	// Shared LLM Reviewer (batched single call when time_cutoff and/or content_guard selects engine="llm").
+	if (timeCutoffLLM || contentGuardLLM) && p.llmReviewer.Enabled() &&
+		statusCode >= 200 && statusCode < 300 && isTextInspectable(respHeader.Get("Content-Type")) {
+		review := p.llmReviewer.Evaluate(ctx, LLMReviewRequest{
+			URL:              targetURL,
+			ContentType:      respHeader.Get("Content-Type"),
+			DecodedBody:      workingBody,
+			CheckTimeCutoff:  timeCutoffLLM,
+			TimeCutoffBefore: p.cfg.Modules.TimeCutoff.EffectiveBefore(),
+			CheckSpoiler:     contentGuardLLM,
+			TaskContext:      p.cfg.Modules.ContentGuard.TaskContext,
+		})
+		if timeCutoffLLM && review.PublishedAfterCutoff {
 			return evaluatedResponse{
-				statusCode: p.llmGuard.SilentDropStatus(),
-				action:     ActionLLMGuardSilenced,
+				statusCode: http.StatusNotFound,
+				action:     ActionTimeCutoffFiltered,
+				silentDrop: true,
+			}
+		}
+		if contentGuardLLM && review.IsSpoiler {
+			return evaluatedResponse{
+				statusCode: p.contentGuard.SilentDropStatus(),
+				action:     ActionContentGuardSilenced,
 				silentDrop: true,
 			}
 		}

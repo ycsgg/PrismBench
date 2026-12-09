@@ -10,15 +10,30 @@ import (
 // NetDockConfig is the standalone YAML config contract consumed by prismbench/netdock-proxy.
 // Kept local to internal/runtime to avoid tight coupling to internal/netdock internals.
 type NetDockConfig struct {
-	ListenAddr string         `yaml:"listen_addr"`
-	TrialID    string         `yaml:"trial_id"`
-	Mode       string         `yaml:"mode"` // filtered_egress | full
-	TracePath  string         `yaml:"trace_path"`
-	CACertOut  string         `yaml:"ca_cert_out"`
-	CacheDir   string         `yaml:"cache_dir"`
-	Modules    NetDockModules `yaml:"modules"`
+	ListenAddr  string             `yaml:"listen_addr"`
+	TrialID     string             `yaml:"trial_id"`
+	Mode        string             `yaml:"mode"` // filtered_egress | full
+	TracePath   string             `yaml:"trace_path"`
+	CACertOut   string             `yaml:"ca_cert_out"`
+	CacheDir    string             `yaml:"cache_dir"`
+	ReviewerLLM *ReviewerLLMConfig `yaml:"reviewer_llm,omitempty"`
+	Modules     NetDockModules     `yaml:"modules"`
 }
 
+// ReviewerLLMConfig configures the shared small-model backend used when
+// time_cutoff and/or content_guard selects engine="llm".
+type ReviewerLLMConfig struct {
+	BaseURL         string `yaml:"base_url,omitempty"`
+	APIKey          string `yaml:"api_key,omitempty"`
+	APIKeyEnv       string `yaml:"api_key_env,omitempty"`
+	Model           string `yaml:"model,omitempty"`
+	ReasoningEffort string `yaml:"reasoning_effort,omitempty"`
+	MaxInputChars   int    `yaml:"max_input_chars,omitempty"`
+	TimeoutMS       int    `yaml:"timeout_ms,omitempty"`
+	FailOpen        *bool  `yaml:"fail_open,omitempty"`
+}
+
+// NetDockModules defines the 4 orthogonal toggleable modules under filtered_egress.
 type NetDockModules struct {
 	DomainURLFilter DomainURLFilterConfig `yaml:"domain_url_filter"`
 	TimeCutoff      TimeCutoffConfig      `yaml:"time_cutoff"`
@@ -35,13 +50,16 @@ type DomainURLFilterConfig struct {
 
 type TimeCutoffConfig struct {
 	Enabled bool   `yaml:"enabled"`
+	Engine  string `yaml:"engine,omitempty"` // "rule" (default) | "llm"
 	Before  string `yaml:"before,omitempty"`
 }
 
 type ContentGuardConfig struct {
 	Enabled          bool     `yaml:"enabled"`
+	Engine           string   `yaml:"engine,omitempty"` // "rule" (default) | "llm"
 	SilentDropStatus int      `yaml:"silent_drop_status,omitempty"`
-	Fingerprints     []string `yaml:"fingerprints,omitempty"`
+	Fingerprints     []string `yaml:"fingerprints,omitempty"` // used when engine == "rule"
+	TaskContext      string   `yaml:"task_context,omitempty"` // used when engine == "llm"
 }
 
 type SnapshotCacheConfig struct {
@@ -100,6 +118,10 @@ func BuildNetDockConfig(trial *domain.Trial, netProfile *domain.Asset, benchmark
 	}
 
 	if netProfile != nil && netProfile.Spec != nil {
+		if rllm, ok := asMap(netProfile.Spec["reviewer_llm"]); ok {
+			cfg.ReviewerLLM = parseReviewerLLMConfig(rllm)
+		}
+
 		if mods, ok := asMap(netProfile.Spec["modules"]); ok {
 			if duf, ok := asMap(mods["domain_url_filter"]); ok {
 				cfg.Modules.DomainURLFilter = DomainURLFilterConfig{
@@ -126,8 +148,10 @@ func BuildNetDockConfig(trial *domain.Trial, netProfile *domain.Asset, benchmark
 						before = taskCutoff
 					}
 				}
+				engine := normalizeNetEngine(getString(tc, "engine"))
 				cfg.Modules.TimeCutoff = TimeCutoffConfig{
 					Enabled: getBool(tc, "enabled"),
+					Engine:  engine,
 					Before:  before,
 				}
 			}
@@ -141,10 +165,20 @@ func BuildNetDockConfig(trial *domain.Trial, netProfile *domain.Asset, benchmark
 				if getBool(cg, "inherit_fingerprints_from_task") && spoilerGuard != nil {
 					fps = mergeUniqueStrings(fps, getStringSlice(spoilerGuard, "fingerprints"))
 				}
+				taskCtx := strings.TrimSpace(getString(cg, "task_context"))
+				if taskCtx == "" && spoilerGuard != nil {
+					taskCtx = strings.TrimSpace(getString(spoilerGuard, "task_context"))
+				}
+				if taskCtx == "" && benchmark != nil {
+					taskCtx = strings.TrimSpace(benchmark.Name)
+				}
+				engine := normalizeNetEngine(getString(cg, "engine"))
 				cfg.Modules.ContentGuard = ContentGuardConfig{
 					Enabled:          getBool(cg, "enabled"),
+					Engine:           engine,
 					SilentDropStatus: status,
 					Fingerprints:     fps,
+					TaskContext:      taskCtx,
 				}
 			}
 
@@ -164,27 +198,94 @@ func BuildNetDockConfig(trial *domain.Trial, netProfile *domain.Asset, benchmark
 	return cfg, true
 }
 
-// ApplyNetModuleOverrides applies per-experiment boolean overrides from experiment.extra.net_modules
-// (configured directly in Experiment Builder) onto a resolved NetDockConfig.
+// ApplyNetModuleOverrides applies per-experiment overrides from experiment.extra.net_modules
+// (and optional experiment.extra.reviewer_llm) onto a resolved NetDockConfig.
 func ApplyNetModuleOverrides(cfg *NetDockConfig, extra map[string]any) {
 	if cfg == nil || extra == nil {
 		return
 	}
-	overrides, ok := asMap(extra["net_modules"])
-	if !ok {
-		return
+	if overrides, ok := asMap(extra["net_modules"]); ok {
+		if b, ok := overrides["domain_url_filter"].(bool); ok {
+			cfg.Modules.DomainURLFilter.Enabled = b
+		}
+		if b, ok := overrides["time_cutoff"].(bool); ok {
+			cfg.Modules.TimeCutoff.Enabled = b
+		}
+		if eng := normalizeNetEngine(getString(overrides, "time_cutoff_engine")); eng != "" {
+			cfg.Modules.TimeCutoff.Engine = eng
+		}
+		if b, ok := overrides["content_guard"].(bool); ok {
+			cfg.Modules.ContentGuard.Enabled = b
+		}
+		if eng := normalizeNetEngine(getString(overrides, "content_guard_engine")); eng != "" {
+			cfg.Modules.ContentGuard.Engine = eng
+		}
+		if b, ok := overrides["snapshot_cache"].(bool); ok {
+			cfg.Modules.SnapshotCache.Enabled = b
+		}
+		if rllm, ok := asMap(overrides["reviewer_llm"]); ok {
+			mergeReviewerLLMConfig(cfg, rllm)
+		}
 	}
-	if b, ok := overrides["domain_url_filter"].(bool); ok {
-		cfg.Modules.DomainURLFilter.Enabled = b
+	if rllm, ok := asMap(extra["reviewer_llm"]); ok {
+		mergeReviewerLLMConfig(cfg, rllm)
 	}
-	if b, ok := overrides["time_cutoff"].(bool); ok {
-		cfg.Modules.TimeCutoff.Enabled = b
+}
+
+func normalizeNetEngine(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "rule":
+		return "rule"
+	case "llm":
+		return "llm"
+	default:
+		return ""
 	}
-	if b, ok := overrides["content_guard"].(bool); ok {
-		cfg.Modules.ContentGuard.Enabled = b
+}
+
+func parseReviewerLLMConfig(m map[string]any) *ReviewerLLMConfig {
+	out := &ReviewerLLMConfig{
+		BaseURL:         getString(m, "base_url"),
+		APIKey:          getString(m, "api_key"),
+		APIKeyEnv:       getString(m, "api_key_env"),
+		Model:           getString(m, "model"),
+		ReasoningEffort: getString(m, "reasoning_effort"),
+		MaxInputChars:   getInt(m, "max_input_chars"),
+		TimeoutMS:       getInt(m, "timeout_ms"),
 	}
-	if b, ok := overrides["snapshot_cache"].(bool); ok {
-		cfg.Modules.SnapshotCache.Enabled = b
+	if b, ok := m["fail_open"].(bool); ok {
+		out.FailOpen = &b
+	}
+	return out
+}
+
+func mergeReviewerLLMConfig(cfg *NetDockConfig, m map[string]any) {
+	if cfg.ReviewerLLM == nil {
+		cfg.ReviewerLLM = &ReviewerLLMConfig{}
+	}
+	if s := getString(m, "base_url"); s != "" {
+		cfg.ReviewerLLM.BaseURL = s
+	}
+	if s := getString(m, "api_key"); s != "" {
+		cfg.ReviewerLLM.APIKey = s
+	}
+	if s := getString(m, "api_key_env"); s != "" {
+		cfg.ReviewerLLM.APIKeyEnv = s
+	}
+	if s := getString(m, "model"); s != "" {
+		cfg.ReviewerLLM.Model = s
+	}
+	if s := getString(m, "reasoning_effort"); s != "" {
+		cfg.ReviewerLLM.ReasoningEffort = s
+	}
+	if n := getInt(m, "max_input_chars"); n > 0 {
+		cfg.ReviewerLLM.MaxInputChars = n
+	}
+	if n := getInt(m, "timeout_ms"); n > 0 {
+		cfg.ReviewerLLM.TimeoutMS = n
+	}
+	if b, ok := m["fail_open"].(bool); ok {
+		cfg.ReviewerLLM.FailOpen = &b
 	}
 }
 

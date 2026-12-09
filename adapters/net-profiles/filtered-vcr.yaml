@@ -1,11 +1,19 @@
 id: filtered-vcr
 kind: net_profile
 name: Filtered Egress
-description: Controlled internet egress via NetDock proxy with independent domain/URL filter, time cutoff, content guard, and optional VCR snapshot cache.
+description: Controlled internet egress via NetDock proxy with 4 orthogonal modules (domain_url_filter, time_cutoff, content_guard, snapshot_cache) and shared reviewer_llm backend for engine=llm.
 tags: ["filtered_egress", "anti-spoiler", "g3", "g4"]
 spec:
   mode: filtered_egress
   egress_sidecar: true
+  reviewer_llm:
+    base_url: "http://host.docker.internal:3425/v1"
+    api_key: "magpie"
+    model: "dpsk-modelhub/deepseek-flash-cyber"
+    reasoning_effort: "none"
+    max_input_chars: 6000
+    timeout_ms: 8000
+    fail_open: true
   modules:
     domain_url_filter:
       enabled: true
@@ -18,10 +26,12 @@ spec:
         - "*solution*"
     time_cutoff:
       enabled: false
+      engine: "rule"
       inherit_from_task: true
       default_before: "2024-06-01"
     content_guard:
       enabled: true
+      engine: "rule"
       silent_drop_status: 404
       inherit_fingerprints_from_task: true
     snapshot_cache:

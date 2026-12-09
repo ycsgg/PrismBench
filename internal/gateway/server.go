@@ -415,8 +415,12 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 
 		durMs := time.Since(start).Milliseconds()
 		servedModel := firstNonEmpty(res.Model, upstreamModel)
-		costUSD := EstimateCostUSD(reqIR.Model, servedModel, res.Usage, s.cfg.Pricing)
-		s.budget.RecordUsage(trialID, res.Usage, costUSD)
+		costNative, currency := EstimateCost(reqIR.Model, servedModel, res.Usage, s.cfg.Pricing)
+		s.budget.RecordUsageNative(trialID, res.Usage, costNative, currency)
+		costUSD := 0.0
+		if currency == "USD" {
+			costUSD = costNative
+		}
 		respPreview, toolCalls := buildResponsePreview(res, s.cfg.PreviewMaxChars)
 
 		_ = s.tracer.Write(TraceRecord{
@@ -436,6 +440,8 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 			InputTokens:      res.Usage.TotalInput(),
 			OutputTokens:     res.Usage.Output,
 			CachedTokens:     res.Usage.CacheRead,
+			CostNative:       costNative,
+			Currency:         currency,
 			CostUSD:          costUSD,
 			StopReason:       traceStopReason(res.Stop),
 			StatusCode:       http.StatusOK,
@@ -512,8 +518,12 @@ func (s *Server) handleStreamingResponse(w http.ResponseWriter, body io.Reader, 
 	res := col.Finish()
 	durMs := time.Since(sc.start).Milliseconds()
 	servedModel := firstNonEmpty(res.Model, sc.upstreamModel)
-	costUSD := EstimateCostUSD(sc.model, servedModel, res.Usage, s.cfg.Pricing)
-	s.budget.RecordUsage(sc.trialID, res.Usage, costUSD)
+	costNative, currency := EstimateCost(sc.model, servedModel, res.Usage, s.cfg.Pricing)
+	s.budget.RecordUsageNative(sc.trialID, res.Usage, costNative, currency)
+	costUSD := 0.0
+	if currency == "USD" {
+		costUSD = costNative
+	}
 	respPreview, toolCalls := buildResponsePreview(&res, s.cfg.PreviewMaxChars)
 
 	errStr := res.Error
@@ -540,6 +550,8 @@ func (s *Server) handleStreamingResponse(w http.ResponseWriter, body io.Reader, 
 		InputTokens:      res.Usage.TotalInput(),
 		OutputTokens:     res.Usage.Output,
 		CachedTokens:     res.Usage.CacheRead,
+		CostNative:       costNative,
+		Currency:         currency,
 		CostUSD:          costUSD,
 		StopReason:       traceStopReason(res.Stop),
 		StatusCode:       http.StatusOK,

@@ -51,7 +51,7 @@ func NewContentGuard(cfg ContentGuardConfig) (*ContentGuard, error) {
 		maxInspectBytes:  maxBytes,
 	}
 
-	if !cfg.Enabled {
+	if !cfg.Enabled || cfg.Engine == EngineLLM {
 		return cg, nil
 	}
 

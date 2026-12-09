@@ -489,18 +489,34 @@ func pairAnthropicToolBlocks(msgs []anthropicMessage) []anthropicMessage {
 	return out
 }
 
+type anthropicCacheCreationWire struct {
+	Ephemeral5mInputTokens int `json:"ephemeral_5m_input_tokens"`
+	Ephemeral1hInputTokens int `json:"ephemeral_1h_input_tokens"`
+}
+
 type anthropicUsageWire struct {
-	InputTokens              int `json:"input_tokens"`
-	OutputTokens             int `json:"output_tokens"`
-	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+	InputTokens              int                         `json:"input_tokens"`
+	OutputTokens             int                         `json:"output_tokens"`
+	CacheReadInputTokens     int                         `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int                         `json:"cache_creation_input_tokens"`
+	CacheCreation            *anthropicCacheCreationWire `json:"cache_creation,omitempty"`
 }
 
 func (u anthropicUsageWire) toUsage() Usage {
+	cw5m := u.CacheCreationInputTokens
+	cw1h := 0
+	if u.CacheCreation != nil && (u.CacheCreation.Ephemeral5mInputTokens > 0 || u.CacheCreation.Ephemeral1hInputTokens > 0) {
+		cw5m = u.CacheCreation.Ephemeral5mInputTokens
+		cw1h = u.CacheCreation.Ephemeral1hInputTokens
+		if rem := u.CacheCreationInputTokens - (cw5m + cw1h); rem > 0 {
+			cw5m += rem
+		}
+	}
 	return Usage{
 		UncachedInput: u.InputTokens,
 		CacheRead:     u.CacheReadInputTokens,
-		CacheWrite:    u.CacheCreationInputTokens,
+		CacheWrite:    cw5m,
+		CacheWrite1h:  cw1h,
 		Output:        u.OutputTokens,
 	}
 }
@@ -513,8 +529,15 @@ func (u Usage) toAnthropicWire() map[string]any {
 	if u.CacheRead > 0 {
 		res["cache_read_input_tokens"] = u.CacheRead
 	}
-	if u.CacheWrite > 0 {
-		res["cache_creation_input_tokens"] = u.CacheWrite
+	totalCW := u.CacheWrite + u.CacheWrite1h
+	if totalCW > 0 {
+		res["cache_creation_input_tokens"] = totalCW
+	}
+	if u.CacheWrite1h > 0 {
+		res["cache_creation"] = map[string]any{
+			"ephemeral_5m_input_tokens": u.CacheWrite,
+			"ephemeral_1h_input_tokens": u.CacheWrite1h,
+		}
 	}
 	return res
 }

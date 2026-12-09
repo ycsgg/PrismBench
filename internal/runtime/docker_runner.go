@@ -806,6 +806,8 @@ func applyTelemetrySummary(res *api.TrialRunResult, s telemetry.Summary) {
 	res.InputTokens = s.InputTokens
 	res.OutputTokens = s.OutputTokens
 	res.CachedTokens = s.CachedTokens
+	res.CostNative = s.CostNative
+	res.Currency = s.Currency
 	res.CostUSD = s.CostUSD
 	res.ToolCalls = s.ToolCalls
 	res.NetRequests = s.NetRequests

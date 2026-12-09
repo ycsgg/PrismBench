@@ -102,6 +102,7 @@ func (a *Asset) ModelSlotsSpec() map[string]string {
 type BudgetPolicy struct {
 	MaxTurns       int            `json:"max_turns,omitempty" yaml:"max_turns,omitempty"`
 	MaxTokens      int            `json:"max_tokens,omitempty" yaml:"max_tokens,omitempty"`
+	MaxCost        float64        `json:"max_cost,omitempty" yaml:"max_cost,omitempty"`
 	MaxCostUSD     float64        `json:"max_cost_usd,omitempty" yaml:"max_cost_usd,omitempty"`
 	WallTimeoutSec int            `json:"wall_timeout_sec,omitempty" yaml:"wall_timeout_sec,omitempty"`
 	Extra          map[string]any `json:"extra,omitempty" yaml:",inline"`
@@ -245,7 +246,9 @@ type Job struct {
 	CompletedTrials   int            `json:"completed_trials"`
 	PassedTrials      int            `json:"passed_trials"`
 	FailedTrials      int            `json:"failed_trials"`
-	TotalCostUSD      float64        `json:"total_cost_usd"`
+	TotalCostNative   float64        `json:"total_cost_native"`
+	Currency          string         `json:"currency,omitempty"`
+	TotalCostUSD      float64        `json:"total_cost_usd,omitempty"`
 	TotalInputTokens  int            `json:"total_input_tokens"`
 	TotalOutputTokens int            `json:"total_output_tokens"`
 	CreatedAt         time.Time      `json:"created_at"`
@@ -284,7 +287,9 @@ type Trial struct {
 	InputTokens         int               `json:"input_tokens"`
 	OutputTokens        int               `json:"output_tokens"`
 	CachedTokens        int               `json:"cached_tokens"`
-	CostUSD             float64           `json:"cost_usd"`
+	CostNative          float64           `json:"cost_native"`
+	Currency            string            `json:"currency,omitempty"`
+	CostUSD             float64           `json:"cost_usd,omitempty"`
 	DurationMS          int64             `json:"duration_ms"`
 	ToolCalls           int               `json:"tool_calls"`
 	NetRequests         int               `json:"net_requests"`
@@ -334,6 +339,8 @@ type TraceEvent struct {
 	InputTokens      int               `json:"input_tokens,omitempty"`
 	OutputTokens     int               `json:"output_tokens,omitempty"`
 	CachedTokens     int               `json:"cached_tokens,omitempty"`
+	CostNative       float64           `json:"cost_native,omitempty"`
+	Currency         string            `json:"currency,omitempty"`
 	CostUSD          float64           `json:"cost_usd,omitempty"`
 	StopReason       string            `json:"stop_reason,omitempty"`
 	StatusCode       int               `json:"status_code,omitempty"`
@@ -377,8 +384,11 @@ type AblationGroup struct {
 	PassedTrials              int               `json:"passed_trials"`
 	PassRate                  float64           `json:"pass_rate"`
 	AvgScore                  float64           `json:"avg_score"`
-	AvgCostUSD                float64           `json:"avg_cost_usd"`
-	TotalCostUSD              float64           `json:"total_cost_usd"`
+	AvgCostNative             float64           `json:"avg_cost_native"`
+	TotalCostNative           float64           `json:"total_cost_native"`
+	Currency                  string            `json:"currency,omitempty"`
+	AvgCostUSD                float64           `json:"avg_cost_usd,omitempty"`
+	TotalCostUSD              float64           `json:"total_cost_usd,omitempty"`
 	AvgInputTokens            float64           `json:"avg_input_tokens"`
 	AvgOutputTokens           float64           `json:"avg_output_tokens"`
 	AvgTurns                  float64           `json:"avg_turns"`
@@ -405,7 +415,9 @@ type AblationSummary struct {
 	CompletedTrials           int     `json:"completed_trials"`
 	PassedTrials              int     `json:"passed_trials"`
 	PassRate                  float64 `json:"pass_rate"`
-	TotalCostUSD              float64 `json:"total_cost_usd"`
+	TotalCostNative           float64 `json:"total_cost_native"`
+	Currency                  string  `json:"currency,omitempty"`
+	TotalCostUSD              float64 `json:"total_cost_usd,omitempty"`
 	TotalTokens               int     `json:"total_tokens"`
 	AvgTurns                  float64 `json:"avg_turns"`
 	PostSearchAbandonmentRate float64 `json:"post_search_abandonment_rate"`

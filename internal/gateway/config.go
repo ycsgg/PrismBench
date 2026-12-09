@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -75,12 +76,69 @@ type ModelInfo struct {
 	OwnedBy string `yaml:"owned_by" json:"owned_by"`
 }
 
-// ModelPricing defines token pricing in USD per 1,000,000 tokens.
+// PriceTier defines a long-context step-up pricing tier (inspired by magpie's catalog.Tier).
+// When a request's total input tokens exceed Above, the whole request is billed at this tier.
+type PriceTier struct {
+	Above        int     `yaml:"above" json:"above"`
+	Input        float64 `yaml:"input" json:"input"`
+	Output       float64 `yaml:"output" json:"output"`
+	CacheRead    float64 `yaml:"cache_read,omitempty" json:"cache_read,omitempty"`
+	CacheWrite   float64 `yaml:"cache_write,omitempty" json:"cache_write,omitempty"`
+	CacheWrite1h float64 `yaml:"cache_write_1h,omitempty" json:"cache_write_1h,omitempty"`
+}
+
+// ModelPricing defines native-currency token pricing (default per 1,000,000 tokens)
+// with optional prompt-cache (read, 5m write, 1h write) and long-context step-up tiers.
+// No FX conversion is performed: costs are recorded directly in Currency (e.g. USD, CNY).
 type ModelPricing struct {
-	InputPerMillion       float64 `yaml:"input_per_million" json:"input_per_million"`
-	OutputPerMillion      float64 `yaml:"output_per_million" json:"output_per_million"`
-	CachedInputPerMillion float64 `yaml:"cached_input_per_million" json:"cached_input_per_million"`
-	CacheWritePerMillion  float64 `yaml:"cache_write_per_million" json:"cache_write_per_million"`
+	Currency     string      `yaml:"currency,omitempty" json:"currency,omitempty"`
+	PerTokens    int64       `yaml:"per_tokens,omitempty" json:"per_tokens,omitempty"`
+	Input        float64     `yaml:"input" json:"input"`
+	Output       float64     `yaml:"output" json:"output"`
+	CacheRead    float64     `yaml:"cache_read,omitempty" json:"cache_read,omitempty"`
+	CacheWrite   float64     `yaml:"cache_write,omitempty" json:"cache_write,omitempty"`
+	CacheWrite1h float64     `yaml:"cache_write_1h,omitempty" json:"cache_write_1h,omitempty"`
+	Tiers        []PriceTier `yaml:"tiers,omitempty" json:"tiers,omitempty"`
+
+	// Backward-compatible legacy aliases (mapped in Normalize if new fields are 0):
+	InputPerMillion       float64 `yaml:"input_per_million,omitempty" json:"input_per_million,omitempty"`
+	OutputPerMillion      float64 `yaml:"output_per_million,omitempty" json:"output_per_million,omitempty"`
+	CachedInputPerMillion float64 `yaml:"cached_input_per_million,omitempty" json:"cached_input_per_million,omitempty"`
+	CacheWritePerMillion  float64 `yaml:"cache_write_per_million,omitempty" json:"cache_write_per_million,omitempty"`
+}
+
+// Normalize applies default currency/unit, maps legacy *_per_million fields into the
+// canonical fields, and returns a copy with Tiers sorted ascending by Above.
+func (p ModelPricing) Normalize() ModelPricing {
+	out := p
+	out.Currency = strings.ToUpper(strings.TrimSpace(out.Currency))
+	if out.Currency == "" {
+		out.Currency = "USD"
+	}
+	if out.PerTokens <= 0 {
+		out.PerTokens = 1_000_000
+	}
+	if out.Input == 0 && out.InputPerMillion > 0 {
+		out.Input = out.InputPerMillion
+	}
+	if out.Output == 0 && out.OutputPerMillion > 0 {
+		out.Output = out.OutputPerMillion
+	}
+	if out.CacheRead == 0 && out.CachedInputPerMillion > 0 {
+		out.CacheRead = out.CachedInputPerMillion
+	}
+	if out.CacheWrite == 0 && out.CacheWritePerMillion > 0 {
+		out.CacheWrite = out.CacheWritePerMillion
+	}
+	if len(out.Tiers) > 1 {
+		tiers := make([]PriceTier, len(out.Tiers))
+		copy(tiers, out.Tiers)
+		sort.SliceStable(tiers, func(i, j int) bool {
+			return tiers[i].Above < tiers[j].Above
+		})
+		out.Tiers = tiers
+	}
+	return out
 }
 
 // PromptRewriteConfig controls gateway-side prompt mutation.
@@ -126,9 +184,18 @@ type ToolStripConfig struct {
 type BudgetConfig struct {
 	MaxTurns            int     `yaml:"max_turns" json:"max_turns"`
 	MaxTokens           int     `yaml:"max_tokens" json:"max_tokens"`
-	MaxCostUSD          float64 `yaml:"max_cost_usd" json:"max_cost_usd"`
+	MaxCost             float64 `yaml:"max_cost,omitempty" json:"max_cost,omitempty"`
+	MaxCostUSD          float64 `yaml:"max_cost_usd,omitempty" json:"max_cost_usd,omitempty"`
 	WallTimeoutSec      int     `yaml:"wall_timeout_sec" json:"wall_timeout_sec"`
 	CountAuxiliaryTurns bool    `yaml:"count_auxiliary_turns" json:"count_auxiliary_turns"`
+}
+
+// EffectiveMaxCost returns MaxCost when set, falling back to legacy MaxCostUSD.
+func (b BudgetConfig) EffectiveMaxCost() float64 {
+	if b.MaxCost > 0 {
+		return b.MaxCost
+	}
+	return b.MaxCostUSD
 }
 
 // FaultInjectionConfig configures optional fault injection for Harness robustness ablations.

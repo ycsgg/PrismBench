@@ -15,7 +15,9 @@ type Summary struct {
 	OutputTokens        int     `json:"output_tokens"`
 	CachedTokens        int     `json:"cached_tokens"`
 	CacheHitRate        float64 `json:"cache_hit_rate"`
-	CostUSD             float64 `json:"cost_usd"`
+	CostNative          float64 `json:"cost_native"`
+	Currency            string  `json:"currency,omitempty"`
+	CostUSD             float64 `json:"cost_usd,omitempty"`
 	AvgTTFTMS           float64 `json:"avg_ttft_ms"`
 	ToolCalls           int     `json:"tool_calls"`
 	ToolCallsSource     string  `json:"tool_calls_source"` // tool_trace | llm_trace | none
@@ -79,7 +81,25 @@ func AnalyzeTrial(events []domain.TraceEvent, reward *domain.Reward) Summary {
 			s.InputTokens += ev.InputTokens
 			s.OutputTokens += ev.OutputTokens
 			s.CachedTokens += ev.CachedTokens
-			s.CostUSD += ev.CostUSD
+			evCost := ev.CostNative
+			evCur := strings.ToUpper(strings.TrimSpace(ev.Currency))
+			if evCost == 0 && ev.CostUSD > 0 {
+				evCost = ev.CostUSD
+				if evCur == "" {
+					evCur = "USD"
+				}
+			}
+			s.CostNative += evCost
+			if evCur != "" {
+				if s.Currency == "" {
+					s.Currency = evCur
+				} else if s.Currency != evCur {
+					s.Currency = "MIXED"
+				}
+			}
+			if evCur == "USD" {
+				s.CostUSD += evCost
+			}
 			if ev.TTFTMS > 0 {
 				ttftSum += ev.TTFTMS
 				ttftCount++
@@ -106,6 +126,7 @@ func AnalyzeTrial(events []domain.TraceEvent, reward *domain.Reward) Summary {
 		}
 	}
 
+	s.CostNative = math.Round(s.CostNative*1000000) / 1000000
 	s.CostUSD = math.Round(s.CostUSD*1000000) / 1000000
 	if s.InputTokens > 0 {
 		s.CacheHitRate = math.Round((float64(s.CachedTokens)/float64(s.InputTokens))*10000) / 10000

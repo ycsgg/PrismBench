@@ -1,0 +1,24 @@
+id: chromium-misc
+kind: toolset
+name: Chromium & Forensics Misc
+description: Exclusive headless Chromium CDP browser + forensics CLI pod (tshark, capinfos, binwalk, exiftool, jq, rg, xxd, file, 7z) + shared Python 3.12 Pillow (PIL) layer.
+tags: ["tooldock", "chromium", "wireshark", "binwalk", "forensics", "misc"]
+spec:
+  exposure_mode: cli
+  tooldock_yaml: "deploy/tooldock/tooldock.yaml"
+  pods: ["browser", "misc"]
+  layers: ["pkg-misc-py"]
+  exclusive_stateful_tools:
+    - browser-cdp
+    - browser-dump
+  shared_stateless_tools:
+    - python3
+    - tshark
+    - capinfos
+    - binwalk
+    - exiftool
+    - jq
+    - rg
+    - xxd
+    - file
+    - 7z

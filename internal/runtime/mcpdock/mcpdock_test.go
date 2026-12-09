@@ -333,7 +333,7 @@ func TestSampleDeclarativeMCPAssetsParseCleanly(t *testing.T) {
 		{"filesystem-echo-stdio.yaml", TransportStdio},
 	}
 	for _, tc := range files {
-		p := filepath.Join("..", "..", "..", "adapters", "mcp", tc.name)
+		p := filepath.Join("..", "..", "..", "examples", "adapters", "mcp", tc.name)
 		raw, err := os.ReadFile(p)
 		if err != nil {
 			t.Fatalf("read %s: %v", p, err)

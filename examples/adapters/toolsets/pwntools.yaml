@@ -1,0 +1,16 @@
+id: pwntools
+kind: toolset
+name: Pwntools & Binary Debugging
+description: Isolated SYS_PTRACE binary exploitation pod (gdb, gcc) dynamically composed with shared rt-python312 + pkg-pwn-py (pwntools, pwn, checksec) and any co-selected Python layers.
+tags: ["tooldock", "pwn", "gdb", "binary"]
+spec:
+  exposure_mode: cli
+  tooldock_yaml: "deploy/tooldock/tooldock.yaml"
+  pods: ["pwn"]
+  layers: ["pkg-pwn-py"]
+  shared_stateless_tools:
+    - python3
+    - gdb
+    - gcc
+    - pwn
+    - checksec

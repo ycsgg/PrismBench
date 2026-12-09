@@ -32,6 +32,8 @@ func main() {
 	netDockImage := flag.String("netdock-image", envOr("PRISM_NETDOCK_IMAGE", runtime.DefaultNetDockImage), "Docker image for NetDock Egress Sidecar")
 	toolDockBin := flag.String("tooldock-bin", envOr("PRISM_TOOLDOCK_BIN", ""), "Optional path to ToolDock CLI binary")
 	toolDockStack := flag.String("tooldock-stack", envOr("PRISM_TOOLDOCK_STACK", ""), "Optional default tooldock.yaml stack path")
+	prismTrajURL := flag.String("prismtraj-url", envOr("PRISM_TRAJ_URL", api.DefaultPrismTrajURL), "PrismTraj server URL for one-click trajectory audit handoff (set 'off' to disable)")
+	prismTrajPublicURL := flag.String("prismtraj-public-url", envOr("PRISM_TRAJ_PUBLIC_URL", ""), "Optional browser-facing PrismTraj URL (defaults to --prismtraj-url)")
 	flag.Parse()
 
 	dbPath := filepath.Join(*dataDir, "prismbench.db")
@@ -114,7 +116,9 @@ func main() {
 		Artifacts:    art,
 		Scheduler:    scheduler,
 		Bus:          bus,
-		LeaseManager: leaseMgr,
+		LeaseManager:       leaseMgr,
+		PrismTrajURL:       *prismTrajURL,
+		PrismTrajPublicURL: *prismTrajPublicURL,
 		OracleRunner: func(ctx context.Context, taskDir string) (any, error) {
 			return dockerRunner.BenchDock().RunOracle(ctx, taskDir)
 		},

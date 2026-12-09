@@ -6,6 +6,7 @@ import {
   ChevronDown,
   Cpu,
   Download,
+  ExternalLink,
   FileArchive,
   FileJson,
   FileSpreadsheet,
@@ -27,6 +28,7 @@ import {
   getArenaLeaderboard,
   getTrialDeliverables,
   getTrialDisplayStatus,
+  type OpenPrismTrajPayload,
 } from '../utils/apiClient';
 import {
   formatTrialOptionLabel,
@@ -48,6 +50,8 @@ interface AnalyticsViewProps {
   onChangeSubTab: (tab: AnalyticsSubTab) => void;
   selectedTrialId: string | null;
   onSelectTrialId: (trialId: string) => void;
+  onOpenInPrismTraj?: (jobId: string, opts?: OpenPrismTrajPayload) => void;
+  openingPrismTraj?: boolean;
 }
 
 interface CellMetrics {
@@ -222,6 +226,8 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   onChangeSubTab,
   selectedTrialId,
   onSelectTrialId,
+  onOpenInPrismTraj,
+  openingPrismTraj,
 }) => {
   const { t, locale } = useI18n();
   const job = jobs.find((j) => j.id === selectedJobId) ?? jobs[0] ?? null;
@@ -598,6 +604,37 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               </option>
             ))}
           </select>
+
+          {/* One-Click PrismTraj Deep Analysis Handoff */}
+          {onOpenInPrismTraj && (
+            <button
+              type="button"
+              disabled={!job || openingPrismTraj}
+              onClick={() => {
+                if (!job) return;
+                if (subTab === 'diff' && effectiveDiffA && effectiveDiffB) {
+                  onOpenInPrismTraj(job.id, {
+                    view: 'compare',
+                    trial_a: effectiveDiffA.id,
+                    trial_b: effectiveDiffB.id,
+                  });
+                } else if (subTab === 'trace' && activeTrial) {
+                  onOpenInPrismTraj(job.id, {
+                    trial_id: activeTrial.id,
+                    tab: 'trace',
+                  });
+                } else {
+                  onOpenInPrismTraj(job.id, { view: 'analytics', sub: 'pareto' });
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/90 dark:bg-indigo-950/50 hover:bg-indigo-100 dark:hover:bg-indigo-950/80 disabled:opacity-40 text-[12.5px] font-semibold text-indigo-700 dark:text-indigo-300 transition cursor-pointer"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>
+                {openingPrismTraj ? t.prismTraj.opening : t.prismTraj.btnAnalyzeJob}
+              </span>
+            </button>
+          )}
 
           {/* Export Data Dropdown */}
           <div className="relative" ref={exportMenuRef}>
@@ -1120,13 +1157,31 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               </div>
             </div>
 
-            <button
-              onClick={() => downloadTrialAtif(activeTrial.id)}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[13px] font-semibold transition cursor-pointer"
-            >
-              <Download className="w-4 h-4" />
-              {t.analytics.btnExportAtif}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {onOpenInPrismTraj && (
+                <button
+                  type="button"
+                  disabled={openingPrismTraj}
+                  onClick={() =>
+                    onOpenInPrismTraj(job.id, {
+                      trial_id: activeTrial.id,
+                      tab: 'trace',
+                    })
+                  }
+                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/90 dark:bg-indigo-950/50 hover:bg-indigo-100 disabled:opacity-50 text-indigo-700 dark:text-indigo-300 text-[13px] font-semibold transition cursor-pointer"
+                >
+                  <ExternalLink className="w-4 h-4" />
+                  {t.prismTraj.btnAuditTrial}
+                </button>
+              )}
+              <button
+                onClick={() => downloadTrialAtif(activeTrial.id)}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[13px] font-semibold transition cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                {t.analytics.btnExportAtif}
+              </button>
+            </div>
           </div>
 
           {/* Trial Summary Ribbon */}
@@ -1393,14 +1448,33 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       {subTab === 'diff' && (
         <div className="space-y-5">
           <div className="surface-card rounded-xl p-5 space-y-4">
-            <div>
-              <h2 className="text-[15.5px] font-bold flex items-center gap-2">
-                <GitCompare className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                {t.analytics.diffTitle}
-              </h2>
-              <p className="text-[13px] text-[var(--pb-text-muted)] mt-1">
-                {t.analytics.diffDesc}
-              </p>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-[15.5px] font-bold flex items-center gap-2">
+                  <GitCompare className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                  {t.analytics.diffTitle}
+                </h2>
+                <p className="text-[13px] text-[var(--pb-text-muted)] mt-1">
+                  {t.analytics.diffDesc}
+                </p>
+              </div>
+              {onOpenInPrismTraj && effectiveDiffA && effectiveDiffB && (
+                <button
+                  type="button"
+                  disabled={openingPrismTraj}
+                  onClick={() =>
+                    onOpenInPrismTraj(job.id, {
+                      view: 'compare',
+                      trial_a: effectiveDiffA.id,
+                      trial_b: effectiveDiffB.id,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/90 dark:bg-indigo-950/50 hover:bg-indigo-100 disabled:opacity-50 text-indigo-700 dark:text-indigo-300 text-[12.5px] font-semibold transition cursor-pointer shrink-0"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  {t.prismTraj.btnCompareTrials}
+                </button>
+              )}
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-[12.5px]">

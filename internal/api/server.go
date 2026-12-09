@@ -32,25 +32,31 @@ type ServerConfig struct {
 	Artifacts       *store.ArtifactStore
 	Scheduler       *Scheduler
 	Bus             *EventBus
-	LeaseManager    *LeaseManager
-	ProbeHTTPClient *http.Client
-	OracleRunner    OracleRunnerFunc
+	LeaseManager        *LeaseManager
+	ProbeHTTPClient     *http.Client
+	PrismTrajURL        string
+	PrismTrajPublicURL  string
+	PrismTrajHTTPClient *http.Client
+	OracleRunner        OracleRunnerFunc
 }
 
 // Server exposes the PrismBench v1 REST + SSE API and optional static WebUI assets.
 type Server struct {
-	version      string
-	startedAt    time.Time
-	webDistDir   string
-	workspaceDir string
-	store        *store.Store
-	artifacts    *store.ArtifactStore
-	scheduler    *Scheduler
-	bus          *EventBus
-	leases       *LeaseManager
-	probeClient  *http.Client
-	oracleRunner OracleRunnerFunc
-	mux          *http.ServeMux
+	version            string
+	startedAt          time.Time
+	webDistDir         string
+	workspaceDir       string
+	store              *store.Store
+	artifacts          *store.ArtifactStore
+	scheduler          *Scheduler
+	bus                *EventBus
+	leases             *LeaseManager
+	probeClient        *http.Client
+	prismTrajURL       string
+	prismTrajPublicURL string
+	prismTrajClient    *http.Client
+	oracleRunner       OracleRunnerFunc
+	mux                *http.ServeMux
 }
 
 // NewServer constructs a configured Server ready to be passed to http.ListenAndServe.
@@ -72,10 +78,13 @@ func NewServer(cfg ServerConfig) *Server {
 		artifacts:    cfg.Artifacts,
 		scheduler:    cfg.Scheduler,
 		bus:          cfg.Bus,
-		leases:       leases,
-		probeClient:  cfg.ProbeHTTPClient,
-		oracleRunner: cfg.OracleRunner,
-		mux:          http.NewServeMux(),
+		leases:             leases,
+		probeClient:        cfg.ProbeHTTPClient,
+		prismTrajURL:       cfg.PrismTrajURL,
+		prismTrajPublicURL: cfg.PrismTrajPublicURL,
+		prismTrajClient:    cfg.PrismTrajHTTPClient,
+		oracleRunner:       cfg.OracleRunner,
+		mux:                http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
@@ -136,6 +145,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/events", s.handleJobEvents)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/ablation", s.handleJobAblation)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/export", s.handleExportJob)
+	s.mux.HandleFunc("POST /api/v1/jobs/{id}/prismtraj", s.handleOpenJobInPrismTraj)
+	s.mux.HandleFunc("GET /api/v1/integrations/prismtraj", s.handlePrismTrajStatus)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/comparisons", s.handleListJobComparisons)
 	s.mux.HandleFunc("POST /api/v1/jobs/{id}/comparisons", s.handleCreateJobComparison)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/arena/next", s.handleJobArenaNext)

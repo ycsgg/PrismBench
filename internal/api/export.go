@@ -3,6 +3,7 @@ package api
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
@@ -20,51 +21,33 @@ import (
 
 const exportSchemaVersion = "prismbench.export.v1"
 
-func (s *Server) handleExportJob(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	jobID := strings.TrimSpace(r.PathValue("id"))
-	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
-	if format == "" {
-		format = "zip"
-	}
-	if format != "zip" && format != "csv" && format != "json" {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("unsupported export format %q (expected zip, csv, or json)", format))
-		return
-	}
+type jobExportBundle struct {
+	Job          *domain.Job
+	Manifest     *domain.ManifestLock
+	Trials       []domain.Trial
+	Ablation     *domain.AblationReport
+	Leaderboard  *domain.ArenaLeaderboard
+	Observations []domain.Observation
+	Comparisons  []domain.Comparison
+	Deliverables []domain.Deliverable
+	ExportedAt   time.Time
+}
 
+func (s *Server) collectJobExportBundle(ctx context.Context, jobID string) (*jobExportBundle, int, error) {
 	job, err := s.store.GetJob(ctx, jobID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, http.StatusInternalServerError, err
 	}
 	if job == nil {
-		writeError(w, http.StatusNotFound, fmt.Sprintf("job %q not found", jobID))
-		return
+		return nil, http.StatusNotFound, fmt.Errorf("job %q not found", jobID)
 	}
 
 	trials, err := s.store.ListTrialsByJob(ctx, jobID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, http.StatusInternalServerError, err
 	}
 	// Ensure legacy completed trials have backfilled avg_ttft_ms & tps before exporting!
 	s.backfillTrialLatencyMetrics(ctx, jobID, trials)
-
-	exportedAt := time.Now().UTC()
-	safeJobID := sanitizeFilenameSegment(jobID)
-
-	if format == "csv" {
-		csvBytes, err := buildTrialsCSV(trials)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "build trials csv: "+err.Error())
-			return
-		}
-		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-trials.csv"`, safeJobID))
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(csvBytes)
-		return
-	}
 
 	manifest := job.Manifest
 	if manifest == nil && s.artifacts != nil {
@@ -74,53 +57,39 @@ func (s *Server) handleExportJob(w http.ResponseWriter, r *http.Request) {
 	}
 	ablation, err := s.store.ComputeAblation(ctx, jobID, nil)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "compute ablation: "+err.Error())
-		return
+		return nil, http.StatusInternalServerError, fmt.Errorf("compute ablation: %w", err)
 	}
 	leaderboard, err := s.store.ComputeArenaLeaderboard(ctx, jobID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "compute arena leaderboard: "+err.Error())
-		return
+		return nil, http.StatusInternalServerError, fmt.Errorf("compute arena leaderboard: %w", err)
 	}
 	observations, err := s.store.ListObservationsByJob(ctx, jobID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "list observations: "+err.Error())
-		return
+		return nil, http.StatusInternalServerError, fmt.Errorf("list observations: %w", err)
 	}
 	comparisons, err := s.store.ListComparisonsByJob(ctx, jobID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "list comparisons: "+err.Error())
-		return
+		return nil, http.StatusInternalServerError, fmt.Errorf("list comparisons: %w", err)
 	}
 	deliverables, err := s.store.ListDeliverablesByJob(ctx, jobID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "list deliverables: "+err.Error())
-		return
+		return nil, http.StatusInternalServerError, fmt.Errorf("list deliverables: %w", err)
 	}
 
-	if format == "json" {
-		snapshot := map[string]any{
-			"schema_version":    exportSchemaVersion,
-			"exported_at":       exportedAt.Format(time.RFC3339Nano),
-			"job":               job,
-			"manifest":          manifest,
-			"trials":            trials,
-			"ablation":          ablation,
-			"arena_leaderboard": leaderboard,
-			"observations":      observations,
-			"comparisons":       comparisons,
-			"deliverables":      deliverables,
-		}
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-export.json"`, safeJobID))
-		w.WriteHeader(http.StatusOK)
-		enc := json.NewEncoder(w)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(snapshot)
-		return
-	}
+	return &jobExportBundle{
+		Job:          job,
+		Manifest:     manifest,
+		Trials:       trials,
+		Ablation:     ablation,
+		Leaderboard:  leaderboard,
+		Observations: observations,
+		Comparisons:  comparisons,
+		Deliverables: deliverables,
+		ExportedAt:   time.Now().UTC(),
+	}, http.StatusOK, nil
+}
 
-	// format == "zip": assemble lossless archive in memory
+func (s *Server) buildJobExportZIPBytes(b *jobExportBundle) ([]byte, error) {
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	var files []string
@@ -137,96 +106,81 @@ func (s *Server) handleExportJob(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}
 	addZipJSON := func(name string, v any) error {
-		b, err := json.MarshalIndent(v, "", "  ")
+		data, err := json.MarshalIndent(v, "", "  ")
 		if err != nil {
 			return err
 		}
-		b = append(b, '\n')
-		return addZipBytes(name, b)
+		data = append(data, '\n')
+		return addZipBytes(name, data)
 	}
 
-	if err := addZipJSON("job.json", job); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+	if err := addZipJSON("job.json", b.Job); err != nil {
+		return nil, err
 	}
-	if manifest != nil {
-		if err := addZipJSON("manifest.lock.json", manifest); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
+	if b.Manifest != nil {
+		if err := addZipJSON("manifest.lock.json", b.Manifest); err != nil {
+			return nil, err
 		}
 	}
-	if strings.TrimSpace(job.ExperimentYAML) != "" {
-		if err := addZipBytes("experiment.yaml", []byte(job.ExperimentYAML)); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
+	if strings.TrimSpace(b.Job.ExperimentYAML) != "" {
+		if err := addZipBytes("experiment.yaml", []byte(b.Job.ExperimentYAML)); err != nil {
+			return nil, err
 		}
 	}
 
-	csvBytes, err := buildTrialsCSV(trials)
+	csvBytes, err := buildTrialsCSV(b.Trials)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, err
 	}
 	if err := addZipBytes("trials.csv", csvBytes); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, err
 	}
 
-	trialsJSONL, err := marshalJSONLines(trials)
+	trialsJSONL, err := marshalJSONLines(b.Trials)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, err
 	}
 	if err := addZipBytes("trials.jsonl", trialsJSONL); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, err
 	}
 
-	if err := addZipJSON("ablation.json", ablation); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+	if err := addZipJSON("ablation.json", b.Ablation); err != nil {
+		return nil, err
 	}
-	if err := addZipJSON("arena_leaderboard.json", leaderboard); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+	if err := addZipJSON("arena_leaderboard.json", b.Leaderboard); err != nil {
+		return nil, err
 	}
 
-	obsJSONL, err := marshalJSONLines(observations)
+	obsJSONL, err := marshalJSONLines(b.Observations)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, err
 	}
 	if err := addZipBytes("observations.jsonl", obsJSONL); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, err
 	}
 
-	cmpJSONL, err := marshalJSONLines(comparisons)
+	cmpJSONL, err := marshalJSONLines(b.Comparisons)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, err
 	}
 	if err := addZipBytes("comparisons.jsonl", cmpJSONL); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, err
 	}
 
-	dlvJSONL, err := marshalJSONLines(deliverables)
+	dlvJSONL, err := marshalJSONLines(b.Deliverables)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, err
 	}
 	if err := addZipBytes("deliverables.jsonl", dlvJSONL); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, err
 	}
 
 	// Copy raw verbatim trace files + reward.json from each trial's artifact directory
 	rawNames := []string{"llm_trace.jsonl", "tool_trace.jsonl", "net_trace.jsonl", "reward.json"}
-	for _, tr := range trials {
+	for _, tr := range b.Trials {
 		trialDir := tr.ArtifactDir
 		if trialDir == "" && s.artifacts != nil {
-			trialDir = s.artifacts.TrialDir(jobID, tr.ID)
+			trialDir = s.artifacts.TrialDir(b.Job.ID, tr.ID)
 		}
 		if trialDir == "" {
 			continue
@@ -242,8 +196,7 @@ func (s *Server) handleExportJob(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if err := addZipBytes("traces/"+tr.ID+"/"+fname, data); err != nil {
-				writeError(w, http.StatusInternalServerError, err.Error())
-				return
+				return nil, err
 			}
 		}
 	}
@@ -252,24 +205,100 @@ func (s *Server) handleExportJob(w http.ResponseWriter, r *http.Request) {
 	schemaFiles := append([]string{"schema.json"}, files...)
 	schemaDoc := map[string]any{
 		"schema_version": exportSchemaVersion,
-		"job_id":         jobID,
-		"exported_at":    exportedAt.Format(time.RFC3339Nano),
+		"job_id":         b.Job.ID,
+		"exported_at":    b.ExportedAt.Format(time.RFC3339Nano),
 		"files":          schemaFiles,
 	}
 	if err := addZipJSON("schema.json", schemaDoc); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, err
 	}
 
 	if err := zw.Close(); err != nil {
-		writeError(w, http.StatusInternalServerError, "close zip archive: "+err.Error())
+		return nil, fmt.Errorf("close zip archive: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+func (s *Server) handleExportJob(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	jobID := strings.TrimSpace(r.PathValue("id"))
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	if format == "" {
+		format = "zip"
+	}
+	if format != "zip" && format != "csv" && format != "json" {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("unsupported export format %q (expected zip, csv, or json)", format))
+		return
+	}
+
+	safeJobID := sanitizeFilenameSegment(jobID)
+
+	if format == "csv" {
+		job, err := s.store.GetJob(ctx, jobID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if job == nil {
+			writeError(w, http.StatusNotFound, fmt.Sprintf("job %q not found", jobID))
+			return
+		}
+		trials, err := s.store.ListTrialsByJob(ctx, jobID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.backfillTrialLatencyMetrics(ctx, jobID, trials)
+		csvBytes, err := buildTrialsCSV(trials)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "build trials csv: "+err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-trials.csv"`, safeJobID))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(csvBytes)
+		return
+	}
+
+	bundle, statusCode, err := s.collectJobExportBundle(ctx, jobID)
+	if err != nil {
+		writeError(w, statusCode, err.Error())
+		return
+	}
+
+	if format == "json" {
+		snapshot := map[string]any{
+			"schema_version":    exportSchemaVersion,
+			"exported_at":       bundle.ExportedAt.Format(time.RFC3339Nano),
+			"job":               bundle.Job,
+			"manifest":          bundle.Manifest,
+			"trials":            bundle.Trials,
+			"ablation":          bundle.Ablation,
+			"arena_leaderboard": bundle.Leaderboard,
+			"observations":      bundle.Observations,
+			"comparisons":       bundle.Comparisons,
+			"deliverables":      bundle.Deliverables,
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-export.json"`, safeJobID))
+		w.WriteHeader(http.StatusOK)
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(snapshot)
+		return
+	}
+
+	zipBytes, err := s.buildJobExportZIPBytes(bundle)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-export.zip"`, safeJobID))
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
+	_, _ = w.Write(zipBytes)
 }
 
 func buildTrialsCSV(trials []domain.Trial) ([]byte, error) {

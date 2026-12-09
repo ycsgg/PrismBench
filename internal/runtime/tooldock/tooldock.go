@@ -110,6 +110,7 @@ func (m *Manager) Prepare(
 	var sharedProject, sharedOutDir string
 	var stackYAMLPath string
 	var mergedPods []string
+	var mergedLayers []string
 
 	for _, asset := range toolsetAssets {
 		if asset == nil || asset.Spec == nil {
@@ -123,6 +124,8 @@ func (m *Manager) Prepare(
 			stackYAMLPath = y
 		}
 		mergedPods = mergeUnique(mergedPods, getStringSlice(asset.Spec, "pods"))
+		mergedLayers = mergeUnique(mergedLayers, getStringSlice(asset.Spec, "layers"))
+		mergedLayers = mergeUnique(mergedLayers, getStringSlice(asset.Spec, "python_layers"))
 	}
 
 	// Mode 1: Shared Pool Attach Mode (when `spec.project` is provided without ephemeral `tooldock_yaml`)
@@ -130,12 +133,12 @@ func (m *Manager) Prepare(
 		return m.prepareSharedPool(trialID, sharedProject, sharedOutDir), nil
 	}
 
-	// Mode 2: Per-Trial Ephemeral Stack Mode (explicit `tooldock_yaml`, or defaultStackPath + pods)
-	if stackYAMLPath == "" && m.defaultStackPath != "" && len(mergedPods) > 0 {
+	// Mode 2: Per-Trial Ephemeral Stack Mode (explicit `tooldock_yaml`, or defaultStackPath + pods/layers)
+	if stackYAMLPath == "" && m.defaultStackPath != "" && (len(mergedPods) > 0 || len(mergedLayers) > 0) {
 		stackYAMLPath = m.defaultStackPath
 	}
 	if stackYAMLPath != "" {
-		return m.prepareEphemeralStack(ctx, trialID, trialDir, stackYAMLPath, mergedPods)
+		return m.prepareEphemeralStack(ctx, trialID, trialDir, stackYAMLPath, mergedPods, mergedLayers)
 	}
 
 	// Metadata-only starter toolset adapter (e.g. cyber-basic.yaml without live stack binding)
@@ -186,6 +189,7 @@ func (m *Manager) prepareEphemeralStack(
 	trialDir string,
 	stackYAMLPath string,
 	pods []string,
+	layers []string,
 ) (*Attachment, error) {
 	bin, err := m.resolveToolDockBin()
 	if err != nil {
@@ -210,8 +214,9 @@ func (m *Manager) prepareEphemeralStack(
 	projectName := fmt.Sprintf("prism-%s-td", sanitizeName(trialID))
 	trialWorkspace := filepath.Join(absTrialDir, "workspace")
 
-	// Rewrite `project` and `workspace.host_path` into a trial-scoped copy so concurrent
-	// trials get isolated Docker volumes and matching /workspace mounts without collisions.
+	// Rewrite only `project` and `workspace.host_path` into a trial-scoped copy so concurrent
+	// trials get isolated Docker volumes and matching /workspace mounts. All layer DAG
+	// composition, diamond deduplication, and host pod placement are delegated natively to ToolDock.
 	rewritten, err := rewriteTrialStackYAML(rawStack, projectName, trialWorkspace)
 	if err != nil {
 		return nil, fmt.Errorf("prepare trial tooldock stack: %w", err)
@@ -224,6 +229,12 @@ func (m *Manager) prepareEphemeralStack(
 	renderArgs := []string{"render", "-f", trialStackPath, "-o", tdOutDir}
 	if len(pods) > 0 {
 		renderArgs = append(renderArgs, "--pods", strings.Join(pods, ","))
+	} else if len(layers) > 0 {
+		// Layer-only selection: pass --pods none so ToolDock auto-activates only the compatible fallback host pod(s).
+		renderArgs = append(renderArgs, "--pods", "none")
+	}
+	if len(layers) > 0 {
+		renderArgs = append(renderArgs, "--layers", strings.Join(layers, ","))
 	}
 	renderArgs = append(renderArgs, "--no-harness")
 

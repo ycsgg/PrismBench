@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Cpu,
   DollarSign,
+  ExternalLink,
   FlaskConical,
   Layers,
   Plus,
@@ -13,7 +14,7 @@ import {
 } from 'lucide-react';
 import type { AssetEnvelope, DockKind, Job, NavView } from '../types/prism';
 import { DOCK_ORDER } from '../data/dockMeta';
-import { formatNativeCost } from '../utils/apiClient';
+import { formatNativeCost, type OpenPrismTrajPayload } from '../utils/apiClient';
 import { ContainerBlock } from '../components/ContainerBlock';
 import { useI18n } from '../i18n';
 
@@ -25,6 +26,8 @@ interface OverviewViewProps {
   onNavigate: (view: NavView) => void;
   onOpenJobInMonitor: (jobId: string) => void;
   onOpenJobInAnalytics: (jobId: string) => void;
+  onOpenInPrismTraj?: (jobId: string, opts?: OpenPrismTrajPayload) => void;
+  openingPrismTraj?: boolean;
   onSelectDockInCatalog: (kind: DockKind) => void;
 }
 
@@ -36,6 +39,8 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   onNavigate,
   onOpenJobInMonitor,
   onOpenJobInAnalytics,
+  onOpenInPrismTraj,
+  openingPrismTraj,
   onSelectDockInCatalog,
 }) => {
   const { t, dockLabel } = useI18n();
@@ -270,6 +275,20 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                       <BarChart3 className="w-3.5 h-3.5" />
                       {t.overview.btnAnalytics}
                     </button>
+                    {onOpenInPrismTraj && (
+                      <button
+                        type="button"
+                        disabled={openingPrismTraj}
+                        title={t.prismTraj.btnAnalyzeJob}
+                        onClick={() =>
+                          onOpenInPrismTraj(job.id, { view: 'analytics', sub: 'pareto' })
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/80 dark:bg-indigo-950/50 hover:bg-indigo-100 dark:hover:bg-indigo-950/80 disabled:opacity-50 text-indigo-700 dark:text-indigo-300 text-[12.5px] font-semibold transition cursor-pointer"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        {t.prismTraj.btnShort}
+                      </button>
+                    )}
                   </div>
                 </div>
               );

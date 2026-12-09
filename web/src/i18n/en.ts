@@ -638,4 +638,20 @@ export const en: I18nDict = {
     btnDone: 'Done',
     btnUploadAnother: 'Upload Another',
   },
+  prismTraj: {
+    btnOpen: 'PrismTraj',
+    btnAnalyzeJob: 'Analyze in PrismTraj',
+    btnAuditTrial: 'Audit in PrismTraj',
+    btnCompareTrials: 'Compare in PrismTraj',
+    btnShort: 'PrismTraj',
+    opening: 'Opening in PrismTraj…',
+    unreachableTitle: 'PrismTraj service is not reachable',
+    unreachableDesc:
+      'Start the standalone PrismTraj server first, or export the lossless ZIP bundle instead:',
+    cmdLabel: 'Start command',
+    btnCopyCmd: 'Copy',
+    copied: 'Copied',
+    btnExportZipFallback: 'Export ZIP Bundle',
+    btnDismiss: 'Dismiss',
+  },
 };

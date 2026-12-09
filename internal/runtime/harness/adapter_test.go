@@ -72,7 +72,7 @@ func TestLoadAndRenderDeclarativeHarnesses(t *testing.T) {
 		t.Fatalf("expected NO_PROXY set, got %q", inv2.EnvMap["NO_PROXY"])
 	}
 
-	smokePath := filepath.Join("..", "..", "..", "adapters", "harnesses", "smoke-agent.yaml")
+	smokePath := filepath.Join("..", "..", "..", "examples", "adapters", "harnesses", "smoke-agent.yaml")
 	smoke, err := LoadFile(smokePath)
 	if err != nil {
 		t.Fatalf("LoadFile smoke-agent: %v", err)
@@ -96,7 +96,7 @@ func TestLoadAndRenderDeclarativeHarnesses(t *testing.T) {
 
 func TestModelSlotsFallbackAndConfigTemplate(t *testing.T) {
 	// 1. Verify smoke-agent.yaml injects both primary and subagent slots, with fallback_slot inheritance
-	smokePath := filepath.Join("..", "..", "..", "adapters", "harnesses", "smoke-agent.yaml")
+	smokePath := filepath.Join("..", "..", "..", "examples", "adapters", "harnesses", "smoke-agent.yaml")
 	smoke, err := LoadFile(smokePath)
 	if err != nil {
 		t.Fatalf("LoadFile smoke-agent: %v", err)

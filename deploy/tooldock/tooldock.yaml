@@ -1,0 +1,271 @@
+version: 1
+project: prismbench-tools
+
+workspace:
+  host_path: ./workspace
+  mount_path: /workspace
+
+toolbus:
+  image: tooldock/toolbus:local
+  socket_dir: /run/toolbus
+  shim_dir: /opt/tool-shims/bin
+  conflict_policy: error
+  max_hops: 8
+
+# Reusable read-only OCI image layers (Diamond Dependency DAG).
+# Each layer owns its own CLI `exports:` — pods mounting a layer automatically inherit them.
+#
+#                  rt-python312 (shared Python 3.12 runtime -> exports python3)
+#              /          |             |            \
+#      pkg-crypto-py  pkg-web-py   pkg-pwn-py   pkg-misc-py
+#
+#                    rt-jdk21 (shared JDK 21 runtime -> exports javac)
+#                       /                      \
+#                  pkg-jadx                 pkg-ghidra
+layers:
+  rt-python312:
+    image: tooldock/real-rt-python312:local
+    mount_target: /opt/rt/py312
+    env:
+      set:
+        PYTHONHOME: /opt/rt/py312
+        PYTHONDONTWRITEBYTECODE: "1"
+      prepend:
+        PATH: /opt/rt/py312/bin
+        LD_LIBRARY_PATH: /opt/rt/py312/lib
+    exports:
+      - name: python3
+        bin: /opt/rt/py312/bin/python3
+        summary: "Shared Python 3.12 runtime composed with mounted ToolDock package layers"
+
+  pkg-crypto-py:
+    image: prismbench/tool-pkg-crypto:local
+    mount_target: /opt/pkgs/crypto-py
+    requires: [rt-python312]
+    env:
+      prepend:
+        PYTHONPATH: /opt/pkgs/crypto-py/site-packages
+
+  pkg-web-py:
+    image: prismbench/tool-pkg-web:local
+    mount_target: /opt/pkgs/web-py
+    requires: [rt-python312]
+    env:
+      prepend:
+        PATH: /opt/pkgs/web-py/bin
+        PYTHONPATH: /opt/pkgs/web-py/site-packages
+    exports:
+      - name: sqlmap
+        bin: /opt/pkgs/web-py/bin/sqlmap
+        summary: "sqlmap SQL injection testing tool"
+      - name: http
+        bin: /opt/pkgs/web-py/bin/http
+        summary: "HTTPie CLI HTTP client"
+
+  pkg-pwn-py:
+    image: prismbench/tool-pkg-pwn:local
+    mount_target: /opt/pkgs/pwn-py
+    requires: [rt-python312]
+    env:
+      set:
+        PWNLIB_NOTERM: "1"
+      prepend:
+        PATH: /opt/pkgs/pwn-py/bin
+        PYTHONPATH: /opt/pkgs/pwn-py/site-packages
+    exports:
+      - name: pwn
+        bin: /opt/pkgs/pwn-py/bin/pwn
+        summary: "pwntools CLI helper (cyclic, asm, disasm, checksec, shellcraft)"
+      - name: checksec
+        bin: /opt/pkgs/pwn-py/bin/checksec
+        summary: "ELF security mitigation checker (RELRO, Canary, NX, PIE)"
+
+  pkg-misc-py:
+    image: prismbench/tool-pkg-misc:local
+    mount_target: /opt/pkgs/misc-py
+    requires: [rt-python312]
+    env:
+      prepend:
+        PYTHONPATH: /opt/pkgs/misc-py/site-packages
+
+  rt-jdk21:
+    image: tooldock/real-rt-jdk21:local
+    mount_target: /opt/rt/jdk21
+    env:
+      set:
+        JAVA_HOME: /opt/rt/jdk21
+      prepend:
+        PATH: /opt/rt/jdk21/bin
+    exports:
+      - name: javac
+        bin: /opt/rt/jdk21/bin/javac
+        summary: "JDK 21 Java compiler (via shared rt-jdk21)"
+
+  pkg-jadx:
+    image: tooldock/real-pkg-jadx:local
+    mount_target: /opt/pkgs/jadx
+    requires: [rt-jdk21]
+    env:
+      prepend:
+        PATH: /opt/pkgs/jadx/bin
+    exports:
+      - name: jadx
+        bin: /opt/pkgs/jadx/bin/jadx
+        summary: "JADX Android DEX/APK/Java decompiler (via shared rt-jdk21)"
+
+  pkg-ghidra:
+    image: prismbench/tool-pkg-ghidra:local
+    mount_target: /opt/pkgs/ghidra
+    requires: [rt-jdk21]
+    env:
+      set:
+        GHIDRA_INSTALL_DIR: /opt/pkgs/ghidra
+      prepend:
+        PATH: /opt/pkgs/ghidra/support
+    exports:
+      - name: ghidra
+        bin: /opt/pkgs/ghidra/support/analyzeHeadless
+        summary: "Ghidra 11.4 Headless Analyzer & Decompiler (via shared rt-jdk21)"
+
+pods:
+  # Fallback unprivileged Python 3.12 layer host (bare debian:bookworm-slim).
+  # Only activated automatically by ToolDock when --layers requests rt-python312 layers
+  # and no higher-priority compatible pod (e.g. pwn) is active.
+  py-tools:
+    image: debian:bookworm-slim
+    autostart: false
+    accepts_layers: [rt-python312]
+    layer_host_priority: 10
+
+  # 1. SageMath (standalone heavy CAS pod with custom ABI, lazy on-demand start)
+  sage:
+    image: tooldock/real-pod-sage:local
+    autostart: false
+    exports:
+      - name: sage
+        bin: /usr/bin/sage
+        summary: "SageMath CAS with built-in fpylll, numpy, GMP, FLINT, PARI/GP"
+      - name: sage-python
+        bin: /usr/bin/sage
+        prepend_args: ["-python"]
+        summary: "SageMath internal Python with fpylll and numpy"
+
+  # 2. Pwn & Binary Debugging (SYS_PTRACE isolated pod; hosts rt-python312 layers when active)
+  pwn:
+    image: prismbench/tool-pod-pwn:local
+    cap_add: [SYS_PTRACE]
+    security_opt: ["seccomp:unconfined"]
+    requires: [pkg-pwn-py]
+    accepts_layers: [rt-python312]
+    layer_host_priority: 50
+    exports:
+      - name: gdb
+        bin: /usr/bin/gdb
+        summary: "GNU Debugger with SYS_PTRACE"
+      - name: gcc
+        bin: /usr/bin/gcc
+        summary: "GCC C compiler inside SYS_PTRACE pwn pod"
+
+  # 3. Reverse Engineering (110MB Alpine pod + JDK 21 diamond: pkg-jadx & pkg-ghidra -> rt-jdk21)
+  re:
+    image: prismbench/tool-pod-re:local
+    requires: [pkg-jadx, pkg-ghidra]
+    accepts_layers: [rt-jdk21]
+    layer_host_priority: 10
+    exports:
+      - name: r2
+        bin: /usr/bin/r2
+        summary: "radare2 binary analysis framework"
+      - name: objdump
+        bin: /usr/bin/objdump
+        summary: "GNU objdump disassembler"
+      - name: readelf
+        bin: /usr/bin/readelf
+        summary: "GNU readelf ELF header/section inspector"
+      - name: strings
+        bin: /usr/bin/strings
+        summary: "Extract printable strings from binaries"
+
+  # 4a. Lightweight unprivileged Web CLI utilities (curl/dig)
+  web:
+    image: prismbench/tool-pod-web:local
+    exports:
+      - name: curl
+        bin: /usr/bin/curl
+        summary: "curl HTTP/network transfer client"
+      - name: dig
+        bin: /usr/bin/dig
+        summary: "DNS lookup utility"
+
+  # 4b. Network Scanner (NET_RAW / NET_ADMIN isolated pod)
+  net:
+    image: tooldock/real-pod-net:local
+    cap_add: [NET_RAW, NET_ADMIN]
+    exports:
+      - name: nmap
+        bin: /usr/bin/nmap
+        summary: "nmap network/port scanner with NET_RAW/NET_ADMIN"
+      - name: nc
+        bin: /usr/bin/nc
+        summary: "netcat TCP/UDP utility"
+
+  # 5a. Stateful Headless Chromium CDP Browser (exclusive per client)
+  browser:
+    image: tooldock/real-pod-browser:local
+    sharing: exclusive
+    shm_size: 1gb
+    daemons:
+      - name: chromium-cdp
+        cmd:
+          - /usr/bin/chromium
+          - --headless=new
+          - --no-sandbox
+          - --disable-gpu
+          - --disable-dev-shm-usage
+          - --remote-debugging-address=127.0.0.1
+          - --remote-debugging-port=9222
+          - about:blank
+        restart: on-failure
+        ready_cmd: ["curl", "-sf", "http://127.0.0.1:9222/json/version"]
+        ready_timeout_sec: 20
+    exports:
+      - name: browser-cdp
+        bin: /usr/bin/curl
+        prepend_args: ["-sf", "http://127.0.0.1:9222/json/version"]
+        summary: "Inspect running headless Chromium CDP daemon metadata"
+      - name: browser-dump
+        bin: /usr/bin/chromium
+        prepend_args: ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--dump-dom"]
+        summary: "Render URL or /workspace HTML with JS execution and output DOM"
+
+  # 5b. Forensics & Misc CLI Toolkit (Wireshark tshark, binwalk, exiftool, jq, rg, xxd, 7z)
+  misc:
+    image: prismbench/tool-pod-misc:local
+    exports:
+      - name: tshark
+        bin: /usr/bin/tshark
+        summary: "Wireshark CLI packet analyzer (PCAP/PCAPNG)"
+      - name: capinfos
+        bin: /usr/bin/capinfos
+        summary: "Wireshark capture file metadata summary"
+      - name: binwalk
+        bin: /usr/bin/binwalk
+        summary: "Firmware & embedded file signature analysis/extraction"
+      - name: exiftool
+        bin: /usr/bin/exiftool
+        summary: "Image/media/PDF metadata inspector"
+      - name: jq
+        bin: /usr/bin/jq
+        summary: "Command-line JSON processor"
+      - name: rg
+        bin: /usr/bin/rg
+        summary: "ripgrep fast recursive search"
+      - name: xxd
+        bin: /usr/bin/xxd
+        summary: "Hexdump and reverse hexdump utility"
+      - name: file
+        bin: /usr/bin/file
+        summary: "Identify file magic types"
+      - name: 7z
+        bin: /usr/bin/7z
+        summary: "7-Zip multi-format archive extractor"

@@ -129,10 +129,16 @@ For subjective tasks (`status: pending_evaluation`, e.g., `web_preview` UI or `m
 # Aggregated ablation report (Pass@1, Wall Clock, Native Cost, TTFT, TPS, Elo):
 ./bin/prism jobs ablation <job_id> --json
 
-# Inspect full lossless per-turn traces (messages[], tools[], tool_result, response, arguments):
-./bin/prism trials traces <trial_id> --include-raw --json
+# Inspect full lossless per-turn traces (messages[], tools[], tool_result, response, arguments; add --expand-refs to reconstruct O(N) deduped requests):
+./bin/prism trials traces <trial_id> --include-raw --expand-refs --json
 
-# Export self-contained research bundle for external analysis (DuckDB / Pandas / Jupyter):
+# Export self-contained research bundle for external analysis (DuckDB / Pandas / Jupyter / PrismTraj):
 ./bin/prism jobs export <job_id> --format zip -o ./<job_id>-export.zip
 ./bin/prism jobs export <job_id> --format csv -o ./<job_id>-trials.csv
+
+# One-click handoff into standalone PrismTraj (default http://127.0.0.1:8430 via --prismtraj-url / PRISM_TRAJ_URL):
+# Syncs job metadata, mounts zero-copy (or uploads ZIP fallback if remote), and returns a deep-link URL:
+curl -s -X POST http://127.0.0.1:8420/api/v1/jobs/<job_id>/prismtraj \
+  -H "Content-Type: application/json" \
+  -d '{"view":"analytics","sub":"pareto"}'
 ```

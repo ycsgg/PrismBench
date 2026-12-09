@@ -84,7 +84,7 @@ Prefer generating a clean skeleton with `prism assets init <kind> <id>` and then
 - Writable harness runtime state is always bind-mounted at `/run/prism-harness-home:rw` (`HOME`, `XDG_*`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `LANCER_SESSIONS_ROOT`).
 - Multi-role harnesses declare `spec.model_binding.model_slots` (`primary`, `subagent`, `looper`, `review`, etc.) with `fallback_slot: primary` and optional `config_path` + `config_template` (`{{base_url}}`, `{{api_key}}`, `{{slot.primary}}`, ...).
 - `spec.context_projection.mcp_config_format`: `claude_json` | `codex_toml` | `lancer_json`.
-- For daemon/SDK orchestrators without a single-shot CLI, wrap their public session API in a small external headless runner script in the container image — do not modify upstream source.
+- For daemon/SDK orchestrators without a single-shot CLI, provide a small headless runner entrypoint in the container image that executes a single task against `/workspace` and exits cleanly.
 
 ### 3. Prompt (`adapters/prompts/<id>.yaml`)
 - `spec.strategy`: `passthrough` | `append` | `prepend` | `patch` | `replace`.
@@ -95,7 +95,9 @@ Prefer generating a clean skeleton with `prism assets init <kind> <id>` and then
 - `spec.corpus_dir`: Optional host directory bind-mounted read-only to `/workspace/docs:ro`.
 
 ### 5. Toolset (`adapters/toolsets/<id>.yaml`) & MCP (`adapters/mcp/<id>.yaml`)
-- Toolsets reference ToolDock pod definitions (`re`, `web`, `crypto`, `pwn`, `net`, `browser`, etc.) and are composable (`compose.toolset.mount` stacks pods in 1 trial).
+- Toolsets bind to a `tooldock_yaml` stack (e.g. `deploy/tooldock/tooldock.yaml`) and declare ToolDock `pods:` (capability/state/ABI isolation boundaries such as `pwn`, `re`, `web`, `net`, `browser`, `misc`, `sage`) and/or `layers:` (reusable read-only OCI package layers such as `pkg-crypto-py`, `pkg-web-py`, `pkg-pwn-py`, `pkg-misc-py`).
+- When multiple toolsets are stacked in one trial (`compose.toolset.mount`), PrismBench forwards merged `--pods` and `--layers` natively to `tooldock render`, letting ToolDock deduplicate shared diamond runtimes (e.g. `rt-python312`, `rt-jdk21`), merge compatible layers into a single host pod, and inherit layer-owned `exports:` with strict ablation isolation.
+- See `examples/adapters/toolsets/` (`sage`, `pwntools`, `crypto-libs`, `reverse`, `web-pentest`, `chromium-misc`) and `deploy/tooldock/` for complete diamond-DAG examples.
 - MCP assets support `transport: tooldock_mcp` (mounts ToolDock's standalone `toolbus-mcp`), `stdio` (`command`, `args`, `env`), or `streamable_http` (`url`, `headers`).
 
 ### 6. Network Profile (`adapters/net-profiles/<id>.yaml`)

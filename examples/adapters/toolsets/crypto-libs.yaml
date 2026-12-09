@@ -1,0 +1,11 @@
+id: crypto-libs
+kind: toolset
+name: Cryptography Libraries (Python)
+description: Shared Python 3.12 cryptography & solver layer (pycryptodome, gmssl, tenseal/SEAL, gmpy2, z3-solver, sympy, ecdsa, cryptography, numpy) dynamically composed via ToolDock --layers diamond DAG.
+tags: ["tooldock", "crypto", "python", "seal", "gmssl"]
+spec:
+  exposure_mode: cli
+  tooldock_yaml: "deploy/tooldock/tooldock.yaml"
+  layers: ["pkg-crypto-py"]
+  shared_stateless_tools:
+    - python3

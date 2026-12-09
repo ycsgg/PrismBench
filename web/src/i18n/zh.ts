@@ -636,6 +636,21 @@ export const zh = {
     btnDone: '完成',
     btnUploadAnother: '继续上传',
   },
+  prismTraj: {
+    btnOpen: 'PrismTraj 分析',
+    btnAnalyzeJob: '在 PrismTraj 中分析',
+    btnAuditTrial: '在 PrismTraj 中审计',
+    btnCompareTrials: '在 PrismTraj 中并排对比',
+    btnShort: 'PrismTraj',
+    opening: '正在跳转 PrismTraj…',
+    unreachableTitle: '未检测到运行中的 PrismTraj 实例',
+    unreachableDesc: '请先启动 PrismTraj 轨迹审计服务，或改用导出原始数据包手动加载：',
+    cmdLabel: '启动命令',
+    btnCopyCmd: '复制命令',
+    copied: '已复制',
+    btnExportZipFallback: '导出 ZIP 数据包',
+    btnDismiss: '关闭',
+  },
 };
 
 export type I18nDict = typeof zh;

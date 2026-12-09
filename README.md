@@ -66,6 +66,9 @@ docker build -f deploy/Dockerfile.netdock-proxy -t prismbench/netdock-proxy:loca
 docker build -f deploy/Dockerfile.harness-claude-code -t prismbench/harness-claude-code:v0 .
 docker build -f deploy/Dockerfile.harness-codex-cli -t prismbench/harness-codex-cli:v0 .
 docker build -f deploy/Dockerfile.harness-layer-codex -t prismbench/harness-layer-codex:local .
+
+# (Optional) Build images for the 6 example ToolDock diamond-DAG toolsets (requires ../ToolDock/examples/real-tools/build.sh base images)
+./deploy/tooldock/build.sh
 ```
 *(Tip: behind a China network mirror, pass `--build-arg NPM_REGISTRY=https://registry.npmmirror.com` and/or `--build-arg GOPROXY=https://goproxy.cn,direct`.)*
 
@@ -77,17 +80,18 @@ docker build -f deploy/Dockerfile.harness-layer-codex -t prismbench/harness-laye
   --data-dir ./data \
   --workspace . \
   --web-dist ./web/dist \
-  --tooldock-bin ../ToolDock/bin/tooldock
+  --tooldock-bin ../ToolDock/bin/tooldock \
+  --prismtraj-url http://127.0.0.1:8430
 ```
 
-Out of the box, `adapters/` ships only minimal built-in defaults (`claude-code`, `codex-cli`, `default` prompt, `tooldock-hint` / `skill-tooldock` contexts, and `offline` / `filtered-vcr` / `full-audit` network profiles). Additional example models, toolsets, MCP configs, skills, and prompts live under `examples/adapters/` and can be imported anytime via WebUI upload or copied into `adapters/`.
+Out of the box, `adapters/` ships minimal built-in defaults (`claude-code`, `codex-cli`, `default` prompt, `tooldock-hint` / `skill-tooldock` contexts, and `offline` / `filtered-vcr` / `full-audit` network profiles). Additional example models, MCP configs, skills, prompts, and 6 example ToolDock diamond-DAG toolsets (`sage`, `pwntools`, `crypto-libs`, `reverse`, `web-pentest`, `chromium-misc` — backed by `deploy/tooldock/tooldock.yaml` using ToolDock's native `--layers` composition) live under `examples/adapters/` and can be imported anytime via WebUI upload or copied into `adapters/`.
 
 Open `http://127.0.0.1:8420` in your browser:
 - **Catalog (`资产库`)**: Add models with one-click `/models` discovery, 3-protocol auto-detection & TTFT probe, configure `max_concurrency` / `max_output_tokens` / native pricing; create/edit `PROMPT`, `CONTEXT`, `MCP`, `NET_PROFILE`, `HARNESS`, and `TOOLSET` directly in the browser (no archive needed); drag-and-drop upload `.zip` / `.tar` / `.tar.gz` / `.tgz` asset packages (Harbor benchmarks, Skill/doc bundles, or mixed `adapters/` packs); manage custom Benchmark Groups; and hot-sync workspace assets.
 - **Experiment Builder (`实验编排`)**: Compose `sweep` (exclusive) and `compose` (`mount` / `ablate` / `variants`) matrices, assign multi-role `model_slots`, configure dual-tier budgets (`trial_budget` + `job_budget`, `0` = unlimited), and launch high-concurrency Docker runs (`concurrency: 0` = unlimited).
-- **Monitor (`运行监控`)**: Live per-model concurrency pool bar (`busy / limit · queued`), real-time per-trial counters, single-trial live trace viewer, slide-over Deliverables & Human Grading drawer, single-trial cancel, retry-failed, and job cleanup.
+- **Monitor (`运行监控`)**: Live per-model concurrency pool bar (`busy / limit · queued`), real-time per-trial counters, single-trial live trace viewer, slide-over Deliverables & Human Grading drawer, single-trial cancel, retry-failed, job cleanup, and one-click jump into standalone **PrismTraj** (`--prismtraj-url`) for deep trajectory auditing.
 - **Human & AI Evaluation (`人工测评`)**: Single-blind 1v1 & listwise ranking Arena (prioritizing `pending_evaluation` subjective tasks), Elo leaderboard, and LLM-as-a-Judge (Rubric & position-swap debiased 1v1).
-- **Results Analysis (`结果分析`)**: Pivot matrix (Pass@1, Wall Clock, Native Cost, Tokens/Cache%, TTFT/TPS, Elo), side-by-side Trial Diff, Execution Trace, and lossless `.zip` / `.csv` / `.json` data export.
+- **Results Analysis (`结果分析`)**: Pivot matrix (Pass@1, Pass@k, repeat `± σ`, Wall Clock, Native Cost, Tokens/Cache%, TTFT/TPS, Elo), side-by-side Trial Diff, Execution Trace, lossless `.zip` / `.csv` / `.json` data export, and one-click deep-link jump to **PrismTraj** (Job Pareto/Analytics, Single Trial Audit, or Side-by-Side A/B Compare).
 
 ---
 

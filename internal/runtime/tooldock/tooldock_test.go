@@ -285,3 +285,203 @@ volumes:
 		t.Fatalf("expected 0 subnets in use after Cleanup, got %d", dockerCli.SubnetPool().InUseCount())
 	}
 }
+
+func TestEphemeralStackPassesNativeLayersFlags(t *testing.T) {
+	ws := t.TempDir()
+	stackPath := filepath.Join(ws, "tooldock.yaml")
+	if err := os.WriteFile(stackPath, []byte("version: 1\nproject: base-stack\npods:\n  py-tools:\n    image: debian:bookworm-slim\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runCase := func(t *testing.T, assets []*domain.Asset, wantArgsSubstr []string) {
+		t.Helper()
+		dockerFx := &fakeDockerExec{}
+		cmdFx := &fakeCmdRunner{
+			onRun: func(_ string, args []string) {
+				for i := 0; i < len(args)-1; i++ {
+					if args[i] == "-o" {
+						_ = os.WriteFile(filepath.Join(args[i+1], "tooldock-profile.sh"), []byte("# hook\n"), 0o644)
+					}
+				}
+			},
+		}
+		mgr := NewManager(Config{
+			ToolDockBin:  "/usr/local/bin/tooldock",
+			WorkspaceDir: ws,
+			Docker:       docker.NewClientWithExecutor(dockerFx),
+			Runner:       cmdFx,
+		})
+		if _, err := mgr.Prepare(context.Background(), "tr_layers", t.TempDir(), assets); err != nil {
+			t.Fatalf("Prepare: %v", err)
+		}
+		if len(cmdFx.calls) != 1 {
+			t.Fatalf("expected 1 tooldock call, got %d", len(cmdFx.calls))
+		}
+		line := strings.Join(cmdFx.calls[0], " ")
+		for _, want := range wantArgsSubstr {
+			if !strings.Contains(line, want) {
+				t.Fatalf("expected render args %q to contain %q", line, want)
+			}
+		}
+	}
+
+	// Case 1: layer-only toolset -> --pods none --layers pkg-crypto-py
+	runCase(t, []*domain.Asset{{
+		ID:   "crypto-libs",
+		Kind: domain.AssetKindToolset,
+		Spec: map[string]any{"tooldock_yaml": "tooldock.yaml", "layers": []any{"pkg-crypto-py"}},
+	}}, []string{"--pods none", "--layers pkg-crypto-py", "--no-harness"})
+
+	// Case 2: stacked pods + layers -> forwarded verbatim to ToolDock
+	runCase(t, []*domain.Asset{
+		{
+			ID:   "pwntools",
+			Kind: domain.AssetKindToolset,
+			Spec: map[string]any{"tooldock_yaml": "tooldock.yaml", "pods": []any{"pwn"}, "layers": []any{"pkg-pwn-py"}},
+		},
+		{
+			ID:   "crypto-libs",
+			Kind: domain.AssetKindToolset,
+			Spec: map[string]any{"tooldock_yaml": "tooldock.yaml", "layers": []any{"pkg-crypto-py"}},
+		},
+		{
+			ID:   "web-pentest",
+			Kind: domain.AssetKindToolset,
+			Spec: map[string]any{"tooldock_yaml": "tooldock.yaml", "pods": []any{"web", "net"}, "layers": []any{"pkg-web-py"}},
+		},
+	}, []string{"--pods pwn,web,net", "--layers pkg-pwn-py,pkg-crypto-py,pkg-web-py", "--no-harness"})
+}
+
+func TestLiveDiamondComposition(t *testing.T) {
+	if os.Getenv("PRISM_LIVE_TOOLDOCK_TEST") != "1" {
+		t.Skip("set PRISM_LIVE_TOOLDOCK_TEST=1 to run live Docker ToolDock diamond verification")
+	}
+	ws, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tdBin := filepath.Join(ws, "..", "ToolDock", "bin", "tooldock")
+	if _, err := os.Stat(tdBin); err != nil {
+		t.Skipf("tooldock binary not found at %s", tdBin)
+	}
+
+	ctx := context.Background()
+	dockerCli := docker.NewClient()
+	mgr := NewManager(Config{
+		ToolDockBin:  tdBin,
+		WorkspaceDir: ws,
+		Docker:       dockerCli,
+	})
+
+	loadToolset := func(name string) *domain.Asset {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(ws, "examples", "adapters", "toolsets", name+".yaml"))
+		if err != nil {
+			t.Fatalf("read toolset %s: %v", name, err)
+		}
+		var a domain.Asset
+		if err := yaml.Unmarshal(raw, &a); err != nil {
+			t.Fatalf("parse toolset %s: %v", name, err)
+		}
+		return &a
+	}
+
+	runInClient := func(att *Attachment, script string) (string, error) {
+		args := []string{"run", "--rm"}
+		for _, m := range att.Mounts {
+			ro := ""
+			if m.ReadOnly {
+				ro = ":ro"
+			}
+			args = append(args, "-v", m.HostPath+":"+m.ContainerPath+ro)
+		}
+		for k, v := range att.Env {
+			args = append(args, "-e", k+"="+v)
+		}
+		args = append(args, "debian:bookworm-slim", "sh", "-c", script)
+		out, stderr, err := execCommandRunner{}.Run(ctx, "docker", args...)
+		if err != nil {
+			return out + "\n" + stderr, err
+		}
+		return strings.TrimSpace(out), nil
+	}
+
+	// Subtest 1: 4-way Python Diamond merged into `pwn` + JDK 21 Diamond in `re`
+	t.Run("FourWayPythonDiamondAndJDKDiamond", func(t *testing.T) {
+		trialDir := t.TempDir()
+		_ = os.MkdirAll(filepath.Join(trialDir, "workspace"), 0o755)
+		assets := []*domain.Asset{
+			loadToolset("pwntools"),
+			loadToolset("crypto-libs"),
+			loadToolset("web-pentest"),
+			loadToolset("chromium-misc"),
+			loadToolset("reverse"),
+		}
+		att, err := mgr.Prepare(ctx, "tr_live_diamond4", trialDir, assets)
+		if err != nil {
+			t.Fatalf("Prepare 4-way diamond: %v", err)
+		}
+		defer func() {
+			if cErr := att.Cleanup(ctx); cErr != nil {
+				t.Errorf("Cleanup: %v", cErr)
+			}
+		}()
+
+		// Verify single `python3` imports ALL 4 Python layers simultaneously + has SYS_PTRACE gdb/gcc + layer CLIs + JDK 21 diamond!
+		out, err := runInClient(att, `
+set -e
+python3 -c "import pwn, Crypto, gmssl, tenseal, gmpy2, z3, sympy, requests, httpx, jwt, PIL; ctx = tenseal.context(tenseal.SCHEME_TYPE.BFV, poly_modulus_degree=4096, plain_modulus=1032193); print('DIAMOND4_OK', pwn.version, tenseal.__version__, requests.__version__, PIL.__version__)"
+pwn --version | head -n 1
+checksec --help >/dev/null && echo "CHECKSEC_OK"
+gdb --version | head -n 1
+gcc --version | head -n 1
+sqlmap --version | head -n 1
+http --version | head -n 1
+r2 -v | head -n 1
+jadx --version
+javac -version 2>&1
+ghidra 2>&1 | grep -m1 "analyzeHeadless"
+`)
+		if err != nil {
+			t.Fatalf("4-way diamond live check failed: %v\noutput:\n%s", err, out)
+		}
+		t.Logf("4-way diamond live output:\n%s", out)
+		if !strings.Contains(out, "DIAMOND4_OK") || !strings.Contains(out, "CHECKSEC_OK") {
+			t.Fatalf("missing expected markers in output:\n%s", out)
+		}
+	})
+
+	// Subtest 2: Strict ablation isolation (crypto-libs ONLY -> NO pwn, NO sqlmap, NO PIL!)
+	t.Run("StrictAblationCryptoOnly", func(t *testing.T) {
+		trialDir := t.TempDir()
+		_ = os.MkdirAll(filepath.Join(trialDir, "workspace"), 0o755)
+		att, err := mgr.Prepare(ctx, "tr_live_crypto_only", trialDir, []*domain.Asset{
+			loadToolset("crypto-libs"),
+		})
+		if err != nil {
+			t.Fatalf("Prepare crypto-only: %v", err)
+		}
+		defer func() {
+			if cErr := att.Cleanup(ctx); cErr != nil {
+				t.Errorf("Cleanup: %v", cErr)
+			}
+		}()
+
+		out, err := runInClient(att, `
+set -e
+python3 -c "import Crypto, gmssl, tenseal, z3; print('CRYPTO_OK')"
+if command -v sqlmap >/dev/null 2>&1; then echo "LEAK_SQLMAP"; exit 1; fi
+if command -v pwn >/dev/null 2>&1; then echo "LEAK_PWN"; exit 1; fi
+if python3 -c "import pwn" 2>/dev/null; then echo "LEAK_PWN_MOD"; exit 1; fi
+if python3 -c "import PIL" 2>/dev/null; then echo "LEAK_PIL_MOD"; exit 1; fi
+echo "ISOLATION_OK"
+`)
+		if err != nil {
+			t.Fatalf("crypto-only isolation check failed: %v\noutput:\n%s", err, out)
+		}
+		t.Logf("crypto-only live output:\n%s", out)
+		if !strings.Contains(out, "CRYPTO_OK") || !strings.Contains(out, "ISOLATION_OK") {
+			t.Fatalf("missing isolation markers:\n%s", out)
+		}
+	})
+}

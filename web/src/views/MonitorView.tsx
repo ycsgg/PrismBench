@@ -42,6 +42,7 @@ import {
   getTrialDeliverables,
   getTrialDisplayStatus,
   getTrialObservations,
+  type OpenPrismTrajPayload,
 } from '../utils/apiClient';
 import {
   formatTracePreviewText,
@@ -68,6 +69,8 @@ interface MonitorViewProps {
   onDeleteJob: (jobId: string, force?: boolean) => Promise<void>;
   liveTraceEvents: TraceEvent[];
   onInspectTrial: (jobId: string, trialId: string) => void;
+  onOpenInPrismTraj?: (jobId: string, opts?: OpenPrismTrajPayload) => void;
+  openingPrismTraj?: boolean;
 }
 
 const STATUS_STYLE: Record<DisplayTrialStatus, { badge: string; bar: string }> = {
@@ -127,6 +130,8 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   onDeleteJob,
   liveTraceEvents,
   onInspectTrial,
+  onOpenInPrismTraj,
+  openingPrismTraj,
 }) => {
   const { t, locale } = useI18n();
   const [subTab, setSubTab] = useState<MonitorSubTab>('trials');
@@ -546,6 +551,18 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
               {t.monitor.refreshJob}
             </button>
 
+            {onOpenInPrismTraj && (
+              <button
+                type="button"
+                disabled={openingPrismTraj}
+                onClick={() => onOpenInPrismTraj(job.id, { view: 'workspace' })}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/80 dark:bg-indigo-950/50 hover:bg-indigo-100 dark:hover:bg-indigo-950/80 disabled:opacity-50 text-indigo-700 dark:text-indigo-300 text-[12.5px] font-semibold transition cursor-pointer"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                {t.prismTraj.btnOpen}
+              </button>
+            )}
+
             {!isJobActive && hasRetryableTrials && (
               <button
                 type="button"
@@ -947,6 +964,24 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                               <Package className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
                               {t.monitor.tabDeliverables}
                             </button>
+                            {onOpenInPrismTraj && (
+                              <button
+                                type="button"
+                                disabled={openingPrismTraj}
+                                title={t.prismTraj.btnAuditTrial}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onOpenInPrismTraj(job.id, {
+                                    trial_id: tr.id,
+                                    tab: 'trace',
+                                  });
+                                }}
+                                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md border border-indigo-200 dark:border-indigo-800 bg-indigo-50/80 dark:bg-indigo-950/50 hover:bg-indigo-100 disabled:opacity-50 text-indigo-700 dark:text-indigo-300 text-[11.5px] font-semibold cursor-pointer"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                {t.prismTraj.btnShort}
+                              </button>
+                            )}
                             <button
                               type="button"
                               title={t.monitor.btnJumpAnalytics}
@@ -1060,6 +1095,22 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                     <RefreshCw className={`w-3.5 h-3.5 ${loadingTraces ? 'animate-spin' : ''}`} />
                     {t.common.refresh}
                   </button>
+                  {onOpenInPrismTraj && (
+                    <button
+                      type="button"
+                      disabled={openingPrismTraj}
+                      onClick={() =>
+                        onOpenInPrismTraj(job.id, {
+                          trial_id: traceTrial.id,
+                          tab: 'trace',
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/80 dark:bg-indigo-950/50 hover:bg-indigo-100 disabled:opacity-50 text-indigo-700 dark:text-indigo-300 text-[12px] font-semibold cursor-pointer"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      {t.prismTraj.btnAuditTrial}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => onInspectTrial(job.id, traceTrial.id)}

@@ -593,6 +593,96 @@ export async function listJudgeRuns(jobId: string): Promise<JudgeRun[]> {
   return Array.isArray(data.items) ? data.items : [];
 }
 
+// =========================================================================
+// PrismTraj One-Click Trajectory Audit Handoff
+// =========================================================================
+
+export interface PrismTrajStatusResponse {
+  enabled: boolean;
+  available: boolean;
+  url: string;
+  version?: string;
+  datasets?: number;
+  error?: string;
+}
+
+export interface OpenPrismTrajPayload {
+  trial_id?: string;
+  trial_a?: string;
+  trial_b?: string;
+  view?: 'workspace' | 'analytics' | 'compare' | 'search';
+  sub?: 'pareto' | 'ab' | 'funnel';
+  tab?: 'trace' | 'changes' | 'timeline' | 'raw';
+}
+
+export interface OpenPrismTrajResponse {
+  url: string;
+  dataset_id: string;
+  mode: 'local_mount' | 'zip_upload';
+  trial_count: number;
+  resolved_trial_id?: string;
+  resolved_trial_a?: string;
+  resolved_trial_b?: string;
+}
+
+export class PrismTrajUnavailableError extends Error {
+  code: string;
+  url?: string;
+  hint?: string;
+  constructor(message: string, code: string, url?: string, hint?: string) {
+    super(message);
+    this.name = 'PrismTrajUnavailableError';
+    this.code = code;
+    this.url = url;
+    this.hint = hint;
+  }
+}
+
+export async function getPrismTrajStatus(): Promise<PrismTrajStatusResponse> {
+  return apiJson<PrismTrajStatusResponse>('/api/v1/integrations/prismtraj');
+}
+
+export async function openJobInPrismTraj(
+  jobId: string,
+  payload?: OpenPrismTrajPayload
+): Promise<OpenPrismTrajResponse> {
+  const res = await fetch(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/prismtraj`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload ?? {}),
+    }
+  );
+  const text = await res.text();
+  let parsed: Record<string, unknown> = {};
+  try {
+    parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  } catch {
+    // ignore non-json
+  }
+  if (!res.ok) {
+    const msg =
+      typeof parsed.error === 'string' && parsed.error
+        ? parsed.error
+        : text || `HTTP ${res.status}`;
+    if (
+      res.status === 503 ||
+      parsed.code === 'prismtraj_unreachable' ||
+      parsed.code === 'prismtraj_disabled'
+    ) {
+      throw new PrismTrajUnavailableError(
+        msg,
+        typeof parsed.code === 'string' ? parsed.code : 'prismtraj_unreachable',
+        typeof parsed.url === 'string' ? parsed.url : undefined,
+        typeof parsed.hint === 'string' ? parsed.hint : undefined
+      );
+    }
+    throw new Error(msg);
+  }
+  return parsed as unknown as OpenPrismTrajResponse;
+}
+
 export interface JobEventHandlers {
   onJobUpdated?: (job: Job) => void;
   onTrialUpdated?: (trial: Trial) => void;

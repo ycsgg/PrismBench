@@ -1,0 +1,12 @@
+id: sage
+kind: toolset
+name: SageMath CAS
+description: Standalone SageMath Computer Algebra System pod with fpylll, numpy, GMP, FLINT, and PARI/GP (lazy on-demand start).
+tags: ["tooldock", "sage", "crypto", "math"]
+spec:
+  exposure_mode: cli
+  tooldock_yaml: "deploy/tooldock/tooldock.yaml"
+  pods: ["sage"]
+  shared_stateless_tools:
+    - sage
+    - sage-python

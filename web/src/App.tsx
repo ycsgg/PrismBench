@@ -35,13 +35,18 @@ import {
   getModelRoleMap,
   getNetProfileMode,
   listBenchmarkGroups,
+  openJobInPrismTraj,
+  PrismTrajUnavailableError,
   retryFailedTrials,
   subscribeJobEvents,
   syncWorkspaceAssets,
   updateAsset,
   updateBenchmarkGroup,
   updateModelAsset,
+  type OpenPrismTrajPayload,
 } from './utils/apiClient';
+import { useI18n } from './i18n';
+import { AlertTriangle, Check, Copy, Download, X } from 'lucide-react';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { OverviewView } from './views/OverviewView';
@@ -522,6 +527,58 @@ export const App: React.FC = () => {
     }
   }, [handleSyncAssets]);
 
+  const { t } = useI18n();
+  const [openingPrismTrajKey, setOpeningPrismTrajKey] = useState<string | null>(null);
+  const [prismTrajNotice, setPrismTrajNotice] = useState<{
+    jobId: string;
+    message: string;
+    url?: string;
+    hint?: string;
+    unavailable?: boolean;
+  } | null>(null);
+  const [copiedTrajCmd, setCopiedTrajCmd] = useState(false);
+
+  const handleOpenInPrismTraj = useCallback(
+    async (jobId: string, opts?: OpenPrismTrajPayload) => {
+      const key = `${jobId}:${opts?.trial_id ?? opts?.trial_a ?? opts?.view ?? 'job'}`;
+      setOpeningPrismTrajKey(key);
+      setPrismTrajNotice(null);
+
+      // Open a blank tab synchronously during the user click event so browser popup blockers don't block it.
+      const pendingWin = window.open('about:blank', '_blank');
+      try {
+        const res = await openJobInPrismTraj(jobId, opts);
+        if (pendingWin && !pendingWin.closed) {
+          pendingWin.location.href = res.url;
+        } else {
+          window.open(res.url, '_blank', 'noopener,noreferrer');
+        }
+      } catch (err) {
+        if (pendingWin && !pendingWin.closed) {
+          pendingWin.close();
+        }
+        if (err instanceof PrismTrajUnavailableError) {
+          setPrismTrajNotice({
+            jobId,
+            message: err.message,
+            url: err.url,
+            hint: err.hint || 'prismtraj --port 8430',
+            unavailable: true,
+          });
+        } else {
+          setPrismTrajNotice({
+            jobId,
+            message: err instanceof Error ? err.message : String(err),
+            unavailable: false,
+          });
+        }
+      } finally {
+        setOpeningPrismTrajKey(null);
+      }
+    },
+    []
+  );
+
   const runningTrialsCount = useMemo(() => {
     let total = 0;
     for (const j of jobs) {
@@ -580,6 +637,67 @@ export const App: React.FC = () => {
             </div>
           )}
 
+          {prismTrajNotice && (
+            <div className="mb-4 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50/90 dark:bg-blue-950/50 px-4 py-3 text-[13px] text-[var(--pb-text)] flex flex-wrap items-start justify-between gap-3 shadow-xs">
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <AlertTriangle className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
+                <div className="space-y-1.5 min-w-0">
+                  <div className="font-semibold text-blue-900 dark:text-blue-200">
+                    {prismTrajNotice.unavailable
+                      ? t.prismTraj.unreachableTitle
+                      : prismTrajNotice.message}
+                  </div>
+                  {prismTrajNotice.unavailable && (
+                    <>
+                      <div className="text-[12px] text-[var(--pb-text-muted)]">
+                        {t.prismTraj.unreachableDesc}
+                        {prismTrajNotice.url ? ` (${prismTrajNotice.url})` : ''}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        <code className="px-2.5 py-1 rounded-md bg-[var(--pb-surface)] border border-[var(--pb-border-strong)] font-mono text-[12px] text-[var(--pb-text)]">
+                          {prismTrajNotice.hint || 'prismtraj --port 8430'}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const cmd = prismTrajNotice.hint || 'prismtraj --port 8430';
+                            navigator.clipboard?.writeText(cmd).catch(() => {});
+                            setCopiedTrajCmd(true);
+                            window.setTimeout(() => setCopiedTrajCmd(false), 2000);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-blue-500 text-[12px] font-semibold cursor-pointer"
+                        >
+                          {copiedTrajCmd ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-600" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5 text-blue-600" />
+                          )}
+                          {copiedTrajCmd ? t.prismTraj.copied : t.prismTraj.btnCopyCmd}
+                        </button>
+                        <a
+                          href={`/api/v1/jobs/${encodeURIComponent(prismTrajNotice.jobId)}/export?format=zip`}
+                          download
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-[12px] font-semibold"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          {t.prismTraj.btnExportZipFallback}
+                        </a>
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label={t.prismTraj.btnDismiss}
+                onClick={() => setPrismTrajNotice(null)}
+                className="p-1 rounded-md text-[var(--pb-text-muted)] hover:text-[var(--pb-text)] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
           {activeView === 'overview' && (
             <OverviewView
               jobs={jobs}
@@ -596,6 +714,8 @@ export const App: React.FC = () => {
                 setAnalyticsSubTab('matrix');
                 setActiveView('analytics');
               }}
+              onOpenInPrismTraj={(jobId, opts) => void handleOpenInPrismTraj(jobId, opts)}
+              openingPrismTraj={openingPrismTrajKey !== null}
               onSelectDockInCatalog={(kind) => {
                 setCatalogDock(kind);
                 setActiveView('catalog');
@@ -660,6 +780,8 @@ export const App: React.FC = () => {
                 setAnalyticsSubTab('trace');
                 setActiveView('analytics');
               }}
+              onOpenInPrismTraj={(jobId, opts) => void handleOpenInPrismTraj(jobId, opts)}
+              openingPrismTraj={openingPrismTrajKey !== null}
             />
           )}
 
@@ -674,6 +796,8 @@ export const App: React.FC = () => {
               onChangeSubTab={setAnalyticsSubTab}
               selectedTrialId={selectedTrialId}
               onSelectTrialId={setSelectedTrialId}
+              onOpenInPrismTraj={(jobId, opts) => void handleOpenInPrismTraj(jobId, opts)}
+              openingPrismTraj={openingPrismTrajKey !== null}
             />
           )}
 

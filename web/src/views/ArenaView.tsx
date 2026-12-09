@@ -25,6 +25,7 @@ import {
   formatNativeCost,
   getArenaLeaderboard,
   getArenaNext,
+  getTrialDisplayStatus,
   listComparisons,
   submitComparison,
 } from '../utils/apiClient';
@@ -70,10 +71,31 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
   const [comparisons, setComparisons] = useState<ComparisonRecord[]>([]);
   const [loadingBoard, setLoadingBoard] = useState(false);
 
-  const availableTasks = useMemo(
-    () => Array.from(new Set(trials.map((tr) => tr.axes?.benchmark).filter(Boolean) as string[])),
-    [trials]
-  );
+  const pendingEvalTaskSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const tr of trials) {
+      if (tr.axes?.benchmark && getTrialDisplayStatus(tr) === 'pending_evaluation') {
+        set.add(tr.axes.benchmark);
+      }
+    }
+    return set;
+  }, [trials]);
+
+  const availableTasks = useMemo(() => {
+    const uniq = Array.from(
+      new Set(trials.map((tr) => tr.axes?.benchmark).filter(Boolean) as string[])
+    );
+    return uniq.sort((a, b) => {
+      const pa = pendingEvalTaskSet.has(a) ? 0 : 1;
+      const pb = pendingEvalTaskSet.has(b) ? 0 : 1;
+      if (pa !== pb) return pa - pb;
+      return a.localeCompare(b);
+    });
+  }, [trials, pendingEvalTaskSet]);
+
+  const isCurrentRoundPendingEval = nextRound?.task_id
+    ? pendingEvalTaskSet.has(nextRound.task_id)
+    : false;
 
   const loadNextRound = useCallback(async () => {
     if (!job) return;
@@ -329,7 +351,9 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
                 <option value="">{t.arena.allTasks}</option>
                 {availableTasks.map((tid) => (
                   <option key={tid} value={tid}>
-                    {tid}
+                    {pendingEvalTaskSet.has(tid)
+                      ? `${tid} [${t.monitor.statuses.pending_evaluation}]`
+                      : tid}
                   </option>
                 ))}
               </select>
@@ -380,6 +404,17 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
                     </span>
                     <span className="font-mono text-[14px] font-bold text-[var(--pb-text)]">
                       {nextRound.task_name || nextRound.task_id}
+                    </span>
+                    <span
+                      className={`text-[11px] font-semibold px-2 py-0.5 rounded border ${
+                        isCurrentRoundPendingEval
+                          ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800'
+                          : 'bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-secondary)] border-[var(--pb-border)]'
+                      }`}
+                    >
+                      {isCurrentRoundPendingEval
+                        ? t.arena.pendingEvalBadge
+                        : t.arena.objectiveCompareBadge}
                     </span>
                   </div>
                   {nextRound.instruction && (
@@ -509,6 +544,17 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
                   </span>
                   <span className="font-mono text-[14px] font-bold">
                     {nextRound.task_name || nextRound.task_id}
+                  </span>
+                  <span
+                    className={`text-[11px] font-semibold px-2 py-0.5 rounded border ${
+                      isCurrentRoundPendingEval
+                        ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800'
+                        : 'bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-secondary)] border-[var(--pb-border)]'
+                    }`}
+                  >
+                    {isCurrentRoundPendingEval
+                      ? t.arena.pendingEvalBadge
+                      : t.arena.objectiveCompareBadge}
                   </span>
                 </div>
                 {nextRound.instruction && (

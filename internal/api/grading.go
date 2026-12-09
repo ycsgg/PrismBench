@@ -388,10 +388,11 @@ func (s *Server) handleJobArenaNext(w http.ResponseWriter, r *http.Request) {
 	sort.Strings(taskIDs)
 
 	type candidatePair struct {
-		taskID string
-		a      domain.Trial
-		b      domain.Trial
-		count  int
+		taskID     string
+		a          domain.Trial
+		b          domain.Trial
+		count      int
+		needsHuman bool
 	}
 	var allPairs []candidatePair
 	remainingUnseen := 0
@@ -406,7 +407,8 @@ func (s *Server) handleJobArenaNext(w http.ResponseWriter, r *http.Request) {
 				if c == 0 {
 					remainingUnseen++
 				}
-				allPairs = append(allPairs, candidatePair{taskID: tid, a: ts[i], b: ts[j], count: c})
+				nh := trialNeedsHumanEval(ts[i], delivsByTrial[ts[i].ID]) || trialNeedsHumanEval(ts[j], delivsByTrial[ts[j].ID])
+				allPairs = append(allPairs, candidatePair{taskID: tid, a: ts[i], b: ts[j], count: c, needsHuman: nh})
 			}
 		}
 	}
@@ -427,9 +429,11 @@ func (s *Server) handleJobArenaNext(w http.ResponseWriter, r *http.Request) {
 	var chosenTrials []domain.Trial
 
 	if mode == "ranking" {
-		// Pick the task with the lowest total comparison density and >= 2 distinct group_keys
+		// Pick the task with the lowest total comparison density and >= 2 distinct group_keys.
+		// When auto-picking (taskFilter == ""), prioritize uncompared needsHumanEval tasks first.
 		bestTask := ""
 		bestScore := -1
+		bestNeedsHuman := false
 		for _, tid := range taskIDs {
 			byGroup := map[string]domain.Trial{}
 			for _, tr := range byTask[tid] {
@@ -441,12 +445,29 @@ func (s *Server) handleJobArenaNext(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			sum := 0
+			taskNeedsHuman := false
 			for _, tr := range byGroup {
 				sum += trialCmpCounts[tr.ID]
+				if trialNeedsHumanEval(tr, delivsByTrial[tr.ID]) {
+					taskNeedsHuman = true
+				}
 			}
-			if bestTask == "" || sum < bestScore {
+			better := false
+			if bestTask == "" {
+				better = true
+			} else if taskFilter == "" && (taskNeedsHuman && sum == 0) && !(bestNeedsHuman && bestScore == 0) {
+				better = true
+			} else if taskFilter == "" && (bestNeedsHuman && bestScore == 0) && !(taskNeedsHuman && sum == 0) {
+				better = false
+			} else if sum < bestScore {
+				better = true
+			} else if sum == bestScore && taskFilter == "" && taskNeedsHuman && !bestNeedsHuman {
+				better = true
+			}
+			if better {
 				bestTask = tid
 				bestScore = sum
+				bestNeedsHuman = taskNeedsHuman
 			}
 		}
 		chosenTaskID = bestTask
@@ -472,17 +493,34 @@ func (s *Server) handleJobArenaNext(w http.ResponseWriter, r *http.Request) {
 		}
 		chosenTrials = pool
 	} else {
-		// Pairwise: pick randomly among pairs tied for the lowest comparison count
-		minCount := allPairs[0].count
-		for _, p := range allPairs[1:] {
-			if p.count < minCount {
-				minCount = p.count
+		// Pairwise: when auto-picking (taskFilter == ""), prioritize uncompared needsHumanEval pairs FIRST,
+		// then fall back to lowest comparison count across all tasks (tie-breaking toward needsHumanEval).
+		var best []candidatePair
+		if taskFilter == "" {
+			for _, p := range allPairs {
+				if p.needsHuman && p.count == 0 {
+					best = append(best, p)
+				}
 			}
 		}
-		var best []candidatePair
-		for _, p := range allPairs {
-			if p.count == minCount {
-				best = append(best, p)
+		if len(best) == 0 {
+			minCount := allPairs[0].count
+			for _, p := range allPairs[1:] {
+				if p.count < minCount {
+					minCount = p.count
+				}
+			}
+			var minHuman []candidatePair
+			for _, p := range allPairs {
+				if p.count == minCount {
+					best = append(best, p)
+					if taskFilter == "" && p.needsHuman {
+						minHuman = append(minHuman, p)
+					}
+				}
+			}
+			if len(minHuman) > 0 {
+				best = minHuman
 			}
 		}
 		picked := best[rand.IntN(len(best))]
@@ -553,4 +591,22 @@ func (s *Server) handleJobArenaLeaderboard(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, lb)
+}
+
+func trialNeedsHumanEval(tr domain.Trial, delivs []domain.Deliverable) bool {
+	if tr.Reward == nil || tr.Reward.Status == "pending_evaluation" {
+		return true
+	}
+	if tr.Reward.Extra != nil {
+		if subj, ok := tr.Reward.Extra["subjective"].(bool); ok && subj {
+			return true
+		}
+	}
+	for _, d := range delivs {
+		switch strings.ToLower(strings.TrimSpace(d.Kind)) {
+		case "web_preview", "image", "markdown":
+			return true
+		}
+	}
+	return false
 }

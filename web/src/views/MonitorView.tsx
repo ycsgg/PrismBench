@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ClipboardCheck,
   Clock,
   Cpu,
   ExternalLink,
@@ -79,6 +80,11 @@ const STATUS_STYLE: Record<DisplayTrialStatus, { badge: string; bar: string }> =
     badge:
       'bg-cyan-50 dark:bg-cyan-950/60 text-cyan-800 dark:text-cyan-300 border-cyan-200 dark:border-cyan-800',
     bar: 'bg-cyan-500',
+  },
+  pending_evaluation: {
+    badge:
+      'bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800',
+    bar: 'bg-sky-500',
   },
   pending: {
     badge:
@@ -185,6 +191,16 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     () => (drawerTrialId ? trials.find((tr) => tr.id === drawerTrialId) ?? null : null),
     [trials, drawerTrialId]
   );
+
+  // Close right-side slide-over drawer on Escape key
+  useEffect(() => {
+    if (!drawerTrialId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDrawerTrialId(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [drawerTrialId]);
 
   // Default traceTrial to explicit selection, or first running/grading trial, or first trial
   const traceTrial = useMemo(() => {
@@ -314,6 +330,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   const counts = useMemo(() => {
     const map: Record<DisplayTrialStatus, number> = {
       passed: 0,
+      pending_evaluation: 0,
       running: 0,
       grading: 0,
       pending: 0,
@@ -476,7 +493,16 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px] tabular-nums">
             <div className="flex flex-wrap items-center gap-4">
               {(
-                ['passed', 'running', 'grading', 'pending', 'abandoned', 'failed', 'cancelled'] as DisplayTrialStatus[]
+                [
+                  'passed',
+                  'pending_evaluation',
+                  'running',
+                  'grading',
+                  'pending',
+                  'abandoned',
+                  'failed',
+                  'cancelled',
+                ] as DisplayTrialStatus[]
               )
                 .filter((st) => counts[st] > 0)
                 .map((st) => (
@@ -497,7 +523,16 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
 
           <div className="h-2.5 w-full rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden flex">
             {(
-              ['passed', 'running', 'grading', 'abandoned', 'failed', 'cancelled', 'pending'] as DisplayTrialStatus[]
+              [
+                'passed',
+                'pending_evaluation',
+                'running',
+                'grading',
+                'abandoned',
+                'failed',
+                'cancelled',
+                'pending',
+              ] as DisplayTrialStatus[]
             ).map((st) => {
               const pct = (counts[st] / Math.max(1, trials.length)) * 100;
               if (pct <= 0) return null;
@@ -585,7 +620,17 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                 />
               </div>
               <div className="flex flex-wrap gap-1.5">
-                {(['all', 'running', 'passed', 'failed', 'abandoned', 'pending'] as const).map(
+                {(
+                  [
+                    'all',
+                    'running',
+                    'passed',
+                    'pending_evaluation',
+                    'failed',
+                    'abandoned',
+                    'pending',
+                  ] as const
+                ).map(
                   (st) => (
                     <button
                       key={st}
@@ -699,6 +744,8 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                               <span className="w-2 h-2 rounded-full bg-current animate-pulse" />
                             ) : disp === 'passed' ? (
                               <CheckCircle2 className="w-3.5 h-3.5" />
+                            ) : disp === 'pending_evaluation' ? (
+                              <ClipboardCheck className="w-3.5 h-3.5" />
                             ) : disp === 'abandoned' ? (
                               <AlertTriangle className="w-3.5 h-3.5" />
                             ) : disp === 'failed' ? (
@@ -772,25 +819,40 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
             </div>
           </div>
 
-          {/* Deliverables & Human Observation Drawer (Tab 1) */}
+          {/* Fixed Right-Side Slide-Over Drawer for Deliverables & Human Observation */}
           {drawerTrial && (
-            <TrialDeliverablesPanel
-              trial={drawerTrial}
-              deliverables={deliverables}
-              observations={observations}
-              loading={loadingDetail}
-              humanScore={humanScore}
-              humanPassed={humanPassed}
-              humanRationale={humanRationale}
-              submittingObs={submittingObs}
-              obsError={obsError}
-              onChangeScore={setHumanScore}
-              onChangePassed={setHumanPassed}
-              onChangeRationale={setHumanRationale}
-              onSubmit={handleSubmitObservation}
-              onJumpAnalytics={() => onInspectTrial(job.id, drawerTrial.id)}
-              onClose={() => setDrawerTrialId(null)}
-            />
+            <div
+              className="fixed inset-0 z-50 flex justify-end bg-slate-900/35 backdrop-blur-[1px]"
+              onClick={() => setDrawerTrialId(null)}
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="w-full max-w-3xl h-full overflow-y-auto bg-[var(--pb-surface)] border-l border-[var(--pb-border)] shadow-2xl p-6"
+              >
+                <TrialDeliverablesPanel
+                  trial={drawerTrial}
+                  deliverables={deliverables}
+                  observations={observations}
+                  loading={loadingDetail}
+                  humanScore={humanScore}
+                  humanPassed={humanPassed}
+                  humanRationale={humanRationale}
+                  submittingObs={submittingObs}
+                  obsError={obsError}
+                  onChangeScore={setHumanScore}
+                  onChangePassed={setHumanPassed}
+                  onChangeRationale={setHumanRationale}
+                  onSubmit={handleSubmitObservation}
+                  onJumpAnalytics={() => {
+                    const tid = drawerTrial.id;
+                    setDrawerTrialId(null);
+                    onInspectTrial(job.id, tid);
+                  }}
+                  onClose={() => setDrawerTrialId(null)}
+                  frameless
+                />
+              </div>
+            </div>
           )}
         </div>
       )}
@@ -1307,6 +1369,7 @@ const TrialDeliverablesPanel: React.FC<{
   onSubmit: (e: React.FormEvent) => void;
   onJumpAnalytics: () => void;
   onClose?: () => void;
+  frameless?: boolean;
 }> = ({
   trial,
   deliverables,
@@ -1323,10 +1386,11 @@ const TrialDeliverablesPanel: React.FC<{
   onSubmit,
   onJumpAnalytics,
   onClose,
+  frameless = false,
 }) => {
   const { t } = useI18n();
   return (
-    <div className="surface-card rounded-xl p-5 space-y-5">
+    <div className={frameless ? 'space-y-5' : 'surface-card rounded-xl p-5 space-y-5'}>
       <div className="flex flex-wrap items-center justify-between gap-3 pb-3.5 border-b border-[var(--pb-border)]">
         <div className="flex flex-wrap items-center gap-2.5">
           <Package className="w-4 h-4 text-blue-600 dark:text-blue-400" />

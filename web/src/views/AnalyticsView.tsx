@@ -52,6 +52,8 @@ interface AnalyticsViewProps {
 
 interface CellMetrics {
   count: number;
+  gradedCount: number;
+  pendingEvalCount: number;
   passRate: number;
   avgCost: number;
   currency: string;
@@ -79,7 +81,12 @@ function getAxisVal(tr: Trial, axis: string): string {
 
 function aggregateTrials(trials: Trial[]): CellMetrics {
   const n = Math.max(1, trials.length);
-  const passed = trials.filter((tr) => getTrialDisplayStatus(tr) === 'passed').length;
+  const statuses = trials.map((tr) => getTrialDisplayStatus(tr));
+  const gradedCount = statuses.filter(
+    (s) => s === 'passed' || s === 'failed' || s === 'abandoned'
+  ).length;
+  const pendingEvalCount = statuses.filter((s) => s === 'pending_evaluation').length;
+  const passed = statuses.filter((s) => s === 'passed').length;
   const avgCost = trials.reduce((s, tr) => s + (tr.cost_native ?? tr.cost_usd ?? 0), 0) / n;
   const currency = trials.find((tr) => tr.currency)?.currency ?? 'USD';
   const totalIn = trials.reduce((s, tr) => s + (tr.input_tokens || 0), 0);
@@ -103,7 +110,9 @@ function aggregateTrials(trials: Trial[]): CellMetrics {
 
   return {
     count: trials.length,
-    passRate: (passed / n) * 100,
+    gradedCount,
+    pendingEvalCount,
+    passRate: gradedCount > 0 ? (passed / gradedCount) * 100 : 0,
     avgCost,
     currency,
     avgTokens: (totalIn + totalOut) / n,
@@ -704,8 +713,25 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                             </div>
                           </td>
                           <td className="py-3.5 px-3.5 text-right">
-                            <span className="font-bold text-[14px]">{m.passRate.toFixed(1)}%</span>
-                            {!isBase && <DeltaPill value={passDelta} suffix="%" higherIsBetter />}
+                            {m.gradedCount === 0 && m.pendingEvalCount > 0 ? (
+                              <span className="font-sans text-[12px] font-semibold px-2 py-0.5 rounded bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
+                                {t.monitor.statuses.pending_evaluation}
+                              </span>
+                            ) : (
+                              <>
+                                <span className="font-bold text-[14px]">
+                                  {m.passRate.toFixed(1)}%
+                                </span>
+                                {!isBase && (base?.gradedCount ?? 0) > 0 && (
+                                  <DeltaPill value={passDelta} suffix="%" higherIsBetter />
+                                )}
+                                {m.pendingEvalCount > 0 && (
+                                  <span className="ml-1.5 font-sans text-[11px] font-medium px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
+                                    +{m.pendingEvalCount} {t.monitor.statuses.pending_evaluation}
+                                  </span>
+                                )}
+                              </>
+                            )}
                           </td>
                           <td className="py-3.5 px-3.5 text-right">
                             <span>{formatNativeCost(m.avgCost, m.currency)}</span>
@@ -816,9 +842,17 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                           return (
                             <td key={ck} className="py-3.5 px-3.5">
                               <div className="font-bold">
-                                {m.passRate.toFixed(1)}%
-                                {rk !== effectiveBaseline && base && base.count > 0 && (
-                                  <DeltaPill value={delta} suffix="%" higherIsBetter />
+                                {m.gradedCount === 0 && m.pendingEvalCount > 0 ? (
+                                  <span className="font-sans text-[11.5px] font-semibold px-2 py-0.5 rounded bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
+                                    {t.monitor.statuses.pending_evaluation}
+                                  </span>
+                                ) : (
+                                  <>
+                                    {m.passRate.toFixed(1)}%
+                                    {rk !== effectiveBaseline && base && base.gradedCount > 0 && (
+                                      <DeltaPill value={delta} suffix="%" higherIsBetter />
+                                    )}
+                                  </>
                                 )}
                               </div>
                               <div className="text-[11.5px] text-[var(--pb-text-muted)] mt-0.5">
@@ -880,11 +914,13 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                         const cellStyle =
                           disp === 'passed'
                             ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
-                            : disp === 'abandoned'
-                              ? 'bg-rose-50 dark:bg-rose-950/50 border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200'
-                              : disp === 'running' || disp === 'grading'
-                                ? 'bg-blue-50 dark:bg-blue-950/50 border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-300'
-                                : 'bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-300';
+                            : disp === 'pending_evaluation'
+                              ? 'bg-sky-50 dark:bg-sky-950/50 border-sky-200 dark:border-sky-800 text-sky-700 dark:text-sky-300'
+                              : disp === 'abandoned'
+                                ? 'bg-rose-50 dark:bg-rose-950/50 border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+                                : disp === 'running' || disp === 'grading'
+                                  ? 'bg-blue-50 dark:bg-blue-950/50 border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-300'
+                                  : 'bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-300';
 
                         return (
                           <td key={cond} className="py-2.5 px-2">
@@ -1372,9 +1408,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                             className={`font-sans text-[11px] font-semibold px-1.5 py-0.5 rounded ${
                               disp === 'passed'
                                 ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
-                                : disp === 'abandoned'
-                                  ? 'bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300'
-                                  : 'bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300'
+                                : disp === 'pending_evaluation'
+                                  ? 'bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300'
+                                  : disp === 'abandoned'
+                                    ? 'bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300'
+                                    : 'bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300'
                             }`}
                           >
                             {t.monitor.statuses[disp]}
@@ -1431,9 +1469,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                           className={`inline-flex items-center gap-1 text-[11.5px] font-semibold px-2.5 py-0.5 rounded border ${
                             disp === 'passed'
                               ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                              : disp === 'abandoned'
-                                ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
-                                : 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                              : disp === 'pending_evaluation'
+                                ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800'
+                                : disp === 'abandoned'
+                                  ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                                  : 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
                           }`}
                         >
                           {disp === 'passed' ? (

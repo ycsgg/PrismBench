@@ -64,9 +64,13 @@ export function formatTrialOptionLabel(
   const statusMark =
     disp === 'passed'
       ? '✓'
-      : disp === 'failed' || disp === 'abandoned' || disp === 'cancelled'
-        ? '✗'
-        : '⋯';
+      : disp === 'pending_evaluation'
+        ? locale === 'zh'
+          ? '◔ 待测评'
+          : '◔ Pending Eval'
+        : disp === 'failed' || disp === 'abandoned' || disp === 'cancelled'
+          ? '✗'
+          : '⋯';
 
   const turnsStr = `${tr.turns ?? 0}${locale === 'zh' ? '轮' : 't'}`;
   const costStr = formatNativeCost(

@@ -1472,3 +1472,101 @@ func TestLiveRunningTrialTelemetryCounters(t *testing.T) {
 	close(runner.unblock)
 	sched.Wait()
 }
+
+func TestArenaNextPrioritizesSubjectivePendingEvaluationTasks(t *testing.T) {
+	srv, sched, cleanup := newTestServer(t, 1*time.Millisecond)
+	defer cleanup()
+	h := srv.Handler()
+
+	// Create a job with two tasks: "aaa-auto-graded" (alphabetically FIRST!) and "zzz-subjective-ui".
+	expYAML := `
+version: "0.2"
+name: "arena-priority-test"
+sweep:
+  model: ["model-a", "model-b"]
+  benchmark: ["aaa-auto-graded", "zzz-subjective-ui"]
+`
+	payload, _ := json.Marshal(map[string]any{"yaml": expYAML, "mode": "dry_run"})
+	rec := doReq(h, http.MethodPost, "/api/v1/jobs", bytes.NewReader(payload), "application/json")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create job failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		ID     string         `json:"id"`
+		Trials []domain.Trial `json:"trials"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+	sched.Wait()
+
+	// Mark "aaa-auto-graded" trials as auto-graded pass, and "zzz-subjective-ui" trials as pending_evaluation.
+	var subjTrials []domain.Trial
+	for _, tr := range created.Trials {
+		stored, _ := srv.store.GetTrial(context.Background(), tr.ID)
+		if stored.Axes[domain.AssetKindBenchmark] == "zzz-subjective-ui" {
+			stored.Reward = &domain.Reward{
+				Status: "pending_evaluation",
+				Extra:  map[string]any{"subjective": true},
+			}
+			subjTrials = append(subjTrials, *stored)
+		} else {
+			stored.Reward = &domain.Reward{
+				Passed: true,
+				Score:  1.0,
+				Status: "pass",
+			}
+		}
+		if err := srv.store.UpdateTrial(context.Background(), stored); err != nil {
+			t.Fatalf("UpdateTrial: %v", err)
+		}
+	}
+
+	// 1. Auto-pick in pairwise mode MUST return zzz-subjective-ui every time while uncompared!
+	for i := 0; i < 8; i++ {
+		nextRec := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID+"/arena/next?mode=pairwise", nil, "")
+		if nextRec.Code != http.StatusOK {
+			t.Fatalf("arena/next failed: %d %s", nextRec.Code, nextRec.Body.String())
+		}
+		var next domain.ArenaNextResponse
+		_ = json.Unmarshal(nextRec.Body.Bytes(), &next)
+		if next.TaskID != "zzz-subjective-ui" {
+			t.Fatalf("iter %d: expected subjective task prioritized before auto-graded task, got %q", i, next.TaskID)
+		}
+	}
+
+	// 2. Auto-pick in ranking mode MUST also return zzz-subjective-ui first!
+	rankRec := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID+"/arena/next?mode=ranking", nil, "")
+	var rankNext domain.ArenaNextResponse
+	_ = json.Unmarshal(rankRec.Body.Bytes(), &rankNext)
+	if rankNext.TaskID != "zzz-subjective-ui" {
+		t.Fatalf("expected ranking mode to prioritize zzz-subjective-ui, got %q", rankNext.TaskID)
+	}
+
+	// 3. Explicit task_id=aaa-auto-graded still allows comparing objective tasks on demand
+	explicitRec := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID+"/arena/next?mode=pairwise&task_id=aaa-auto-graded", nil, "")
+	var explicitNext domain.ArenaNextResponse
+	_ = json.Unmarshal(explicitRec.Body.Bytes(), &explicitNext)
+	if explicitNext.TaskID != "aaa-auto-graded" {
+		t.Fatalf("expected explicit task_id=aaa-auto-graded honored, got %q", explicitNext.TaskID)
+	}
+
+	// 4. Once zzz-subjective-ui pair is compared, auto-pick falls back cleanly to uncompared aaa-auto-graded!
+	cmpBody, _ := json.Marshal(map[string]any{
+		"task_id":    "zzz-subjective-ui",
+		"mode":       "pairwise",
+		"judge_kind": "human",
+		"blind":      true,
+		"trial_a_id": subjTrials[0].ID,
+		"trial_b_id": subjTrials[1].ID,
+		"winner":     "a",
+	})
+	cmpRec := doReq(h, http.MethodPost, "/api/v1/jobs/"+created.ID+"/comparisons", bytes.NewReader(cmpBody), "application/json")
+	if cmpRec.Code != http.StatusCreated {
+		t.Fatalf("create comparison failed: %d %s", cmpRec.Code, cmpRec.Body.String())
+	}
+	afterRec := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID+"/arena/next?mode=pairwise", nil, "")
+	var afterNext domain.ArenaNextResponse
+	_ = json.Unmarshal(afterRec.Body.Bytes(), &afterNext)
+	if afterNext.TaskID != "aaa-auto-graded" {
+		t.Fatalf("expected fallback to uncompared aaa-auto-graded after subjective pair compared, got %q", afterNext.TaskID)
+	}
+}

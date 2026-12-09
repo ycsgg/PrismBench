@@ -643,9 +643,15 @@ export function getTrialDisplayStatus(trial: Trial): DisplayTrialStatus {
   if (trial.status === 'cancelled' || trial.status === 'canceled') return 'cancelled';
   if (trial.status === 'failed') return 'failed';
   if (trial.status === 'completed') {
-    if (trial.reward && trial.reward.passed) return 'passed';
-    if (trial.reward && !trial.reward.passed) return 'failed';
-    return 'passed';
+    if (
+      !trial.reward ||
+      trial.reward.status === 'pending_evaluation' ||
+      (trial.reward.extra?.subjective === true && !trial.reward.passed)
+    ) {
+      return 'pending_evaluation';
+    }
+    if (trial.reward.passed) return 'passed';
+    return 'failed';
   }
   return 'failed';
 }

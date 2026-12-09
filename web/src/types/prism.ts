@@ -185,12 +185,14 @@ export interface Reward {
   breakdown?: Record<string, number>;
   verifier_output?: string;
   graded_at?: string;
+  extra?: Record<string, unknown>;
 }
 
 export type DisplayTrialStatus =
   | 'pending'
   | 'running'
   | 'grading'
+  | 'pending_evaluation'
   | 'passed'
   | 'failed'
   | 'abandoned'

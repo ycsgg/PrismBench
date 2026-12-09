@@ -136,7 +136,7 @@ For subjective tasks (`status: pending_evaluation`, e.g., `web_preview` UI or `m
 ./bin/prism jobs export <job_id> --format zip -o ./<job_id>-export.zip
 ./bin/prism jobs export <job_id> --format csv -o ./<job_id>-trials.csv
 
-# One-click handoff into standalone PrismTraj (default http://127.0.0.1:8430 via --prismtraj-url / PRISM_TRAJ_URL):
+# One-click handoff into standalone PrismTraj (https://github.com/ycsgg/PrismTraj, default http://127.0.0.1:8430 via --prismtraj-url / PRISM_TRAJ_URL):
 # Syncs job metadata, mounts zero-copy (or uploads ZIP fallback if remote), and returns a deep-link URL:
 curl -s -X POST http://127.0.0.1:8420/api/v1/jobs/<job_id>/prismtraj \
   -H "Content-Type: application/json" \

@@ -38,6 +38,7 @@ Each trial runs inside an isolated Docker environment (`internal: true` network 
 - Node.js 20+ & npm (for WebUI)
 - Docker Engine 26+ (Docker Desktop / OrbStack / Linux Docker; Docker 28+ recommended for Mode B OCI layer mounts)
 - [ToolDock](https://github.com/ycsgg/ToolDock) — PrismBench's standalone container tool bus dependency (provides isolated Layer 5 CLI tool pods and `toolbus-mcp`)
+- [PrismTraj](https://github.com/ycsgg/PrismTraj) *(optional companion)* — standalone deep trajectory auditing, full-text search, Pareto analytics, and A/B diff workbench (wired via `--prismtraj-url`)
 
 ### 1. Clone & Build ToolDock (Required Dependency)
 
@@ -72,7 +73,16 @@ docker build -f deploy/Dockerfile.harness-layer-codex -t prismbench/harness-laye
 ```
 *(Tip: behind a China network mirror, pass `--build-arg NPM_REGISTRY=https://registry.npmmirror.com` and/or `--build-arg GOPROXY=https://goproxy.cn,direct`.)*
 
-### 3. Start `prismd`
+### 3. (Optional) Clone, Build & Run PrismTraj (Companion Trajectory Workbench)
+
+```bash
+git clone https://github.com/ycsgg/PrismTraj.git ../PrismTraj
+cd ../PrismTraj && (cd web && npm install) && make build
+./bin/prismtraj --host 127.0.0.1 --port 8430
+```
+*(PrismBench runs cleanly without PrismTraj; when `prismtraj` is running on `--prismtraj-url`, one-click audit/analytics jump buttons in Overview, Monitor, and Results Analysis mount or upload the selected job automatically.)*
+
+### 4. Start `prismd`
 
 ```bash
 ./bin/prismd \
@@ -89,9 +99,9 @@ Out of the box, `adapters/` ships minimal built-in defaults (`claude-code`, `cod
 Open `http://127.0.0.1:8420` in your browser:
 - **Catalog (`资产库`)**: Add models with one-click `/models` discovery, 3-protocol auto-detection & TTFT probe, configure `max_concurrency` / `max_output_tokens` / native pricing; create/edit `PROMPT`, `CONTEXT`, `MCP`, `NET_PROFILE`, `HARNESS`, and `TOOLSET` directly in the browser (no archive needed); drag-and-drop upload `.zip` / `.tar` / `.tar.gz` / `.tgz` asset packages (Harbor benchmarks, Skill/doc bundles, or mixed `adapters/` packs); manage custom Benchmark Groups; and hot-sync workspace assets.
 - **Experiment Builder (`实验编排`)**: Compose `sweep` (exclusive) and `compose` (`mount` / `ablate` / `variants`) matrices, assign multi-role `model_slots`, configure dual-tier budgets (`trial_budget` + `job_budget`, `0` = unlimited), and launch high-concurrency Docker runs (`concurrency: 0` = unlimited).
-- **Monitor (`运行监控`)**: Live per-model concurrency pool bar (`busy / limit · queued`), real-time per-trial counters, single-trial live trace viewer, slide-over Deliverables & Human Grading drawer, single-trial cancel, retry-failed, job cleanup, and one-click jump into standalone **PrismTraj** (`--prismtraj-url`) for deep trajectory auditing.
+- **Monitor (`运行监控`)**: Live per-model concurrency pool bar (`busy / limit · queued`), real-time per-trial counters, single-trial live trace viewer, slide-over Deliverables & Human Grading drawer, single-trial cancel, retry-failed, job cleanup, and one-click jump into standalone [PrismTraj](https://github.com/ycsgg/PrismTraj) (`--prismtraj-url`) for deep trajectory auditing.
 - **Human & AI Evaluation (`人工测评`)**: Single-blind 1v1 & listwise ranking Arena (prioritizing `pending_evaluation` subjective tasks), Elo leaderboard, and LLM-as-a-Judge (Rubric & position-swap debiased 1v1).
-- **Results Analysis (`结果分析`)**: Pivot matrix (Pass@1, Pass@k, repeat `± σ`, Wall Clock, Native Cost, Tokens/Cache%, TTFT/TPS, Elo), side-by-side Trial Diff, Execution Trace, lossless `.zip` / `.csv` / `.json` data export, and one-click deep-link jump to **PrismTraj** (Job Pareto/Analytics, Single Trial Audit, or Side-by-Side A/B Compare).
+- **Results Analysis (`结果分析`)**: Pivot matrix (Pass@1, Pass@k, repeat `± σ`, Wall Clock, Native Cost, Tokens/Cache%, TTFT/TPS, Elo), side-by-side Trial Diff, Execution Trace, lossless `.zip` / `.csv` / `.json` data export, and one-click deep-link jump to [PrismTraj](https://github.com/ycsgg/PrismTraj) (Job Pareto/Analytics, Single Trial Audit, or Side-by-Side A/B Compare).
 
 ---
 

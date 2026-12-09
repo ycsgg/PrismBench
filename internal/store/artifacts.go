@@ -52,6 +52,33 @@ func (a *ArtifactStore) TrialDir(jobID, trialID string) string {
 	return filepath.Join(a.rootDir, jobID, "trials", trialID)
 }
 
+// AppendComparisonJSONL appends a single Arena comparison record to
+// `<dataDir>/jobs/<jobID>/comparisons.jsonl` for durable audit & export.
+func (a *ArtifactStore) AppendComparisonJSONL(jobID string, cmp domain.Comparison) error {
+	dataDir := filepath.Dir(a.rootDir)
+	dir := filepath.Join(dataDir, "jobs", jobID)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, "comparisons.jsonl")
+	line, err := json.Marshal(cmp)
+	if err != nil {
+		return err
+	}
+	line = append(line, '\n')
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.Write(line)
+	return err
+}
+
 // WriteJobArtifacts persists experiment.yaml (if present) and manifest.lock.json for a job.
 func (a *ArtifactStore) WriteJobArtifacts(jobID string, experimentYAML string, manifest *domain.ManifestLock) error {
 	dir := a.JobDir(jobID)

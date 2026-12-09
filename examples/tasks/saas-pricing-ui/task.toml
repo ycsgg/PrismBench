@@ -1,0 +1,12 @@
+version = "1.0"
+
+[metadata]
+id = "saas-pricing-ui"
+name = "SaaS Pricing & Plan Comparison UI"
+description = "Design and build a self-contained single-page SaaS pricing & comparison page evaluated via Blind Arena and human/LLM observations."
+tags = ["ui", "frontend", "subjective", "blind-arena"]
+difficulty = "medium"
+author = "PrismBench Examples"
+
+[agent]
+timeout_sec = 300

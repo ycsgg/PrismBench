@@ -715,3 +715,194 @@ func (m *modeBFakeExec) Run(ctx context.Context, args ...string) (string, string
 	}
 	return m.inner.Run(ctx, args...)
 }
+
+func TestCollectDeliverablesWebPreviewAndFallback(t *testing.T) {
+	trialDir := t.TempDir()
+	wsDir := filepath.Join(trialDir, "workspace")
+	logsDir := filepath.Join(trialDir, "logs")
+	_ = os.MkdirAll(filepath.Join(wsDir, "assets"), 0o755)
+	_ = os.MkdirAll(logsDir, 0o755)
+
+	_ = os.WriteFile(filepath.Join(wsDir, "index.html"), []byte("<html><link rel='stylesheet' href='assets/style.css'><h1>Pricing</h1></html>"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "assets", "style.css"), []byte("body { font-family: sans-serif; }"), 0o644)
+	_ = os.WriteFile(filepath.Join(logsDir, "harness.log"), []byte("Finished building pricing page.\n"), 0o644)
+
+	bench := &domain.Asset{
+		ID:   "saas-pricing-ui",
+		Kind: domain.AssetKindBenchmark,
+		Spec: map[string]any{
+			"prism_toml": map[string]any{
+				"deliverables": map[string]any{
+					"items": []any{
+						map[string]any{"name": "pricing_page", "kind": "web_preview", "path": "index.html", "root": "."},
+					},
+				},
+			},
+		},
+	}
+
+	dlvs, err := CollectDeliverables(trialDir, wsDir, logsDir, "job_ui", "tr_ui_01", bench)
+	if err != nil {
+		t.Fatalf("CollectDeliverables: %v", err)
+	}
+	if len(dlvs) != 2 {
+		t.Fatalf("expected 2 deliverables (pricing_page + agent_output.txt), got %+v", dlvs)
+	}
+	if dlvs[0].Kind != "web_preview" || dlvs[0].PreviewURL != "/previews/tr_ui_01/index.html" {
+		t.Fatalf("unexpected web_preview deliverable: %+v", dlvs[0])
+	}
+	// Verify sibling CSS asset was copied for iframe relative links
+	if _, err := os.Stat(filepath.Join(trialDir, "deliverables", "assets", "style.css")); err != nil {
+		t.Fatalf("expected sibling assets/style.css copied into deliverables: %v", err)
+	}
+	if dlvs[1].Kind != "text" || !strings.Contains(dlvs[1].InlineText, "Finished building pricing page.") {
+		t.Fatalf("unexpected agent_output deliverable: %+v", dlvs[1])
+	}
+}
+
+func TestResolveReviewerLLMAsset(t *testing.T) {
+	t.Setenv("REVIEWER_SECRET_KEY", "sk-rev-123")
+	ndCfg := &NetDockConfig{
+		ReviewerLLM: &ReviewerLLMConfig{
+			ModelAssetID: "deepseek-flash",
+		},
+	}
+	env := ResolveReviewerLLMAsset(context.Background(), ndCfg, func(_ context.Context, kind, id string) (*domain.Asset, error) {
+		if kind == domain.AssetKindModel && id == "deepseek-flash" {
+			return &domain.Asset{
+				ID: id,
+				Spec: map[string]any{
+					"base_url":       "http://host.docker.internal:3425/v1",
+					"api_key_env":    "REVIEWER_SECRET_KEY",
+					"upstream_model": "dpsk-modelhub/deepseek-flash",
+				},
+			}, nil
+		}
+		return nil, nil
+	})
+	if ndCfg.ReviewerLLM.BaseURL != "http://host.docker.internal:3425/v1" || ndCfg.ReviewerLLM.Model != "dpsk-modelhub/deepseek-flash" {
+		t.Fatalf("expected reviewer_llm resolved from model asset, got %+v", ndCfg.ReviewerLLM)
+	}
+	if len(env) != 1 || env[0] != "REVIEWER_SECRET_KEY=sk-rev-123" {
+		t.Fatalf("expected secret env for netdock reviewer, got %v", env)
+	}
+}
+
+func TestDockerTrialRunnerSingleModeLayerOnlyAndSubjectiveTask(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.OpenSQLite(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	art, err := store.NewArtifactStore(filepath.Join(dir, "runs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Subjective task directory (NO tests/test.sh, NO environment/Dockerfile)
+	taskDir := filepath.Join(dir, "tasks", "saas-pricing-ui")
+	_ = os.MkdirAll(taskDir, 0o755)
+	_ = os.WriteFile(filepath.Join(taskDir, "task.toml"), []byte("version = \"1.0\"\n[metadata]\nid = \"saas-pricing-ui\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "prism.toml"), []byte("[[deliverables.items]]\nname = \"pricing_page\"\nkind = \"web_preview\"\npath = \"index.html\"\nroot = \".\"\n"), 0o644)
+
+	ctx := context.Background()
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID:   "deepseek-flash",
+		Kind: domain.AssetKindModel,
+		Spec: map[string]any{"provider": "magpie", "upstream_protocol": "openai_chat", "base_url": "http://host.docker.internal:3425/v1", "api_key": "magpie"},
+	})
+	// Single-mode layer-only harness (NO spec.image!)
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID:   "layer-only-codex",
+		Kind: domain.AssetKindHarness,
+		Spec: map[string]any{
+			"layer_image":   "prismbench/harness-layer-codex:local",
+			"layer_mount":   "/opt/prism-harness",
+			"layer_bin_dir": "/opt/prism-harness/bin",
+			"model_binding": map[string]any{
+				"protocol":     "openai_responses",
+				"base_url_env": "OPENAI_BASE_URL",
+				"api_key_env":  "OPENAI_API_KEY",
+				"model_env":    "OPENAI_MODEL",
+			},
+			"invoke_cmd": []any{"codex", "exec", "{{instruction}}"},
+		},
+	})
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID:         "saas-pricing-ui",
+		Kind:       domain.AssetKindBenchmark,
+		SourcePath: taskDir,
+		Spec: map[string]any{
+			"instruction": "Build pricing page",
+			"prism_toml": map[string]any{
+				"deliverables": map[string]any{
+					"items": []any{map[string]any{"name": "pricing_page", "kind": "web_preview", "path": "index.html", "root": "."}},
+				},
+			},
+		},
+	})
+
+	trialDir := art.TrialDir("job_subj", "tr_subj")
+	fx := &fakeDockerExec{
+		onRunCalled: func(args []string) {
+			if len(args) > 0 && args[0] == "run" && strings.Contains(strings.Join(args, " "), "prism-tr_subj-harness") {
+				_ = os.WriteFile(filepath.Join(trialDir, "workspace", "index.html"), []byte("<html><body>Pricing UI</body></html>"), 0o644)
+			}
+		},
+	}
+	healthClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"status":"ok"}`))}, nil
+		}),
+	}
+	runner := NewDockerTrialRunner(DockerRunnerConfig{
+		Store:               st,
+		Artifacts:           art,
+		DataDir:             dir,
+		WorkspaceDir:        dir,
+		Docker:              docker.NewClientWithExecutor(fx),
+		SidecarReadyTimeout: 2 * time.Second,
+		HealthCheckClient:   healthClient,
+	})
+
+	trial := &domain.Trial{
+		ID:          "tr_subj",
+		JobID:       "job_subj",
+		ArtifactDir: trialDir,
+		Axes: map[string]string{
+			domain.AssetKindModel:      "deepseek-flash",
+			domain.AssetKindHarness:    "layer-only-codex",
+			domain.AssetKindNetProfile: "offline",
+			domain.AssetKindBenchmark:  "saas-pricing-ui",
+		},
+	}
+
+	res, err := runner.RunTrial(ctx, &domain.Job{ID: "job_subj"}, trial, nil)
+	if err != nil {
+		t.Fatalf("RunTrial subjective: %v", err)
+	}
+	if res.Reward == nil || res.Reward.Status != "pending_evaluation" {
+		t.Fatalf("expected pending_evaluation reward for subjective task without test.sh, got %+v", res.Reward)
+	}
+	if len(res.Deliverables) == 0 || res.Deliverables[0].Kind != "web_preview" {
+		t.Fatalf("expected web_preview deliverable collected, got %+v", res.Deliverables)
+	}
+
+	// Verify writable harness-state mount + default debian:bookworm-slim base image
+	sawStateMount, sawDefaultBase := false, false
+	for _, call := range fx.calls {
+		joined := strings.Join(call, " ")
+		if call[0] == "run" && strings.Contains(joined, "prism-tr_subj-harness") {
+			if strings.Contains(joined, "harness-state:/run/prism-harness-home:rw") {
+				sawStateMount = true
+			}
+			if strings.Contains(joined, "debian:bookworm-slim") {
+				sawDefaultBase = true
+			}
+		}
+	}
+	if !sawStateMount || !sawDefaultBase {
+		t.Fatalf("expected writable harness-state mount (%v) and debian:bookworm-slim base (%v)", sawStateMount, sawDefaultBase)
+	}
+}

@@ -28,6 +28,7 @@ type TrialRunResult struct {
 	ToolCalls           int
 	NetRequests         int
 	PostSearchAbandoned bool
+	Deliverables        []domain.Deliverable
 }
 
 // TrialRunner is the minimal pluggable execution seam for PrismBench.
@@ -99,7 +100,7 @@ func (s *Scheduler) Enqueue(job *domain.Job, trials []domain.Trial) {
 			delete(s.cancels, jobCopy.ID)
 			s.mu.Unlock()
 		}()
-		s.executeJob(ctx, &jobCopy, trialsCopy, runner)
+		s.executeJob(ctx, cancel, &jobCopy, trialsCopy, runner)
 	}()
 }
 
@@ -131,7 +132,7 @@ func (s *Scheduler) Wait() {
 	s.wg.Wait()
 }
 
-func (s *Scheduler) executeJob(ctx context.Context, job *domain.Job, trials []domain.Trial, runner TrialRunner) {
+func (s *Scheduler) executeJob(ctx context.Context, jobCancel context.CancelFunc, job *domain.Job, trials []domain.Trial, runner TrialRunner) {
 	bg := context.Background()
 	now := time.Now().UTC()
 	job.Status = domain.StatusRunning
@@ -160,6 +161,44 @@ func (s *Scheduler) executeJob(ctx context.Context, job *domain.Job, trials []do
 		concurrency = 1
 	}
 
+	var budgetMu sync.Mutex
+	budgetExceededReason := ""
+	checkJobBudget := func(updated *domain.Job) {
+		if updated == nil || job.Manifest == nil {
+			return
+		}
+		jb := job.Manifest.JobBudget
+		if jb.TotalMaxTokens <= 0 && jb.TotalMaxCost <= 0 {
+			return
+		}
+		var reason string
+		totalTokens := updated.TotalInputTokens + updated.TotalOutputTokens
+		if jb.TotalMaxTokens > 0 && totalTokens >= jb.TotalMaxTokens {
+			reason = fmt.Sprintf("job_budget_exceeded: total_tokens %d >= %d", totalTokens, jb.TotalMaxTokens)
+		} else if jb.TotalMaxCost > 0 && updated.TotalCostNative >= jb.TotalMaxCost {
+			cur := updated.Currency
+			if cur == "" {
+				cur = jb.Currency
+			}
+			reason = fmt.Sprintf("job_budget_exceeded: total_cost %.4f >= %.4f %s", updated.TotalCostNative, jb.TotalMaxCost, strings.TrimSpace(cur))
+		}
+		if reason == "" {
+			return
+		}
+		budgetMu.Lock()
+		first := budgetExceededReason == ""
+		if first {
+			budgetExceededReason = strings.TrimSpace(reason)
+		}
+		budgetMu.Unlock()
+		if first {
+			updated.Error = strings.TrimSpace(reason)
+			_ = s.store.UpdateJob(bg, updated)
+			s.bus.Publish(job.ID, "job.updated", *updated)
+			jobCancel()
+		}
+	}
+
 	sem := make(chan struct{}, concurrency)
 	var trialWG sync.WaitGroup
 
@@ -181,7 +220,7 @@ func (s *Scheduler) executeJob(ctx context.Context, job *domain.Job, trials []do
 				return
 			}
 
-			s.runSingleTrial(ctx, job, &trial, runner)
+			s.runSingleTrial(ctx, job, &trial, runner, checkJobBudget)
 		}(tr)
 	}
 
@@ -193,7 +232,13 @@ func (s *Scheduler) executeJob(ctx context.Context, job *domain.Job, trials []do
 	}
 	fin := time.Now().UTC()
 	refreshed.FinishedAt = &fin
-	if ctx.Err() != nil {
+	budgetMu.Lock()
+	bReason := budgetExceededReason
+	budgetMu.Unlock()
+	if bReason != "" {
+		refreshed.Error = bReason
+		refreshed.Status = domain.StatusCancelled
+	} else if ctx.Err() != nil {
 		refreshed.Status = domain.StatusCancelled
 	} else if refreshed.FailedTrials > 0 && refreshed.FailedTrials == refreshed.TotalTrials {
 		refreshed.Status = domain.StatusFailed
@@ -212,7 +257,7 @@ func (s *Scheduler) markTrialCancelled(ctx context.Context, jobID string, trial 
 	s.bus.Publish(jobID, "trial.updated", *trial)
 }
 
-func (s *Scheduler) runSingleTrial(ctx context.Context, job *domain.Job, trial *domain.Trial, runner TrialRunner) {
+func (s *Scheduler) runSingleTrial(ctx context.Context, job *domain.Job, trial *domain.Trial, runner TrialRunner, onSummary func(*domain.Job)) {
 	bg := context.Background()
 	start := time.Now().UTC()
 	trial.Status = domain.StatusRunning
@@ -258,6 +303,36 @@ func (s *Scheduler) runSingleTrial(ctx context.Context, job *domain.Job, trial *
 			trial.NetRequests = res.NetRequests
 			trial.PostSearchAbandoned = res.PostSearchAbandoned
 			_ = s.artifacts.WriteReward(job.ID, trial.ID, res.Reward)
+
+			// Persist collected deliverables to SQLite
+			for i := range res.Deliverables {
+				dlv := res.Deliverables[i]
+				if dlv.TrialID == "" {
+					dlv.TrialID = trial.ID
+				}
+				if dlv.JobID == "" {
+					dlv.JobID = job.ID
+				}
+				_ = s.store.CreateDeliverable(bg, &dlv)
+			}
+
+			// Automatic script observation whenever Harbor tests/test.sh produces a Reward
+			if res.Reward != nil && res.Reward.Status != "pending_evaluation" && res.Reward.Extra != nil {
+				if grader, _ := res.Reward.Extra["grader"].(string); grader == "harbor_isolated" {
+					passed := res.Reward.Passed
+					score := res.Reward.Score
+					_ = s.store.CreateObservation(bg, &domain.Observation{
+						TrialID:   trial.ID,
+						JobID:     job.ID,
+						Source:    "script",
+						JudgeID:   "harbor-test-sh",
+						Passed:    &passed,
+						Score:     &score,
+						Metrics:   res.Reward.Breakdown,
+						Rationale: res.Reward.VerifierOutput,
+					})
+				}
+			}
 		}
 	}
 
@@ -266,6 +341,9 @@ func (s *Scheduler) runSingleTrial(ctx context.Context, job *domain.Job, trial *
 
 	if updatedJob, err := s.store.RecalculateJobSummary(bg, job.ID); err == nil && updatedJob != nil {
 		s.bus.Publish(job.ID, "job.updated", *updatedJob)
+		if onSummary != nil {
+			onSummary(updatedJob)
+		}
 	}
 }
 

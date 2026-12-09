@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -378,5 +379,204 @@ compose:
 		if len(tr.Mounted["toolset"]) != 2 || tr.Mounted["toolset"][0] != "web-tools" || tr.Mounted["toolset"][1] != "reverse-tools" {
 			t.Fatalf("expected Mounted[toolset] persisted through SQLite, got %+v", tr.Mounted)
 		}
+	}
+}
+
+func TestJobBudgetEnforcementCancelsRemainingTrials(t *testing.T) {
+	srv, sched, cleanup := newTestServer(t, 5*time.Millisecond)
+	defer cleanup()
+	h := srv.Handler()
+
+	// Concurrency=1 so after trial 1 exceeds total_max_tokens=1000, remaining trials cancel!
+	expYAML := `
+version: "0.2"
+name: "job-budget-limit-test"
+concurrency: 1
+job_budget:
+  total_max_tokens: 1000
+sweep:
+  model: ["claude-sonnet-4-5"]
+  benchmark: ["t1", "t2", "t3", "t4"]
+`
+	payload, _ := json.Marshal(map[string]any{"yaml": expYAML, "mode": "dry_run"})
+	rec := doReq(h, http.MethodPost, "/api/v1/jobs", bytes.NewReader(payload), "application/json")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create job status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+	sched.Wait()
+
+	rec2 := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID, nil, "")
+	var detail struct {
+		Job    *domain.Job    `json:"job"`
+		Trials []domain.Trial `json:"trials"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(detail.Job.Error, "job_budget_exceeded") {
+		t.Fatalf("expected job_budget_exceeded error on job, got status=%s err=%q", detail.Job.Status, detail.Job.Error)
+	}
+	cancelled := 0
+	for _, tr := range detail.Trials {
+		if tr.Status == domain.StatusCancelled {
+			cancelled++
+		}
+	}
+	if cancelled == 0 {
+		t.Fatalf("expected remaining trials cancelled after job budget exceeded, got trials=%+v", detail.Trials)
+	}
+}
+
+func TestDeliverablesPreviewsObservationsAndBlindArenaFlow(t *testing.T) {
+	srv, sched, cleanup := newTestServer(t, 1*time.Millisecond)
+	defer cleanup()
+	h := srv.Handler()
+
+	expYAML := `
+version: "0.2"
+name: "arena-ui-test"
+sweep:
+  model: ["model-a", "model-b", "model-c"]
+  benchmark: ["saas-pricing-ui"]
+`
+	payload, _ := json.Marshal(map[string]any{"yaml": expYAML, "mode": "dry_run"})
+	rec := doReq(h, http.MethodPost, "/api/v1/jobs", bytes.NewReader(payload), "application/json")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create job: %d %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		ID     string         `json:"id"`
+		Trials []domain.Trial `json:"trials"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+	sched.Wait()
+
+	// Seed deliverables on disk + SQLite for each trial
+	for _, tr := range created.Trials {
+		delivDir := filepath.Join(srv.artifacts.TrialDir(created.ID, tr.ID), "deliverables")
+		_ = os.MkdirAll(delivDir, 0o755)
+		_ = os.WriteFile(filepath.Join(delivDir, "index.html"), []byte("<h1>"+tr.ID+"</h1>"), 0o644)
+		_ = srv.store.CreateDeliverable(context.Background(), &domain.Deliverable{
+			TrialID:    tr.ID,
+			JobID:      created.ID,
+			Name:       "pricing_page",
+			Kind:       "web_preview",
+			Path:       "index.html",
+			MIME:       "text/html; charset=utf-8",
+			SizeBytes:  20,
+			PreviewURL: "/previews/" + tr.ID + "/index.html",
+		})
+	}
+
+	// 1. Preview endpoint with CSP + nosniff + traversal rejection
+	t0 := created.Trials[0]
+	prevRec := doReq(h, http.MethodGet, "/previews/"+t0.ID+"/index.html", nil, "")
+	if prevRec.Code != http.StatusOK || !strings.Contains(prevRec.Body.String(), t0.ID) {
+		t.Fatalf("preview failed: %d %s", prevRec.Code, prevRec.Body.String())
+	}
+	if prevRec.Header().Get("X-Content-Type-Options") != "nosniff" || !strings.Contains(prevRec.Header().Get("Content-Security-Policy"), "connect-src 'none'") {
+		t.Fatalf("missing preview security headers: %+v", prevRec.Header())
+	}
+	travRec := doReq(h, http.MethodGet, "/previews/"+t0.ID+"/%2e%2e/reward.json", nil, "")
+	if travRec.Code != http.StatusBadRequest && travRec.Code != http.StatusForbidden {
+		t.Fatalf("expected encoded traversal rejected (400/403), got %d %s", travRec.Code, travRec.Body.String())
+	}
+	rawTravRec := doReq(h, http.MethodGet, "/previews/"+t0.ID+"/../reward.json", nil, "")
+	if rawTravRec.Code == http.StatusOK {
+		t.Fatalf("expected raw traversal blocked, got 200")
+	}
+
+	// 2. Deliverables & Observations endpoints
+	dlvRec := doReq(h, http.MethodGet, "/api/v1/trials/"+t0.ID+"/deliverables", nil, "")
+	if dlvRec.Code != http.StatusOK || !strings.Contains(dlvRec.Body.String(), "pricing_page") {
+		t.Fatalf("list deliverables failed: %d %s", dlvRec.Code, dlvRec.Body.String())
+	}
+	obsBody := `{"source":"human","judge_id":"reviewer-1","passed":true,"score":0.9,"metrics":{"visual_polish":0.95},"rationale":"Clean toggle"}`
+	obsPost := doReq(h, http.MethodPost, "/api/v1/trials/"+t0.ID+"/observations", strings.NewReader(obsBody), "application/json")
+	if obsPost.Code != http.StatusCreated {
+		t.Fatalf("create observation failed: %d %s", obsPost.Code, obsPost.Body.String())
+	}
+	obsList := doReq(h, http.MethodGet, "/api/v1/trials/"+t0.ID+"/observations", nil, "")
+	if obsList.Code != http.StatusOK || !strings.Contains(obsList.Body.String(), "Clean toggle") {
+		t.Fatalf("list observations failed: %d %s", obsList.Code, obsList.Body.String())
+	}
+
+	// 3. Single-blind Arena Next (must NOT leak axes, group_key, or model_slots!)
+	nextRec := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID+"/arena/next?mode=pairwise", nil, "")
+	if nextRec.Code != http.StatusOK {
+		t.Fatalf("arena next failed: %d %s", nextRec.Code, nextRec.Body.String())
+	}
+	rawNext := nextRec.Body.String()
+	if strings.Contains(rawNext, `"group_key"`) || strings.Contains(rawNext, `"axes"`) || strings.Contains(rawNext, `"model_slots"`) || strings.Contains(rawNext, "model-a") {
+		t.Fatalf("BLIND VIOLATION: arena/next leaked identity fields: %s", rawNext)
+	}
+	var arenaNext domain.ArenaNextResponse
+	if err := json.Unmarshal(nextRec.Body.Bytes(), &arenaNext); err != nil {
+		t.Fatal(err)
+	}
+	if len(arenaNext.Candidates) != 2 || arenaNext.RemainingPairs != 3 {
+		t.Fatalf("unexpected arena next response: %+v", arenaNext)
+	}
+
+	// 4. Submit pairwise comparison + verify reveal & JSONL persistence
+	cmpPayload, _ := json.Marshal(map[string]any{
+		"mode":       "pairwise",
+		"judge_kind": "human",
+		"judge_id":   "reviewer-1",
+		"blind":      true,
+		"trial_a_id": created.Trials[0].ID,
+		"trial_b_id": created.Trials[1].ID,
+		"winner":     "a",
+		"rationale":  "Better responsive table",
+	})
+	cmpRec := doReq(h, http.MethodPost, "/api/v1/jobs/"+created.ID+"/comparisons", bytes.NewReader(cmpPayload), "application/json")
+	if cmpRec.Code != http.StatusCreated {
+		t.Fatalf("create comparison failed: %d %s", cmpRec.Code, cmpRec.Body.String())
+	}
+	var cmpResp struct {
+		Comparison domain.Comparison         `json:"comparison"`
+		Revealed   map[string]map[string]any `json:"revealed"`
+	}
+	if err := json.Unmarshal(cmpRec.Body.Bytes(), &cmpResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(cmpResp.Revealed) != 2 || cmpResp.Revealed[created.Trials[0].ID]["group_key"] == "" {
+		t.Fatalf("expected revealed identities after comparison, got %+v", cmpResp.Revealed)
+	}
+
+	// Submit a ranking comparison across all 3 trials
+	rankPayload, _ := json.Marshal(map[string]any{
+		"mode":       "ranking",
+		"judge_kind": "human",
+		"blind":      true,
+		"ranking":    []string{created.Trials[0].ID, created.Trials[1].ID, created.Trials[2].ID},
+	})
+	rankRec := doReq(h, http.MethodPost, "/api/v1/jobs/"+created.ID+"/comparisons", bytes.NewReader(rankPayload), "application/json")
+	if rankRec.Code != http.StatusCreated {
+		t.Fatalf("create ranking comparison failed: %d %s", rankRec.Code, rankRec.Body.String())
+	}
+
+	// 5. Leaderboard Elo ordering + Ablation Elo merge
+	lbRec := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID+"/arena/leaderboard", nil, "")
+	if lbRec.Code != http.StatusOK {
+		t.Fatalf("leaderboard failed: %d %s", lbRec.Code, lbRec.Body.String())
+	}
+	var lb domain.ArenaLeaderboard
+	if err := json.Unmarshal(lbRec.Body.Bytes(), &lb); err != nil {
+		t.Fatal(err)
+	}
+	if lb.TotalComparisons != 2 || len(lb.Entries) != 3 || lb.Entries[0].Elo <= 1500 {
+		t.Fatalf("unexpected leaderboard: %+v", lb)
+	}
+
+	ablRec := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID+"/ablation", nil, "")
+	var abl domain.AblationReport
+	_ = json.Unmarshal(ablRec.Body.Bytes(), &abl)
+	if len(abl.Groups) != 3 || abl.Groups[0].Elo == nil || abl.Groups[0].ArenaMatches == 0 {
+		t.Fatalf("expected Elo and ArenaMatches populated on ablation groups, got %+v", abl.Groups)
 	}
 }

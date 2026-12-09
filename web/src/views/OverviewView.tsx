@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { AssetEnvelope, DockKind, Job, NavView } from '../types/prism';
 import { DOCK_ORDER } from '../data/dockMeta';
+import { formatNativeCost } from '../utils/apiClient';
 import { ContainerBlock } from '../components/ContainerBlock';
 import { useI18n } from '../i18n';
 
@@ -46,7 +47,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const totalTrials = jobs.reduce((acc, j) => acc + (j.total_trials || 0), 0);
   const completedTrials = jobs.reduce((acc, j) => acc + (j.completed_trials || 0), 0);
   const passedTrials = jobs.reduce((acc, j) => acc + (j.passed_trials || 0), 0);
-  const totalCost = jobs.reduce((acc, j) => acc + (j.total_cost_usd || 0), 0);
+  const totalCost = jobs.reduce(
+    (acc, j) => acc + (j.total_cost_native ?? j.total_cost_usd ?? 0),
+    0
+  );
+  const primaryCurrency = jobs.find((j) => j.currency)?.currency ?? 'USD';
   const totalInputTokens = jobs.reduce((acc, j) => acc + (j.total_input_tokens || 0), 0);
   const totalOutputTokens = jobs.reduce((acc, j) => acc + (j.total_output_tokens || 0), 0);
   const totalTokens = totalInputTokens + totalOutputTokens;
@@ -113,10 +118,12 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             <DollarSign className="w-4 h-4 text-blue-600 dark:text-blue-400" />
           </div>
           <div className="mt-2.5 flex items-baseline gap-2">
-            <span className="text-2xl font-bold font-mono tabular-nums">${avgCost.toFixed(4)}</span>
+            <span className="text-2xl font-bold font-mono tabular-nums">
+              {formatNativeCost(avgCost, primaryCurrency)}
+            </span>
           </div>
           <div className="mt-1.5 text-[12px] text-[var(--pb-text-muted)] tabular-nums">
-            {t.overview.kpiTotalCost}: ${totalCost.toFixed(4)}
+            {t.overview.kpiTotalCost}: {formatNativeCost(totalCost, primaryCurrency)}
           </div>
         </div>
 
@@ -216,7 +223,12 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                         {job.completed_trials > 0 ? `${passRate.toFixed(0)}%` : '—'})
                       </span>
                       <span>·</span>
-                      <span>${(job.total_cost_usd || 0).toFixed(4)}</span>
+                      <span>
+                        {formatNativeCost(
+                          job.total_cost_native ?? job.total_cost_usd,
+                          job.currency
+                        )}
+                      </span>
                       <span>·</span>
                       <span>
                         {(((job.total_input_tokens || 0) + (job.total_output_tokens || 0)) / 1000).toFixed(

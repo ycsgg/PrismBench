@@ -148,6 +148,60 @@ CREATE TABLE IF NOT EXISTS trials (
 );
 CREATE INDEX IF NOT EXISTS idx_trials_job_id ON trials(job_id);
 CREATE INDEX IF NOT EXISTS idx_trials_group_key ON trials(job_id, group_key);
+
+CREATE TABLE IF NOT EXISTS deliverables (
+	id          TEXT PRIMARY KEY,
+	trial_id    TEXT NOT NULL,
+	job_id      TEXT NOT NULL,
+	name        TEXT NOT NULL,
+	kind        TEXT NOT NULL DEFAULT 'file',
+	path        TEXT NOT NULL DEFAULT '',
+	mime        TEXT NOT NULL DEFAULT '',
+	size_bytes  INTEGER NOT NULL DEFAULT 0,
+	preview_url TEXT NOT NULL DEFAULT '',
+	inline_text TEXT NOT NULL DEFAULT '',
+	created_at  TEXT NOT NULL,
+	FOREIGN KEY (trial_id) REFERENCES trials(id) ON DELETE CASCADE,
+	FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_deliverables_trial_id ON deliverables(trial_id);
+CREATE INDEX IF NOT EXISTS idx_deliverables_job_id ON deliverables(job_id);
+
+CREATE TABLE IF NOT EXISTS observations (
+	id           TEXT PRIMARY KEY,
+	trial_id     TEXT NOT NULL,
+	job_id       TEXT NOT NULL,
+	source       TEXT NOT NULL DEFAULT 'script',
+	judge_id     TEXT NOT NULL DEFAULT '',
+	passed       INTEGER,
+	score        REAL,
+	metrics_json TEXT NOT NULL DEFAULT '{}',
+	rationale    TEXT NOT NULL DEFAULT '',
+	created_at   TEXT NOT NULL,
+	FOREIGN KEY (trial_id) REFERENCES trials(id) ON DELETE CASCADE,
+	FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_observations_trial_id ON observations(trial_id);
+CREATE INDEX IF NOT EXISTS idx_observations_job_id ON observations(job_id);
+
+CREATE TABLE IF NOT EXISTS comparisons (
+	id           TEXT PRIMARY KEY,
+	job_id       TEXT NOT NULL,
+	task_id      TEXT NOT NULL DEFAULT '',
+	mode         TEXT NOT NULL DEFAULT 'pairwise',
+	judge_kind   TEXT NOT NULL DEFAULT 'human',
+	judge_id     TEXT NOT NULL DEFAULT '',
+	blind        INTEGER NOT NULL DEFAULT 1,
+	trial_a_id   TEXT NOT NULL DEFAULT '',
+	trial_b_id   TEXT NOT NULL DEFAULT '',
+	winner       TEXT NOT NULL DEFAULT '',
+	ranking_json TEXT NOT NULL DEFAULT '[]',
+	rubric       TEXT NOT NULL DEFAULT '',
+	rationale    TEXT NOT NULL DEFAULT '',
+	created_at   TEXT NOT NULL,
+	FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_comparisons_job_id ON comparisons(job_id);
 `
 	if _, err := s.db.Exec(ddl); err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)
@@ -721,6 +775,25 @@ func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes [
 	}
 	overall.TotalCostNative = round4(overall.TotalCostNative)
 	overall.TotalCostUSD = round4(overall.TotalCostUSD)
+
+	// Populate Arena Elo / WinRate / ArenaMatches on AblationGroup when comparisons exist
+	if len(groupByAxes) == 0 {
+		if lb, lbErr := s.ComputeArenaLeaderboard(ctx, jobID); lbErr == nil && lb != nil && lb.TotalComparisons > 0 {
+			byGroup := make(map[string]domain.ArenaLeaderboardEntry, len(lb.Entries))
+			for _, e := range lb.Entries {
+				byGroup[e.GroupKey] = e
+			}
+			for i := range groups {
+				if e, ok := byGroup[groups[i].GroupKey]; ok && e.Matches > 0 {
+					elo := e.Elo
+					wr := e.WinRate
+					groups[i].Elo = &elo
+					groups[i].WinRate = &wr
+					groups[i].ArenaMatches = e.Matches
+				}
+			}
+		}
+	}
 
 	return &domain.AblationReport{
 		JobID:     job.ID,

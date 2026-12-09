@@ -26,8 +26,11 @@ import {
   type ExperimentConfig,
   type FormulaFactor,
   type HarnessModelSlot,
+  type NetFilterEngine,
+  type NetModulesConfig,
   type NetSwitches,
   type RunMode,
+  type TokenAccounting,
 } from '../types/prism';
 import { DOCK_META, DOCK_ORDER } from '../data/dockMeta';
 import {
@@ -36,7 +39,12 @@ import {
   isBySlotActive,
   serializeExperimentYaml,
 } from '../utils/compiler';
-import { getModelRoleMap, getNetProfileMode, getNetSwitches } from '../utils/apiClient';
+import {
+  formatNativeCost,
+  getDefaultNetModulesConfig,
+  getModelRoleMap,
+  getNetProfileMode,
+} from '../utils/apiClient';
 import { ContainerBlock, type SelectionState } from '../components/ContainerBlock';
 import { useI18n } from '../i18n';
 
@@ -146,14 +154,13 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
     const curr = config.sweep[kind];
     const nextList = curr.includes(id) ? curr.filter((x) => x !== id) : [...curr, id];
 
-    // If selecting a filtered_egress net_profile and net_modules not initialized yet, seed from its defaults
     let nextNetModules = config.net_modules;
     if (kind === 'net_profile') {
       const firstFiltered = nextList
         .map((nid) => catalog.net_profile.find((a) => a.id === nid))
         .find((a) => a && getNetProfileMode(a) === 'filtered_egress');
       if (firstFiltered && !nextNetModules) {
-        nextNetModules = getNetSwitches(firstFiltered);
+        nextNetModules = getDefaultNetModulesConfig(firstFiltered);
       } else if (!firstFiltered) {
         nextNetModules = undefined;
       }
@@ -169,14 +176,38 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
     });
   };
 
-  const toggleBuilderNetModule = (sw: keyof NetSwitches) => {
-    const base = effectiveNetModules;
+  const updateNetModules = (patch: Partial<NetModulesConfig>) => {
     onChangeConfig({
       ...config,
       net_modules: {
-        ...base,
-        [sw]: !base[sw],
+        ...effectiveNetModules,
+        ...patch,
       },
+    });
+  };
+
+  const toggleBuilderNetModule = (sw: keyof NetSwitches) => {
+    updateNetModules({ [sw]: !effectiveNetModules[sw] });
+  };
+
+  const setModuleEngine = (
+    field: 'time_cutoff_engine' | 'content_guard_engine',
+    engine: NetFilterEngine
+  ) => {
+    const defaultReviewerId =
+      effectiveNetModules.reviewer_llm?.model_asset_id || catalog.model[0]?.id || '';
+    updateNetModules({
+      [field]: engine,
+      ...(engine === 'llm' && !effectiveNetModules.reviewer_llm && defaultReviewerId
+        ? {
+            reviewer_llm: {
+              model_asset_id: defaultReviewerId,
+              model: defaultReviewerId,
+              reasoning_effort:
+                effectiveNetModules.reviewer_disable_thinking === false ? '' : 'none',
+            },
+          }
+        : {}),
     });
   };
 
@@ -322,16 +353,13 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
 
   const firstFilteredNet = selectedNets.find((n) => getNetProfileMode(n) === 'filtered_egress');
   const hasFilteredEgress = Boolean(firstFilteredNet);
-  const effectiveNetModules: NetSwitches =
-    config.net_modules ??
-    (firstFilteredNet
-      ? getNetSwitches(firstFilteredNet)
-      : {
-          domain_url_filter: false,
-          time_cutoff: false,
-          content_guard: false,
-          snapshot_cache: false,
-        });
+  const effectiveNetModules: NetModulesConfig =
+    config.net_modules ?? getDefaultNetModulesConfig(firstFilteredNet);
+
+  const usesReviewerLLM =
+    hasFilteredEgress &&
+    ((effectiveNetModules.time_cutoff && effectiveNetModules.time_cutoff_engine === 'llm') ||
+      (effectiveNetModules.content_guard && effectiveNetModules.content_guard_engine === 'llm'));
 
   const netLedState = hasFilteredEgress
     ? {
@@ -449,7 +477,8 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
           <div className="flex flex-wrap items-center gap-3 shrink-0">
             <div className="text-right font-mono text-[11.5px] tabular-nums">
               <div className="text-amber-700 dark:text-amber-400 font-semibold">
-                {t.builder.maxCeiling}: ${lock.estimated_max_cost_usd.toFixed(2)}
+                {t.builder.maxCeiling}:{' '}
+                {formatNativeCost(lock.estimated_max_cost, lock.currency, 2)}
               </div>
             </div>
 
@@ -965,9 +994,9 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
               </div>
             )}
 
-            {/* 4 Independent Anti-Contamination Switches when filtered_egress is selected */}
+            {/* 4 Independent Anti-Contamination Switches + rule | llm Engine & reviewer_llm */}
             {pickerDock === 'net_profile' && hasFilteredEgress && (
-              <div className="pt-3 border-t border-[var(--pb-border)] space-y-2.5">
+              <div className="pt-3 border-t border-[var(--pb-border)] space-y-3">
                 <div className="text-[12.5px] font-bold text-rose-800 dark:text-rose-300">
                   {t.builder.netModulesTitle}
                 </div>
@@ -982,38 +1011,132 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                   ).map((sw) => {
                     const on = effectiveNetModules[sw];
                     const copy = t.catalog.netSwitches[sw];
+                    const hasEngine = sw === 'time_cutoff' || sw === 'content_guard';
+                    const engineField =
+                      sw === 'time_cutoff' ? 'time_cutoff_engine' : 'content_guard_engine';
+                    const currentEngine =
+                      sw === 'time_cutoff'
+                        ? effectiveNetModules.time_cutoff_engine
+                        : effectiveNetModules.content_guard_engine;
+
                     return (
-                      <button
+                      <div
                         key={sw}
-                        type="button"
-                        onClick={() => toggleBuilderNetModule(sw)}
-                        className={`text-left rounded-lg border p-3 transition cursor-pointer ${
+                        className={`rounded-lg border p-3 transition space-y-2 ${
                           on
                             ? 'border-rose-500 bg-[#FFF1F2] dark:bg-rose-500/16'
                             : 'border-[var(--pb-border)] bg-white dark:bg-[#111827] hover:border-rose-300'
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[12.5px] font-semibold text-[var(--pb-text)]">
-                            {copy.label}
-                          </span>
-                          <span
-                            className={`inline-flex items-center w-9 h-5 rounded-full p-0.5 transition shrink-0 ${
-                              on
-                                ? 'bg-rose-600 justify-end'
-                                : 'bg-slate-300 dark:bg-slate-600 justify-start'
-                            }`}
-                          >
-                            <span className="w-4 h-4 rounded-full bg-white" />
-                          </span>
-                        </div>
-                        <p className="text-[11.5px] text-[var(--pb-text-muted)] mt-1 leading-relaxed">
-                          {copy.desc}
-                        </p>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleBuilderNetModule(sw)}
+                          className="w-full text-left cursor-pointer"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[12.5px] font-semibold text-[var(--pb-text)]">
+                              {copy.label}
+                            </span>
+                            <span
+                              className={`inline-flex items-center w-9 h-5 rounded-full p-0.5 transition shrink-0 ${
+                                on
+                                  ? 'bg-rose-600 justify-end'
+                                  : 'bg-slate-300 dark:bg-slate-600 justify-start'
+                              }`}
+                            >
+                              <span className="w-4 h-4 rounded-full bg-white" />
+                            </span>
+                          </div>
+                          <p className="text-[11.5px] text-[var(--pb-text-muted)] mt-1 leading-relaxed">
+                            {copy.desc}
+                          </p>
+                        </button>
+
+                        {/* Inline 2-option engine toggle (rule | llm ONLY — never hybrid) */}
+                        {hasEngine && on && (
+                          <div className="pt-2 border-t border-rose-200/80 dark:border-rose-800/70 flex items-center justify-between gap-2">
+                            <div className="inline-flex items-center rounded-md p-0.5 border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-900">
+                              <button
+                                type="button"
+                                onClick={() => setModuleEngine(engineField, 'rule')}
+                                className={`px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer transition ${
+                                  currentEngine === 'rule'
+                                    ? 'bg-rose-600 text-white'
+                                    : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+                                }`}
+                              >
+                                {t.builder.engineRule}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setModuleEngine(engineField, 'llm')}
+                                className={`px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer transition ${
+                                  currentEngine === 'llm'
+                                    ? 'bg-rose-600 text-white'
+                                    : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+                                }`}
+                              >
+                                {t.builder.engineLlm}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
                     );
                   })}
                 </div>
+
+                {/* Reviewer LLM Picker when either time_cutoff or content_guard uses llm */}
+                {usesReviewerLLM && (
+                  <div className="rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/30 p-3 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[12px] font-bold text-indigo-800 dark:text-indigo-300">
+                        {t.builder.reviewerModelLabel}:
+                      </span>
+                      <select
+                        value={
+                          effectiveNetModules.reviewer_llm?.model_asset_id ||
+                          catalog.model[0]?.id ||
+                          ''
+                        }
+                        onChange={(e) => {
+                          const mid = e.target.value;
+                          updateNetModules({
+                            reviewer_llm: {
+                              model_asset_id: mid,
+                              model: mid,
+                              reasoning_effort:
+                                effectiveNetModules.reviewer_disable_thinking === false
+                                  ? ''
+                                  : 'none',
+                            },
+                          });
+                        }}
+                        className="px-2.5 py-1 rounded-md border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-900 font-mono text-[12px] cursor-pointer"
+                      >
+                        {catalog.model.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name} ({m.id})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <label className="inline-flex items-center gap-2 text-[12px] font-medium text-[var(--pb-text-secondary)] cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={effectiveNetModules.reviewer_disable_thinking !== false}
+                        onChange={(e) =>
+                          updateNetModules({
+                            reviewer_disable_thinking: e.target.checked,
+                          })
+                        }
+                        className="rounded border-indigo-400 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <span>{t.builder.reviewerDisableThinking}</span>
+                    </label>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1119,78 +1242,176 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
               </div>
             </div>
 
-            <div className="surface-card rounded-xl p-4 space-y-3">
+            <div className="surface-card rounded-xl p-4 space-y-4">
               <div className="flex items-center gap-2 text-[13px] font-bold">
                 <Sliders className="w-4 h-4 text-blue-600 dark:text-blue-400" />
                 {t.builder.budgetTitle}
               </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-mono text-[11.5px] text-[var(--pb-text-muted)] mb-1">
-                    max_turns
-                  </label>
-                  <input
-                    type="number"
-                    value={config.budget.max_turns}
-                    onChange={(e) =>
-                      onChangeConfig({
-                        ...config,
-                        budget: { ...config.budget, max_turns: Number(e.target.value) || 10 },
-                      })
-                    }
-                    className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
-                  />
+
+              {/* Tier 1: Per-Trial Budget */}
+              <div className="space-y-2.5">
+                <div className="text-[12px] font-semibold text-blue-700 dark:text-blue-400">
+                  {t.builder.trialBudgetTitle}
                 </div>
-                <div>
-                  <label className="block font-mono text-[11.5px] text-[var(--pb-text-muted)] mb-1">
-                    max_tokens
-                  </label>
-                  <input
-                    type="number"
-                    step={10000}
-                    value={config.budget.max_tokens}
-                    onChange={(e) =>
-                      onChangeConfig({
-                        ...config,
-                        budget: { ...config.budget, max_tokens: Number(e.target.value) || 50000 },
-                      })
-                    }
-                    className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
-                  />
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
+                      {t.builder.maxTurnsLabel}
+                    </label>
+                    <input
+                      type="number"
+                      value={config.budget.max_turns}
+                      onChange={(e) =>
+                        onChangeConfig({
+                          ...config,
+                          budget: { ...config.budget, max_turns: Number(e.target.value) || 10 },
+                        })
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
+                      {t.builder.maxTokensLabel}
+                    </label>
+                    <input
+                      type="number"
+                      step={10000}
+                      value={config.budget.max_tokens}
+                      onChange={(e) =>
+                        onChangeConfig({
+                          ...config,
+                          budget: {
+                            ...config.budget,
+                            max_tokens: Number(e.target.value) || 50000,
+                          },
+                        })
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
+                      {t.builder.maxCostLabel} ({lock.currency})
+                    </label>
+                    <input
+                      type="number"
+                      step={0.5}
+                      value={config.budget.max_cost}
+                      onChange={(e) => {
+                        const v = Number(e.target.value) || 0;
+                        onChangeConfig({
+                          ...config,
+                          budget: { ...config.budget, max_cost: v, max_cost_usd: v },
+                        });
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
+                      {t.builder.wallTimeoutLabel}
+                    </label>
+                    <input
+                      type="number"
+                      step={60}
+                      value={config.budget.wall_timeout_sec}
+                      onChange={(e) =>
+                        onChangeConfig({
+                          ...config,
+                          budget: {
+                            ...config.budget,
+                            wall_timeout_sec: Number(e.target.value) || 300,
+                          },
+                        })
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label className="block font-mono text-[11.5px] text-[var(--pb-text-muted)] mb-1">
-                    max_cost_usd ($)
-                  </label>
-                  <input
-                    type="number"
-                    step={0.5}
-                    value={config.budget.max_cost_usd}
-                    onChange={(e) =>
-                      onChangeConfig({
-                        ...config,
-                        budget: { ...config.budget, max_cost_usd: Number(e.target.value) || 1.0 },
-                      })
-                    }
-                    className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
-                  />
+
+                {/* Token Accounting Toggle */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <span className="text-[11.5px] text-[var(--pb-text-muted)]">
+                    {t.builder.tokenAccountingLabel}
+                  </span>
+                  <div className="inline-flex items-center rounded-md p-0.5 border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)]">
+                    {(
+                      [
+                        { id: 'total' as TokenAccounting, label: t.builder.accountingTotal },
+                        { id: 'billable' as TokenAccounting, label: t.builder.accountingBillable },
+                      ]
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() =>
+                          onChangeConfig({
+                            ...config,
+                            budget: { ...config.budget, token_accounting: opt.id },
+                          })
+                        }
+                        className={`px-2 py-0.5 rounded text-[11.5px] font-semibold cursor-pointer transition ${
+                          config.budget.token_accounting === opt.id
+                            ? 'bg-blue-600 text-white'
+                            : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-                <div>
-                  <label className="block font-mono text-[11.5px] text-[var(--pb-text-muted)] mb-1">
-                    wall_timeout_sec
-                  </label>
-                  <input
-                    type="number"
-                    step={60}
-                    value={config.budget.wall_timeout_sec}
-                    onChange={(e) =>
-                      onChangeConfig({
-                        ...config,
-                        budget: { ...config.budget, wall_timeout_sec: Number(e.target.value) || 300 },
-                      })
-                    }
-                    className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
-                  />
+              </div>
+
+              {/* Tier 2: Job Total Budget */}
+              <div className="pt-3 border-t border-[var(--pb-border)] space-y-2.5">
+                <div className="text-[12px] font-semibold text-slate-700 dark:text-slate-300">
+                  {t.builder.jobBudgetTitle}
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
+                      {t.builder.jobMaxTokensLabel}
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step={50000}
+                      value={config.job_budget.total_max_tokens}
+                      onChange={(e) =>
+                        onChangeConfig({
+                          ...config,
+                          job_budget: {
+                            ...config.job_budget,
+                            total_max_tokens: Math.max(0, Number(e.target.value) || 0),
+                          },
+                        })
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
+                      {t.builder.jobMaxCostLabel} ({lock.currency})
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step={1}
+                      value={config.job_budget.total_max_cost}
+                      onChange={(e) =>
+                        onChangeConfig({
+                          ...config,
+                          job_budget: {
+                            ...config.job_budget,
+                            total_max_cost: Math.max(0, Number(e.target.value) || 0),
+                          },
+                        })
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums"
+                    />
+                  </div>
                 </div>
               </div>
             </div>
@@ -1409,7 +1630,8 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                       cartesian_total: lock.cartesian_total,
                       excluded_count: lock.excluded_count,
                       trial_count: lock.trial_count,
-                      estimated_max_cost_usd: lock.estimated_max_cost_usd,
+                      estimated_max_cost: lock.estimated_max_cost,
+                      currency: lock.currency,
                       resolved_asset_digests: lock.resolved_asset_digests,
                       trials_preview: lock.trials.slice(0, 4),
                     },

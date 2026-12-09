@@ -184,6 +184,7 @@ type ToolStripConfig struct {
 type BudgetConfig struct {
 	MaxTurns            int     `yaml:"max_turns" json:"max_turns"`
 	MaxTokens           int     `yaml:"max_tokens" json:"max_tokens"`
+	TokenAccounting     string  `yaml:"token_accounting,omitempty" json:"token_accounting,omitempty"` // "total" (default) | "billable"
 	MaxCost             float64 `yaml:"max_cost,omitempty" json:"max_cost,omitempty"`
 	MaxCostUSD          float64 `yaml:"max_cost_usd,omitempty" json:"max_cost_usd,omitempty"`
 	WallTimeoutSec      int     `yaml:"wall_timeout_sec" json:"wall_timeout_sec"`

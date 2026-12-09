@@ -1,16 +1,43 @@
 import { DOCK_ORDER } from '../data/dockMeta';
 import type {
+  ArenaLeaderboard,
+  ArenaNextResponse,
   AssetEnvelope,
+  ComparisonRecord,
+  Deliverable,
   DisplayTrialStatus,
   DockKind,
   HarnessModelSlot,
   Job,
+  ModelPricing,
   NetMode,
+  NetModulesConfig,
   NetSwitches,
+  Observation,
   RunMode,
+  SubmitComparisonResponse,
   TraceEvent,
   Trial,
 } from '../types/prism';
+
+// =========================================================================
+// Native Currency Formatter (Layer 1)
+// =========================================================================
+
+export function formatNativeCost(
+  cost?: number | null,
+  currency?: string | null,
+  decimals = 4
+): string {
+  const val = typeof cost === 'number' && !Number.isNaN(cost) ? cost : 0;
+  const fixed = val.toFixed(decimals);
+  const cur = (currency ?? '').trim().toUpperCase();
+  if (!cur || cur === 'USD') return `$${fixed}`;
+  if (cur === 'CNY' || cur === 'RMB') return `¥${fixed}`;
+  if (cur === 'EUR') return `€${fixed}`;
+  if (cur === 'GBP') return `£${fixed}`;
+  return `${fixed} ${cur}`;
+}
 
 // =========================================================================
 // REST + SSE Client for Live prismd (/api/v1/*)
@@ -50,14 +77,6 @@ export async function fetchAllAssets(): Promise<Record<DockKind, AssetEnvelope[]
   return grouped;
 }
 
-export async function updateAsset(asset: AssetEnvelope): Promise<AssetEnvelope> {
-  return apiJson<AssetEnvelope>(`/api/v1/assets/${encodeURIComponent(asset.kind)}/${encodeURIComponent(asset.id)}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(asset),
-  });
-}
-
 export async function fetchJobs(): Promise<Job[]> {
   const data = await apiJson<{ items?: Job[] }>('/api/v1/jobs');
   return data.items ?? [];
@@ -72,6 +91,8 @@ export interface JobDetailResponse {
     passed_trials: number;
     failed_trials: number;
     pass_rate: number;
+    total_cost_native?: number;
+    currency?: string;
     total_cost_usd: number;
     total_input_tokens: number;
     total_output_tokens: number;
@@ -119,6 +140,116 @@ export function downloadTrialAtif(trialId: string): void {
   document.body.appendChild(anchor);
   anchor.click();
   document.body.removeChild(anchor);
+}
+
+// =========================================================================
+// Layer 7: Deliverables, Observations & Blind Arena API
+// =========================================================================
+
+export async function getTrialDeliverables(trialId: string): Promise<Deliverable[]> {
+  const data = await apiJson<{ items?: Deliverable[] }>(
+    `/api/v1/trials/${encodeURIComponent(trialId)}/deliverables`
+  );
+  return data.items ?? [];
+}
+
+export async function getTrialObservations(trialId: string): Promise<Observation[]> {
+  const data = await apiJson<{ items?: Observation[] }>(
+    `/api/v1/trials/${encodeURIComponent(trialId)}/observations`
+  );
+  return data.items ?? [];
+}
+
+export async function createTrialObservation(
+  trialId: string,
+  payload: {
+    source?: string;
+    grader?: string;
+    score: number;
+    passed: boolean;
+    rationale?: string;
+  }
+): Promise<Observation> {
+  const res = await apiJson<Observation | { observation: Observation }>(
+    `/api/v1/trials/${encodeURIComponent(trialId)}/observations`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: 'human', ...payload }),
+    }
+  );
+  if ('observation' in res && res.observation) return res.observation;
+  return res as Observation;
+}
+
+export async function getArenaNext(
+  jobId: string,
+  mode: 'pairwise' | 'ranking',
+  taskId?: string,
+  count?: number
+): Promise<ArenaNextResponse> {
+  const params = new URLSearchParams({ mode });
+  if (taskId) params.set('task_id', taskId);
+  if (count && count > 0) params.set('count', String(count));
+  const raw = await apiJson<Record<string, unknown>>(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/arena/next?${params.toString()}`
+  );
+  const candidates = Array.isArray(raw.candidates)
+    ? (raw.candidates as ArenaNextResponse['candidates'])
+    : [];
+  return {
+    job_id: asString(raw.job_id, jobId),
+    mode: (asString(raw.mode, mode) as 'pairwise' | 'ranking'),
+    task_id: asString(raw.task_id),
+    task_name: asString(raw.task_name) || undefined,
+    instruction: asString(raw.instruction) || undefined,
+    session_token: asString(raw.session_token) || undefined,
+    candidates,
+    remaining_pairs:
+      typeof raw.remaining_pairs === 'number' ? raw.remaining_pairs : undefined,
+    message: asString(raw.message) || undefined,
+  };
+}
+
+export async function submitComparison(
+  jobId: string,
+  payload: Record<string, unknown>
+): Promise<SubmitComparisonResponse> {
+  const raw = await apiJson<SubmitComparisonResponse>(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/comparisons`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }
+  );
+  return {
+    comparison: raw.comparison,
+    revealed: Array.isArray(raw.revealed) ? raw.revealed : [],
+  };
+}
+
+export async function listComparisons(jobId: string): Promise<ComparisonRecord[]> {
+  const data = await apiJson<{ items?: ComparisonRecord[] }>(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/comparisons`
+  );
+  return data.items ?? [];
+}
+
+export async function getArenaLeaderboard(jobId: string): Promise<ArenaLeaderboard> {
+  const raw = await apiJson<Record<string, unknown>>(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/arena/leaderboard`
+  );
+  const entries = Array.isArray(raw.entries)
+    ? (raw.entries as ArenaLeaderboard['entries'])
+    : Array.isArray(raw.items)
+      ? (raw.items as ArenaLeaderboard['entries'])
+      : [];
+  return {
+    job_id: asString(raw.job_id, jobId),
+    total_comparisons: asNumber(raw.total_comparisons, 0),
+    entries,
+  };
 }
 
 export interface JobEventHandlers {
@@ -192,6 +323,35 @@ export function asStringArray(v: unknown): string[] {
   return v.filter((x): x is string => typeof x === 'string');
 }
 
+export function getModelPricing(asset: AssetEnvelope): ModelPricing | null {
+  const spec = asRecord(asset.spec);
+  const pricing = asRecord(spec.pricing);
+  if (Object.keys(pricing).length > 0 && (pricing.input !== undefined || pricing.output !== undefined)) {
+    return {
+      currency: asString(pricing.currency, 'USD').toUpperCase(),
+      per_tokens: asNumber(pricing.per_tokens, 1_000_000),
+      input: asNumber(pricing.input, 0),
+      output: asNumber(pricing.output, 0),
+      cache_read: pricing.cache_read !== undefined ? asNumber(pricing.cache_read) : undefined,
+      cache_write: pricing.cache_write !== undefined ? asNumber(pricing.cache_write) : undefined,
+      cache_write_1h:
+        pricing.cache_write_1h !== undefined ? asNumber(pricing.cache_write_1h) : undefined,
+    };
+  }
+  const legacy = asRecord(spec.pricing_per_1m_usd);
+  if (Object.keys(legacy).length > 0 && (legacy.input !== undefined || legacy.output !== undefined)) {
+    return {
+      currency: 'USD',
+      per_tokens: 1_000_000,
+      input: asNumber(legacy.input, 0),
+      output: asNumber(legacy.output, 0),
+      cache_read: legacy.cached_input !== undefined ? asNumber(legacy.cached_input) : undefined,
+      cache_write: legacy.cache_write !== undefined ? asNumber(legacy.cache_write) : undefined,
+    };
+  }
+  return null;
+}
+
 export function getModelRoleMap(asset: AssetEnvelope): Record<string, string> | null {
   const spec = asRecord(asset.spec);
   const raw = asRecord(spec.slots);
@@ -254,26 +414,31 @@ export function getNetSwitches(asset: AssetEnvelope): NetSwitches {
   };
 }
 
-export function toggleNetSwitchInAsset(
-  asset: AssetEnvelope,
-  sw: keyof NetSwitches
-): AssetEnvelope {
+export function getDefaultNetModulesConfig(asset?: AssetEnvelope): NetModulesConfig {
+  if (!asset) {
+    return {
+      domain_url_filter: true,
+      time_cutoff: false,
+      time_cutoff_engine: 'rule',
+      content_guard: true,
+      content_guard_engine: 'rule',
+      snapshot_cache: false,
+      reviewer_disable_thinking: true,
+    };
+  }
   const spec = asRecord(asset.spec);
   const modules = asRecord(spec.modules);
-  const mod = asRecord(modules[sw]);
-  const nextEnabled = !asBool(mod.enabled, false);
+  const tcMod = asRecord(modules.time_cutoff);
+  const cgMod = asRecord(modules.content_guard);
   return {
-    ...asset,
-    spec: {
-      ...spec,
-      modules: {
-        ...modules,
-        [sw]: {
-          ...mod,
-          enabled: nextEnabled,
-        },
-      },
-    },
+    domain_url_filter: asBool(asRecord(modules.domain_url_filter).enabled, true),
+    // time_cutoff & snapshot_cache default OFF unless explicitly requested
+    time_cutoff: false,
+    time_cutoff_engine: asString(tcMod.engine) === 'llm' ? 'llm' : 'rule',
+    content_guard: asBool(cgMod.enabled, true),
+    content_guard_engine: asString(cgMod.engine) === 'llm' ? 'llm' : 'rule',
+    snapshot_cache: false,
+    reviewer_disable_thinking: true,
   };
 }
 

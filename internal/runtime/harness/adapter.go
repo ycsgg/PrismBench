@@ -74,11 +74,16 @@ const (
 	// create helper binaries (e.g. apply_patch) when CODEX_HOME is inside /tmp.
 	DefaultIsolatedHomeDir = "/run/prism-harness-home"
 	DefaultBasePATH        = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	DefaultBaseImage       = "debian:bookworm-slim"
+
+	DefaultToolbusSocketMount = "/run/toolbus"
+	DefaultToolbusShimsBin    = "/opt/tool-shims/bin"
+	DefaultToolbusProfileHook = "/etc/profile.d/tooldock.sh"
 )
 
 // AdapterSpec mirrors the declarative `spec:` block of adapters/harnesses/*.yaml.
 type AdapterSpec struct {
-	Image             string            `yaml:"image" json:"image"`
+	Image             string            `yaml:"image,omitempty" json:"image,omitempty"`
 	WorkDir           string            `yaml:"work_dir,omitempty" json:"work_dir,omitempty"`
 	Entrypoint        []string          `yaml:"entrypoint,omitempty" json:"entrypoint,omitempty"`
 	LayerImage        string            `yaml:"layer_image,omitempty" json:"layer_image,omitempty"`
@@ -104,6 +109,11 @@ type Adapter struct {
 // for Mode B (`inject_harness`) execution inside unmodified BenchPod containers.
 func (a *Adapter) SupportsLayerInjection() bool {
 	return a != nil && strings.TrimSpace(a.Spec.LayerImage) != ""
+}
+
+// HasMonolithicImage reports whether this harness declares a standalone container `spec.image`.
+func (a *Adapter) HasMonolithicImage() bool {
+	return a != nil && strings.TrimSpace(a.Spec.Image) != ""
 }
 
 // LoadFile loads a Harness Adapter directly from a YAML file.
@@ -134,6 +144,16 @@ func FromAsset(asset *domain.Asset) (*Adapter, error) {
 	}
 	if spec.WorkDir == "" {
 		spec.WorkDir = "/workspace"
+	}
+	// Implicit ToolBus attach defaults so adapters never need boilerplate repetition
+	if spec.ToolbusAttach.SocketMount == "" {
+		spec.ToolbusAttach.SocketMount = DefaultToolbusSocketMount
+	}
+	if spec.ToolbusAttach.ShimsBin == "" {
+		spec.ToolbusAttach.ShimsBin = DefaultToolbusShimsBin
+	}
+	if spec.ToolbusAttach.ProfileHook == "" {
+		spec.ToolbusAttach.ProfileHook = DefaultToolbusProfileHook
 	}
 	if spec.LayerImage != "" {
 		if spec.LayerMount == "" {
@@ -271,6 +291,22 @@ func (a *Adapter) Render(rctx RenderContext) (*RenderedInvocation, error) {
 		envMap[mb.ModelEnv] = primaryModelValue
 	}
 
+	// Standard isolated runtime home env vars whenever IsolatedHomeDir is provided or Mode B is active.
+	homeDir := strings.TrimRight(strings.TrimSpace(rctx.IsolatedHomeDir), "/")
+	if homeDir == "" && rctx.InjectLayer {
+		homeDir = DefaultIsolatedHomeDir
+	}
+	if homeDir != "" {
+		envMap["HOME"] = homeDir
+		envMap["XDG_CONFIG_HOME"] = homeDir + "/.config"
+		envMap["XDG_CACHE_HOME"] = homeDir + "/.cache"
+		envMap["XDG_DATA_HOME"] = homeDir + "/.local/share"
+		envMap["XDG_STATE_HOME"] = homeDir + "/.local/state"
+		envMap["CODEX_HOME"] = homeDir + "/.codex"
+		envMap["CLAUDE_CONFIG_DIR"] = homeDir + "/.claude"
+		envMap["LANCER_SESSIONS_ROOT"] = homeDir + "/lancer-sessions"
+	}
+
 	// Optional config_template rendering for harnesses configured via JSON/YAML/TOML file
 	var configFile *RenderedConfigFile
 	if mb.ConfigPath != "" && mb.ConfigTemplate != "" {
@@ -289,8 +325,12 @@ func (a *Adapter) Render(rctx RenderContext) (*RenderedInvocation, error) {
 			pairs = append(pairs, "{{slot."+sk+"}}", resolvedSlotValues[sk])
 		}
 		content := strings.NewReplacer(pairs...).Replace(mb.ConfigTemplate)
+		cfgTarget := mb.ConfigPath
+		if homeDir != "" && strings.HasPrefix(cfgTarget, "/root/") {
+			cfgTarget = homeDir + strings.TrimPrefix(cfgTarget, "/root")
+		}
 		configFile = &RenderedConfigFile{
-			ContainerPath: mb.ConfigPath,
+			ContainerPath: cfgTarget,
 			Content:       content,
 		}
 	}
@@ -320,7 +360,7 @@ func (a *Adapter) Render(rctx RenderContext) (*RenderedInvocation, error) {
 		envMap[k] = v
 	}
 
-	// Mode B (`inject_harness`): isolate HOME/CODEX_HOME & build BenchPod-first suffix PATH.
+	// Mode B (`inject_harness`): build BenchPod-first suffix PATH.
 	layerMount := a.Spec.LayerMount
 	layerBinDir := a.Spec.LayerBinDir
 	if rctx.InjectLayer {
@@ -329,17 +369,6 @@ func (a *Adapter) Render(rctx RenderContext) (*RenderedInvocation, error) {
 		}
 		if layerBinDir == "" {
 			layerBinDir = strings.TrimRight(layerMount, "/") + "/bin"
-		}
-		homeDir := rctx.IsolatedHomeDir
-		if homeDir == "" {
-			homeDir = DefaultIsolatedHomeDir
-		}
-		envMap["HOME"] = homeDir
-		if strings.Contains(strings.ToLower(a.ID), "codex") || strings.Contains(a.Spec.ContextProjection.MCPConfigPath, ".codex") {
-			envMap["CODEX_HOME"] = strings.TrimRight(homeDir, "/") + "/.codex"
-		}
-		if strings.Contains(strings.ToLower(a.ID), "claude") {
-			envMap["XDG_CONFIG_HOME"] = strings.TrimRight(homeDir, "/") + "/.config"
 		}
 		envMap["PATH"] = BuildModeBSuffixPATH(rctx.NativePath, layerBinDir, rctx.ToolDockEnabled)
 	}

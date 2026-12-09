@@ -166,6 +166,9 @@ func BuildMultiSlotGatewayConfig(
 		if trial.Budget.MaxTokens > 0 {
 			budget.MaxTokens = trial.Budget.MaxTokens
 		}
+		if strings.TrimSpace(trial.Budget.TokenAccounting) != "" {
+			budget.TokenAccounting = strings.TrimSpace(trial.Budget.TokenAccounting)
+		}
 		if trial.Budget.MaxCost > 0 {
 			budget.MaxCost = trial.Budget.MaxCost
 		}
@@ -196,11 +199,12 @@ func BuildMultiSlotGatewayConfig(
 		},
 		ToolStrip: toolStrip,
 		Budget: gateway.BudgetConfig{
-			MaxTurns:       budget.MaxTurns,
-			MaxTokens:      budget.MaxTokens,
-			MaxCost:        budget.MaxCost,
-			MaxCostUSD:     budget.MaxCostUSD,
-			WallTimeoutSec: budget.WallTimeoutSec,
+			MaxTurns:        budget.MaxTurns,
+			MaxTokens:       budget.MaxTokens,
+			TokenAccounting: budget.TokenAccounting,
+			MaxCost:         budget.MaxCost,
+			MaxCostUSD:      budget.MaxCostUSD,
+			WallTimeoutSec:  budget.WallTimeoutSec,
 		},
 	}
 

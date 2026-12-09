@@ -80,6 +80,7 @@ func ParseExperimentJSON(raw []byte) (*domain.ExperimentSpec, error) {
 		known := map[string]bool{
 			"version": true, "name": true, "description": true,
 			"repeats": true, "concurrency": true, "budget": true,
+			"trial_budget": true, "job_budget": true,
 			"matrix": true, "sweep": true, "compose": true, "model_slots": true,
 			"exclude": true, "extra": true,
 		}
@@ -326,11 +327,15 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 
 	// 6. Resolve SHA256 digests for every referenced asset ID (plus underlying models of Named Model Strategies).
 	resolvedAssets := make(map[string]map[string]domain.AssetDigest, len(axesOrder))
+	resolvedFullAssets := make(map[string]map[string]*domain.Asset, len(axesOrder))
 	modelStrategies := map[string]map[string]string{} // strategy model ID -> spec.slots
 
 	resolveOne := func(kind, id string) error {
 		if resolvedAssets[kind] == nil {
 			resolvedAssets[kind] = map[string]domain.AssetDigest{}
+		}
+		if resolvedFullAssets[kind] == nil {
+			resolvedFullAssets[kind] = map[string]*domain.Asset{}
 		}
 		if _, already := resolvedAssets[kind][id]; already {
 			return nil
@@ -360,6 +365,7 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 				return fmt.Errorf("compute digest for %s/%s: %w", kind, id, err)
 			}
 		}
+		resolvedFullAssets[kind][id] = asset
 		resolvedAssets[kind][id] = domain.AssetDigest{
 			ID:         asset.ID,
 			Kind:       asset.Kind,
@@ -398,12 +404,16 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 		}
 	}
 
+	// Effective experiment-level trial budget (merges legacy `budget` + explicit `trial_budget`).
+	expTrialBudget := mergeBudgetPolicies(spec.Budget, spec.TrialBudget)
+
 	// 7. Expand Cartesian product across axis choices.
 	combos := cartesianChoices(expandOrder, choicesByAxis)
 
 	// 8. Filter excludes and expand repeats.
 	var trials []domain.TrialLock
 	excludedCount := 0
+	warnedCompat := map[string]bool{}
 	for _, combo := range combos {
 		// If explicit model_slots was swept, synthesize concise Axes["model"] label.
 		if len(slotOrder) > 0 && len(combo.ModelSlots) > 0 {
@@ -422,6 +432,21 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 		if matchesAnyExclude(combo.Axes, combo.Mounted, combo.ModelSlots, spec.Exclude) {
 			excludedCount++
 			continue
+		}
+
+		// Per-task default budget from benchmark's prism.toml [budget], overridden by experiment budget/trial_budget.
+		benchAsset := resolvedFullAssets[domain.AssetKindBenchmark][combo.Axes[domain.AssetKindBenchmark]]
+		harnessAsset := resolvedFullAssets[domain.AssetKindHarness][combo.Axes[domain.AssetKindHarness]]
+		taskDefaultBudget := extractBenchmarkBudget(benchAsset)
+		trialBudget := mergeBudgetPolicies(taskDefaultBudget, &expTrialBudget)
+
+		// Compatibility check: rootfs-injection benchmark paired with monolithic-only harness.
+		if benchmarkRequiresRootfs(benchAsset) && harnessAsset != nil && !harnessHasLayerImage(harnessAsset) {
+			compatKey := harnessAsset.ID + "|" + benchAsset.ID
+			if !warnedCompat[compatKey] {
+				warnedCompat[compatKey] = true
+				warnings = append(warnings, fmt.Sprintf("incompatible pair: benchmark %q requires rootfs injection (needs_rootfs / inject_harness), but harness %q only defines a monolithic image (no spec.layer_image)", benchAsset.ID, harnessAsset.ID))
+			}
 		}
 
 		digests := make(map[string]string, len(axesOrder))
@@ -506,7 +531,7 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 				Mounted:         mountedCopy,
 				ModelSlots:      slotsCopy,
 				ResolvedDigests: digestsCopy,
-				Budget:          spec.Budget,
+				Budget:          trialBudget,
 			})
 		}
 	}
@@ -515,7 +540,7 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 		warnings = append(warnings, fmt.Sprintf("all %d matrix combinations were filtered out by exclude rules", excludedCount))
 	}
 
-	estMaxCost := estimateMaxCost(len(trials), spec.Budget, &warnings)
+	estMaxCost := estimateMaxCost(trials, expTrialBudget, &warnings)
 
 	var manifestMatrix map[string][]string
 	var manifestSweep map[string][]string
@@ -545,7 +570,8 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 		Description:         spec.Description,
 		Repeats:             repeats,
 		Concurrency:         concurrency,
-		Budget:              spec.Budget,
+		Budget:              expTrialBudget,
+		JobBudget:           spec.JobBudget,
 		AxesOrder:           axesOrder,
 		Matrix:              manifestMatrix,
 		Sweep:               manifestSweep,
@@ -953,6 +979,7 @@ func computeLockDigest(m *domain.ManifestLock) (string, error) {
 		Repeats        int                                      `json:"repeats"`
 		Concurrency    int                                      `json:"concurrency"`
 		Budget         domain.BudgetPolicy                      `json:"budget"`
+		JobBudget      domain.JobBudgetPolicy                   `json:"job_budget,omitempty"`
 		AxesOrder      []string                                 `json:"axes_order"`
 		Matrix         map[string][]string                      `json:"matrix,omitempty"`
 		Sweep          map[string][]string                      `json:"sweep,omitempty"`
@@ -969,6 +996,7 @@ func computeLockDigest(m *domain.ManifestLock) (string, error) {
 		Repeats:        m.Repeats,
 		Concurrency:    m.Concurrency,
 		Budget:         m.Budget,
+		JobBudget:      m.JobBudget,
 		AxesOrder:      m.AxesOrder,
 		Matrix:         m.Matrix,
 		Sweep:          m.Sweep,
@@ -983,20 +1011,150 @@ func computeLockDigest(m *domain.ManifestLock) (string, error) {
 	return domain.SHA256Canonical(canonical)
 }
 
-func estimateMaxCost(trialCount int, budget domain.BudgetPolicy, warnings *[]string) float64 {
-	if trialCount == 0 {
+func estimateMaxCost(trials []domain.TrialLock, fallbackBudget domain.BudgetPolicy, warnings *[]string) float64 {
+	if len(trials) == 0 {
 		return 0
 	}
-	perTrial := budget.MaxCostUSD
-	if perTrial <= 0 {
-		if budget.MaxTokens > 0 {
-			perTrial = (float64(budget.MaxTokens) / 1_000_000.0) * 10.0
-		} else {
-			perTrial = 1.0
-			*warnings = append(*warnings, "budget.max_cost_usd not set; estimated ceiling assumes $1.00/trial")
+	total := 0.0
+	assumedDefault := false
+	for _, tr := range trials {
+		b := tr.Budget
+		perTrial := b.MaxCost
+		if perTrial <= 0 {
+			perTrial = b.MaxCostUSD
+		}
+		if perTrial <= 0 {
+			if b.MaxTokens > 0 {
+				perTrial = (float64(b.MaxTokens) / 1_000_000.0) * 10.0
+			} else if fallbackBudget.MaxTokens > 0 {
+				perTrial = (float64(fallbackBudget.MaxTokens) / 1_000_000.0) * 10.0
+			} else {
+				perTrial = 1.0
+				assumedDefault = true
+			}
+		}
+		total += perTrial
+	}
+	if assumedDefault {
+		*warnings = append(*warnings, "budget.max_cost / max_cost_usd not set; estimated ceiling assumes 1.00/trial")
+	}
+	return math.Round(total*10000) / 10000
+}
+
+func mergeBudgetPolicies(base domain.BudgetPolicy, override *domain.BudgetPolicy) domain.BudgetPolicy {
+	out := base
+	if override == nil {
+		return out
+	}
+	if override.MaxTurns > 0 {
+		out.MaxTurns = override.MaxTurns
+	}
+	if override.MaxTokens > 0 {
+		out.MaxTokens = override.MaxTokens
+	}
+	if strings.TrimSpace(override.TokenAccounting) != "" {
+		out.TokenAccounting = strings.TrimSpace(override.TokenAccounting)
+	}
+	if override.MaxCost > 0 {
+		out.MaxCost = override.MaxCost
+	}
+	if override.MaxCostUSD > 0 {
+		out.MaxCostUSD = override.MaxCostUSD
+	}
+	if override.WallTimeoutSec > 0 {
+		out.WallTimeoutSec = override.WallTimeoutSec
+	}
+	if len(override.Extra) > 0 {
+		if out.Extra == nil {
+			out.Extra = map[string]any{}
+		}
+		for k, v := range override.Extra {
+			out.Extra[k] = v
 		}
 	}
-	return math.Round(float64(trialCount)*perTrial*10000) / 10000
+	return out
+}
+
+func extractBenchmarkBudget(bench *domain.Asset) domain.BudgetPolicy {
+	var b domain.BudgetPolicy
+	if bench == nil || bench.Spec == nil {
+		return b
+	}
+	prismTOML, ok := bench.Spec["prism_toml"].(map[string]any)
+	if !ok || prismTOML == nil {
+		return b
+	}
+	bm, ok := prismTOML["budget"].(map[string]any)
+	if !ok || bm == nil {
+		return b
+	}
+	b.MaxTurns = anyToInt(bm["max_turns"])
+	b.MaxTokens = anyToInt(bm["max_tokens"])
+	b.MaxCost = anyToFloat(bm["max_cost"])
+	b.MaxCostUSD = anyToFloat(bm["max_cost_usd"])
+	b.WallTimeoutSec = anyToInt(bm["wall_timeout_sec"])
+	if ta, ok := bm["token_accounting"].(string); ok {
+		b.TokenAccounting = strings.TrimSpace(ta)
+	}
+	return b
+}
+
+func benchmarkRequiresRootfs(bench *domain.Asset) bool {
+	if bench == nil || bench.Spec == nil {
+		return false
+	}
+	prismTOML, ok := bench.Spec["prism_toml"].(map[string]any)
+	if !ok || prismTOML == nil {
+		return false
+	}
+	if rt, ok := prismTOML["runtime"].(map[string]any); ok {
+		if nr, ok := rt["needs_rootfs"].(bool); ok && nr {
+			return true
+		}
+		if mode, ok := rt["mode"].(string); ok && strings.EqualFold(strings.TrimSpace(mode), "inject_harness") {
+			return true
+		}
+	}
+	if bp, ok := prismTOML["benchpod"].(map[string]any); ok {
+		if mode, ok := bp["mode"].(string); ok && strings.EqualFold(strings.TrimSpace(mode), "inject_harness") {
+			return true
+		}
+	}
+	return false
+}
+
+func harnessHasLayerImage(h *domain.Asset) bool {
+	if h == nil || h.Spec == nil {
+		return false
+	}
+	li, _ := h.Spec["layer_image"].(string)
+	return strings.TrimSpace(li) != ""
+}
+
+func anyToInt(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	default:
+		return 0
+	}
+}
+
+func anyToFloat(v any) float64 {
+	switch n := v.(type) {
+	case float64:
+		return n
+	case int:
+		return float64(n)
+	case int64:
+		return float64(n)
+	default:
+		return 0
+	}
 }
 
 func dedupeStrings(in []string, onDup func(string)) []string {

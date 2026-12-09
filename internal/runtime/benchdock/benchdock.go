@@ -124,6 +124,17 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 	var targetCmd []string
 	targetPort := 0
 	if ht.PrismConfig != nil {
+		if rt, ok := ht.PrismConfig["runtime"].(map[string]any); ok {
+			if nr, ok := rt["needs_rootfs"].(bool); ok && nr {
+				benchPodMode = BenchPodModeInjectHarness
+			}
+			if modeStr, ok := rt["mode"].(string); ok && strings.EqualFold(strings.TrimSpace(modeStr), BenchPodModeInjectHarness) {
+				benchPodMode = BenchPodModeInjectHarness
+			}
+			if wd, ok := rt["workdir"].(string); ok && strings.TrimSpace(wd) != "" {
+				benchPodWorkDir = strings.TrimSpace(wd)
+			}
+		}
 		if bp, ok := ht.PrismConfig["benchpod"].(map[string]any); ok {
 			if modeStr, ok := bp["mode"].(string); ok && strings.TrimSpace(modeStr) != "" {
 				switch strings.ToLower(strings.TrimSpace(modeStr)) {

@@ -4,6 +4,7 @@ import {
   BarChart3,
   Boxes,
   LayoutDashboard,
+  Scale,
   Wrench,
 } from 'lucide-react';
 import type { NavView } from '../types/prism';
@@ -22,9 +23,10 @@ const NAV_ICONS: Record<NavView, React.FC<{ className?: string }>> = {
   builder: Wrench,
   monitor: Activity,
   analytics: BarChart3,
+  arena: Scale,
 };
 
-const NAV_ORDER: NavView[] = ['overview', 'catalog', 'builder', 'monitor', 'analytics'];
+const NAV_ORDER: NavView[] = ['overview', 'catalog', 'builder', 'monitor', 'analytics', 'arena'];
 
 export const Sidebar: React.FC<SidebarProps> = ({
   activeView,
@@ -35,9 +37,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const { t } = useI18n();
 
   return (
-    <aside className="w-64 shrink-0 border-r border-[var(--pb-border)] bg-[var(--pb-surface)] flex flex-col justify-between select-none">
+    <aside className="w-60 shrink-0 border-r border-[var(--pb-border)] bg-[var(--pb-surface)] flex flex-col justify-between select-none">
       <div>
-        {/* Brand Header */}
+        {/* Brand Header: ONLY Logo + PrismBench */}
         <div className="px-4 h-[58px] border-b border-[var(--pb-border)] flex items-center gap-3">
           <div className="w-9 h-9 rounded-lg bg-blue-600 flex items-center justify-center shrink-0">
             <svg viewBox="0 0 32 32" className="w-5 h-5">

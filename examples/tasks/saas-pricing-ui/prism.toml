@@ -1,0 +1,9 @@
+[budget]
+max_turns = 15
+max_tokens = 60000
+
+[[deliverables.items]]
+name = "pricing_page"
+kind = "web_preview"
+path = "index.html"
+root = "."

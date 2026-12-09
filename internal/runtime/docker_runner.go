@@ -148,9 +148,10 @@ func (r *DockerTrialRunner) RunTrial(
 	configsDir := filepath.Join(absTrialDir, "configs")
 	logsDir := filepath.Join(absTrialDir, "logs")
 	workspaceDir := filepath.Join(absTrialDir, "workspace")
+	harnessStateDir := filepath.Join(absTrialDir, "harness-state")
 	caDir := filepath.Join(absTrialDir, "ca")
 	verifierDir := filepath.Join(absTrialDir, "verifier")
-	for _, d := range []string{configsDir, logsDir, workspaceDir, caDir, verifierDir} {
+	for _, d := range []string{configsDir, logsDir, workspaceDir, harnessStateDir, caDir, verifierDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, fmt.Errorf("mkdir %s: %w", d, err)
 		}
@@ -166,8 +167,14 @@ func (r *DockerTrialRunner) RunTrial(
 
 	// 3. Build & persist sidecar configs (gateway.yaml + optional netdock.yaml).
 	ndCfg, netEnabled := BuildNetDockConfig(trial, netAsset, benchAsset)
-	if netEnabled && ndCfg != nil && job != nil && job.Manifest != nil {
-		ApplyNetModuleOverrides(ndCfg, job.Manifest.Extra)
+	var ndSecretEnv []string
+	if netEnabled && ndCfg != nil {
+		if job != nil && job.Manifest != nil {
+			ApplyNetModuleOverrides(ndCfg, job.Manifest.Extra)
+		}
+		if r.store != nil {
+			ndSecretEnv = ResolveReviewerLLMAsset(ctx, ndCfg, r.store.GetAsset)
+		}
 	}
 	netMode := "offline"
 	if netEnabled && ndCfg != nil {
@@ -248,9 +255,15 @@ func (r *DockerTrialRunner) RunTrial(
 		}
 	}
 
-	useModeB := taskHandle != nil && taskHandle.BenchPodMode == benchdock.BenchPodModeInjectHarness
-	if useModeB && !adapter.SupportsLayerInjection() {
-		return nil, fmt.Errorf("benchmark %q uses benchpod mode=inject_harness, but harness %q has no spec.layer_image", taskHandle.Task.ID, adapter.ID)
+	needsRootfs := taskHandle != nil && taskHandle.BenchPodMode == benchdock.BenchPodModeInjectHarness
+	if needsRootfs && !adapter.SupportsLayerInjection() {
+		return nil, fmt.Errorf("incompatible pair: benchmark %q requires rootfs injection (needs_rootfs / inject_harness), but harness %q only defines a monolithic image (no spec.layer_image)", taskHandle.Task.ID, adapter.ID)
+	}
+	// Single-mode Harness: if adapter defines ONLY layer_image (no monolithic image), automatically use layer injection.
+	useModeB := needsRootfs || (!adapter.HasMonolithicImage() && adapter.SupportsLayerInjection())
+	baseModeBImage := harness.DefaultBaseImage
+	if taskHandle != nil && taskHandle.ImageTag != "" {
+		baseModeBImage = taskHandle.ImageTag
 	}
 
 	// 4c. ToolDock setup: shared pool attach or per-trial ephemeral stack (skips cleanly for metadata-only toolsets).
@@ -330,11 +343,18 @@ func (r *DockerTrialRunner) RunTrial(
 	proxyURL := ""
 	caContainerPath := ""
 	var harnessMounts []docker.Mount
-	harnessMounts = append(harnessMounts, docker.Mount{
-		HostPath:      workspaceDir,
-		ContainerPath: "/workspace",
-		ReadOnly:      false,
-	})
+	harnessMounts = append(harnessMounts,
+		docker.Mount{
+			HostPath:      workspaceDir,
+			ContainerPath: "/workspace",
+			ReadOnly:      false,
+		},
+		docker.Mount{
+			HostPath:      harnessStateDir,
+			ContainerPath: harness.DefaultIsolatedHomeDir,
+			ReadOnly:      false,
+		},
+	)
 
 	if netEnabled && ndConfigPath != "" {
 		ndLabels := cloneLabels(labels, "prismbench.role", "netdock-proxy")
@@ -344,6 +364,7 @@ func (r *DockerTrialRunner) RunTrial(
 			PublishPorts: []string{"127.0.0.1:0:8081"},
 			ExtraHosts:   []string{"host.docker.internal:host-gateway"},
 			Labels:       ndLabels,
+			Env:          ndSecretEnv,
 			Mounts: []docker.Mount{
 				{HostPath: ndConfigPath, ContainerPath: "/etc/netdock/config.yaml", ReadOnly: true},
 				{HostPath: logsDir, ContainerPath: "/logs", ReadOnly: false},
@@ -431,10 +452,10 @@ func (r *DockerTrialRunner) RunTrial(
 	workDir := "/workspace"
 	nativePath := ""
 	if useModeB {
-		if taskHandle.BenchPodWorkDir != "" {
+		if taskHandle != nil && taskHandle.BenchPodWorkDir != "" {
 			workDir = taskHandle.BenchPodWorkDir
 		}
-		if imgEnv, err := r.docker.InspectImageEnv(ctx, taskHandle.ImageTag); err == nil {
+		if imgEnv, err := r.docker.InspectImageEnv(ctx, baseModeBImage); err == nil {
 			nativePath = imgEnv["PATH"]
 		}
 	}
@@ -528,7 +549,7 @@ func (r *DockerTrialRunner) RunTrial(
 	runCmd := inv.Cmd
 	if useModeB {
 		hLabels["prismbench.benchpod_mode"] = benchdock.BenchPodModeInjectHarness
-		runImage = taskHandle.ImageTag
+		runImage = baseModeBImage
 		// Override BenchPod's native ENTRYPOINT with the injected Harness layer binary
 		if len(inv.Cmd) > 0 {
 			bin := inv.Cmd[0]
@@ -583,6 +604,10 @@ func (r *DockerTrialRunner) RunTrial(
 		DurationMS: time.Since(startTime).Milliseconds(),
 	}
 
+	// 9b. Collect declared or fallback deliverables into <trialDir>/deliverables/ BEFORE teardown!
+	deliverables, _ := CollectDeliverables(absTrialDir, workspaceDir, logsDir, job.ID, trial.ID, benchAsset)
+	res.Deliverables = deliverables
+
 	if ctx.Err() != nil {
 		summary := telemetry.AnalyzeTrial(allEvents, nil)
 		applyTelemetrySummary(res, summary)
@@ -590,8 +615,12 @@ func (r *DockerTrialRunner) RunTrial(
 	}
 
 	// 10. Post-trial Isolated Grader (Harbor tests/test.sh):
-	//   - Mode B: CommitAndGrade snapshots full BenchPod rootfs -> removes container -> grades snapshot -> rmi snapshot
-	//   - Mode A: Grade runs directly from taskImage + /workspace
+	//   - If task has tests/test.sh:
+	//     - Mode B (with rootfs commit): CommitAndGrade snapshots full BenchPod rootfs -> grades snapshot -> rmi snapshot
+	//     - Mode A: Grade runs directly from taskImage + /workspace
+	//   - If task exists WITHOUT tests/test.sh (subjective UI / writing task):
+	//     - Complete cleanly with status "pending_evaluation" so it enters Blind Arena / Human / LLM Observation!
+	//   - Otherwise (smoke run without Harbor task): Stage 1 exit-code check.
 	if taskHandle != nil && taskHandle.HasTestsScript {
 		gradeOpts := benchdock.GradeOptions{
 			JobID:        job.ID,
@@ -626,6 +655,31 @@ func (r *DockerTrialRunner) RunTrial(
 			reward.Extra["harness_exit_code"] = exitCode
 			reward.Extra["timed_out"] = timedOut
 			res.Reward = reward
+		}
+	} else if taskHandle != nil && !taskHandle.HasTestsScript {
+		// Subjective / open-ended task without automated test.sh: complete cleanly for Blind Arena / Observations!
+		if useModeB {
+			_ = r.docker.RemoveContainer(context.Background(), harnessName, true)
+		}
+		status := "pending_evaluation"
+		verifierOut := "no tests/test.sh; deliverables collected for Blind Arena or human/LLM observation"
+		if timedOut {
+			status = "timeout"
+			verifierOut = fmt.Sprintf("harness exceeded wall_timeout (%s)", wallTimeout)
+		}
+		res.Reward = &domain.Reward{
+			Passed:         false,
+			Score:          0.0,
+			Status:         status,
+			VerifierOutput: verifierOut,
+			GradedAt:       time.Now().UTC(),
+			Extra: map[string]any{
+				"mode":              "docker",
+				"benchpod_mode":     taskHandle.BenchPodMode,
+				"harness_exit_code": exitCode,
+				"timed_out":         timedOut,
+				"subjective":        true,
+			},
 		}
 	} else {
 		passed := waitErr == nil && exitCode == 0 && !timedOut

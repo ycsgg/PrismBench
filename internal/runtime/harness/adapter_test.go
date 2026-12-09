@@ -3,6 +3,8 @@ package harness
 import (
 	"path/filepath"
 	"testing"
+
+	"github.com/prismbench/prismbench/internal/domain"
 )
 
 func TestLoadAndRenderDeclarativeHarnesses(t *testing.T) {
@@ -216,5 +218,67 @@ func TestModeBInjectHarnessSuffixPathAndIsolatedHome(t *testing.T) {
 	}
 	if len(inv.Cmd) != 3 || inv.Cmd[0] != "/opt/prism-harness/bin/codex" || inv.Cmd[2] != "Fix /app/service bug" {
 		t.Fatalf("expected LayerInvokeCmd rendered, got %v", inv.Cmd)
+	}
+}
+
+func TestImplicitToolbusDefaultsAndSingleModeLayerOnly(t *testing.T) {
+	asset := &domain.Asset{
+		ID:   "layer-only-agent",
+		Kind: domain.AssetKindHarness,
+		Name: "Layer Only Agent",
+		Spec: map[string]any{
+			"layer_image": "prismbench/harness-layer-only:local",
+			"model_binding": map[string]any{
+				"protocol":        "openai_chat",
+				"base_url_env":    "OPENAI_BASE_URL",
+				"api_key_env":     "OPENAI_API_KEY",
+				"model_env":       "OPENAI_MODEL",
+				"config_path":     "/root/.codex/config.toml",
+				"config_template": `model = "{{model}}"`,
+			},
+			"invoke_cmd": []any{"agent", "{{instruction}}"},
+		},
+	}
+
+	ad, err := FromAsset(asset)
+	if err != nil {
+		t.Fatalf("FromAsset: %v", err)
+	}
+	if ad.HasMonolithicImage() || !ad.SupportsLayerInjection() {
+		t.Fatalf("expected layer-only harness flags, got mono=%v layer=%v", ad.HasMonolithicImage(), ad.SupportsLayerInjection())
+	}
+	if ad.Spec.ToolbusAttach.SocketMount != DefaultToolbusSocketMount ||
+		ad.Spec.ToolbusAttach.ShimsBin != DefaultToolbusShimsBin ||
+		ad.Spec.ToolbusAttach.ProfileHook != DefaultToolbusProfileHook {
+		t.Fatalf("expected implicit toolbus defaults, got %+v", ad.Spec.ToolbusAttach)
+	}
+
+	inv, err := ad.Render(RenderContext{
+		TrialID:         "tr_lo",
+		ModelID:         "slot/primary",
+		Instruction:     "build pricing page",
+		InjectLayer:     true,
+		IsolatedHomeDir: DefaultIsolatedHomeDir,
+	})
+	if err != nil {
+		t.Fatalf("Render layer-only: %v", err)
+	}
+	wantEnvKeys := map[string]string{
+		"HOME":                 DefaultIsolatedHomeDir,
+		"XDG_CONFIG_HOME":      DefaultIsolatedHomeDir + "/.config",
+		"XDG_CACHE_HOME":       DefaultIsolatedHomeDir + "/.cache",
+		"XDG_DATA_HOME":        DefaultIsolatedHomeDir + "/.local/share",
+		"XDG_STATE_HOME":       DefaultIsolatedHomeDir + "/.local/state",
+		"CODEX_HOME":           DefaultIsolatedHomeDir + "/.codex",
+		"CLAUDE_CONFIG_DIR":    DefaultIsolatedHomeDir + "/.claude",
+		"LANCER_SESSIONS_ROOT": DefaultIsolatedHomeDir + "/lancer-sessions",
+	}
+	for k, want := range wantEnvKeys {
+		if inv.EnvMap[k] != want {
+			t.Fatalf("env[%s] = %q, want %q", k, inv.EnvMap[k], want)
+		}
+	}
+	if inv.ConfigFile == nil || inv.ConfigFile.ContainerPath != DefaultIsolatedHomeDir+"/.codex/config.toml" {
+		t.Fatalf("expected /root config_path remapped under isolated home, got %+v", inv.ConfigFile)
 	}
 }

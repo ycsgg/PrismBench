@@ -1467,3 +1467,27 @@ func TestLongContextTierStepUpPricing(t *testing.T) {
 		t.Fatalf("above 500k tier expected 7.905 USD, got %.6f", cTier2)
 	}
 }
+
+func TestTokenAccountingBillableVsTotal(t *testing.T) {
+	// Usage with 1000 uncached + 9000 cached read + 500 output:
+	// - total = 10,500 tokens
+	// - billable = (10,000 - 9,000) + 500 = 1,500 tokens
+	u := Usage{UncachedInput: 1000, CacheRead: 9000, Output: 500}
+
+	btTotal := NewBudgetTracker(BudgetConfig{MaxTokens: 5000, TokenAccounting: "total"})
+	btTotal.RecordUsageNative("tr_1", u, 0.01, "USD")
+	if _, reason, _ := btTotal.CheckAndBegin("tr_1", false); reason != "max_tokens" {
+		t.Fatalf("expected total accounting to trip max_tokens at 10500 >= 5000, got %q", reason)
+	}
+
+	btBillable := NewBudgetTracker(BudgetConfig{MaxTokens: 5000, TokenAccounting: "billable"})
+	btBillable.RecordUsageNative("tr_2", u, 0.01, "USD")
+	if _, reason, _ := btBillable.CheckAndBegin("tr_2", false); reason != "" {
+		t.Fatalf("expected billable accounting (1500 < 5000) NOT to trip, got %q", reason)
+	}
+	// Add 4000 more uncached -> billable = 5500 >= 5000 -> must trip!
+	btBillable.RecordUsageNative("tr_2", Usage{UncachedInput: 4000}, 0.01, "USD")
+	if _, reason, _ := btBillable.CheckAndBegin("tr_2", false); reason != "max_tokens" {
+		t.Fatalf("expected billable accounting (5500 >= 5000) to trip max_tokens, got %q", reason)
+	}
+}

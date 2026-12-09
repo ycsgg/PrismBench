@@ -15,6 +15,8 @@ import {
   asRecord,
   asString,
   asStringArray,
+  formatNativeCost,
+  getModelPricing,
   getModelRoleMap,
   getModelSlotsFromHarness,
   getNetProfileMode,
@@ -53,17 +55,20 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     const spec = asRecord(asset.spec);
     switch (asset.kind) {
       case 'model': {
-        const pricing = asRecord(spec.pricing_per_1m_usd);
+        const pricing = getModelPricing(asset);
         const provider = asString(spec.provider);
         const proto = asString(spec.upstream_protocol);
-        const pIn = asNumber(pricing.input, -1);
-        const pOut = asNumber(pricing.output, -1);
         return {
           statusLabel: provider ? provider.toUpperCase() : undefined,
           badges: [
             ...(proto ? [{ label: proto, tone: 'neutral' as const }] : []),
-            ...(pIn >= 0 && pOut >= 0
-              ? [{ label: `$${pIn}/$${pOut}`, tone: 'neutral' as const }]
+            ...(pricing
+              ? [
+                  {
+                    label: `${formatNativeCost(pricing.input, pricing.currency, 2)} / ${formatNativeCost(pricing.output, pricing.currency, 2)}`,
+                    tone: 'neutral' as const,
+                  },
+                ]
               : []),
             ...((asset.tags ?? []).slice(0, 2).map((tg) => ({ label: tg, tone: 'spectral' as const }))),
           ],
@@ -281,13 +286,13 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 const ModelSpecInspector: React.FC<{ asset: AssetEnvelope }> = ({ asset }) => {
   const { t } = useI18n();
   const spec = asRecord(asset.spec);
-  const pricing = asRecord(spec.pricing_per_1m_usd);
+  const pricing = getModelPricing(asset);
   const stripped = asStringArray(spec.strip_server_tools);
   const roleMap = getModelRoleMap(asset);
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
         <div className="surface-panel rounded-lg p-3.5">
           <div className="text-[11.5px] text-[var(--pb-text-muted)]">{t.catalog.modelFields.provider}</div>
           <div className="font-mono text-[12.5px] font-bold mt-1">
@@ -306,15 +311,59 @@ const ModelSpecInspector: React.FC<{ asset: AssetEnvelope }> = ({ asset }) => {
             {asString(spec.upstream_model, '—')}
           </div>
         </div>
-        <div className="surface-panel rounded-lg p-3.5">
-          <div className="text-[11.5px] text-[var(--pb-text-muted)]">{t.catalog.modelFields.pricing}</div>
-          <div className="font-mono text-[12.5px] font-bold mt-1 tabular-nums">
-            {pricing.input !== undefined
-              ? `$${asNumber(pricing.input)} / $${asNumber(pricing.output)}`
-              : '—'}
+      </div>
+
+      {/* Native Currency Pricing Breakdown */}
+      {pricing && (
+        <div className="surface-panel rounded-lg p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12.5px] font-semibold text-[var(--pb-text-secondary)]">
+              {t.catalog.modelFields.pricing}
+            </span>
+            <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-[var(--pb-surface)] border border-[var(--pb-border)] text-[var(--pb-text-muted)]">
+              {pricing.currency} / {(pricing.per_tokens / 1_000_000).toFixed(0)}M tokens
+            </span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 font-mono text-[12px] tabular-nums">
+            <div className="rounded-md bg-[var(--pb-surface)] border border-[var(--pb-border)] p-2.5">
+              <div className="text-[11px] text-[var(--pb-text-muted)]">
+                {t.catalog.modelFields.pricingInput}
+              </div>
+              <div className="font-bold mt-0.5">
+                {formatNativeCost(pricing.input, pricing.currency, 3)}
+              </div>
+            </div>
+            <div className="rounded-md bg-[var(--pb-surface)] border border-[var(--pb-border)] p-2.5">
+              <div className="text-[11px] text-[var(--pb-text-muted)]">
+                {t.catalog.modelFields.pricingOutput}
+              </div>
+              <div className="font-bold mt-0.5">
+                {formatNativeCost(pricing.output, pricing.currency, 3)}
+              </div>
+            </div>
+            <div className="rounded-md bg-[var(--pb-surface)] border border-[var(--pb-border)] p-2.5">
+              <div className="text-[11px] text-[var(--pb-text-muted)]">
+                {t.catalog.modelFields.pricingCacheRead}
+              </div>
+              <div className="font-bold text-emerald-700 dark:text-emerald-400 mt-0.5">
+                {pricing.cache_read !== undefined
+                  ? formatNativeCost(pricing.cache_read, pricing.currency, 3)
+                  : '—'}
+              </div>
+            </div>
+            <div className="rounded-md bg-[var(--pb-surface)] border border-[var(--pb-border)] p-2.5">
+              <div className="text-[11px] text-[var(--pb-text-muted)]">
+                {t.catalog.modelFields.pricingCacheWrite}
+              </div>
+              <div className="font-bold mt-0.5">
+                {pricing.cache_write !== undefined
+                  ? formatNativeCost(pricing.cache_write, pricing.currency, 3)
+                  : '—'}
+              </div>
+            </div>
           </div>
         </div>
-      </div>
+      )}
 
       {asString(spec.base_url) && (
         <div className="surface-panel rounded-lg p-3.5 font-mono text-[12px]">

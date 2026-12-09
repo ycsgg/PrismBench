@@ -85,21 +85,31 @@ func (s *Server) registerRoutes() {
 	// Experiment compiler
 	s.mux.HandleFunc("POST /api/v1/experiments/compile", s.handleCompileExperiment)
 
-	// Jobs + SSE + Ablation
+	// Jobs + SSE + Ablation + Blind Arena & Comparisons
 	s.mux.HandleFunc("GET /api/v1/jobs", s.handleListJobs)
 	s.mux.HandleFunc("POST /api/v1/jobs", s.handleCreateJob)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}", s.handleGetJob)
 	s.mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", s.handleCancelJob)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/events", s.handleJobEvents)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/ablation", s.handleJobAblation)
+	s.mux.HandleFunc("GET /api/v1/jobs/{id}/comparisons", s.handleListJobComparisons)
+	s.mux.HandleFunc("POST /api/v1/jobs/{id}/comparisons", s.handleCreateJobComparison)
+	s.mux.HandleFunc("GET /api/v1/jobs/{id}/arena/next", s.handleJobArenaNext)
+	s.mux.HandleFunc("GET /api/v1/jobs/{id}/arena/leaderboard", s.handleJobArenaLeaderboard)
 
 	// Benchmarks Oracle self-check (Harbor solution/solve.sh + Isolated Grader)
 	s.mux.HandleFunc("POST /api/v1/benchmarks/{id}/oracle", s.handleBenchmarkOracle)
 
-	// Trials + Merged Three-Stream Traces + ATIF export
+	// Trials + Merged Three-Stream Traces + ATIF export + Deliverables + Observations
 	s.mux.HandleFunc("GET /api/v1/trials/{id}", s.handleGetTrial)
 	s.mux.HandleFunc("GET /api/v1/trials/{id}/traces", s.handleGetTrialTraces)
 	s.mux.HandleFunc("GET /api/v1/trials/{id}/atif", s.handleGetTrialATIF)
+	s.mux.HandleFunc("GET /api/v1/trials/{id}/deliverables", s.handleListTrialDeliverables)
+	s.mux.HandleFunc("GET /api/v1/trials/{id}/observations", s.handleListTrialObservations)
+	s.mux.HandleFunc("POST /api/v1/trials/{id}/observations", s.handleCreateTrialObservation)
+
+	// Sandboxed Deliverable Previews (with nosniff + strict CSP)
+	s.mux.HandleFunc("GET /previews/{trial_id}/{filepath...}", s.handlePreviewFile)
 
 	// Optional static WebUI serving (when web/dist is built)
 	s.mux.HandleFunc("/", s.handleStaticWeb)

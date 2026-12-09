@@ -17,9 +17,10 @@ import {
   fetchAllAssets,
   fetchJobDetail,
   fetchJobs,
+  formatNativeCost,
+  getDefaultNetModulesConfig,
   getModelRoleMap,
   getNetProfileMode,
-  getNetSwitches,
   subscribeJobEvents,
 } from './utils/apiClient';
 import { Sidebar } from './components/Sidebar';
@@ -29,6 +30,7 @@ import { CatalogView } from './views/CatalogView';
 import { BuilderView } from './views/BuilderView';
 import { MonitorView } from './views/MonitorView';
 import { AnalyticsView, type AnalyticsSubTab } from './views/AnalyticsView';
+import { ArenaView } from './views/ArenaView';
 
 const EMPTY_CATALOG: Record<DockKind, AssetEnvelope[]> = {
   model: [],
@@ -50,7 +52,7 @@ function makeInitialBuilderConfig(
   const firstNet = firstNetAsset?.id;
   const initialNetModules =
     firstNetAsset && getNetProfileMode(firstNetAsset) === 'filtered_egress'
-      ? { ...getNetSwitches(firstNetAsset), snapshot_cache: getNetSwitches(firstNetAsset).snapshot_cache }
+      ? getDefaultNetModulesConfig(firstNetAsset)
       : undefined;
   const firstBench = catalog.benchmark[0]?.id;
   const firstToolset = catalog.toolset[0]?.id;
@@ -64,8 +66,14 @@ function makeInitialBuilderConfig(
     budget: {
       max_turns: 20,
       max_tokens: 150000,
+      max_cost: 2.0,
       max_cost_usd: 2.0,
       wall_timeout_sec: 600,
+      token_accounting: 'total',
+    },
+    job_budget: {
+      total_max_tokens: 0,
+      total_max_cost: 0,
     },
     model_mode: 'uniform',
     model_slots: firstModel ? { primary: [firstModel] } : {},
@@ -253,9 +261,10 @@ export const App: React.FC = () => {
               ts: nowTimeStr(),
               trial_id: updatedTrial.id,
               stream: 'system' as const,
-              summary: `Trial ${updatedTrial.status} · turns=${updatedTrial.turns} · $${(
-                updatedTrial.cost_usd || 0
-              ).toFixed(4)}`,
+              summary: `Trial ${updatedTrial.status} · turns=${updatedTrial.turns} · ${formatNativeCost(
+                updatedTrial.cost_native ?? updatedTrial.cost_usd,
+                updatedTrial.currency
+              )}`,
               badge: updatedTrial.reward
                 ? updatedTrial.reward.passed
                   ? 'PASSED'
@@ -274,7 +283,7 @@ export const App: React.FC = () => {
         let summary = `${ev.stream} #${ev.seq}`;
         let badge: string | undefined;
         if (ev.stream === 'llm') {
-          summary = `Turn ${ev.turn ?? 0} · ${ev.model || ev.upstream_model || 'llm'} (${ev.duration_ms}ms, $${(ev.cost_usd ?? 0).toFixed(4)})`;
+          summary = `Turn ${ev.turn ?? 0} · ${ev.model || ev.upstream_model || 'llm'} (${ev.duration_ms}ms, ${formatNativeCost(ev.cost_native ?? ev.cost_usd, ev.currency)})`;
           badge = ev.prompt_mutations?.[0] || ev.stop_reason || undefined;
         } else if (ev.stream === 'tool') {
           summary = `${ev.pod ? `${ev.pod} · ` : ''}${ev.cmd || 'tool'} (exit ${ev.exit_code ?? '—'}, ${ev.duration_ms}ms)`;
@@ -474,6 +483,15 @@ export const App: React.FC = () => {
               onChangeSubTab={setAnalyticsSubTab}
               selectedTrialId={selectedTrialId}
               onSelectTrialId={setSelectedTrialId}
+            />
+          )}
+
+          {activeView === 'arena' && (
+            <ArenaView
+              jobs={jobs}
+              selectedJobId={activeAnalyticsJobId}
+              trials={activeAnalyticsJobId ? trialsByJobId[activeAnalyticsJobId] ?? [] : []}
+              onSelectJob={setAnalyticsJobId}
             />
           )}
         </main>

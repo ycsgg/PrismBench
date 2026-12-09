@@ -100,12 +100,20 @@ func (a *Asset) ModelSlotsSpec() map[string]string {
 // BudgetPolicy defines per-trial hard execution guardrails enforced by the
 // Model Gateway and Trial Scheduler.
 type BudgetPolicy struct {
-	MaxTurns       int            `json:"max_turns,omitempty" yaml:"max_turns,omitempty"`
-	MaxTokens      int            `json:"max_tokens,omitempty" yaml:"max_tokens,omitempty"`
-	MaxCost        float64        `json:"max_cost,omitempty" yaml:"max_cost,omitempty"`
-	MaxCostUSD     float64        `json:"max_cost_usd,omitempty" yaml:"max_cost_usd,omitempty"`
-	WallTimeoutSec int            `json:"wall_timeout_sec,omitempty" yaml:"wall_timeout_sec,omitempty"`
-	Extra          map[string]any `json:"extra,omitempty" yaml:",inline"`
+	MaxTurns        int            `json:"max_turns,omitempty" yaml:"max_turns,omitempty"`
+	MaxTokens       int            `json:"max_tokens,omitempty" yaml:"max_tokens,omitempty"`
+	TokenAccounting string         `json:"token_accounting,omitempty" yaml:"token_accounting,omitempty"` // "total" (default) | "billable"
+	MaxCost         float64        `json:"max_cost,omitempty" yaml:"max_cost,omitempty"`
+	MaxCostUSD      float64        `json:"max_cost_usd,omitempty" yaml:"max_cost_usd,omitempty"`
+	WallTimeoutSec  int            `json:"wall_timeout_sec,omitempty" yaml:"wall_timeout_sec,omitempty"`
+	Extra           map[string]any `json:"extra,omitempty" yaml:",inline"`
+}
+
+// JobBudgetPolicy defines cumulative job-wide hard limits enforced by the Scheduler.
+type JobBudgetPolicy struct {
+	TotalMaxTokens int     `json:"total_max_tokens,omitempty" yaml:"total_max_tokens,omitempty"`
+	TotalMaxCost   float64 `json:"total_max_cost,omitempty" yaml:"total_max_cost,omitempty"`
+	Currency       string  `json:"currency,omitempty" yaml:"currency,omitempty"`
 }
 
 // ComposeVariant defines an explicit named bundle of items mounted together
@@ -158,6 +166,8 @@ type ExperimentSpec struct {
 	Repeats     int                    `json:"repeats,omitempty" yaml:"repeats,omitempty"`
 	Concurrency int                    `json:"concurrency,omitempty" yaml:"concurrency,omitempty"`
 	Budget      BudgetPolicy           `json:"budget,omitempty" yaml:"budget,omitempty"`
+	TrialBudget *BudgetPolicy          `json:"trial_budget,omitempty" yaml:"trial_budget,omitempty"`
+	JobBudget   JobBudgetPolicy        `json:"job_budget,omitempty" yaml:"job_budget,omitempty"`
 	Matrix      map[string][]string    `json:"matrix,omitempty" yaml:"matrix,omitempty"`
 	Sweep       map[string][]string    `json:"sweep,omitempty" yaml:"sweep,omitempty"`
 	Compose     map[string]ComposeAxis `json:"compose,omitempty" yaml:"compose,omitempty"`
@@ -208,6 +218,7 @@ type ManifestLock struct {
 	Repeats             int                               `json:"repeats"`
 	Concurrency         int                               `json:"concurrency"`
 	Budget              BudgetPolicy                      `json:"budget"`
+	JobBudget           JobBudgetPolicy                   `json:"job_budget,omitempty"`
 	AxesOrder           []string                          `json:"axes_order"`
 	Matrix              map[string][]string               `json:"matrix,omitempty"`
 	Sweep               map[string][]string               `json:"sweep,omitempty"`
@@ -396,6 +407,9 @@ type AblationGroup struct {
 	AvgToolCalls              float64           `json:"avg_tool_calls"`
 	AvgNetRequests            float64           `json:"avg_net_requests"`
 	PostSearchAbandonmentRate float64           `json:"post_search_abandonment_rate"`
+	Elo                       *float64          `json:"elo,omitempty"`
+	WinRate                   *float64          `json:"win_rate,omitempty"`
+	ArenaMatches              int               `json:"arena_matches,omitempty"`
 	Extra                     map[string]any    `json:"extra,omitempty"`
 }
 
@@ -446,4 +460,97 @@ type ATIFStep struct {
 	Observation map[string]any `json:"observation,omitempty"`
 	Metrics     map[string]any `json:"metrics,omitempty"`
 	Extra       map[string]any `json:"extra,omitempty"`
+}
+
+// --- Layer 7: High-Freedom Grading, Deliverables, Observations & Blind Arena ---
+
+// Deliverable represents an inspectable artifact produced by a Trial (e.g. a web page,
+// markdown report, code diff, image, or agent output log).
+type Deliverable struct {
+	ID         string    `json:"id"`
+	TrialID    string    `json:"trial_id"`
+	JobID      string    `json:"job_id"`
+	Name       string    `json:"name"`
+	Kind       string    `json:"kind"` // web_preview | markdown | text | code | diff | image | file
+	Path       string    `json:"path"`
+	MIME       string    `json:"mime,omitempty"`
+	SizeBytes  int64     `json:"size_bytes"`
+	PreviewURL string    `json:"preview_url,omitempty"`
+	InlineText string    `json:"inline_text,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+// Observation records a single evaluation judgment (from an automated script, LLM judge,
+// or human reviewer) attached to a Trial.
+type Observation struct {
+	ID        string             `json:"id"`
+	TrialID   string             `json:"trial_id"`
+	JobID     string             `json:"job_id"`
+	Source    string             `json:"source"` // script | llm | human
+	JudgeID   string             `json:"judge_id,omitempty"`
+	Passed    *bool              `json:"passed,omitempty"`
+	Score     *float64           `json:"score,omitempty"`
+	Metrics   map[string]float64 `json:"metrics,omitempty"`
+	Rationale string             `json:"rationale,omitempty"`
+	CreatedAt time.Time          `json:"created_at"`
+}
+
+// Comparison records a pairwise or multi-candidate ranking judgment across Trials for the same task.
+type Comparison struct {
+	ID        string    `json:"id"`
+	JobID     string    `json:"job_id"`
+	TaskID    string    `json:"task_id"`
+	Mode      string    `json:"mode"`       // pairwise | ranking
+	JudgeKind string    `json:"judge_kind"` // human | llm
+	JudgeID   string    `json:"judge_id,omitempty"`
+	Blind     bool      `json:"blind"`
+	TrialAID  string    `json:"trial_a_id,omitempty"`
+	TrialBID  string    `json:"trial_b_id,omitempty"`
+	Winner    string    `json:"winner,omitempty"` // a | b | tie | both_bad
+	Ranking   []string  `json:"ranking,omitempty"`
+	Rubric    string    `json:"rubric,omitempty"`
+	Rationale string    `json:"rationale,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// ArenaCandidate is a strictly single-blind candidate presented in the Blind Arena.
+// Identity fields (axes, group_key, model_slots) are intentionally omitted.
+type ArenaCandidate struct {
+	Slot         string        `json:"slot"`
+	TrialID      string        `json:"trial_id"`
+	Status       string        `json:"status"`
+	Deliverables []Deliverable `json:"deliverables"`
+}
+
+// ArenaNextResponse is returned by GET /api/v1/jobs/:id/arena/next.
+type ArenaNextResponse struct {
+	JobID            string           `json:"job_id"`
+	TaskID           string           `json:"task_id"`
+	TaskName         string           `json:"task_name,omitempty"`
+	Instruction      string           `json:"instruction,omitempty"`
+	Mode             string           `json:"mode"`
+	RemainingPairs   int              `json:"remaining_pairs"`
+	TotalComparisons int              `json:"total_comparisons"`
+	Candidates       []ArenaCandidate `json:"candidates"`
+}
+
+// ArenaLeaderboardEntry holds Elo and win/loss/tie statistics for one treatment group.
+type ArenaLeaderboardEntry struct {
+	Rank     int               `json:"rank"`
+	GroupKey string            `json:"group_key"`
+	Axes     map[string]string `json:"axes"`
+	Elo      float64           `json:"elo"`
+	Wins     int               `json:"wins"`
+	Losses   int               `json:"losses"`
+	Ties     int               `json:"ties"`
+	BothBad  int               `json:"both_bad"`
+	Matches  int               `json:"matches"`
+	WinRate  float64           `json:"win_rate"`
+}
+
+// ArenaLeaderboard is returned by GET /api/v1/jobs/:id/arena/leaderboard.
+type ArenaLeaderboard struct {
+	JobID            string                  `json:"job_id"`
+	TotalComparisons int                     `json:"total_comparisons"`
+	Entries          []ArenaLeaderboardEntry `json:"entries"`
 }

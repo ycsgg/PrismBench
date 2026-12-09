@@ -14,10 +14,12 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react';
-import type { Job, TraceEvent, Trial } from '../types/prism';
+import type { ArenaLeaderboardRow, Job, TraceEvent, Trial } from '../types/prism';
 import {
   downloadTrialAtif,
   fetchTrialTraces,
+  formatNativeCost,
+  getArenaLeaderboard,
   getTrialDisplayStatus,
 } from '../utils/apiClient';
 import { useI18n } from '../i18n';
@@ -40,6 +42,7 @@ interface CellMetrics {
   count: number;
   passRate: number;
   avgCost: number;
+  currency: string;
   avgTokens: number;
   cachePct: number;
   avgTurns: number;
@@ -56,7 +59,8 @@ function getAxisVal(tr: Trial, axis: string): string {
 function aggregateTrials(trials: Trial[]): CellMetrics {
   const n = Math.max(1, trials.length);
   const passed = trials.filter((tr) => getTrialDisplayStatus(tr) === 'passed').length;
-  const avgCost = trials.reduce((s, tr) => s + (tr.cost_usd || 0), 0) / n;
+  const avgCost = trials.reduce((s, tr) => s + (tr.cost_native ?? tr.cost_usd ?? 0), 0) / n;
+  const currency = trials.find((tr) => tr.currency)?.currency ?? 'USD';
   const totalIn = trials.reduce((s, tr) => s + (tr.input_tokens || 0), 0);
   const totalOut = trials.reduce((s, tr) => s + (tr.output_tokens || 0), 0);
   const totalCached = trials.reduce((s, tr) => s + (tr.cached_tokens || 0), 0);
@@ -69,6 +73,7 @@ function aggregateTrials(trials: Trial[]): CellMetrics {
     count: trials.length,
     passRate: (passed / n) * 100,
     avgCost,
+    currency,
     avgTokens: (totalIn + totalOut) / n,
     cachePct: totalIn > 0 ? (totalCached / totalIn) * 100 : 0,
     avgTurns,
@@ -129,6 +134,45 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   const [rowAxis, setRowAxis] = useState<string>(defaultRowAxis);
   const [colAxis, setColAxis] = useState<string>('none');
   const [baselineKey, setBaselineKey] = useState<string>('');
+  const [arenaEntries, setArenaEntries] = useState<ArenaLeaderboardRow[]>([]);
+
+  useEffect(() => {
+    if (!job) {
+      setArenaEntries([]);
+      return;
+    }
+    let cancelled = false;
+    getArenaLeaderboard(job.id)
+      .then((lb) => {
+        if (!cancelled) setArenaEntries(lb.entries ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setArenaEntries([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [job?.id]);
+
+  const hasArenaScores = useMemo(
+    () => arenaEntries.some((e) => e.matches > 0 || e.elo != null),
+    [arenaEntries]
+  );
+
+  const arenaStatsForRow = (rk: string) => {
+    const matched = arenaEntries.filter((e) =>
+      effectiveRowAxis === 'group_key'
+        ? e.group_key === rk
+        : (e.axes?.[effectiveRowAxis] || '—') === rk
+    );
+    if (matched.length === 0) return null;
+    const totalMatches = matched.reduce((s, e) => s + (e.matches || 0), 0);
+    const avgElo = matched.reduce((s, e) => s + e.elo, 0) / matched.length;
+    const avgWinRate =
+      matched.reduce((s, e) => s + e.win_rate * (e.win_rate <= 1 ? 100 : 1), 0) /
+      matched.length;
+    return { elo: avgElo, winRate: avgWinRate, matches: totalMatches };
+  };
 
   const effectiveRowAxis = availableAxes.includes(rowAxis) ? rowAxis : defaultRowAxis;
   const effectiveColAxis =
@@ -409,6 +453,12 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                       <th className="py-3 px-3.5 text-right">{t.analytics.thTools}</th>
                       <th className="py-3 px-3.5 text-right">{t.analytics.thSearchCov}</th>
                       <th className="py-3 px-3.5 text-right">{t.analytics.thAbandon}</th>
+                      {hasArenaScores && (
+                        <>
+                          <th className="py-3 px-3.5 text-right">{t.analytics.thElo}</th>
+                          <th className="py-3 px-3.5 text-right">{t.analytics.thArenaWinRate}</th>
+                        </>
+                      )}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--pb-border)] font-mono text-[13px] tabular-nums">
@@ -452,11 +502,10 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                             {!isBase && <DeltaPill value={passDelta} suffix="%" higherIsBetter />}
                           </td>
                           <td className="py-3.5 px-3.5 text-right">
-                            <span>${m.avgCost.toFixed(4)}</span>
+                            <span>{formatNativeCost(m.avgCost, m.currency)}</span>
                             {!isBase && (
                               <DeltaPill
                                 value={costDelta}
-                                prefix="$"
                                 decimals={4}
                                 higherIsBetter={false}
                               />
@@ -485,6 +534,19 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                               <DeltaPill value={abandonDelta} suffix="%" higherIsBetter={false} />
                             )}
                           </td>
+                          {hasArenaScores && (() => {
+                            const st = arenaStatsForRow(rk);
+                            return (
+                              <>
+                                <td className="py-3.5 px-3.5 text-right font-bold text-blue-700 dark:text-blue-400">
+                                  {st ? Math.round(st.elo) : '—'}
+                                </td>
+                                <td className="py-3.5 px-3.5 text-right">
+                                  {st ? `${st.winRate.toFixed(1)}%` : '—'}
+                                </td>
+                              </>
+                            );
+                          })()}
                         </tr>
                       );
                     })}
@@ -533,7 +595,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                                 )}
                               </div>
                               <div className="text-[11.5px] text-[var(--pb-text-muted)] mt-0.5">
-                                ${m.avgCost.toFixed(4)} · {m.avgTurns.toFixed(1)}t
+                                {formatNativeCost(m.avgCost, m.currency)} · {m.avgTurns.toFixed(1)}t
                               </div>
                             </td>
                           );
@@ -610,7 +672,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                                 {t.monitor.statuses[disp]}
                               </div>
                               <div className="font-mono text-[11px] opacity-80 tabular-nums mt-0.5">
-                                {cellTrial.turns}t · ${(cellTrial.cost_usd || 0).toFixed(4)}
+                                {cellTrial.turns}t ·{' '}
+                                {formatNativeCost(
+                                  cellTrial.cost_native ?? cellTrial.cost_usd,
+                                  cellTrial.currency ?? job.currency
+                                )}
                               </div>
                             </button>
                           </td>
@@ -720,8 +786,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                 {t.analytics.metricCostDur}
               </div>
               <div className="font-mono font-bold mt-1">
-                ${(activeTrial.cost_usd || 0).toFixed(4)} ·{' '}
-                {((activeTrial.duration_ms || 0) / 1000).toFixed(1)}s
+                {formatNativeCost(
+                  activeTrial.cost_native ?? activeTrial.cost_usd,
+                  activeTrial.currency ?? job.currency
+                )}{' '}
+                · {((activeTrial.duration_ms || 0) / 1000).toFixed(1)}s
               </div>
             </div>
             <div className="surface-card rounded-xl p-3.5">
@@ -1032,7 +1101,12 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                           {trial.turns} {t.analytics.turnsShort}
                         </span>
                         <span>·</span>
-                        <span>${(trial.cost_usd || 0).toFixed(4)}</span>
+                        <span>
+                          {formatNativeCost(
+                            trial.cost_native ?? trial.cost_usd,
+                            trial.currency ?? job.currency
+                          )}
+                        </span>
                         <span>·</span>
                         <span>
                           {trial.net_requests || 0} {t.analytics.netQueriesShort}
@@ -1201,7 +1275,7 @@ const SpanDetailInspector: React.FC<{ ev: TraceEvent }> = ({ ev }) => {
             TTFT {ev.ttft_ms ?? 0}ms / {ev.duration_ms ?? 0}ms
           </span>
           <span className="px-2.5 py-1 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
-            ${(ev.cost_usd ?? 0).toFixed(5)}
+            {formatNativeCost(ev.cost_native ?? ev.cost_usd, ev.currency, 5)}
           </span>
         </div>
 

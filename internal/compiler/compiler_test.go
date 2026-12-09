@@ -569,3 +569,134 @@ exclude:
 		}
 	}
 }
+
+func TestCompileDualTierBudgetsAndPerTaskDefaultBudget(t *testing.T) {
+	raw := `
+version: "0.2"
+name: "dual-budget-test"
+trial_budget:
+  max_turns: 25
+  token_accounting: "billable"
+job_budget:
+  total_max_tokens: 500000
+  total_max_cost: 12.5
+  currency: "USD"
+sweep:
+  model: ["deepseek-flash"]
+  harness: ["codex-cli"]
+  benchmark: ["saas-pricing-ui", "re-vault-challenge"]
+`
+	spec, err := ParseExperimentYAML([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseExperimentYAML: %v", err)
+	}
+	resolver := &MapResolver{
+		Assets: map[string]map[string]*domain.Asset{
+			domain.AssetKindModel:   {"deepseek-flash": {ID: "deepseek-flash", Kind: domain.AssetKindModel, SHA256: "sha_m"}},
+			domain.AssetKindHarness: {"codex-cli": {ID: "codex-cli", Kind: domain.AssetKindHarness, SHA256: "sha_h", Spec: map[string]any{"layer_image": "prismbench/harness-layer-codex:local"}}},
+			domain.AssetKindBenchmark: {
+				"saas-pricing-ui": {
+					ID: "saas-pricing-ui", Kind: domain.AssetKindBenchmark, SHA256: "sha_b1",
+					Spec: map[string]any{
+						"prism_toml": map[string]any{
+							"budget": map[string]any{
+								"max_turns":  15,
+								"max_tokens": 60000,
+								"max_cost":   1.5,
+							},
+						},
+					},
+				},
+				"re-vault-challenge": {
+					ID: "re-vault-challenge", Kind: domain.AssetKindBenchmark, SHA256: "sha_b2",
+					Spec: map[string]any{
+						"prism_toml": map[string]any{
+							"budget": map[string]any{
+								"max_turns":  40,
+								"max_tokens": 180000,
+								"max_cost":   4.0,
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	res, err := Compile(context.Background(), spec, resolver, CompileOptions{Strict: true})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if res.Manifest.JobBudget.TotalMaxTokens != 500000 || res.Manifest.JobBudget.TotalMaxCost != 12.5 {
+		t.Fatalf("unexpected JobBudget: %+v", res.Manifest.JobBudget)
+	}
+	// Experiment trial_budget overrides max_turns=25 & token_accounting="billable",
+	// while each task keeps its own prism.toml max_tokens & max_cost!
+	if res.EstimatedMaxCostUSD != 5.5 {
+		t.Fatalf("expected sum of per-task max_cost 1.5+4.0=5.5, got %v", res.EstimatedMaxCostUSD)
+	}
+	for _, tr := range res.Manifest.Trials {
+		if tr.Budget.MaxTurns != 25 || tr.Budget.TokenAccounting != "billable" {
+			t.Fatalf("expected experiment trial_budget override on trial %s: %+v", tr.Axes["benchmark"], tr.Budget)
+		}
+		if tr.Axes["benchmark"] == "saas-pricing-ui" && tr.Budget.MaxTokens != 60000 {
+			t.Fatalf("expected task default max_tokens=60000, got %+v", tr.Budget)
+		}
+		if tr.Axes["benchmark"] == "re-vault-challenge" && tr.Budget.MaxTokens != 180000 {
+			t.Fatalf("expected task default max_tokens=180000, got %+v", tr.Budget)
+		}
+	}
+}
+
+func TestCompileRootfsCompatibilityWarning(t *testing.T) {
+	spec := &domain.ExperimentSpec{
+		Version: "0.2",
+		Name:    "compat-warn-test",
+		Sweep: map[string][]string{
+			"harness":   {"monolithic-only"},
+			"benchmark": {"swebench-task"},
+		},
+	}
+	resolver := &MapResolver{
+		Assets: map[string]map[string]*domain.Asset{
+			domain.AssetKindHarness: {
+				"monolithic-only": {
+					ID: "monolithic-only", Kind: domain.AssetKindHarness, SHA256: "sha_h",
+					Spec: map[string]any{"image": "some/monolithic:latest"},
+				},
+			},
+			domain.AssetKindBenchmark: {
+				"swebench-task": {
+					ID: "swebench-task", Kind: domain.AssetKindBenchmark, SHA256: "sha_b",
+					Spec: map[string]any{
+						"prism_toml": map[string]any{
+							"runtime": map[string]any{"needs_rootfs": true},
+						},
+					},
+				},
+			},
+		},
+	}
+	res, err := Compile(context.Background(), spec, resolver, CompileOptions{Strict: true})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	foundCompatWarn := false
+	for _, w := range res.Warnings {
+		if len(w) > 0 && (containsSubstr(w, "incompatible pair") || containsSubstr(w, "needs_rootfs")) {
+			foundCompatWarn = true
+		}
+	}
+	if !foundCompatWarn {
+		t.Fatalf("expected rootfs compatibility warning, got warnings=%v", res.Warnings)
+	}
+}
+
+func containsSubstr(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}

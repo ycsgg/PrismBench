@@ -24,7 +24,7 @@ export function isComposableDock(kind: DockKind): kind is ComposableDockKind {
 }
 
 export type ThemeMode = 'dark' | 'light';
-export type NavView = 'overview' | 'catalog' | 'builder' | 'monitor' | 'analytics';
+export type NavView = 'overview' | 'catalog' | 'builder' | 'monitor' | 'analytics' | 'arena';
 export type RunMode = 'docker' | 'dry_run';
 
 export interface AssetEnvelope {
@@ -40,6 +40,16 @@ export interface AssetEnvelope {
   extra?: Record<string, unknown>;
 }
 
+export interface ModelPricing {
+  currency: string;
+  per_tokens: number;
+  input: number;
+  output: number;
+  cache_read?: number;
+  cache_write?: number;
+  cache_write_1h?: number;
+}
+
 export interface HarnessModelSlot {
   slot: string;
   label: string;
@@ -49,6 +59,7 @@ export interface HarnessModelSlot {
 }
 
 export type NetMode = 'offline' | 'filtered_egress' | 'full';
+export type NetFilterEngine = 'rule' | 'llm';
 
 export interface NetSwitches {
   domain_url_filter: boolean;
@@ -57,11 +68,36 @@ export interface NetSwitches {
   snapshot_cache: boolean;
 }
 
+export interface ReviewerLLMConfig {
+  model_asset_id: string;
+  model: string;
+  base_url?: string;
+  api_key_env?: string;
+  api_key?: string;
+  reasoning_effort?: string;
+}
+
+export interface NetModulesConfig extends NetSwitches {
+  time_cutoff_engine: NetFilterEngine;
+  content_guard_engine: NetFilterEngine;
+  reviewer_llm?: ReviewerLLMConfig;
+  reviewer_disable_thinking?: boolean;
+}
+
+export type TokenAccounting = 'total' | 'billable';
+
 export interface BudgetConfig {
   max_turns: number;
   max_tokens: number;
-  max_cost_usd: number;
+  max_cost: number;
+  max_cost_usd?: number;
   wall_timeout_sec: number;
+  token_accounting: TokenAccounting;
+}
+
+export interface JobBudgetConfig {
+  total_max_tokens: number;
+  total_max_cost: number;
 }
 
 export type ExcludeRule = Partial<Record<DockKind, string>>;
@@ -86,9 +122,10 @@ export interface ExperimentConfig {
   repeats: number;
   concurrency: number;
   budget: BudgetConfig;
+  job_budget: JobBudgetConfig;
   model_mode?: 'uniform' | 'by_slot';
   model_slots?: Record<string, string[]>;
-  net_modules?: NetSwitches;
+  net_modules?: NetModulesConfig;
   sweep: Record<ExclusiveDockKind, string[]>;
   compose: Record<ComposableDockKind, ComposableDockConfig>;
   exclude: ExcludeRule[];
@@ -133,7 +170,8 @@ export interface ManifestLock {
   cartesian_total: number;
   excluded_count: number;
   trial_count: number;
-  estimated_max_cost_usd: number;
+  estimated_max_cost: number;
+  currency: string;
   formula_factors: FormulaFactor[];
   resolved_asset_digests: Record<string, string>;
   trials: CompiledTrial[];
@@ -164,7 +202,7 @@ export interface Trial {
   lock_trial_id?: string;
   group_key: string;
   repeat_index: number;
-  status: string; // pending | running | grading | completed | failed | cancelled
+  status: string;
   axes: Record<string, string>;
   mounted?: Record<string, string[]>;
   model_slots?: Record<string, string>;
@@ -175,6 +213,8 @@ export interface Trial {
   input_tokens: number;
   output_tokens: number;
   cached_tokens: number;
+  cost_native?: number;
+  currency?: string;
   cost_usd: number;
   duration_ms: number;
   tool_calls: number;
@@ -190,14 +230,16 @@ export interface Job {
   id: string;
   name: string;
   description?: string;
-  status: string; // pending | running | completed | failed | cancelled
-  mode: string; // docker | dry_run
+  status: string;
+  mode: string;
   manifest_digest: string;
   experiment_yaml?: string;
   total_trials: number;
   completed_trials: number;
   passed_trials: number;
   failed_trials: number;
+  total_cost_native?: number;
+  currency?: string;
   total_cost_usd: number;
   total_input_tokens: number;
   total_output_tokens: number;
@@ -236,6 +278,8 @@ export interface TraceEvent {
   input_tokens?: number;
   output_tokens?: number;
   cached_tokens?: number;
+  cost_native?: number;
+  currency?: string;
   cost_usd?: number;
   stop_reason?: string;
   status_code?: number;
@@ -277,4 +321,103 @@ export interface LiveTickerEvent {
   summary: string;
   badge?: string;
   tone?: 'neutral' | 'good' | 'warn' | 'danger';
+}
+
+// =========================================================================
+// Layer 7: Deliverables, Observations & Blind Arena Types
+// =========================================================================
+
+export interface Deliverable {
+  id: string;
+  trial_id?: string;
+  name: string;
+  kind: 'web_preview' | 'markdown' | 'text' | 'code' | 'diff' | 'image' | 'file' | string;
+  path?: string;
+  mime_type?: string;
+  preview_url?: string;
+  inline_text?: string;
+  size_bytes?: number;
+  meta?: Record<string, unknown>;
+}
+
+export interface Observation {
+  id: string;
+  trial_id: string;
+  source: 'script' | 'llm' | 'human' | string;
+  grader?: string;
+  score: number;
+  passed: boolean;
+  status?: string;
+  rationale?: string;
+  breakdown?: Record<string, number>;
+  created_at?: string;
+}
+
+export interface ArenaCandidate {
+  blind_id: string; // e.g. "A", "B", "C", "D"
+  token?: string;
+  trial_id?: string;
+  deliverables: Deliverable[];
+  summary?: string;
+}
+
+export interface ArenaNextResponse {
+  job_id: string;
+  mode: 'pairwise' | 'ranking';
+  task_id: string;
+  task_name?: string;
+  instruction?: string;
+  session_token?: string;
+  candidates: ArenaCandidate[];
+  remaining_pairs?: number;
+  message?: string;
+}
+
+export interface RevealedCandidate {
+  blind_id: string;
+  trial_id: string;
+  group_key?: string;
+  axes: Record<string, string>;
+  cost_native?: number;
+  currency?: string;
+  cost_usd?: number;
+  turns?: number;
+}
+
+export interface ComparisonRecord {
+  id: string;
+  job_id: string;
+  task_id: string;
+  mode: 'pairwise' | 'ranking' | string;
+  outcome?: 'a_better' | 'b_better' | 'tie' | 'both_bad' | string;
+  winner_trial_id?: string;
+  ranked_trial_ids?: string[];
+  candidates?: RevealedCandidate[];
+  rationale?: string;
+  rater?: string;
+  created_at?: string;
+}
+
+export interface SubmitComparisonResponse {
+  comparison: ComparisonRecord;
+  revealed: RevealedCandidate[];
+}
+
+export interface ArenaLeaderboardRow {
+  rank?: number;
+  group_key: string;
+  axes: Record<string, string>;
+  elo: number;
+  win_rate: number;
+  wins: number;
+  losses: number;
+  ties: number;
+  both_bad: number;
+  matches: number;
+}
+
+export interface ArenaLeaderboard {
+  job_id: string;
+  total_comparisons: number;
+  entries: ArenaLeaderboardRow[];
 }

@@ -2,6 +2,8 @@
 FROM golang:alpine AS builder
 
 ENV GOTOOLCHAIN=auto
+ARG GOPROXY=https://goproxy.cn,https://proxy.golang.org,direct
+ENV GOPROXY=${GOPROXY}
 RUN apk add --no-cache ca-certificates tzdata
 
 WORKDIR /src

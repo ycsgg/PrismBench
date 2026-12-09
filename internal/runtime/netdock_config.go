@@ -1,7 +1,9 @@
 package runtime
 
 import (
+	"context"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/prismbench/prismbench/internal/domain"
@@ -23,6 +25,7 @@ type NetDockConfig struct {
 // ReviewerLLMConfig configures the shared small-model backend used when
 // time_cutoff and/or content_guard selects engine="llm".
 type ReviewerLLMConfig struct {
+	ModelAssetID    string `yaml:"model_asset_id,omitempty"`
 	BaseURL         string `yaml:"base_url,omitempty"`
 	APIKey          string `yaml:"api_key,omitempty"`
 	APIKeyEnv       string `yaml:"api_key_env,omitempty"`
@@ -245,6 +248,7 @@ func normalizeNetEngine(raw string) string {
 
 func parseReviewerLLMConfig(m map[string]any) *ReviewerLLMConfig {
 	out := &ReviewerLLMConfig{
+		ModelAssetID:    getString(m, "model_asset_id"),
 		BaseURL:         getString(m, "base_url"),
 		APIKey:          getString(m, "api_key"),
 		APIKeyEnv:       getString(m, "api_key_env"),
@@ -262,6 +266,9 @@ func parseReviewerLLMConfig(m map[string]any) *ReviewerLLMConfig {
 func mergeReviewerLLMConfig(cfg *NetDockConfig, m map[string]any) {
 	if cfg.ReviewerLLM == nil {
 		cfg.ReviewerLLM = &ReviewerLLMConfig{}
+	}
+	if s := getString(m, "model_asset_id"); s != "" {
+		cfg.ReviewerLLM.ModelAssetID = s
 	}
 	if s := getString(m, "base_url"); s != "" {
 		cfg.ReviewerLLM.BaseURL = s
@@ -287,6 +294,49 @@ func mergeReviewerLLMConfig(cfg *NetDockConfig, m map[string]any) {
 	if b, ok := m["fail_open"].(bool); ok {
 		cfg.ReviewerLLM.FailOpen = &b
 	}
+}
+
+// ResolveReviewerLLMAsset populates missing base_url, api_key, api_key_env, and model fields
+// on cfg.ReviewerLLM from a registered Model asset when `model_asset_id` is configured.
+// Returns any host secret env vars to pass into the NetDock container.
+func ResolveReviewerLLMAsset(
+	ctx context.Context,
+	cfg *NetDockConfig,
+	lookup func(ctx context.Context, kind, id string) (*domain.Asset, error),
+) []string {
+	if cfg == nil || cfg.ReviewerLLM == nil {
+		return nil
+	}
+	rllm := cfg.ReviewerLLM
+	if rllm.ModelAssetID != "" && lookup != nil {
+		if asset, err := lookup(ctx, domain.AssetKindModel, rllm.ModelAssetID); err == nil && asset != nil && asset.Spec != nil {
+			if rllm.BaseURL == "" {
+				rllm.BaseURL = getString(asset.Spec, "base_url")
+				if rllm.BaseURL == "" {
+					rllm.BaseURL = getString(asset.Spec, "upstream_base_url")
+				}
+			}
+			if rllm.APIKey == "" {
+				rllm.APIKey = getString(asset.Spec, "api_key")
+			}
+			if rllm.APIKeyEnv == "" {
+				rllm.APIKeyEnv = getString(asset.Spec, "api_key_env")
+			}
+			if rllm.Model == "" {
+				rllm.Model = getString(asset.Spec, "upstream_model")
+				if rllm.Model == "" {
+					rllm.Model = asset.ID
+				}
+			}
+		}
+	}
+	var env []string
+	if rllm.APIKeyEnv != "" {
+		if val := os.Getenv(rllm.APIKeyEnv); val != "" {
+			env = append(env, rllm.APIKeyEnv+"="+val)
+		}
+	}
+	return env
 }
 
 func asMap(v any) (map[string]any, bool) {

@@ -205,11 +205,18 @@ func (b *BudgetTracker) CheckAndBegin(trialID string, isAuxiliary bool) (turn in
 		return st.turns, "max_turns", fmt.Sprintf("trial %q exceeded max_turns limit (%d)", trialID, b.cfg.MaxTurns)
 	}
 
-	totalTokens := st.inputTokens + st.outputTokens
-	if b.cfg.MaxTokens > 0 && totalTokens >= b.cfg.MaxTokens {
+	countedTokens := st.inputTokens + st.outputTokens
+	if strings.EqualFold(strings.TrimSpace(b.cfg.TokenAccounting), "billable") {
+		uncached := st.inputTokens - st.cachedTokens
+		if uncached < 0 {
+			uncached = 0
+		}
+		countedTokens = uncached + st.outputTokens
+	}
+	if b.cfg.MaxTokens > 0 && countedTokens >= b.cfg.MaxTokens {
 		st.lastTripped = "max_tokens"
 		st.rejectedRequests++
-		return st.turns, "max_tokens", fmt.Sprintf("trial %q exceeded max_tokens limit (%d/%d)", trialID, totalTokens, b.cfg.MaxTokens)
+		return st.turns, "max_tokens", fmt.Sprintf("trial %q exceeded max_tokens limit (%d/%d, accounting=%s)", trialID, countedTokens, b.cfg.MaxTokens, firstNonEmpty(b.cfg.TokenAccounting, "total"))
 	}
 
 	maxCost := b.cfg.EffectiveMaxCost()

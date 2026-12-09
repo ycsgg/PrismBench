@@ -16,6 +16,7 @@ import { DOCK_ORDER } from '../data/dockMeta';
 import {
   asRecord,
   asString,
+  getModelPricing,
   getModelRoleMap,
   getModelSlotsFromHarness,
   getNetProfileMode,
@@ -60,6 +61,25 @@ export function isBySlotActive(
   declaredSlots: HarnessModelSlot[]
 ): boolean {
   return config.model_mode === 'by_slot' && declaredSlots.length > 1;
+}
+
+export function inferExperimentCurrency(
+  config: ExperimentConfig,
+  catalog?: Record<DockKind, AssetEnvelope[]>
+): string {
+  if (!catalog) return 'USD';
+  const modelIds =
+    config.model_mode === 'by_slot'
+      ? Object.values(config.model_slots ?? {}).flat()
+      : config.sweep.model;
+  for (const mid of modelIds) {
+    const asset = catalog.model.find((a) => a.id === mid);
+    if (asset) {
+      const p = getModelPricing(asset);
+      if (p?.currency) return p.currency;
+    }
+  }
+  return 'USD';
 }
 
 export function serializeExperimentYaml(
@@ -118,20 +138,85 @@ export function serializeExperimentYaml(
       })
     : Boolean(config.net_modules);
 
+  // Build exact net_modules contract (rule | llm + optional reviewer_llm)
+  let netModulesOut: Record<string, unknown> | undefined;
+  if (hasFilteredEgress && config.net_modules) {
+    const nm = config.net_modules;
+    const usesLLM =
+      (nm.time_cutoff && nm.time_cutoff_engine === 'llm') ||
+      (nm.content_guard && nm.content_guard_engine === 'llm');
+
+    let reviewerPayload: Record<string, unknown> | undefined;
+    if (usesLLM) {
+      const reviewerId =
+        nm.reviewer_llm?.model_asset_id || catalog?.model?.[0]?.id || '';
+      const selectedModel = catalog?.model.find((m) => m.id === reviewerId);
+      const mSpec = selectedModel ? asRecord(selectedModel.spec) : {};
+      reviewerPayload = {
+        model_asset_id: selectedModel?.id || reviewerId,
+        model:
+          asString(mSpec.upstream_model) ||
+          asString(mSpec.model) ||
+          nm.reviewer_llm?.model ||
+          reviewerId,
+        base_url: asString(mSpec.base_url) || nm.reviewer_llm?.base_url || '',
+        api_key_env: asString(mSpec.api_key_env) || nm.reviewer_llm?.api_key_env || '',
+        api_key: asString(mSpec.api_key) || nm.reviewer_llm?.api_key || '',
+        reasoning_effort: nm.reviewer_disable_thinking === false ? '' : 'none',
+      };
+    }
+
+    netModulesOut = {
+      domain_url_filter: nm.domain_url_filter,
+      time_cutoff: nm.time_cutoff,
+      time_cutoff_engine: nm.time_cutoff_engine,
+      content_guard: nm.content_guard,
+      content_guard_engine: nm.content_guard_engine,
+      snapshot_cache: nm.snapshot_cache,
+      ...(reviewerPayload ? { reviewer_llm: reviewerPayload } : {}),
+    };
+  }
+
+  // Dual-tier budgets (trial_budget + legacy budget mirror + optional job_budget)
+  const trialBudgetBlock: Record<string, unknown> = {
+    max_turns: config.budget.max_turns,
+    max_tokens: config.budget.max_tokens,
+    max_cost: config.budget.max_cost,
+    max_cost_usd: config.budget.max_cost,
+    wall_timeout_sec: config.budget.wall_timeout_sec,
+    token_accounting: config.budget.token_accounting || 'total',
+  };
+
+  const hasJobBudget =
+    (config.job_budget?.total_max_tokens ?? 0) > 0 ||
+    (config.job_budget?.total_max_cost ?? 0) > 0;
+  const jobBudgetBlock: Record<string, unknown> = {};
+  if ((config.job_budget?.total_max_tokens ?? 0) > 0) {
+    jobBudgetBlock.total_max_tokens = config.job_budget.total_max_tokens;
+  }
+  if ((config.job_budget?.total_max_cost ?? 0) > 0) {
+    jobBudgetBlock.total_max_cost = config.job_budget.total_max_cost;
+  }
+
+  const extraBlock: Record<string, unknown> = {};
+  if (netModulesOut) {
+    extraBlock.net_modules = netModulesOut;
+  }
+
   const payload: Record<string, unknown> = {
     version: config.version,
     name: config.name,
     ...(config.description ? { description: config.description } : {}),
     repeats: config.repeats,
     concurrency: config.concurrency,
-    budget: config.budget,
+    budget: trialBudgetBlock,
+    trial_budget: trialBudgetBlock,
+    ...(hasJobBudget ? { job_budget: jobBudgetBlock } : {}),
     ...(useBySlot ? { model_slots: modelSlotsBlock } : {}),
     sweep: sweepBlock,
     ...(Object.keys(composeYaml).length > 0 ? { compose: composeYaml } : {}),
     ...(config.exclude.length > 0 ? { exclude: config.exclude } : {}),
-    ...(hasFilteredEgress && config.net_modules
-      ? { extra: { net_modules: config.net_modules } }
-      : {}),
+    ...(Object.keys(extraBlock).length > 0 ? { extra: extraBlock } : {}),
   };
 
   return yaml.dump(payload, {
@@ -307,7 +392,6 @@ export function compileExperimentMatrix(
     }
   }
 
-  // Warn if prompt strategy is "replace" with blackbox harness
   for (const opt of composableOptions.prompt) {
     for (const pid of opt.items) {
       const pAsset = assetByKindAndId.get(`prompt:${pid}`);
@@ -530,10 +614,17 @@ export function compileExperimentMatrix(
     JSON.stringify({
       name: config.name,
       budget: config.budget,
+      job_budget: config.job_budget,
       digests: resolvedAssetDigests,
       trials: trials.map((t) => t.trial_id),
     })
   );
+
+  const currency = inferExperimentCurrency(config, catalog);
+  const perTrialCap = config.budget.max_cost || config.budget.max_cost_usd || 0;
+  const rawMaxCost = trials.length * perTrialCap;
+  const jobCap = config.job_budget?.total_max_cost ?? 0;
+  const estimatedMaxCost = jobCap > 0 ? Math.min(rawMaxCost, jobCap) : rawMaxCost;
 
   return {
     lock_version: '0.2',
@@ -543,7 +634,8 @@ export function compileExperimentMatrix(
     cartesian_total: cartesianTotal,
     excluded_count: excludedCount,
     trial_count: trials.length,
-    estimated_max_cost_usd: Number((trials.length * config.budget.max_cost_usd).toFixed(2)),
+    estimated_max_cost: Number(estimatedMaxCost.toFixed(4)),
+    currency,
     formula_factors: formulaFactors,
     resolved_asset_digests: resolvedAssetDigests,
     trials,

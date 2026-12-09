@@ -1,0 +1,26 @@
+# Clean, tool-free Harness image for OpenAI Codex CLI (@openai/codex).
+# Tools (reverse, web, crypto, pwn, browser, etc.) are NOT bundled here;
+# PrismBench mounts them orthogonally via Layer 5 (ToolDock / MCPDock).
+#
+# Build:
+#   docker build -f deploy/Dockerfile.harness-codex-cli -t prismbench/harness-codex-cli:v0 .
+# Optional mirror:
+#   docker build --build-arg NPM_REGISTRY=https://registry.npmmirror.com -f deploy/Dockerfile.harness-codex-cli -t prismbench/harness-codex-cli:v0 .
+FROM node:20-bookworm-slim
+
+ARG NPM_REGISTRY=https://registry.npmjs.org
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    NPM_CONFIG_REGISTRY=${NPM_REGISTRY}
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash ca-certificates curl git procps python3 python3-pip jq file \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN npm install -g @openai/codex \
+    && codex --version
+
+WORKDIR /workspace
+ENTRYPOINT []
+CMD ["codex", "--version"]

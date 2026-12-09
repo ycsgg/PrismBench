@@ -1,8 +1,15 @@
-# Read-only Mode B Harness Layer for OpenAI Codex CLI
-# Extracts Node + @openai/codex from tooldock/real-harness-codex:local into a pure FROM scratch
-# layer mounted at /opt/prism-harness:ro via Docker 28+ `--mount type=image,readonly`.
-ARG CODEX_SOURCE_IMAGE=tooldock/real-harness-codex:local
-FROM ${CODEX_SOURCE_IMAGE} AS source
+# Read-only Mode B Harness Layer for OpenAI Codex CLI.
+# Builds 100% standalone from node:20-bookworm-slim into a pure FROM scratch layer
+# mounted at /opt/prism-harness:ro via Docker 28+ `--mount type=image,readonly`.
+#
+# Build:
+#   docker build -f deploy/Dockerfile.harness-layer-codex -t prismbench/harness-layer-codex:local .
+FROM node:20-bookworm-slim AS source
+
+ARG NPM_REGISTRY=https://registry.npmjs.org
+ENV NPM_CONFIG_REGISTRY=${NPM_REGISTRY}
+
+RUN npm install -g @openai/codex
 
 RUN mkdir -p /layer/bin /layer/lib/node_modules/@openai /layer/lib/native && \
     cp /usr/local/bin/node /layer/bin/node && \

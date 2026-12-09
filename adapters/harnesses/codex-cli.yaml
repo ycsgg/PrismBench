@@ -4,7 +4,7 @@ name: OpenAI Codex CLI
 description: Declarative HarnessDock adapter for OpenAI Codex CLI (headless exec routed through Model Gateway Responses API; supports both Mode A external container and Mode B read-only OCI layer injection)
 tags: ["cli", "blackbox", "openai", "mode-b"]
 spec:
-  image: "tooldock/real-harness-codex:local"
+  image: "prismbench/harness-codex-cli:v0"
   layer_image: "prismbench/harness-layer-codex:local"
   layer_mount: "/opt/prism-harness"
   layer_bin_dir: "/opt/prism-harness/bin"

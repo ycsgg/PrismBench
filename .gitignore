@@ -1,12 +1,12 @@
 # Build artifacts
-bin/
-dist/
+/bin/
+/dist/
 *.exe
 *.out
 
 # Local runtime state & experiment runs
-runs/
-data/
+/runs/
+/data/
 *.db
 *.db-wal
 *.db-shm

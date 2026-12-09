@@ -7,9 +7,10 @@ spec:
   mode: filtered_egress
   egress_sidecar: true
   reviewer_llm:
-    base_url: "http://host.docker.internal:3425/v1"
-    api_key: "magpie"
-    model: "dpsk-modelhub/deepseek-flash-cyber"
+    # You can also reference any registered model via `model_asset_id: "<model-id>"`
+    base_url: "https://api.openai.com/v1"
+    api_key_env: "PRISM_REVIEWER_API_KEY"
+    model: "gpt-4o-mini"
     reasoning_effort: "none"
     max_input_chars: 6000
     timeout_ms: 8000

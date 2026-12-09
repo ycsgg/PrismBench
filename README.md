@@ -31,31 +31,39 @@ Each trial runs inside an isolated Docker environment (`internal: true` network 
 - Go 1.24+
 - Node.js 20+ & npm (for WebUI)
 - Docker Engine 26+ (Docker Desktop / OrbStack / Linux Docker; Docker 28+ recommended for Mode B OCI layer mounts)
-- Optional: sibling `../ToolDock` repository for isolated tool pods and `toolbus-mcp`
+- [ToolDock](https://github.com/ycsgg/ToolDock) — PrismBench's standalone container tool bus dependency (provides isolated Layer 5 CLI tool pods and `toolbus-mcp`)
 
-### 1. Build Binaries, Sidecar Images, and WebUI
+### 1. Clone & Build ToolDock (Required Dependency)
+
+```bash
+git clone https://github.com/ycsgg/ToolDock.git ../ToolDock
+cd ../ToolDock && make build
+# On macOS (or cross-arch hosts), also build the static Linux toolbus-mcp binary for Docker Harness containers:
+CGO_ENABLED=0 GOOS=linux GOARCH=$(go env GOARCH) go build -o bin/toolbus-mcp-linux-$(go env GOARCH) ./cmd/toolbus-mcp
+cd -
+```
+
+### 2. Build PrismBench Binaries, WebUI, and Sidecar / Harness Images
 
 ```bash
 # Build Go control plane & CLI
-go build -o bin/prismd ./cmd/prismd
-go build -o bin/prism ./cmd/prism
+make build
 
 # Build WebUI static bundle
-cd web && npm ci && npm run build && cd ..
+make build-web
 
-# Build core sidecar images
+# Build core sidecar images (Model Gateway + NetDock Proxy)
 docker build -f deploy/Dockerfile.model-gateway -t prismbench/model-gateway:local .
 docker build -f deploy/Dockerfile.netdock-proxy -t prismbench/netdock-proxy:local .
-docker build -f deploy/Dockerfile.smoke-harness -t prismbench/harness-smoke:local .
-```
 
-Optional real harness images:
-```bash
-# Claude Code CLI (tool-free container)
+# Build built-in Harness images (100% standalone)
 docker build -f deploy/Dockerfile.harness-claude-code -t prismbench/harness-claude-code:v0 .
+docker build -f deploy/Dockerfile.harness-codex-cli -t prismbench/harness-codex-cli:v0 .
+docker build -f deploy/Dockerfile.harness-layer-codex -t prismbench/harness-layer-codex:local .
 ```
+*(Tip: behind a China network mirror, pass `--build-arg NPM_REGISTRY=https://registry.npmmirror.com` and/or `--build-arg GOPROXY=https://goproxy.cn,direct`.)*
 
-### 2. Start `prismd`
+### 3. Start `prismd`
 
 ```bash
 ./bin/prismd \
@@ -65,6 +73,8 @@ docker build -f deploy/Dockerfile.harness-claude-code -t prismbench/harness-clau
   --web-dist ./web/dist \
   --tooldock-bin ../ToolDock/bin/tooldock
 ```
+
+Out of the box, `adapters/` ships only minimal built-in defaults (`claude-code`, `codex-cli`, `default` prompt, `tooldock-hint` / `skill-tooldock` contexts, and `offline` / `filtered-vcr` / `full-audit` network profiles). Additional example models, toolsets, MCP configs, skills, and prompts live under `examples/adapters/` and can be imported anytime via WebUI upload or copied into `adapters/`.
 
 Open `http://127.0.0.1:8420` in your browser:
 - **Catalog (`资产库`)**: Add models with one-click `/models` discovery, 3-protocol auto-detection & TTFT probe, configure `max_concurrency` / `max_output_tokens` / native pricing; create/edit `PROMPT`, `CONTEXT`, `MCP`, `NET_PROFILE`, `HARNESS`, and `TOOLSET` directly in the browser (no archive needed); drag-and-drop upload `.zip` / `.tar` / `.tar.gz` / `.tgz` asset packages (Harbor benchmarks, Skill/doc bundles, or mixed `adapters/` packs); manage custom Benchmark Groups; and hot-sync workspace assets.

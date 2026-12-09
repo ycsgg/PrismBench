@@ -59,6 +59,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const avgCost = completedTrials > 0 ? totalCost / completedTrials : 0;
   const overallPassRate = completedTrials > 0 ? (passedTrials / completedTrials) * 100 : 0;
 
+  const formatTokenCount = (n: number): string => {
+    if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+    return String(n);
+  };
+
   return (
     <div className="space-y-6">
       {/* Real KPI Summary Cards */}
@@ -133,13 +140,16 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             <Cpu className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
           </div>
           <div className="mt-2.5 flex items-baseline gap-2">
-            <span className="text-2xl font-bold font-mono tabular-nums">
-              {totalTokens >= 1000 ? `${(totalTokens / 1000).toFixed(1)}k` : totalTokens}
+            <span
+              className="text-2xl font-bold font-mono tabular-nums"
+              title={totalTokens.toLocaleString()}
+            >
+              {formatTokenCount(totalTokens)}
             </span>
           </div>
           <div className="mt-1.5 text-[12px] text-[var(--pb-text-muted)] font-mono tabular-nums">
-            {t.overview.kpiInputOutput}: {(totalInputTokens / 1000).toFixed(1)}k /{' '}
-            {(totalOutputTokens / 1000).toFixed(1)}k
+            {t.overview.kpiInputOutput}: {formatTokenCount(totalInputTokens)} /{' '}
+            {formatTokenCount(totalOutputTokens)}
           </div>
         </div>
       </div>

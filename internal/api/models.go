@@ -187,10 +187,7 @@ func (s *Server) handleDeleteModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.workspaceDir != "" {
-		yamlPath := filepath.Join(s.workspaceDir, "adapters", "models", id+".yaml")
-		_ = os.Remove(yamlPath)
-	}
+	s.removeAssetFromDisk(existing)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
 }
 

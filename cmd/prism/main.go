@@ -98,6 +98,7 @@ Usage:
   prism assets init <kind> <id> [flags] [--workspace .] [--force] [--json]
   prism assets validate <path> [--json]
   prism assets upload <archive.zip|tar.gz|yaml> [--kind auto] [--id ...] [--name ...] [--overwrite] [--server ...] [--json]
+  prism assets delete <kind> <id> [--server ...] [--json]
 
   prism models discover --base-url <url> [--api-key ...] [--api-key-env ...] [--server ...] [--json]
   prism models probe --base-url <url> --model <upstream_model> [--api-key ...] [--protocol auto] [--server ...] [--json]

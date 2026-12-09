@@ -27,7 +27,7 @@ var validAssetIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 
 func runAssets(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: prism assets <list|sync|init|validate|upload> [flags]")
+		return fmt.Errorf("usage: prism assets <list|sync|init|validate|upload|delete> [flags]")
 	}
 	switch args[0] {
 	case "list":
@@ -40,8 +40,10 @@ func runAssets(args []string) error {
 		return runAssetsValidate(args[1:])
 	case "upload":
 		return runAssetsUpload(args[1:])
+	case "delete":
+		return runAssetsDelete(args[1:])
 	default:
-		return fmt.Errorf("unknown assets subcommand %q (expected list, sync, init, validate, or upload)", args[0])
+		return fmt.Errorf("unknown assets subcommand %q (expected list, sync, init, validate, upload, or delete)", args[0])
 	}
 }
 
@@ -935,5 +937,31 @@ func runAssetsUpload(args []string) error {
 		fmt.Fprintf(stdout, "warning: %s\n", w)
 	}
 	fmt.Fprintf(stdout, "Synced workspace: %d declarative assets, %d benchmark tasks\n", result.AssetsLoaded, result.TasksLoaded)
+	return nil
+}
+
+func runAssetsDelete(args []string) error {
+	fs := flag.NewFlagSet("assets delete", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	serverURL := fs.String("server", defaultServerURL(), "prismd server URL")
+	jsonOut := fs.Bool("json", false, "Output raw JSON")
+	pos, err := parseFlagsFlexible(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 2 {
+		return fmt.Errorf("usage: prism assets delete <kind> <id> [--server ...] [--json]")
+	}
+	kind := strings.TrimSpace(pos[0])
+	id := strings.TrimSpace(pos[1])
+	endpoint := strings.TrimRight(*serverURL, "/") + "/api/v1/assets/" + url.PathEscape(kind) + "/" + url.PathEscape(id)
+	var out map[string]any
+	if _, err := doAPIJSON(http.MethodDelete, endpoint, nil, &out); err != nil {
+		return err
+	}
+	if *jsonOut {
+		return printJSON(out)
+	}
+	fmt.Fprintf(stdout, "Deleted asset %s/%s\n", kind, id)
 	return nil
 }

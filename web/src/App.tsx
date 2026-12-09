@@ -484,6 +484,25 @@ export const App: React.FC = () => {
       ...prev,
       [kind]: prev[kind].filter((a) => a.id !== id),
     }));
+    setBuilderConfig((prev) => {
+      const nextSweep = { ...prev.sweep };
+      if (kind === 'model' || kind === 'harness' || kind === 'net_profile' || kind === 'benchmark') {
+        nextSweep[kind] = nextSweep[kind].filter((aid) => aid !== id);
+      }
+      const nextCompose = { ...prev.compose };
+      if (kind === 'prompt' || kind === 'context' || kind === 'toolset' || kind === 'mcp') {
+        nextCompose[kind] = {
+          ...nextCompose[kind],
+          mount: nextCompose[kind].mount.filter((aid) => aid !== id),
+          ablate: nextCompose[kind].ablate.filter((aid) => aid !== id),
+          variants: nextCompose[kind].variants.map((v) => ({
+            ...v,
+            items: v.items.filter((aid) => aid !== id),
+          })),
+        };
+      }
+      return { ...prev, sweep: nextSweep, compose: nextCompose };
+    });
   }, []);
 
   const runningTrialsCount = useMemo(() => {

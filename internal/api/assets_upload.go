@@ -156,21 +156,31 @@ func (s *Server) removeAssetFromDisk(asset *domain.Asset) {
 		return
 	}
 
-	// Uploaded/local benchmarks strictly inside <workspace>/benchmarks/<id>
+	// Uploaded/local benchmarks inside <workspace>/benchmarks/<id> or <workspace>/examples/tasks/<id>
 	if asset.Kind == domain.AssetKindBenchmark {
-		benchRoot := filepath.Join(absWS, "benchmarks")
-		targetDir := filepath.Join(benchRoot, asset.ID)
+		allowedRoots := []string{
+			filepath.Join(absWS, "benchmarks"),
+			filepath.Join(absWS, "examples", "tasks"),
+		}
 		if asset.SourcePath != "" {
 			sp := asset.SourcePath
 			if !filepath.IsAbs(sp) {
 				sp = filepath.Join(absWS, filepath.FromSlash(sp))
 			}
-			if isPathWithin(benchRoot, sp) {
-				targetDir = sp
+			for _, root := range allowedRoots {
+				if isPathWithin(root, sp) && sp != root {
+					_ = os.RemoveAll(sp)
+					return
+				}
 			}
 		}
-		if isPathWithin(benchRoot, targetDir) && targetDir != benchRoot {
-			_ = os.RemoveAll(targetDir)
+		for _, root := range allowedRoots {
+			targetDir := filepath.Join(root, asset.ID)
+			if isPathWithin(root, targetDir) && targetDir != root {
+				if _, err := os.Stat(targetDir); err == nil {
+					_ = os.RemoveAll(targetDir)
+				}
+			}
 		}
 	}
 }

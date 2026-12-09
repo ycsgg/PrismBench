@@ -130,6 +130,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
   const [deletingAssetKey, setDeletingAssetKey] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const defaultUploadKind: UploadTargetKind =
     activeDock === 'benchmark'
@@ -218,6 +219,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   const hasFilters = Boolean(searchQuery.trim() || activeGroupId || activeTag);
 
   const handleSelect = (id: string) => {
+    setDeleteError(null);
+    setConfirmDeleteKey(null);
     setSelectedIdByDock((prev) => ({ ...prev, [activeDock]: id }));
   };
 
@@ -820,22 +823,53 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                         {t.modelEditor.btnEdit}
                       </button>
 
-                      <button
-                        type="button"
-                        disabled={deletingModelId === selectedAsset.id}
-                        onClick={async () => {
-                          setDeletingModelId(selectedAsset.id);
-                          try {
-                            await onDeleteModelAsset(selectedAsset.id);
-                          } finally {
-                            setDeletingModelId(null);
-                          }
-                        }}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 disabled:opacity-50 text-rose-700 dark:text-rose-300 text-[12px] font-semibold cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        {t.modelEditor.btnDelete}
-                      </button>
+                      {confirmDeleteKey === `model:${selectedAsset.id}` ? (
+                        <div className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 text-[11.5px]">
+                          <span className="font-semibold text-rose-700 dark:text-rose-300">
+                            {t.assetEditor.confirmDelete}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={deletingModelId === selectedAsset.id}
+                            onClick={async () => {
+                              setDeleteError(null);
+                              setDeletingModelId(selectedAsset.id);
+                              try {
+                                await onDeleteModelAsset(selectedAsset.id);
+                                setConfirmDeleteKey(null);
+                              } catch (err) {
+                                setDeleteError(err instanceof Error ? err.message : String(err));
+                              } finally {
+                                setDeletingModelId(null);
+                              }
+                            }}
+                            className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-semibold cursor-pointer"
+                          >
+                            {t.monitor.confirmYes}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deletingModelId === selectedAsset.id}
+                            onClick={() => setConfirmDeleteKey(null)}
+                            className="px-2 py-0.5 rounded border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] text-[var(--pb-text-secondary)] font-semibold cursor-pointer"
+                          >
+                            {t.monitor.confirmCancel}
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={deletingModelId === selectedAsset.id}
+                          onClick={() => {
+                            setDeleteError(null);
+                            setConfirmDeleteKey(`model:${selectedAsset.id}`);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 disabled:opacity-50 text-rose-700 dark:text-rose-300 text-[12px] font-semibold cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          {t.modelEditor.btnDelete}
+                        </button>
+                      )}
                     </div>
                   )}
 
@@ -865,10 +899,13 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                               type="button"
                               disabled={deleting}
                               onClick={async () => {
+                                setDeleteError(null);
                                 setDeletingAssetKey(assetKey);
                                 try {
                                   await onDeleteAnyAsset(selectedAsset.kind, selectedAsset.id);
                                   setConfirmDeleteKey(null);
+                                } catch (err) {
+                                  setDeleteError(err instanceof Error ? err.message : String(err));
                                 } finally {
                                   setDeletingAssetKey(null);
                                 }
@@ -900,6 +937,12 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                     );
                   })()}
                 </div>
+
+                {deleteError && (
+                  <div className="px-3 py-2 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 text-[12px] font-mono">
+                    {deleteError}
+                  </div>
+                )}
 
                 {selectedAsset.kind === 'model' && (
                   <ModelSpecInspector

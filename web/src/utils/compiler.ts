@@ -204,6 +204,15 @@ export function serializeExperimentYaml(
     extraBlock.net_modules = netModulesOut;
   }
 
+  const resMem = config.resources?.memory_mb ?? 0;
+  const resCpus = config.resources?.cpus ?? 0;
+  const resPids = config.resources?.pids_limit ?? 0;
+  const hasResources = resMem > 0 || resCpus > 0 || resPids > 0;
+  const resourcesBlock: Record<string, unknown> = {};
+  if (resMem > 0) resourcesBlock.memory_mb = resMem;
+  if (resCpus > 0) resourcesBlock.cpus = resCpus;
+  if (resPids > 0) resourcesBlock.pids_limit = resPids;
+
   const payload: Record<string, unknown> = {
     version: config.version,
     name: config.name,
@@ -213,6 +222,7 @@ export function serializeExperimentYaml(
     budget: trialBudgetBlock,
     trial_budget: trialBudgetBlock,
     ...(hasJobBudget ? { job_budget: jobBudgetBlock } : {}),
+    ...(hasResources ? { resources: resourcesBlock } : {}),
     ...(useBySlot ? { model_slots: modelSlotsBlock } : {}),
     sweep: sweepBlock,
     ...(Object.keys(composeYaml).length > 0 ? { compose: composeYaml } : {}),

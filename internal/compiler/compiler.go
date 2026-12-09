@@ -565,6 +565,7 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 				ModelSlots:      slotsCopy,
 				ResolvedDigests: digestsCopy,
 				Budget:          trialBudget,
+				Resources:       spec.Resources,
 			})
 		}
 	}
@@ -605,6 +606,7 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 		Concurrency:         concurrency,
 		Budget:              expTrialBudget,
 		JobBudget:           spec.JobBudget,
+		Resources:           spec.Resources,
 		AxesOrder:           axesOrder,
 		Matrix:              manifestMatrix,
 		Sweep:               manifestSweep,
@@ -1013,6 +1015,7 @@ func computeLockDigest(m *domain.ManifestLock) (string, error) {
 		Concurrency    int                                      `json:"concurrency"`
 		Budget         domain.BudgetPolicy                      `json:"budget"`
 		JobBudget      domain.JobBudgetPolicy                   `json:"job_budget,omitempty"`
+		Resources      domain.ResourceLimits                    `json:"resources,omitempty"`
 		AxesOrder      []string                                 `json:"axes_order"`
 		Matrix         map[string][]string                      `json:"matrix,omitempty"`
 		Sweep          map[string][]string                      `json:"sweep,omitempty"`
@@ -1030,6 +1033,7 @@ func computeLockDigest(m *domain.ManifestLock) (string, error) {
 		Concurrency:    m.Concurrency,
 		Budget:         m.Budget,
 		JobBudget:      m.JobBudget,
+		Resources:      m.Resources,
 		AxesOrder:      m.AxesOrder,
 		Matrix:         m.Matrix,
 		Sweep:          m.Sweep,

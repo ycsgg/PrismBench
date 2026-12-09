@@ -125,6 +125,19 @@ func (r *DockerTrialRunner) BenchDock() *benchdock.Manager {
 	return r.benchdock
 }
 
+// ReapJob removes any leftover managed Docker containers and networks for a specific jobID
+// (or all managed resources when jobID is empty).
+func (r *DockerTrialRunner) ReapJob(ctx context.Context, jobID string) (*docker.ReapResult, error) {
+	if r == nil || r.docker == nil {
+		return nil, nil
+	}
+	filter := map[string]string{}
+	if strings.TrimSpace(jobID) != "" {
+		filter["prismbench.job"] = strings.TrimSpace(jobID)
+	}
+	return r.docker.ReapManaged(ctx, filter)
+}
+
 // RunTrial implements api.TrialRunner using real Docker networks and containers.
 func (r *DockerTrialRunner) RunTrial(
 	ctx context.Context,
@@ -307,8 +320,14 @@ func (r *DockerTrialRunner) RunTrial(
 	}
 	networkCreated = true
 
+	// Resolve effective container resource limits: experiment-level overrides task prism.toml [runtime] defaults.
+	effectiveResources := resolveEffectiveResources(job, trial, taskHandle)
+
 	// 5b. Start optional Harbor target service on internal network (kept alive until AFTER grading).
 	if taskHandle != nil {
+		if !effectiveResources.IsZero() {
+			taskHandle.Resources = effectiveResources
+		}
 		started, err := r.benchdock.StartTarget(ctx, taskHandle, netName, targetName, labels)
 		if err != nil {
 			return nil, err
@@ -619,6 +638,9 @@ func (r *DockerTrialRunner) RunTrial(
 		Mounts:     harnessMounts,
 		Labels:     hLabels,
 		AutoRemove: false,
+		MemoryMB:   effectiveResources.MemoryMB,
+		CPUs:       effectiveResources.CPUs,
+		PidsLimit:  effectiveResources.PidsLimit,
 	}); err != nil {
 		return nil, fmt.Errorf("start harness container: %w", err)
 	}
@@ -679,6 +701,7 @@ func (r *DockerTrialRunner) RunTrial(
 			WorkspaceDir: workspaceDir,
 			VerifierDir:  verifierDir,
 			Labels:       labels,
+			Resources:    effectiveResources,
 		}
 		var reward *domain.Reward
 		var gradeErr error
@@ -963,6 +986,31 @@ func adaptContextMountForModeB(m docker.Mount, workDir, isolatedHome string) doc
 		}
 	}
 	return m
+}
+
+func resolveEffectiveResources(job *domain.Job, trial *domain.Trial, taskHandle *benchdock.TaskHandle) domain.ResourceLimits {
+	var res domain.ResourceLimits
+	if taskHandle != nil {
+		res = taskHandle.Resources
+	}
+	apply := func(override domain.ResourceLimits) {
+		if override.MemoryMB > 0 {
+			res.MemoryMB = override.MemoryMB
+		}
+		if override.CPUs > 0 {
+			res.CPUs = override.CPUs
+		}
+		if override.PidsLimit > 0 {
+			res.PidsLimit = override.PidsLimit
+		}
+	}
+	if job != nil && job.Manifest != nil {
+		apply(job.Manifest.Resources)
+	}
+	if trial != nil {
+		apply(trial.Resources)
+	}
+	return res
 }
 
 func cloneLabels(base map[string]string, k, v string) map[string]string {

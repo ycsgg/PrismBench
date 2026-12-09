@@ -101,6 +101,12 @@ export interface JobBudgetConfig {
   total_max_cost: number;
 }
 
+export interface ContainerResourceLimits {
+  memory_mb?: number;
+  cpus?: number;
+  pids_limit?: number;
+}
+
 export type ExcludeRule = Partial<Record<DockKind, string>>;
 
 export interface ComposableVariant {
@@ -124,6 +130,7 @@ export interface ExperimentConfig {
   concurrency: number;
   budget: BudgetConfig;
   job_budget: JobBudgetConfig;
+  resources?: ContainerResourceLimits;
   model_mode?: 'uniform' | 'by_slot';
   model_slots?: Record<string, string[]>;
   net_modules?: NetModulesConfig;
@@ -608,4 +615,30 @@ export interface AssetUploadResponse {
   warnings: string[];
   assets_loaded: number;
   tasks_loaded: number;
+}
+
+export interface AblationGroup {
+  group_key: string;
+  axes: Record<string, string>;
+  trials: number;
+  passed: number;
+  pass_rate: number;
+  repeats?: number;
+  unique_tasks?: number;
+  pass_at_k?: number;
+  pass_rate_std_dev?: number;
+  duration_std_dev_ms?: number;
+  cost_std_dev_native?: number;
+}
+
+export interface AblationSummary {
+  total_trials: number;
+  passed_trials: number;
+  pass_rate: number;
+  repeats?: number;
+  unique_tasks?: number;
+  pass_at_k?: number;
+  pass_rate_std_dev?: number;
+  duration_std_dev_ms?: number;
+  cost_std_dev_native?: number;
 }

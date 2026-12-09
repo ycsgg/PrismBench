@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/prismbench/prismbench/internal/compiler"
 	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/gateway"
 	"github.com/prismbench/prismbench/internal/store"
 	"github.com/prismbench/prismbench/internal/telemetry"
 )
@@ -472,6 +473,7 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 			ModelSlots:      tl.ModelSlots,
 			ResolvedDigests: tl.ResolvedDigests,
 			Budget:          tl.Budget,
+			Resources:       tl.Resources,
 			ArtifactDir:     s.artifacts.TrialDir(jobID, trialID),
 		})
 	}
@@ -732,10 +734,32 @@ func (s *Server) handleGetTrialTraces(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Fast WebUI default: omit full raw Request/Response blobs unless ?include_raw=true is requested.
-	if strings.ToLower(strings.TrimSpace(r.URL.Query().Get("include_raw"))) != "true" {
+	includeRaw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("include_raw"))) == "true"
+	expandRefs := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("expand_refs"))) == "true"
+	if !includeRaw {
 		for i := range events {
 			events[i].Request = nil
 			events[i].Response = nil
+		}
+	} else if expandRefs {
+		// Reconstruct O(N) deduplicated llm request refs (system_ref_seq, tools_ref_seq, messages_prefix_ref) on demand.
+		var llmIdx []int
+		var llmRecs []gateway.TraceRecord
+		for i, ev := range events {
+			if ev.Stream == domain.StreamLLM && len(ev.Request) > 0 {
+				llmIdx = append(llmIdx, i)
+				llmRecs = append(llmRecs, gateway.TraceRecord{
+					Seq:     int64(ev.Seq),
+					Request: ev.Request,
+				})
+			}
+		}
+		if len(llmRecs) > 0 {
+			if expanded, err := gateway.ReconstructTraceRequests(llmRecs); err == nil {
+				for j, idx := range llmIdx {
+					events[idx].Request = expanded[j].Request
+				}
+			}
 		}
 	}
 

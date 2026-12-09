@@ -95,6 +95,11 @@ function makeInitialBuilderConfig(
       total_max_tokens: 0,
       total_max_cost: 0,
     },
+    resources: {
+      memory_mb: 0,
+      cpus: 0,
+      pids_limit: 0,
+    },
     model_mode: 'uniform',
     model_slots: firstModel ? { primary: [firstModel] } : {},
     net_modules: initialNetModules,

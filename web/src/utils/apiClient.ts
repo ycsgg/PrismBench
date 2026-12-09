@@ -139,12 +139,21 @@ export async function cancelJob(jobId: string): Promise<Job> {
   });
 }
 
-export async function fetchTrialTraces(trialId: string): Promise<TraceEvent[]> {
+export async function fetchTrialTraces(
+  trialId: string,
+  opts?: { includeRaw?: boolean; expandRefs?: boolean }
+): Promise<TraceEvent[]> {
+  const params = new URLSearchParams();
+  if (opts?.includeRaw) params.set('include_raw', 'true');
+  if (opts?.expandRefs) params.set('expand_refs', 'true');
+  const qs = params.toString();
   const data = await apiJson<{ count?: number; items?: TraceEvent[] }>(
-    `/api/v1/trials/${encodeURIComponent(trialId)}/traces`
+    `/api/v1/trials/${encodeURIComponent(trialId)}/traces${qs ? `?${qs}` : ''}`
   );
   return computeTraceOffsets(data.items ?? []);
 }
+
+export const getTrialTraces = fetchTrialTraces;
 
 export function downloadTrialAtif(trialId: string): void {
   const url = `/api/v1/trials/${encodeURIComponent(trialId)}/atif`;

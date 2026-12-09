@@ -731,6 +731,10 @@ func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes [
 		axesOrder = job.Manifest.AxesOrder
 	}
 
+	type cellStat struct {
+		completed int
+		passed    int
+	}
 	type acc struct {
 		groupKey        string
 		axes            map[string]string
@@ -745,6 +749,8 @@ func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes [
 		outTokSum       int
 		turnsSum        int
 		durSum          int64
+		durations       []float64
+		costs           []float64
 		ttftSum         float64
 		ttftCount       int
 		tpsSum          float64
@@ -753,11 +759,21 @@ func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes [
 		netSum          int
 		searchTrials    int
 		abandonedTrials int
+		taskCells       map[string]*cellStat
+		byRepeat        map[int]*cellStat
+		maxRepeat       int
 	}
 
 	buckets := map[string]*acc{}
 	var overall domain.AblationSummary
 	var overallTurns, overallSearch, overallAbandoned int
+	overallTaskCells := map[string]*cellStat{}
+	overallByRepeat := map[int]*cellStat{}
+	configuredRepeats := 1
+	if job.Manifest != nil && job.Manifest.Repeats > 1 {
+		configuredRepeats = job.Manifest.Repeats
+	}
+	overallMaxRepeat := configuredRepeats
 
 	for _, tr := range trials {
 		gKey := tr.GroupKey
@@ -788,25 +804,76 @@ func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes [
 
 		b, ok := buckets[gKey]
 		if !ok {
-			b = &acc{groupKey: gKey, axes: gAxes}
+			b = &acc{
+				groupKey:  gKey,
+				axes:      gAxes,
+				taskCells: map[string]*cellStat{},
+				byRepeat:  map[int]*cellStat{},
+				maxRepeat: configuredRepeats,
+			}
 			buckets[gKey] = b
 		}
 		b.total++
 		overall.TotalTrials++
 
+		repIdx := tr.RepeatIndex
+		if repIdx <= 0 {
+			repIdx = 1
+		}
+		if repIdx > b.maxRepeat {
+			b.maxRepeat = repIdx
+		}
+		if repIdx > overallMaxRepeat {
+			overallMaxRepeat = repIdx
+		}
+
+		cellKey := tr.GroupKey + "|" + tr.Axes[domain.AssetKindBenchmark]
+		tc := b.taskCells[cellKey]
+		if tc == nil {
+			tc = &cellStat{}
+			b.taskCells[cellKey] = tc
+		}
+		otc := overallTaskCells[cellKey]
+		if otc == nil {
+			otc = &cellStat{}
+			overallTaskCells[cellKey] = otc
+		}
+		rc := b.byRepeat[repIdx]
+		if rc == nil {
+			rc = &cellStat{}
+			b.byRepeat[repIdx] = rc
+		}
+		orc := overallByRepeat[repIdx]
+		if orc == nil {
+			orc = &cellStat{}
+			overallByRepeat[repIdx] = orc
+		}
+
 		isDone := tr.Status == domain.StatusCompleted || tr.Status == domain.StatusFailed || tr.Status == domain.StatusCancelled
 		if isDone {
 			b.completed++
 			overall.CompletedTrials++
+			tc.completed++
+			otc.completed++
+			rc.completed++
+			orc.completed++
+			b.durations = append(b.durations, float64(tr.DurationMS))
 		}
 		if tr.Reward != nil {
 			b.scoreSum += tr.Reward.Score
 			if tr.Reward.Passed {
 				b.passed++
 				overall.PassedTrials++
+				tc.passed++
+				otc.passed++
+				rc.passed++
+				orc.passed++
 			}
 		}
 		cn, cur := effectiveTrialCost(tr)
+		if isDone {
+			b.costs = append(b.costs, cn)
+		}
 		b.costNativeSum += cn
 		b.currency = mergeCurrency(b.currency, cur)
 		if cur == "USD" {
@@ -844,6 +911,47 @@ func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes [
 		overallTurns += tr.Turns
 	}
 
+	computePassAtK := func(cells map[string]*cellStat, targetK int) *float64 {
+		if targetK <= 1 {
+			return nil
+		}
+		var sum float64
+		count := 0
+		for _, c := range cells {
+			if c.completed <= 0 {
+				continue
+			}
+			k := targetK
+			if c.completed < k {
+				k = c.completed
+			}
+			sum += unbiasedPassAtK(c.completed, c.passed, k)
+			count++
+		}
+		if count == 0 {
+			return nil
+		}
+		v := round4(sum / float64(count))
+		return &v
+	}
+
+	computeRepeatPassStdDev := func(byRep map[int]*cellStat) *float64 {
+		if len(byRep) <= 1 {
+			return nil
+		}
+		var rates []float64
+		for _, c := range byRep {
+			if c.completed > 0 {
+				rates = append(rates, float64(c.passed)/float64(c.completed))
+			}
+		}
+		if len(rates) <= 1 {
+			return nil
+		}
+		v := round4(popStdDev(rates))
+		return &v
+	}
+
 	keys := make([]string, 0, len(buckets))
 	for k := range buckets {
 		keys = append(keys, k)
@@ -870,6 +978,20 @@ func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes [
 		if b.tpsCount > 0 {
 			avgTPS = round2(b.tpsSum / float64(b.tpsCount))
 		}
+		effRepeats := b.maxRepeat
+		for _, tc := range b.taskCells {
+			if tc.completed > effRepeats {
+				effRepeats = tc.completed
+			}
+		}
+		durStd := 0.0
+		if len(b.durations) > 1 {
+			durStd = round2(popStdDev(b.durations))
+		}
+		costStd := 0.0
+		if len(b.costs) > 1 {
+			costStd = round4(popStdDev(b.costs))
+		}
 		groups = append(groups, domain.AblationGroup{
 			GroupKey:                  b.groupKey,
 			Axes:                      b.axes,
@@ -877,8 +999,13 @@ func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes [
 			CompletedTrials:           b.completed,
 			PassedTrials:              b.passed,
 			PassRate:                  round4(passRate),
+			Repeats:                   effRepeats,
+			UniqueTasks:               len(b.taskCells),
+			PassAtK:                   computePassAtK(b.taskCells, effRepeats),
+			PassRateStdDev:            computeRepeatPassStdDev(b.byRepeat),
 			AvgScore:                  round4(b.scoreSum / denom),
 			AvgCostNative:             round4(b.costNativeSum / denom),
+			CostStdDevNative:          costStd,
 			TotalCostNative:           round4(b.costNativeSum),
 			Currency:                  b.currency,
 			AvgCostUSD:                round4(b.costUSDSum / denom),
@@ -887,6 +1014,7 @@ func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes [
 			AvgOutputTokens:           round2(float64(b.outTokSum) / denom),
 			AvgTurns:                  round2(float64(b.turnsSum) / denom),
 			AvgDurationMS:             round2(float64(b.durSum) / denom),
+			DurationStdDevMS:          durStd,
 			AvgTTFTMS:                 avgTTFT,
 			AvgTPS:                    avgTPS,
 			AvgToolCalls:              round2(float64(b.toolSum) / denom),
@@ -899,6 +1027,14 @@ func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes [
 		overall.PassRate = round4(float64(overall.PassedTrials) / float64(overall.CompletedTrials))
 		overall.AvgTurns = round2(float64(overallTurns) / float64(overall.CompletedTrials))
 	}
+	for _, tc := range overallTaskCells {
+		if tc.completed > overallMaxRepeat {
+			overallMaxRepeat = tc.completed
+		}
+	}
+	overall.Repeats = overallMaxRepeat
+	overall.PassAtK = computePassAtK(overallTaskCells, overallMaxRepeat)
+	overall.PassRateStdDev = computeRepeatPassStdDev(overallByRepeat)
 	if overallSearch > 0 {
 		overall.PostSearchAbandonmentRate = round4(float64(overallAbandoned) / float64(overallSearch))
 	}
@@ -932,6 +1068,133 @@ func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes [
 		Groups:    groups,
 		Overall:   overall,
 	}, nil
+}
+
+// RecoverySummary reports interrupted jobs and zombie trials recovered during prismd startup.
+type RecoverySummary struct {
+	RecoveredJobs   []string `json:"recovered_jobs"`
+	RecoveredTrials int      `json:"recovered_trials"`
+}
+
+// RecoverInterruptedRuns marks any jobs/trials left in running/grading/pending state from a
+// previous prismd crash or ungraceful restart as failed so they don't remain stuck forever,
+// allowing the user to resume them cleanly via POST /api/v1/jobs/{id}/retry-failed.
+func (s *Store) RecoverInterruptedRuns(ctx context.Context) (*RecoverySummary, error) {
+	summary := &RecoverySummary{RecoveredJobs: []string{}}
+	affected := map[string]bool{}
+
+	// 1. Find all jobs stuck in running/pending
+	jRows, err := s.db.QueryContext(ctx, `SELECT id FROM jobs WHERE status IN (?, ?)`, domain.StatusRunning, domain.StatusPending)
+	if err != nil {
+		return nil, fmt.Errorf("query interrupted jobs: %w", err)
+	}
+	for jRows.Next() {
+		var id string
+		if err := jRows.Scan(&id); err == nil && id != "" {
+			affected[id] = true
+		}
+	}
+	_ = jRows.Close()
+
+	// 2. Also find any job owning trials stuck in running/grading
+	tRows, err := s.db.QueryContext(ctx, `SELECT DISTINCT job_id FROM trials WHERE status IN (?, ?)`, domain.StatusRunning, domain.StatusGrading)
+	if err != nil {
+		return nil, fmt.Errorf("query interrupted trials: %w", err)
+	}
+	for tRows.Next() {
+		var jid string
+		if err := tRows.Scan(&jid); err == nil && jid != "" {
+			affected[jid] = true
+		}
+	}
+	_ = tRows.Close()
+
+	if len(affected) == 0 {
+		return summary, nil
+	}
+
+	jobIDs := make([]string, 0, len(affected))
+	for jid := range affected {
+		jobIDs = append(jobIDs, jid)
+	}
+	sort.Strings(jobIDs)
+
+	now := time.Now().UTC()
+	for _, jid := range jobIDs {
+		trials, err := s.ListTrialsByJob(ctx, jid)
+		if err != nil {
+			return summary, err
+		}
+		for i := range trials {
+			tr := trials[i]
+			if tr.Status == domain.StatusRunning || tr.Status == domain.StatusGrading || tr.Status == domain.StatusPending {
+				tr.Status = domain.StatusFailed
+				tr.FinishedAt = &now
+				if tr.Error == "" {
+					tr.Error = "interrupted by prismd restart (zombie recovery)"
+				}
+				if err := s.UpdateTrial(ctx, &tr); err != nil {
+					return summary, err
+				}
+				summary.RecoveredTrials++
+			}
+		}
+		job, err := s.RecalculateJobSummary(ctx, jid)
+		if err != nil {
+			return summary, err
+		}
+		if job != nil {
+			job.Status = domain.StatusFailed
+			job.FinishedAt = &now
+			if job.Error == "" {
+				job.Error = "interrupted by prismd restart; use retry-failed to resume"
+			}
+			if err := s.UpdateJob(ctx, job); err != nil {
+				return summary, err
+			}
+		}
+		summary.RecoveredJobs = append(summary.RecoveredJobs, jid)
+	}
+	return summary, nil
+}
+
+// unbiasedPassAtK computes Chen et al. (2021) unbiased Pass@k = 1 - C(n-c, k)/C(n, k).
+func unbiasedPassAtK(n, c, k int) float64 {
+	if n <= 0 || c <= 0 || k <= 0 {
+		return 0.0
+	}
+	if n-c < k {
+		return 1.0
+	}
+	prod := 1.0
+	for i := 0; i < k; i++ {
+		prod *= float64(n-c-i) / float64(n-i)
+	}
+	res := 1.0 - prod
+	if res < 0 {
+		return 0
+	}
+	if res > 1 {
+		return 1
+	}
+	return res
+}
+
+func popStdDev(vals []float64) float64 {
+	if len(vals) <= 1 {
+		return 0
+	}
+	var sum float64
+	for _, v := range vals {
+		sum += v
+	}
+	mean := sum / float64(len(vals))
+	var sq float64
+	for _, v := range vals {
+		d := v - mean
+		sq += d * d
+	}
+	return math.Sqrt(sq / float64(len(vals)))
 }
 
 // --- SQL Row Scanners & Helpers ---

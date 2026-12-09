@@ -55,6 +55,8 @@ interface CellMetrics {
   gradedCount: number;
   pendingEvalCount: number;
   passRate: number;
+  passAtK: number | null;
+  passRateStdDev: number | null;
   avgCost: number;
   currency: string;
   avgTokens: number;
@@ -62,10 +64,38 @@ interface CellMetrics {
   avgTurns: number;
   avgTools: number;
   avgDurationMs: number;
+  durationStdDevMs: number | null;
   avgTtftMs: number | null;
   avgTps: number | null;
   searchCoverage: number;
   abandonRate: number;
+}
+
+function trialCellIdentity(tr: Trial): string {
+  if (tr.group_key) return tr.group_key;
+  return Object.entries(tr.axes ?? {})
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}=${v}`)
+    .join('|');
+}
+
+function unbiasedPassAtK(n: number, c: number, k: number): number {
+  if (n <= 0 || k <= 0) return 0;
+  if (c <= 0) return 0;
+  const effK = Math.min(k, n);
+  if (n - c < effK) return 1;
+  let probFail = 1;
+  for (let i = 0; i < effK; i++) {
+    probFail *= (n - c - i) / (n - i);
+  }
+  return 1 - probFail;
+}
+
+function computeStdDev(values: number[]): number | null {
+  if (values.length <= 1) return null;
+  const mean = values.reduce((s, v) => s + v, 0) / values.length;
+  const variance = values.reduce((s, v) => s + (v - mean) ** 2, 0) / values.length;
+  return Math.sqrt(variance);
 }
 
 function formatTtft(ms: number | null): string {
@@ -79,7 +109,7 @@ function getAxisVal(tr: Trial, axis: string): string {
   return tr.axes?.[axis] || '—';
 }
 
-function aggregateTrials(trials: Trial[]): CellMetrics {
+function aggregateTrials(trials: Trial[], repeatK = 1): CellMetrics {
   const n = Math.max(1, trials.length);
   const statuses = trials.map((tr) => getTrialDisplayStatus(tr));
   const gradedCount = statuses.filter(
@@ -108,11 +138,65 @@ function aggregateTrials(trials: Trial[]): CellMetrics {
   const withSearch = trials.filter((tr) => (tr.net_requests || 0) > 0).length;
   const abandoned = trials.filter((tr) => tr.post_search_abandoned).length;
 
+  // Repeat stability metrics (Pass@k & ± σ across repeat indices)
+  let passAtK: number | null = null;
+  let passRateStdDev: number | null = null;
+  let durationStdDevMs: number | null = null;
+
+  if (repeatK > 1) {
+    // Pass@k across unique (group, benchmark) cells
+    const byCell = new Map<string, { total: number; passed: number }>();
+    const byRepeatPass = new Map<number, { total: number; passed: number }>();
+    const byRepeatDur = new Map<number, number[]>();
+
+    trials.forEach((tr, idx) => {
+      const st = statuses[idx];
+      const rep = tr.repeat_index || 1;
+      if ((tr.duration_ms || 0) > 0) {
+        const list = byRepeatDur.get(rep) ?? [];
+        list.push(tr.duration_ms);
+        byRepeatDur.set(rep, list);
+      }
+      if (st === 'passed' || st === 'failed' || st === 'abandoned') {
+        const ck = trialCellIdentity(tr);
+        const cur = byCell.get(ck) ?? { total: 0, passed: 0 };
+        cur.total += 1;
+        if (st === 'passed') cur.passed += 1;
+        byCell.set(ck, cur);
+
+        const rCur = byRepeatPass.get(rep) ?? { total: 0, passed: 0 };
+        rCur.total += 1;
+        if (st === 'passed') rCur.passed += 1;
+        byRepeatPass.set(rep, rCur);
+      }
+    });
+
+    if (byCell.size > 0) {
+      let sumProb = 0;
+      for (const cell of byCell.values()) {
+        sumProb += unbiasedPassAtK(cell.total, cell.passed, repeatK);
+      }
+      passAtK = (sumProb / byCell.size) * 100;
+    }
+
+    const repeatPassRates = Array.from(byRepeatPass.values())
+      .filter((r) => r.total > 0)
+      .map((r) => (r.passed / r.total) * 100);
+    passRateStdDev = computeStdDev(repeatPassRates);
+
+    const repeatAvgDurs = Array.from(byRepeatDur.values())
+      .filter((arr) => arr.length > 0)
+      .map((arr) => arr.reduce((s, v) => s + v, 0) / arr.length);
+    durationStdDevMs = computeStdDev(repeatAvgDurs);
+  }
+
   return {
     count: trials.length,
     gradedCount,
     pendingEvalCount,
     passRate: gradedCount > 0 ? (passed / gradedCount) * 100 : 0,
+    passAtK,
+    passRateStdDev,
     avgCost,
     currency,
     avgTokens: (totalIn + totalOut) / n,
@@ -120,6 +204,7 @@ function aggregateTrials(trials: Trial[]): CellMetrics {
     avgTurns,
     avgTools,
     avgDurationMs,
+    durationStdDevMs,
     avgTtftMs,
     avgTps,
     searchCoverage: (withSearch / n) * 100,
@@ -250,6 +335,20 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     [trials]
   );
 
+  const repeatK = useMemo(() => {
+    const countsByCell = new Map<string, number>();
+    let maxRep = 1;
+    for (const tr of trials) {
+      if ((tr.repeat_index || 1) > maxRep) maxRep = tr.repeat_index;
+      const ck = trialCellIdentity(tr);
+      const next = (countsByCell.get(ck) ?? 0) + 1;
+      countsByCell.set(ck, next);
+      if (next > maxRep) maxRep = next;
+    }
+    return maxRep;
+  }, [trials]);
+  const hasRepeats = repeatK > 1;
+
   const hasArenaScores = useMemo(
     () => arenaEntries.some((e) => (e.matches || 0) > 0),
     [arenaEntries]
@@ -301,10 +400,10 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           getAxisVal(tr, effectiveRowAxis) === effectiveBaseline &&
           (effectiveColAxis === 'none' || getAxisVal(tr, effectiveColAxis) === ck)
       );
-      map[ck] = aggregateTrials(subset);
+      map[ck] = aggregateTrials(subset, repeatK);
     }
     return map;
-  }, [trials, effectiveRowAxis, effectiveColAxis, colKeys, effectiveBaseline]);
+  }, [trials, effectiveRowAxis, effectiveColAxis, colKeys, effectiveBaseline, repeatK]);
 
   // Format row/group keys stripping constant axes so only differing axes are shown
   const formatRowKeyDisplay = (rk: string, axis: string): string => {
@@ -649,6 +748,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     <tr className="border-b border-[var(--pb-border)] text-[12px] font-semibold text-[var(--pb-text-muted)] bg-[var(--pb-surface-2)]">
                       <th className="py-3 px-3.5 font-mono">{effectiveRowAxis}</th>
                       <th className="py-3 px-3.5 text-right">{t.analytics.thPass}</th>
+                      {hasRepeats && (
+                        <th className="py-3 px-3.5 text-right">Pass@{repeatK}</th>
+                      )}
                       <th className="py-3 px-3.5 text-right">{t.analytics.thCost}</th>
                       <th className="py-3 px-3.5 text-right">{t.analytics.thTokens}</th>
                       <th className="py-3 px-3.5 text-right">{t.analytics.thTurns}</th>
@@ -679,7 +781,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                       const subset = trials.filter(
                         (tr) => getAxisVal(tr, effectiveRowAxis) === rk
                       );
-                      const m = aggregateTrials(subset);
+                      const m = aggregateTrials(subset, repeatK);
                       const base = baselineMetricsByCol.ALL;
                       const isBase = rk === effectiveBaseline;
                       const passDelta = m.passRate - (base?.passRate ?? 0);
@@ -722,6 +824,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                                 <span className="font-bold text-[14px]">
                                   {m.passRate.toFixed(1)}%
                                 </span>
+                                {hasRepeats && m.passRateStdDev != null && (
+                                  <span className="ml-1 text-[11px] text-[var(--pb-text-muted)]">
+                                    ±{m.passRateStdDev.toFixed(1)}%
+                                  </span>
+                                )}
                                 {!isBase && (base?.gradedCount ?? 0) > 0 && (
                                   <DeltaPill value={passDelta} suffix="%" higherIsBetter />
                                 )}
@@ -733,6 +840,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                               </>
                             )}
                           </td>
+                          {hasRepeats && (
+                            <td className="py-3.5 px-3.5 text-right font-bold text-emerald-700 dark:text-emerald-400">
+                              {m.passAtK != null ? `${m.passAtK.toFixed(1)}%` : '—'}
+                            </td>
+                          )}
                           <td className="py-3.5 px-3.5 text-right">
                             <span>{formatNativeCost(m.avgCost, m.currency)}</span>
                             {!isBase && (
@@ -752,7 +864,12 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                           <td className="py-3.5 px-3.5 text-right">{m.avgTurns.toFixed(1)}</td>
                           <td className="py-3.5 px-3.5 text-right">{m.avgTools.toFixed(1)}</td>
                           <td className="py-3.5 px-3.5 text-right text-[var(--pb-text-secondary)]">
-                            {formatWallClock(m.avgDurationMs)}
+                            <span>{formatWallClock(m.avgDurationMs)}</span>
+                            {hasRepeats && m.durationStdDevMs != null && m.durationStdDevMs > 0 && (
+                              <span className="ml-1 text-[11px] text-[var(--pb-text-muted)]">
+                                ±{formatWallClock(m.durationStdDevMs)}
+                              </span>
+                            )}
                           </td>
                           {showModelSpeedCols && (
                             <>
@@ -836,7 +953,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                               </td>
                             );
                           }
-                          const m = aggregateTrials(subset);
+                          const m = aggregateTrials(subset, repeatK);
                           const base = baselineMetricsByCol[ck];
                           const delta = base && base.count > 0 ? m.passRate - base.passRate : 0;
                           return (

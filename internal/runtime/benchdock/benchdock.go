@@ -39,6 +39,7 @@ type TaskHandle struct {
 	BenchPodWorkDir string // Working directory inside BenchPod (default "/workspace")
 	TargetCmd       []string
 	TargetPort      int
+	Resources       domain.ResourceLimits
 }
 
 // GradeOptions configures post-trial Isolated Grader execution.
@@ -49,6 +50,7 @@ type GradeOptions struct {
 	WorkspaceDir string
 	VerifierDir  string
 	Labels       map[string]string
+	Resources    domain.ResourceLimits
 }
 
 // OracleResult summarizes an end-to-end Harbor Oracle (`solution/solve.sh` + Isolated Grader) check.
@@ -123,6 +125,7 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 	benchPodWorkDir := "/workspace"
 	var targetCmd []string
 	targetPort := 0
+	var taskRes domain.ResourceLimits
 	if ht.PrismConfig != nil {
 		if rt, ok := ht.PrismConfig["runtime"].(map[string]any); ok {
 			if nr, ok := rt["needs_rootfs"].(bool); ok && nr {
@@ -133,6 +136,15 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 			}
 			if wd, ok := rt["workdir"].(string); ok && strings.TrimSpace(wd) != "" {
 				benchPodWorkDir = strings.TrimSpace(wd)
+			}
+			if mem := toInt(rt["memory_mb"]); mem > 0 {
+				taskRes.MemoryMB = mem
+			}
+			if cpus := toFloat(rt["cpus"]); cpus > 0 {
+				taskRes.CPUs = cpus
+			}
+			if pids := toInt(rt["pids_limit"]); pids > 0 {
+				taskRes.PidsLimit = pids
 			}
 		}
 		if bp, ok := ht.PrismConfig["benchpod"].(map[string]any); ok {
@@ -168,6 +180,7 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 		BenchPodWorkDir: benchPodWorkDir,
 		TargetCmd:       targetCmd,
 		TargetPort:      targetPort,
+		Resources:       taskRes,
 	}, nil
 }
 
@@ -254,6 +267,9 @@ func (m *Manager) StartTarget(
 		NetworkAliases: []string{"target"},
 		WorkDir:        "/workspace",
 		Cmd:            handle.TargetCmd,
+		MemoryMB:       handle.Resources.MemoryMB,
+		CPUs:           handle.Resources.CPUs,
+		PidsLimit:      handle.Resources.PidsLimit,
 		Labels:         targetLabels,
 	}); err != nil {
 		return false, fmt.Errorf("start benchmark target %q: %w", containerName, err)
@@ -330,6 +346,9 @@ func (m *Manager) Grade(ctx context.Context, handle *TaskHandle, opts GradeOptio
 		WorkDir:    "/workspace",
 		Entrypoint: []string{"sh"},
 		Cmd:        []string{"/tests/test.sh"},
+		MemoryMB:   opts.Resources.MemoryMB,
+		CPUs:       opts.Resources.CPUs,
+		PidsLimit:  opts.Resources.PidsLimit,
 		Mounts: []docker.Mount{
 			{HostPath: absWS, ContainerPath: "/workspace", ReadOnly: false},
 			{HostPath: filepath.Join(handle.TaskDir, "tests"), ContainerPath: "/tests", ReadOnly: true},
@@ -710,6 +729,21 @@ func toInt(v any) int {
 		return int(n)
 	case float64:
 		return int(n)
+	default:
+		return 0
+	}
+}
+
+func toFloat(v any) float64 {
+	switch n := v.(type) {
+	case float64:
+		return n
+	case float32:
+		return float64(n)
+	case int:
+		return float64(n)
+	case int64:
+		return float64(n)
 	default:
 		return 0
 	}

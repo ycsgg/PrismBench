@@ -89,6 +89,23 @@ func main() {
 		scheduler.RegisterRunner("mock", dryRunner)
 	}
 
+	// Recover any jobs/trials left in running/grading/pending state from a previous ungraceful exit
+	// and surgically reap their leftover managed Docker containers/networks.
+	if rec, recErr := st.RecoverInterruptedRuns(context.Background()); recErr != nil {
+		log.Printf("warning: zombie run recovery failed: %v", recErr)
+	} else if rec != nil && len(rec.RecoveredJobs) > 0 {
+		log.Printf("prismd recovered %d interrupted job(s) and %d zombie trial(s): %v",
+			len(rec.RecoveredJobs), rec.RecoveredTrials, rec.RecoveredJobs)
+		reapCtx, reapCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		for _, jid := range rec.RecoveredJobs {
+			if res, err := dockerRunner.ReapJob(reapCtx, jid); err == nil && res != nil && (len(res.RemovedContainers) > 0 || len(res.RemovedNetworks) > 0) {
+				log.Printf("  reaped %d container(s) and %d network(s) for interrupted job %s",
+					len(res.RemovedContainers), len(res.RemovedNetworks), jid)
+			}
+		}
+		reapCancel()
+	}
+
 	srv := api.NewServer(api.ServerConfig{
 		Version:      version,
 		WebDistDir:   *webDist,

@@ -487,6 +487,7 @@ func runTrialsTraces(args []string) error {
 	fs.SetOutput(io.Discard)
 	stream := fs.String("stream", "", "Optional stream filter (llm | tool | net)")
 	includeRaw := fs.Bool("include-raw", false, "Include full untruncated request & response payloads")
+	expandRefs := fs.Bool("expand-refs", false, "Expand O(N) deduplicated request references into full per-turn payloads (implies --include-raw)")
 	serverURL := fs.String("server", defaultServerURL(), "prismd server URL")
 	jsonOut := fs.Bool("json", false, "Output raw JSON")
 	pos, err := parseFlagsFlexible(fs, args)
@@ -494,7 +495,7 @@ func runTrialsTraces(args []string) error {
 		return err
 	}
 	if len(pos) < 1 || strings.TrimSpace(pos[0]) == "" {
-		return fmt.Errorf("usage: prism trials traces <trial_id> [--stream llm|tool|net] [--include-raw] [--server ...] [--json]")
+		return fmt.Errorf("usage: prism trials traces <trial_id> [--stream llm|tool|net] [--include-raw] [--expand-refs] [--server ...] [--json]")
 	}
 	trialID := strings.TrimSpace(pos[0])
 	u, err := url.Parse(strings.TrimRight(*serverURL, "/") + "/api/v1/trials/" + trialID + "/traces")
@@ -505,8 +506,11 @@ func runTrialsTraces(args []string) error {
 	if strings.TrimSpace(*stream) != "" {
 		qv.Set("stream", strings.TrimSpace(*stream))
 	}
-	if *includeRaw {
+	if *includeRaw || *expandRefs {
 		qv.Set("include_raw", "true")
+	}
+	if *expandRefs {
+		qv.Set("expand_refs", "true")
 	}
 	u.RawQuery = qv.Encode()
 

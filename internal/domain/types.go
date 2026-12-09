@@ -157,6 +157,18 @@ type FormulaFactor struct {
 	AblateCount  int    `json:"ablate_count,omitempty"`
 }
 
+// ResourceLimits bounds per-container compute resources (0 = unlimited).
+type ResourceLimits struct {
+	MemoryMB  int     `json:"memory_mb,omitempty" yaml:"memory_mb,omitempty"`
+	CPUs      float64 `json:"cpus,omitempty" yaml:"cpus,omitempty"`
+	PidsLimit int     `json:"pids_limit,omitempty" yaml:"pids_limit,omitempty"`
+}
+
+// IsZero reports whether all resource limits are unset/unlimited.
+func (r ResourceLimits) IsZero() bool {
+	return r.MemoryMB <= 0 && r.CPUs <= 0 && r.PidsLimit <= 0
+}
+
 // ExperimentSpec represents a declarative experiment.yaml ablation matrix.
 // Supports both v0.1 (`matrix`) and v0.2 (`sweep` + `compose`) schemas.
 // Axes are open maps so new orthogonal dimensions require zero code changes.
@@ -169,6 +181,7 @@ type ExperimentSpec struct {
 	Budget      BudgetPolicy           `json:"budget,omitempty" yaml:"budget,omitempty"`
 	TrialBudget *BudgetPolicy          `json:"trial_budget,omitempty" yaml:"trial_budget,omitempty"`
 	JobBudget   JobBudgetPolicy        `json:"job_budget,omitempty" yaml:"job_budget,omitempty"`
+	Resources   ResourceLimits         `json:"resources,omitempty" yaml:"resources,omitempty"`
 	Matrix      map[string][]string    `json:"matrix,omitempty" yaml:"matrix,omitempty"`
 	Sweep       map[string][]string    `json:"sweep,omitempty" yaml:"sweep,omitempty"`
 	Compose     map[string]ComposeAxis `json:"compose,omitempty" yaml:"compose,omitempty"`
@@ -205,6 +218,7 @@ type TrialLock struct {
 	ModelSlots      map[string]string   `json:"model_slots,omitempty"`
 	ResolvedDigests map[string]string   `json:"resolved_digests"`
 	Budget          BudgetPolicy        `json:"budget"`
+	Resources       ResourceLimits      `json:"resources,omitempty"`
 	Extra           map[string]any      `json:"extra,omitempty"`
 }
 
@@ -220,6 +234,7 @@ type ManifestLock struct {
 	Concurrency         int                               `json:"concurrency"`
 	Budget              BudgetPolicy                      `json:"budget"`
 	JobBudget           JobBudgetPolicy                   `json:"job_budget,omitempty"`
+	Resources           ResourceLimits                    `json:"resources,omitempty"`
 	AxesOrder           []string                          `json:"axes_order"`
 	Matrix              map[string][]string               `json:"matrix,omitempty"`
 	Sweep               map[string][]string               `json:"sweep,omitempty"`
@@ -294,6 +309,7 @@ type Trial struct {
 	ModelSlots          map[string]string   `json:"model_slots,omitempty"`
 	ResolvedDigests     map[string]string   `json:"resolved_digests,omitempty"`
 	Budget              BudgetPolicy      `json:"budget,omitempty"`
+	Resources           ResourceLimits    `json:"resources,omitempty"`
 	Reward              *Reward           `json:"reward,omitempty"`
 	Turns               int               `json:"turns"`
 	InputTokens         int               `json:"input_tokens"`
@@ -405,8 +421,13 @@ type AblationGroup struct {
 	CompletedTrials           int               `json:"completed_trials"`
 	PassedTrials              int               `json:"passed_trials"`
 	PassRate                  float64           `json:"pass_rate"`
+	Repeats                   int               `json:"repeats,omitempty"`
+	UniqueTasks               int               `json:"unique_tasks,omitempty"`
+	PassAtK                   *float64          `json:"pass_at_k,omitempty"`
+	PassRateStdDev            *float64          `json:"pass_rate_std_dev,omitempty"`
 	AvgScore                  float64           `json:"avg_score"`
 	AvgCostNative             float64           `json:"avg_cost_native"`
+	CostStdDevNative          float64           `json:"cost_std_dev_native,omitempty"`
 	TotalCostNative           float64           `json:"total_cost_native"`
 	Currency                  string            `json:"currency,omitempty"`
 	AvgCostUSD                float64           `json:"avg_cost_usd,omitempty"`
@@ -415,6 +436,7 @@ type AblationGroup struct {
 	AvgOutputTokens           float64           `json:"avg_output_tokens"`
 	AvgTurns                  float64           `json:"avg_turns"`
 	AvgDurationMS             float64           `json:"avg_duration_ms"`
+	DurationStdDevMS          float64           `json:"duration_std_dev_ms,omitempty"`
 	AvgTTFTMS                 float64           `json:"avg_ttft_ms,omitempty"`
 	AvgTPS                    float64           `json:"avg_tps,omitempty"`
 	AvgToolCalls              float64           `json:"avg_tool_calls"`
@@ -438,11 +460,14 @@ type AblationReport struct {
 
 // AblationSummary summarizes overall metrics across all trials in a job.
 type AblationSummary struct {
-	TotalTrials               int     `json:"total_trials"`
-	CompletedTrials           int     `json:"completed_trials"`
-	PassedTrials              int     `json:"passed_trials"`
-	PassRate                  float64 `json:"pass_rate"`
-	TotalCostNative           float64 `json:"total_cost_native"`
+	TotalTrials               int      `json:"total_trials"`
+	CompletedTrials           int      `json:"completed_trials"`
+	PassedTrials              int      `json:"passed_trials"`
+	PassRate                  float64  `json:"pass_rate"`
+	Repeats                   int      `json:"repeats,omitempty"`
+	PassAtK                   *float64 `json:"pass_at_k,omitempty"`
+	PassRateStdDev            *float64 `json:"pass_rate_std_dev,omitempty"`
+	TotalCostNative           float64  `json:"total_cost_native"`
 	Currency                  string  `json:"currency,omitempty"`
 	TotalCostUSD              float64 `json:"total_cost_usd,omitempty"`
 	TotalTokens               int     `json:"total_tokens"`

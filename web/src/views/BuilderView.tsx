@@ -1963,6 +1963,76 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Tier 3: Container Resource Limits */}
+              <div className="pt-3 border-t border-[var(--pb-border)] space-y-2.5">
+                <div className="text-[12px] font-semibold text-slate-700 dark:text-slate-300">
+                  {t.builder.resourcesTitle}
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="block text-[11px] text-[var(--pb-text-muted)] mb-1">
+                      {t.builder.resourceMemoryLabel}
+                    </label>
+                    <NumericInput
+                      min={0}
+                      value={config.resources?.memory_mb ?? 0}
+                      zeroMeansUnlimited
+                      unlimitedLabel={t.builder.unlimitedBadge}
+                      onChange={(v) =>
+                        onChangeConfig({
+                          ...config,
+                          resources: {
+                            ...(config.resources ?? {}),
+                            memory_mb: v,
+                          },
+                        })
+                      }
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-[var(--pb-text-muted)] mb-1">
+                      {t.builder.resourceCpusLabel}
+                    </label>
+                    <NumericInput
+                      min={0}
+                      allowFloat
+                      value={config.resources?.cpus ?? 0}
+                      zeroMeansUnlimited
+                      unlimitedLabel={t.builder.unlimitedBadge}
+                      onChange={(v) =>
+                        onChangeConfig({
+                          ...config,
+                          resources: {
+                            ...(config.resources ?? {}),
+                            cpus: v,
+                          },
+                        })
+                      }
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-[var(--pb-text-muted)] mb-1">
+                      {t.builder.resourcePidsLabel}
+                    </label>
+                    <NumericInput
+                      min={0}
+                      value={config.resources?.pids_limit ?? 0}
+                      zeroMeansUnlimited
+                      unlimitedLabel={t.builder.unlimitedBadge}
+                      onChange={(v) =>
+                        onChangeConfig({
+                          ...config,
+                          resources: {
+                            ...(config.resources ?? {}),
+                            pids_limit: v,
+                          },
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>

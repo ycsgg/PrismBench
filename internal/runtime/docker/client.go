@@ -76,6 +76,9 @@ type RunOptions struct {
 	Labels         map[string]string
 	WorkDir        string
 	AutoRemove     bool
+	MemoryMB       int     // 0 = unlimited (--memory <N>m)
+	CPUs           float64 // 0 = unlimited (--cpus <F>)
+	PidsLimit      int     // 0 = unlimited (--pids-limit <P>)
 	ExtraArgs      []string
 }
 
@@ -596,6 +599,15 @@ func buildRunArgs(opts RunOptions, detached bool) []string {
 	}
 	if opts.WorkDir != "" {
 		args = append(args, "-w", opts.WorkDir)
+	}
+	if opts.MemoryMB > 0 {
+		args = append(args, "--memory", fmt.Sprintf("%dm", opts.MemoryMB))
+	}
+	if opts.CPUs > 0 {
+		args = append(args, "--cpus", fmt.Sprintf("%.2f", opts.CPUs))
+	}
+	if opts.PidsLimit > 0 {
+		args = append(args, "--pids-limit", fmt.Sprintf("%d", opts.PidsLimit))
 	}
 	if len(opts.Entrypoint) > 0 {
 		args = append(args, "--entrypoint", opts.Entrypoint[0])

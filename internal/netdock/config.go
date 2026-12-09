@@ -128,8 +128,9 @@ type ContentGuardConfig struct {
 	Enabled          bool     `yaml:"enabled" json:"enabled"`
 	Engine           Engine   `yaml:"engine,omitempty" json:"engine,omitempty"`
 	SilentDropStatus int      `yaml:"silent_drop_status" json:"silent_drop_status"`
-	Fingerprints     []string `yaml:"fingerprints" json:"fingerprints"`           // used when engine == "rule"
-	TaskContext      string   `yaml:"task_context,omitempty" json:"task_context"` // used when engine == "llm"
+	Fingerprints     []string `yaml:"fingerprints" json:"fingerprints"`             // used when engine == "rule"
+	TaskContext      string   `yaml:"task_context,omitempty" json:"task_context"`   // used when engine == "llm"
+	ReviewPrompt     string   `yaml:"review_prompt,omitempty" json:"review_prompt"` // optional task-specific LLM review instructions
 	MaxInspectBytes  int64    `yaml:"max_inspect_bytes,omitempty" json:"max_inspect_bytes,omitempty"`
 }
 

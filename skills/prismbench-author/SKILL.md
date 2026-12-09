@@ -103,6 +103,7 @@ Prefer generating a clean skeleton with `prism assets init <kind> <id>` and then
 ### 6. Network Profile (`adapters/net-profiles/<id>.yaml`)
 - `spec.mode`: `offline` | `filtered_egress` | `full`.
 - Under `filtered_egress`, strictly 4 toggleable modules: `domain_url_filter`, `time_cutoff` (`engine: rule | llm`, default OFF), `content_guard` (`engine: rule | llm`, default OFF), `snapshot_cache` (default OFF), backed by shared `reviewer_llm`.
+- Benchmark tasks can declare `[spoiler_guard]` in `prism.toml` with `time_cutoff`, `blocked_domains`, `blocked_url_patterns` (preferred over blocking whole `github.com`), `fingerprints`, `task_context`, and optional multi-line `review_prompt` (task-specific ALLOW/BLOCK instructions injected directly into `llm_guard`).
 
 ### 7. Benchmark Task (`benchmarks/<id>/`)
 Required Harbor layout:

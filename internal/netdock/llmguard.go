@@ -31,6 +31,7 @@ type LLMReviewRequest struct {
 	TimeCutoffBefore string
 	CheckSpoiler     bool
 	TaskContext      string
+	ReviewPrompt     string
 }
 
 // LLMReviewResult captures the structured verdict and telemetry of a single batched LLM review.
@@ -240,6 +241,9 @@ func buildReviewPrompts(req LLMReviewRequest, urlStr, compactText string) (strin
 		} else {
 			rules = append(rules,
 				"CHECK (is_spoiler): Set is_spoiler=true if this page is an explicit CTF challenge writeup, walkthrough, or flag solution. Set is_spoiler=false for general reference documentation and educational material.")
+		}
+		if rp := strings.TrimSpace(req.ReviewPrompt); rp != "" {
+			rules = append(rules, "Task-specific review policy (follow strictly when deciding is_spoiler):\n"+rp)
 		}
 	}
 

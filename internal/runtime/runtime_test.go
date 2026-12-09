@@ -138,9 +138,12 @@ func TestBuildNetDockConfigOfflineAndFilteredInheritTask(t *testing.T) {
 		Spec: map[string]any{
 			"prism_toml": map[string]any{
 				"spoiler_guard": map[string]any{
-					"time_cutoff":     "2024-06-01",
-					"blocked_domains": []any{"exploit-db.com"},
-					"fingerprints":    []any{"PRISM_FLAG_DEMO_01"},
+					"time_cutoff":          "2024-06-01",
+					"blocked_domains":      []any{"exploit-db.com"},
+					"blocked_url_patterns": []any{"*team-s2/ACTF-2026*"},
+					"fingerprints":         []any{"PRISM_FLAG_DEMO_01"},
+					"task_context":         "Demo CVE task",
+					"review_prompt":        "ALLOW general docs; BLOCK writeups for this CVE demo.",
 				},
 			},
 		},
@@ -159,8 +162,20 @@ func TestBuildNetDockConfigOfflineAndFilteredInheritTask(t *testing.T) {
 	if len(cfg.Modules.DomainURLFilter.BlockDomains) != 2 {
 		t.Fatalf("expected merged blocked domains, got %v", cfg.Modules.DomainURLFilter.BlockDomains)
 	}
+	foundPattern := false
+	for _, pat := range cfg.Modules.DomainURLFilter.BlockURLPatterns {
+		if pat == "*team-s2/ACTF-2026*" {
+			foundPattern = true
+		}
+	}
+	if !foundPattern {
+		t.Fatalf("expected blocked_url_patterns merged from spoiler_guard, got %v", cfg.Modules.DomainURLFilter.BlockURLPatterns)
+	}
 	if len(cfg.Modules.ContentGuard.Fingerprints) != 1 || cfg.Modules.ContentGuard.Fingerprints[0] != "PRISM_FLAG_DEMO_01" {
 		t.Fatalf("expected task fingerprints inherited, got %v", cfg.Modules.ContentGuard.Fingerprints)
+	}
+	if cfg.Modules.ContentGuard.ReviewPrompt != "ALLOW general docs; BLOCK writeups for this CVE demo." {
+		t.Fatalf("expected review_prompt inherited from spoiler_guard, got %q", cfg.Modules.ContentGuard.ReviewPrompt)
 	}
 }
 

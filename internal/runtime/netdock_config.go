@@ -61,8 +61,9 @@ type ContentGuardConfig struct {
 	Enabled          bool     `yaml:"enabled"`
 	Engine           string   `yaml:"engine,omitempty"` // "rule" (default) | "llm"
 	SilentDropStatus int      `yaml:"silent_drop_status,omitempty"`
-	Fingerprints     []string `yaml:"fingerprints,omitempty"` // used when engine == "rule"
-	TaskContext      string   `yaml:"task_context,omitempty"` // used when engine == "llm"
+	Fingerprints     []string `yaml:"fingerprints,omitempty"`  // used when engine == "rule"
+	TaskContext      string   `yaml:"task_context,omitempty"`  // used when engine == "llm"
+	ReviewPrompt     string   `yaml:"review_prompt,omitempty"` // optional task-specific LLM review policy
 }
 
 type SnapshotCacheConfig struct {
@@ -138,6 +139,10 @@ func BuildNetDockConfig(trial *domain.Trial, netProfile *domain.Asset, benchmark
 						cfg.Modules.DomainURLFilter.BlockDomains,
 						getStringSlice(spoilerGuard, "blocked_domains"),
 					)
+					cfg.Modules.DomainURLFilter.BlockURLPatterns = mergeUniqueStrings(
+						cfg.Modules.DomainURLFilter.BlockURLPatterns,
+						getStringSlice(spoilerGuard, "blocked_url_patterns"),
+					)
 				}
 			}
 
@@ -175,6 +180,17 @@ func BuildNetDockConfig(trial *domain.Trial, netProfile *domain.Asset, benchmark
 				if taskCtx == "" && benchmark != nil {
 					taskCtx = strings.TrimSpace(benchmark.Name)
 				}
+				reviewPrompt := strings.TrimSpace(getString(cg, "review_prompt"))
+				if spoilerGuard != nil {
+					taskReviewPrompt := strings.TrimSpace(getString(spoilerGuard, "review_prompt"))
+					if taskReviewPrompt != "" {
+						if reviewPrompt == "" {
+							reviewPrompt = taskReviewPrompt
+						} else if !strings.Contains(reviewPrompt, taskReviewPrompt) {
+							reviewPrompt = reviewPrompt + "\n\n" + taskReviewPrompt
+						}
+					}
+				}
 				engine := normalizeNetEngine(getString(cg, "engine"))
 				cfg.Modules.ContentGuard = ContentGuardConfig{
 					Enabled:          getBool(cg, "enabled"),
@@ -182,6 +198,7 @@ func BuildNetDockConfig(trial *domain.Trial, netProfile *domain.Asset, benchmark
 					SilentDropStatus: status,
 					Fingerprints:     fps,
 					TaskContext:      taskCtx,
+					ReviewPrompt:     reviewPrompt,
 				}
 			}
 

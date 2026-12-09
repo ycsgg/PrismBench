@@ -889,6 +889,7 @@ func (p *Proxy) evaluateBufferedResponse(
 			TimeCutoffBefore: p.cfg.Modules.TimeCutoff.EffectiveBefore(),
 			CheckSpoiler:     contentGuardLLM,
 			TaskContext:      p.cfg.Modules.ContentGuard.TaskContext,
+			ReviewPrompt:     p.cfg.Modules.ContentGuard.ReviewPrompt,
 		})
 		if timeCutoffLLM && review.PublishedAfterCutoff {
 			return evaluatedResponse{

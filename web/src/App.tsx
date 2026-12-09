@@ -4,6 +4,9 @@ import type {
   AssetsSyncResponse,
   BenchmarkGroup,
   BenchmarkGroupInput,
+  DeclarativeAssetCreatePayload,
+  DeclarativeAssetKind,
+  DeclarativeAssetUpdatePayload,
   DockKind,
   ExperimentConfig,
   Job,
@@ -17,9 +20,11 @@ import type {
 import {
   cancelJob,
   cancelTrial,
+  createAsset,
   createBenchmarkGroup,
   createJob,
   createModelAsset,
+  deleteAsset,
   deleteBenchmarkGroup,
   deleteJob,
   deleteModelAsset,
@@ -33,6 +38,7 @@ import {
   retryFailedTrials,
   subscribeJobEvents,
   syncWorkspaceAssets,
+  updateAsset,
   updateBenchmarkGroup,
   updateModelAsset,
 } from './utils/apiClient';
@@ -432,6 +438,49 @@ export const App: React.FC = () => {
     return res;
   }, []);
 
+  const handleRefreshCatalog = useCallback(async () => {
+    const assetsData = await fetchAllAssets();
+    setCatalog(assetsData);
+  }, []);
+
+  const handleSaveDeclarativeAsset = useCallback(
+    async (
+      kind: DeclarativeAssetKind,
+      payload: DeclarativeAssetCreatePayload | DeclarativeAssetUpdatePayload,
+      editingId?: string
+    ) => {
+      if (editingId) {
+        const updated = await updateAsset(
+          kind,
+          editingId,
+          payload as DeclarativeAssetUpdatePayload
+        );
+        setCatalog((prev) => ({
+          ...prev,
+          [kind]: prev[kind].map((a) => (a.id === updated.id ? updated : a)),
+        }));
+      } else {
+        const created = await createAsset(payload as DeclarativeAssetCreatePayload);
+        setCatalog((prev) => ({
+          ...prev,
+          [kind]: [created, ...prev[kind].filter((a) => a.id !== created.id)],
+        }));
+      }
+      void fetchAllAssets()
+        .then((assetsData) => setCatalog(assetsData))
+        .catch(() => {});
+    },
+    []
+  );
+
+  const handleDeleteAnyAsset = useCallback(async (kind: DockKind, id: string) => {
+    await deleteAsset(kind, id);
+    setCatalog((prev) => ({
+      ...prev,
+      [kind]: prev[kind].filter((a) => a.id !== id),
+    }));
+  }, []);
+
   const runningTrialsCount = useMemo(() => {
     let total = 0;
     for (const j of jobs) {
@@ -516,6 +565,9 @@ export const App: React.FC = () => {
               onDeleteBenchmarkGroup={handleDeleteBenchmarkGroup}
               onSaveModelAsset={handleSaveModelAsset}
               onDeleteModelAsset={handleDeleteModelAsset}
+              onSaveDeclarativeAsset={handleSaveDeclarativeAsset}
+              onDeleteAnyAsset={handleDeleteAnyAsset}
+              onRefreshCatalog={handleRefreshCatalog}
               onSyncAssets={handleSyncAssets}
             />
           )}

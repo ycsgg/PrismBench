@@ -111,6 +111,46 @@ Place converted tasks in `./benchmarks/<task-id>/` and click **Sync Assets** (`P
 
 ---
 
+## CLI & Agent Skills
+
+PrismBench ships with a full-featured `prism` CLI (every command supports `--json`) and portable `SKILL.md` guides so AI Agents can author assets, orchestrate experiments, monitor runs, run LLM Judge, and export datasets directly:
+
+- **Agent Skills**:
+  - [skills/prismbench-author/SKILL.md](skills/prismbench-author/SKILL.md) — authoring, validating, and hot-syncing all 8 asset types (`model`, `harness`, `prompt`, `context`, `toolset`, `mcp`, `net_profile`, `benchmark`)
+  - [skills/prismbench-operator/SKILL.md](skills/prismbench-operator/SKILL.md) — writing v0.2 `experiment.yaml`, compiling, launching, monitoring, retrying failed trials, running LLM-as-a-Judge, and exporting datasets
+- **Reference Docs**:
+  - [docs/contracts.md](docs/contracts.md) — authoritative v1 contract specification for all 7+1 layers, grading primitives, and `prismbench.export.v1`
+  - [docs/model-gateway-design.md](docs/model-gateway-design.md) — 3×3 protocol translation and gateway architecture
+
+### Common `prism` CLI Commands
+
+```bash
+# Scaffold, validate, upload (.zip/.tar.gz/.yaml), or hot-sync assets into running prismd
+./bin/prism assets init model my-model --base-url http://127.0.0.1:3425/v1 --upstream-model dpsk/flash
+./bin/prism assets init benchmark my-task --grading objective
+./bin/prism assets validate benchmarks/my-task
+./bin/prism assets upload ./my-task.zip --overwrite
+./bin/prism assets sync
+
+# Discover models & auto-detect protocols
+./bin/prism models discover --base-url http://127.0.0.1:3425/v1 --api-key magpie
+./bin/prism models probe --base-url http://127.0.0.1:3425/v1 --model dpsk/flash --api-key magpie
+
+# Manage custom benchmark groups
+./bin/prism groups create "swe-core" --tasks swe-hard-tx-engine,bench-swebench-01
+
+# Compile, run with live progress, monitor, recover, judge & export
+./bin/prism compile experiment.yaml
+./bin/prism run experiment.yaml --mode docker --watch
+./bin/prism jobs status <job_id> --watch
+./bin/prism trials cancel <trial_id>
+./bin/prism jobs retry-failed <job_id> --include-timeout
+./bin/prism jobs judge <job_id> --mode pairwise --model deepseek-flash-cyber --sync
+./bin/prism jobs export <job_id> --format zip -o ./<job_id>-export.zip
+```
+
+---
+
 ## Running Tests
 
 ```bash

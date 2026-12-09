@@ -14,6 +14,7 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  Upload,
   X,
   XCircle,
 } from 'lucide-react';
@@ -22,6 +23,9 @@ import type {
   AssetsSyncResponse,
   BenchmarkGroup,
   BenchmarkGroupInput,
+  DeclarativeAssetCreatePayload,
+  DeclarativeAssetKind,
+  DeclarativeAssetUpdatePayload,
   DockKind,
   ModelAssetPayload,
   ModelProbeResponse,
@@ -42,10 +46,23 @@ import {
   probeModelProtocol,
 } from '../utils/apiClient';
 import { extractTagCounts, filterAssets } from '../utils/assetGroups';
+import { AssetEditorModal } from '../components/AssetEditorModal';
+import { AssetUploadModal, type UploadTargetKind } from '../components/AssetUploadModal';
 import { BenchmarkGroupModal } from '../components/BenchmarkGroupModal';
 import { ModelEditorModal } from '../components/ModelEditorModal';
 import { ContainerBlock } from '../components/ContainerBlock';
 import { useI18n } from '../i18n';
+
+function isDeclarativeEditableKind(kind: DockKind): kind is DeclarativeAssetKind {
+  return (
+    kind === 'prompt' ||
+    kind === 'context' ||
+    kind === 'mcp' ||
+    kind === 'net_profile' ||
+    kind === 'harness' ||
+    kind === 'toolset'
+  );
+}
 
 interface CatalogViewProps {
   catalog: Record<DockKind, AssetEnvelope[]>;
@@ -56,6 +73,13 @@ interface CatalogViewProps {
   onDeleteBenchmarkGroup: (id: string) => Promise<void>;
   onSaveModelAsset: (payload: ModelAssetPayload, editingId?: string) => Promise<void>;
   onDeleteModelAsset: (id: string) => Promise<void>;
+  onSaveDeclarativeAsset: (
+    kind: DeclarativeAssetKind,
+    payload: DeclarativeAssetCreatePayload | DeclarativeAssetUpdatePayload,
+    editingId?: string
+  ) => Promise<void>;
+  onDeleteAnyAsset: (kind: DockKind, id: string) => Promise<void>;
+  onRefreshCatalog: () => Promise<void>;
   onSyncAssets: () => Promise<AssetsSyncResponse>;
 }
 
@@ -68,6 +92,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   onDeleteBenchmarkGroup,
   onSaveModelAsset,
   onDeleteModelAsset,
+  onSaveDeclarativeAsset,
+  onDeleteAnyAsset,
+  onRefreshCatalog,
   onSyncAssets,
 }) => {
   const { t, dockShort } = useI18n();
@@ -93,6 +120,36 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   // Workspace sync state
   const [syncingAssets, setSyncingAssets] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+
+  // Declarative asset editor & archive upload modals
+  const [assetModalOpen, setAssetModalOpen] = useState(false);
+  const [assetModalKind, setAssetModalKind] = useState<DeclarativeAssetKind>('prompt');
+  const [editingDeclarativeAsset, setEditingDeclarativeAsset] = useState<AssetEnvelope | null>(
+    null
+  );
+  const [uploadModalOpen, setUploadModalOpen] = useState(false);
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
+  const [deletingAssetKey, setDeletingAssetKey] = useState<string | null>(null);
+
+  const defaultUploadKind: UploadTargetKind =
+    activeDock === 'benchmark'
+      ? 'benchmark'
+      : activeDock === 'context'
+        ? 'context'
+        : 'auto';
+
+  const openNewDeclarativeEditor = (k: DeclarativeAssetKind) => {
+    setAssetModalKind(k);
+    setEditingDeclarativeAsset(null);
+    setAssetModalOpen(true);
+  };
+
+  const openEditDeclarativeEditor = (asset: AssetEnvelope) => {
+    if (!isDeclarativeEditableKind(asset.kind)) return;
+    setAssetModalKind(asset.kind);
+    setEditingDeclarativeAsset(asset);
+    setAssetModalOpen(true);
+  };
 
   const handleSyncWorkspace = async () => {
     setSyncingAssets(true);
@@ -327,6 +384,18 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           )}
           <button
             type="button"
+            onClick={() => setUploadModalOpen(true)}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-[12.5px] font-semibold transition cursor-pointer ${
+              activeDock === 'benchmark'
+                ? 'bg-sky-600 hover:bg-sky-700 text-white'
+                : 'border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 text-blue-700 dark:text-blue-300'
+            }`}
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>{t.assetUpload.btnUpload}</span>
+          </button>
+          <button
+            type="button"
             disabled={syncingAssets}
             onClick={() => void handleSyncWorkspace()}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-400 disabled:opacity-50 text-[12.5px] font-semibold text-[var(--pb-text-secondary)] transition cursor-pointer"
@@ -340,19 +409,42 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       {items.length === 0 ? (
         <div className="surface-card rounded-xl p-10 text-center space-y-3">
           <div className="text-[13.5px] text-[var(--pb-text-muted)]">{t.catalog.noAssets}</div>
-          {activeDock === 'model' && (
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {activeDock === 'model' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingModel(null);
+                  setModelModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-semibold cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                {t.modelEditor.btnAddModel}
+              </button>
+            )}
+            {isDeclarativeEditableKind(activeDock) && (
+              <button
+                type="button"
+                onClick={() => openNewDeclarativeEditor(activeDock)}
+                style={{ backgroundColor: meta.hex }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-white hover:opacity-90 text-[13px] font-semibold cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                {activeDock === 'prompt'
+                  ? t.assetEditor.btnNewPrompt
+                  : t.assetEditor.btnNewAsset}
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => {
-                setEditingModel(null);
-                setModelModalOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-semibold cursor-pointer"
+              onClick={() => setUploadModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 text-blue-700 dark:text-blue-300 text-[13px] font-semibold cursor-pointer"
             >
-              <Plus className="w-4 h-4" />
-              {t.modelEditor.btnAddModel}
+              <Upload className="w-4 h-4" />
+              {t.assetUpload.btnUpload}
             </button>
-          )}
+          </div>
         </div>
       ) : (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
@@ -391,6 +483,19 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   >
                     <Plus className="w-3.5 h-3.5" />
                     {t.modelEditor.btnAddModel}
+                  </button>
+                )}
+                {isDeclarativeEditableKind(activeDock) && (
+                  <button
+                    type="button"
+                    onClick={() => openNewDeclarativeEditor(activeDock)}
+                    style={{ backgroundColor: meta.hex }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-white hover:opacity-90 text-[12px] font-semibold cursor-pointer shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    {activeDock === 'prompt'
+                      ? t.assetEditor.btnNewPrompt
+                      : t.assetEditor.btnNewAsset}
                   </button>
                 )}
                 <span className="font-mono text-[11.5px] px-2 py-1 rounded-md bg-[var(--pb-surface-2)] border border-[var(--pb-border)] text-[var(--pb-text-secondary)] shrink-0 tabular-nums">
@@ -733,6 +838,67 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                       </button>
                     </div>
                   )}
+
+                  {selectedAsset.kind !== 'model' && (() => {
+                    const assetKey = `${selectedAsset.kind}:${selectedAsset.id}`;
+                    const confirming = confirmDeleteKey === assetKey;
+                    const deleting = deletingAssetKey === assetKey;
+                    return (
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {isDeclarativeEditableKind(selectedAsset.kind) && (
+                          <button
+                            type="button"
+                            onClick={() => openEditDeclarativeEditor(selectedAsset)}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-blue-500 text-[12px] font-semibold text-[var(--pb-text-secondary)] hover:text-blue-700 cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            {t.assetEditor.btnEdit}
+                          </button>
+                        )}
+
+                        {confirming ? (
+                          <div className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 text-[11.5px]">
+                            <span className="font-semibold text-rose-700 dark:text-rose-300">
+                              {t.assetEditor.confirmDelete}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={deleting}
+                              onClick={async () => {
+                                setDeletingAssetKey(assetKey);
+                                try {
+                                  await onDeleteAnyAsset(selectedAsset.kind, selectedAsset.id);
+                                  setConfirmDeleteKey(null);
+                                } finally {
+                                  setDeletingAssetKey(null);
+                                }
+                              }}
+                              className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-semibold cursor-pointer"
+                            >
+                              {t.monitor.confirmYes}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={deleting}
+                              onClick={() => setConfirmDeleteKey(null)}
+                              className="px-2 py-0.5 rounded border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] text-[var(--pb-text-secondary)] font-semibold cursor-pointer"
+                            >
+                              {t.monitor.confirmCancel}
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteKey(assetKey)}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-700 dark:text-rose-300 text-[12px] font-semibold cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            {t.assetEditor.btnDelete}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {selectedAsset.kind === 'model' && (
@@ -775,6 +941,20 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         onClose={() => setModelModalOpen(false)}
         onSave={onSaveModelAsset}
         onDelete={onDeleteModelAsset}
+      />
+      <AssetEditorModal
+        open={assetModalOpen}
+        kind={assetModalKind}
+        editingAsset={editingDeclarativeAsset}
+        onClose={() => setAssetModalOpen(false)}
+        onSave={onSaveDeclarativeAsset}
+        onDelete={(k, id) => onDeleteAnyAsset(k, id)}
+      />
+      <AssetUploadModal
+        open={uploadModalOpen}
+        defaultKind={defaultUploadKind}
+        onClose={() => setUploadModalOpen(false)}
+        onUploaded={onRefreshCatalog}
       />
     </div>
   );
@@ -1107,7 +1287,13 @@ const PromptSpecInspector: React.FC<{ asset: AssetEnvelope }> = ({ asset }) => {
   const { t } = useI18n();
   const spec = asRecord(asset.spec);
   const filter = asRecord(spec.target_filter);
-  const content = asString(spec.content);
+  const content = asString(spec.text) || asString(spec.content);
+  const search = asString(spec.search);
+  const replace = asString(spec.replace);
+  const skipAux =
+    asBool(spec.skip_auxiliary) ||
+    asBool(spec.exclude_auxiliary) ||
+    asBool(filter.exclude_auxiliary);
 
   return (
     <div className="space-y-3.5">
@@ -1120,7 +1306,7 @@ const PromptSpecInspector: React.FC<{ asset: AssetEnvelope }> = ({ asset }) => {
             {t.catalog.promptFields.layer}: {asString(spec.layer)}
           </span>
         )}
-        {asBool(filter.exclude_auxiliary) && (
+        {skipAux && (
           <span className="font-mono text-[12px] px-2.5 py-1 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
             {t.catalog.promptFields.excludeAux}
           </span>
@@ -1132,7 +1318,13 @@ const PromptSpecInspector: React.FC<{ asset: AssetEnvelope }> = ({ asset }) => {
         )}
       </div>
 
-      {content ? (
+      {asString(spec.strategy) === 'patch' && (search || replace) ? (
+        <div className="space-y-2.5">
+          <pre className="rounded-lg bg-[var(--pb-code-bg)] text-[var(--pb-code-text)] p-3.5 font-mono text-[12px] leading-relaxed whitespace-pre-wrap">
+            {`--- search\n${search}\n+++ replace\n${replace}`}
+          </pre>
+        </div>
+      ) : content ? (
         <pre className="rounded-lg bg-[var(--pb-code-bg)] text-[var(--pb-code-text)] p-4 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap">
           {content}
         </pre>

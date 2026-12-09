@@ -563,3 +563,49 @@ export interface StartPairwiseJudgePayload {
   prioritize_subjective?: boolean;
   concurrency?: number;
 }
+
+export type DeclarativeAssetKind =
+  | 'prompt'
+  | 'context'
+  | 'mcp'
+  | 'net_profile'
+  | 'harness'
+  | 'toolset';
+
+export interface DeclarativeAssetCreatePayload {
+  id: string;
+  kind: DeclarativeAssetKind;
+  name: string;
+  description?: string;
+  tags: string[];
+  spec: Record<string, unknown>;
+}
+
+export interface DeclarativeAssetUpdatePayload {
+  name: string;
+  description?: string;
+  tags: string[];
+  spec: Record<string, unknown>;
+}
+
+export interface AssetUploadImportedItem {
+  kind: string;
+  id: string;
+  name: string;
+  path: string;
+  action: 'created' | 'updated';
+}
+
+export interface AssetUploadSkippedItem {
+  kind: string;
+  id: string;
+  reason: string;
+}
+
+export interface AssetUploadResponse {
+  imported: AssetUploadImportedItem[];
+  skipped: AssetUploadSkippedItem[];
+  warnings: string[];
+  assets_loaded: number;
+  tasks_loaded: number;
+}

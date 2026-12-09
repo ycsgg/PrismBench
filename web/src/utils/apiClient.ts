@@ -4,9 +4,12 @@ import type {
   ArenaNextResponse,
   AssetEnvelope,
   AssetsSyncResponse,
+  AssetUploadResponse,
   BenchmarkGroup,
   BenchmarkGroupInput,
   ComparisonRecord,
+  DeclarativeAssetCreatePayload,
+  DeclarativeAssetUpdatePayload,
   Deliverable,
   DisplayTrialStatus,
   DockKind,
@@ -489,6 +492,56 @@ export async function deleteJob(
 export async function syncWorkspaceAssets(): Promise<AssetsSyncResponse> {
   return apiJson<AssetsSyncResponse>('/api/v1/assets/sync', {
     method: 'POST',
+  });
+}
+
+// =========================================================================
+// Declarative Asset CRUD & Archive Upload
+// =========================================================================
+
+export async function createAsset(
+  payload: DeclarativeAssetCreatePayload
+): Promise<AssetEnvelope> {
+  return apiJson<AssetEnvelope>('/api/v1/assets', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateAsset(
+  kind: DockKind,
+  id: string,
+  payload: DeclarativeAssetUpdatePayload
+): Promise<AssetEnvelope> {
+  return apiJson<AssetEnvelope>(
+    `/api/v1/assets/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function deleteAsset(
+  kind: DockKind,
+  id: string
+): Promise<{ deleted: boolean; kind: string; id: string }> {
+  return apiJson<{ deleted: boolean; kind: string; id: string }>(
+    `/api/v1/assets/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`,
+    {
+      method: 'DELETE',
+    }
+  );
+}
+
+export async function uploadAssetArchive(
+  formData: FormData
+): Promise<AssetUploadResponse> {
+  return apiJson<AssetUploadResponse>('/api/v1/assets/upload', {
+    method: 'POST',
+    body: formData,
   });
 }
 

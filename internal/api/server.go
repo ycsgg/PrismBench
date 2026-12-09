@@ -94,10 +94,11 @@ func (s *Server) registerRoutes() {
 	// Health
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 
-	// Assets (7 docks + any future custom kinds)
+	// Assets (7 docks + MCP + archive upload)
 	s.mux.HandleFunc("GET /api/v1/assets", s.handleListAssets)
 	s.mux.HandleFunc("POST /api/v1/assets", s.handleCreateAsset)
 	s.mux.HandleFunc("POST /api/v1/assets/sync", s.handleSyncAssets)
+	s.mux.HandleFunc("POST /api/v1/assets/upload", s.handleUploadAssetArchive)
 	s.mux.HandleFunc("GET /api/v1/assets/{kind}/{id}", s.handleGetAsset)
 	s.mux.HandleFunc("PUT /api/v1/assets/{kind}/{id}", s.handleUpdateAsset)
 	s.mux.HandleFunc("DELETE /api/v1/assets/{kind}/{id}", s.handleDeleteAsset)
@@ -245,12 +246,18 @@ func (s *Server) handleCreateAsset(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
 		return
 	}
-	if strings.TrimSpace(asset.Kind) == "" || strings.TrimSpace(asset.ID) == "" {
-		writeError(w, http.StatusBadRequest, "asset kind and id are required")
+	if err := normalizeDeclarativeAsset(&asset); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	asset.UpdatedAt = time.Now().UTC()
 	asset.SHA256 = "" // recompute from updated payload
+	if yamlPath, err := s.writeDeclarativeAssetYAML(&asset); err != nil {
+		writeError(w, http.StatusInternalServerError, "write asset yaml: "+err.Error())
+		return
+	} else if yamlPath != "" {
+		asset.SourcePath = yamlPath
+	}
 	if err := s.store.UpsertAsset(r.Context(), &asset); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -268,8 +275,18 @@ func (s *Server) handleUpdateAsset(w http.ResponseWriter, r *http.Request) {
 	}
 	asset.Kind = kind
 	asset.ID = id
+	if err := normalizeDeclarativeAsset(&asset); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	asset.UpdatedAt = time.Now().UTC()
 	asset.SHA256 = ""
+	if yamlPath, err := s.writeDeclarativeAssetYAML(&asset); err != nil {
+		writeError(w, http.StatusInternalServerError, "write asset yaml: "+err.Error())
+		return
+	} else if yamlPath != "" {
+		asset.SourcePath = yamlPath
+	}
 	if err := s.store.UpsertAsset(r.Context(), &asset); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -280,6 +297,7 @@ func (s *Server) handleUpdateAsset(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeleteAsset(w http.ResponseWriter, r *http.Request) {
 	kind := r.PathValue("kind")
 	id := r.PathValue("id")
+	existing, _ := s.store.GetAsset(r.Context(), kind, id)
 	deleted, err := s.store.DeleteAsset(r.Context(), kind, id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -288,6 +306,9 @@ func (s *Server) handleDeleteAsset(w http.ResponseWriter, r *http.Request) {
 	if !deleted {
 		writeError(w, http.StatusNotFound, fmt.Sprintf("asset %s/%s not found", kind, id))
 		return
+	}
+	if existing != nil {
+		s.removeAssetFromDisk(existing)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "kind": kind, "id": id})
 }

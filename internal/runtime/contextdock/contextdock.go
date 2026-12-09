@@ -3,6 +3,8 @@ package contextdock
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -109,7 +111,7 @@ func Prepare(
 			}
 		}
 
-		// Inline skills map (spec.skills: { "<name>": "<markdown>" })
+		// Inline skills map (spec.skills: { "<name>": "<markdown>" }) or host path list (spec.skills: ["path/to/SKILL.md", "path/to/skill-dir"])
 		if rawSkills, ok := asset.Spec["skills"]; ok && rawSkills != nil {
 			switch s := rawSkills.(type) {
 			case map[string]any:
@@ -140,6 +142,41 @@ func Prepare(
 					}
 					wroteSkills = true
 					writtenSkillNames = append(writtenSkillNames, skillName)
+				}
+			case []any:
+				for _, item := range s {
+					rawPath, ok := item.(string)
+					if !ok || strings.TrimSpace(rawPath) == "" {
+						continue
+					}
+					skillName, copied, note, err := copyHostSkill(skillsDir, rawPath)
+					if err != nil {
+						return nil, err
+					}
+					if note != "" {
+						proj.Notes = append(proj.Notes, note)
+					}
+					if copied {
+						wroteSkills = true
+						writtenSkillNames = append(writtenSkillNames, skillName)
+					}
+				}
+			case []string:
+				for _, rawPath := range s {
+					if strings.TrimSpace(rawPath) == "" {
+						continue
+					}
+					skillName, copied, note, err := copyHostSkill(skillsDir, rawPath)
+					if err != nil {
+						return nil, err
+					}
+					if note != "" {
+						proj.Notes = append(proj.Notes, note)
+					}
+					if copied {
+						wroteSkills = true
+						writtenSkillNames = append(writtenSkillNames, skillName)
+					}
 				}
 			}
 		}
@@ -372,6 +409,81 @@ func writeSkillFile(skillsDir, skillName, content string) error {
 		return fmt.Errorf("mkdir skill dir %q: %w", dir, err)
 	}
 	return os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(content), 0o644)
+}
+
+func copyHostSkill(skillsDir, rawPath string) (string, bool, string, error) {
+	absPath, err := filepath.Abs(strings.TrimSpace(rawPath))
+	if err != nil {
+		return "", false, fmt.Sprintf("resolve skill path %q: %v", rawPath, err), nil
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return "", false, fmt.Sprintf("skill path %q not found; skipped", rawPath), nil
+	}
+	if !info.IsDir() {
+		raw, err := os.ReadFile(absPath)
+		if err != nil {
+			return "", false, "", fmt.Errorf("read skill file %q: %w", absPath, err)
+		}
+		parent := filepath.Base(filepath.Dir(absPath))
+		base := strings.TrimSuffix(filepath.Base(absPath), filepath.Ext(absPath))
+		skillName := base
+		if strings.EqualFold(filepath.Base(absPath), "SKILL.md") && parent != "" && parent != "." && parent != "/" {
+			skillName = parent
+		}
+		if err := writeSkillFile(skillsDir, skillName, string(raw)); err != nil {
+			return "", false, "", err
+		}
+		return sanitizeSegment(skillName), true, "", nil
+	}
+
+	skillName := sanitizeSegment(filepath.Base(absPath))
+	destRoot := filepath.Join(skillsDir, skillName)
+	if err := os.MkdirAll(destRoot, 0o755); err != nil {
+		return "", false, "", fmt.Errorf("mkdir skill dir %q: %w", destRoot, err)
+	}
+	copiedAny := false
+	err = filepath.WalkDir(absPath, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		rel, err := filepath.Rel(absPath, p)
+		if err != nil || rel == "." {
+			return nil
+		}
+		dest := filepath.Join(destRoot, rel)
+		if d.IsDir() {
+			return os.MkdirAll(dest, 0o755)
+		}
+		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+			return err
+		}
+		src, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		defer src.Close()
+		dst, err := os.Create(dest)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(dst, src); err != nil {
+			_ = dst.Close()
+			return err
+		}
+		if err := dst.Close(); err != nil {
+			return err
+		}
+		copiedAny = true
+		return nil
+	})
+	if err != nil {
+		return "", false, "", fmt.Errorf("copy host skill dir %q: %w", absPath, err)
+	}
+	return skillName, copiedAny, "", nil
 }
 
 func normalizeDiscovery(raw string) string {

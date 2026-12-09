@@ -28,6 +28,7 @@ var folderKindAliases = map[string]string{
 	"prompts":      domain.AssetKindPrompt,
 	"contexts":     domain.AssetKindContext,
 	"toolsets":     domain.AssetKindToolset,
+	"mcp":          domain.AssetKindMCP,
 	"net-profiles": domain.AssetKindNetProfile,
 	"net_profiles": domain.AssetKindNetProfile,
 	"benchmarks":   domain.AssetKindBenchmark,

@@ -1,0 +1,128 @@
+---
+name: prismbench-author
+description: Create, validate, and register PrismBench assets across all 8 orthogonal layers (model, harness, prompt, context, toolset, mcp, net_profile, benchmark) using declarative YAML/Harbor contracts and the prism CLI.
+---
+
+# PrismBench Asset Authoring Skill
+
+Use this skill whenever you need to add or update PrismBench assets (models, harnesses, prompts, contexts, toolsets, MCP servers, network profiles, or benchmark tasks) without breaking PrismBench's orthogonal contracts.
+
+## Core Principles
+
+1. **Declarative & Version-Pinned**: Every asset lives in `adapters/<folder>/<id>.yaml` (or `benchmarks/<id>/` for Harbor tasks) and is content-addressed by SHA-256 on compilation.
+2. **Orthogonal Separation**:
+   - Never bundle toolkits inside Harness images (tools belong in `ToolDock` / `toolset` or `mcp`).
+   - Never hardcode benchmark suite membership inside `task.toml` (groups are managed by PrismBench via `prism groups` or WebUI).
+   - Never modify upstream open-source Harness source code — wrap non-single-shot Harnesses with a thin external adapter shim and declarative YAML.
+3. **Validate & Hot-Sync (or Upload Archive)**: After authoring any asset locally, validate and hot-sync into a running `prismd` without restarting — or upload a `.zip` / `.tar.gz` / `.yaml` directly via CLI or WebUI:
+   ```bash
+   ./bin/prism assets validate <path>
+   ./bin/prism assets sync --server http://127.0.0.1:8420
+   # Or push a zipped benchmark / skill pack / mixed asset bundle directly:
+   ./bin/prism assets upload ./my-task.zip --overwrite --server http://127.0.0.1:8420 --json
+   ```
+
+---
+
+## Quick Scaffolding with `prism assets init`
+
+Prefer generating a clean skeleton with `prism assets init <kind> <id>` and then customizing the fields:
+
+```bash
+# 1. Model (native currency pricing + per-model FIFO concurrency + output limit)
+./bin/prism assets init model my-model \
+  --base-url http://127.0.0.1:3425/v1 \
+  --upstream-model provider/model-id \
+  --protocol openai_chat \
+  --api-key-env MY_API_KEY \
+  --max-concurrency 4 \
+  --currency USD --price-input 0.5 --price-output 2.0 --price-cache-read 0.05
+
+# Auto-discover remote models or detect supported protocols first:
+./bin/prism models discover --base-url http://127.0.0.1:3425/v1 --api-key-env MY_API_KEY --json
+./bin/prism models probe --base-url http://127.0.0.1:3425/v1 --model provider/model-id --api-key-env MY_API_KEY --json
+
+# 2. Harness (Mode B read-only OCI layer preferred, or monolithic image fallback)
+./bin/prism assets init harness my-agent --image my-org/my-agent:local --protocol openai_chat --mcp-format claude_json
+
+# 3. Prompt (gateway-level system prompt mutation)
+./bin/prism assets init prompt strict-verify --strategy append --content "Always verify your final answer by running tests."
+
+# 4. Context (tool discovery + read-only corpus mount)
+./bin/prism assets init context repo-docs --discovery catalog_hint --corpus ./docs
+
+# 5. Toolset (ToolDock isolated container tool pods)
+./bin/prism assets init toolset sec-stack --pods re,crypto,web
+
+# 6. MCP Server (ToolDock MCP bridge, stdio, or Streamable HTTP)
+./bin/prism assets init mcp tooldock-mcp --transport tooldock_mcp
+./bin/prism assets init mcp my-http-mcp --transport streamable_http --url http://host.docker.internal:8787/mcp
+
+# 7. Network Profile (offline | filtered_egress | full; rule | llm engines)
+./bin/prism assets init net_profile filtered-llm --mode filtered_egress --time-cutoff-engine llm --content-guard-engine llm
+
+# 8a. Objective Harbor Benchmark (automated tests/test.sh + solution/solve.sh)
+./bin/prism assets init benchmark my-coding-task --grading objective
+
+# 8b. Subjective Arena Benchmark (web_preview or markdown deliverable, no test.sh)
+./bin/prism assets init benchmark my-ui-task --grading subjective --deliverable-kind web_preview --deliverable-path index.html
+```
+
+---
+
+## Asset Contract Quick Reference
+
+### 1. Model (`adapters/models/<id>.yaml`)
+- `spec.protocol`: `openai_chat` | `openai_responses` | `anthropic_messages`.
+- `spec.base_url`: Host loopback (`127.0.0.1` / `localhost`) is automatically rewritten to `host.docker.internal` inside Docker trials; `host.docker.internal` is rewritten to `127.0.0.1` for host probes/judges.
+- `spec.max_concurrency`: Cross-trial global FIFO concurrency ceiling (`0` = unlimited). Queued requests wait without failing and record `queued_ms`.
+- `spec.max_output_tokens`: Per-request output token ceiling (`0` = pass-through).
+- `spec.pricing`: Native currency only (`currency`, `per_tokens`, `input`, `output`, `cache_read`, `cache_write`, `cache_write_1h`, optional `tiers`). Never do FX conversion.
+
+### 2. Harness (`adapters/harnesses/<id>.yaml`)
+- Provide **`spec.layer_image`** (preferred: mounted read-only at `/opt/prism-harness:ro` onto any BenchPod) **or** **`spec.image`** (fallback monolithic image). Both are not required simultaneously.
+- Writable harness runtime state is always bind-mounted at `/run/prism-harness-home:rw` (`HOME`, `XDG_*`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `LANCER_SESSIONS_ROOT`).
+- Multi-role harnesses declare `spec.model_binding.model_slots` (`primary`, `subagent`, `looper`, `review`, etc.) with `fallback_slot: primary` and optional `config_path` + `config_template` (`{{base_url}}`, `{{api_key}}`, `{{slot.primary}}`, ...).
+- `spec.context_projection.mcp_config_format`: `claude_json` | `codex_toml` | `lancer_json`.
+- For daemon/SDK orchestrators without a single-shot CLI, wrap their public session API in a small external headless runner script in the container image — do not modify upstream source.
+
+### 3. Prompt (`adapters/prompts/<id>.yaml`)
+- `spec.strategy`: `passthrough` | `append` | `prepend` | `patch` | `replace`.
+- Gateway automatically skips auxiliary requests (title/compaction) and preserves KV cache prefixes when appending.
+
+### 4. Context (`adapters/contexts/<id>.yaml`)
+- `spec.discovery`: `none` | `catalog_hint` (projects ToolDock `catalog.json` into `AGENTS.md`/`CLAUDE.md`).
+- `spec.corpus_dir`: Optional host directory bind-mounted read-only to `/workspace/docs:ro`.
+
+### 5. Toolset (`adapters/toolsets/<id>.yaml`) & MCP (`adapters/mcp/<id>.yaml`)
+- Toolsets reference ToolDock pod definitions (`re`, `web`, `crypto`, `pwn`, `net`, `browser`, etc.) and are composable (`compose.toolset.mount` stacks pods in 1 trial).
+- MCP assets support `transport: tooldock_mcp` (mounts ToolDock's standalone `toolbus-mcp`), `stdio` (`command`, `args`, `env`), or `streamable_http` (`url`, `headers`).
+
+### 6. Network Profile (`adapters/net-profiles/<id>.yaml`)
+- `spec.mode`: `offline` | `filtered_egress` | `full`.
+- Under `filtered_egress`, strictly 4 toggleable modules: `domain_url_filter`, `time_cutoff` (`engine: rule | llm`, default OFF), `content_guard` (`engine: rule | llm`, default OFF), `snapshot_cache` (default OFF), backed by shared `reviewer_llm`.
+
+### 7. Benchmark Task (`benchmarks/<id>/`)
+Required Harbor layout:
+```
+benchmarks/<id>/
+├── task.toml          # [metadata] id, name, description, tags
+├── instruction.md     # Agent task prompt
+├── prism.toml         # Optional: [budget], [deliverables], [spoiler_guard], [runtime]
+├── environment/
+│   └── Dockerfile     # Lean FROM python:3.11-slim (avoid slow network installs)
+├── tests/
+│   └── test.sh        # Objective tasks only: writes /logs/verifier/reward.txt & reward.json
+└── solution/
+    └── solve.sh       # Optional Oracle solution (verify with `prism oracle`)
+```
+
+**Verify every objective benchmark before running evaluations:**
+```bash
+# Unsolved workspace must score 0.0; Oracle solve.sh must score 1.0:
+./bin/prism oracle benchmarks/<id> --server http://127.0.0.1:8420
+```
+
+**Converting external benchmarks** (kept strictly outside `prismd` core):
+- Use [scripts/converters/jsonl_to_prism.py](../../scripts/converters/jsonl_to_prism.py) for subjective UI / writing prompt lists.
+- Use [scripts/converters/swebench_to_prism.py](../../scripts/converters/swebench_to_prism.py) for SWE-bench JSONL datasets.

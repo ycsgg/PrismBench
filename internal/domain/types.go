@@ -11,6 +11,7 @@ const (
 	AssetKindPrompt     = "prompt"
 	AssetKindContext    = "context"
 	AssetKindToolset    = "toolset"
+	AssetKindMCP        = "mcp"
 	AssetKindNetProfile = "net_profile"
 	AssetKindBenchmark  = "benchmark"
 )

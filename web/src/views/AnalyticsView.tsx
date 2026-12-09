@@ -1,10 +1,14 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
   CheckCircle2,
+  ChevronDown,
   Cpu,
   Download,
+  FileArchive,
+  FileJson,
+  FileSpreadsheet,
   Flame,
   GitCompare,
   Globe,
@@ -50,8 +54,94 @@ interface CellMetrics {
   cachePct: number;
   avgTurns: number;
   avgTools: number;
+  avgDurationMs: number;
+  avgTtftMs: number | null;
+  avgTps: number | null;
   searchCoverage: number;
   abandonRate: number;
+}
+
+function formatWallClock(ms: number): string {
+  if (!ms || ms <= 0) return '—';
+  const totalSec = ms / 1000;
+  if (totalSec < 60) return `${totalSec.toFixed(1)}s`;
+  const mins = Math.floor(totalSec / 60);
+  const remSec = Math.round(totalSec % 60);
+  return remSec === 60 ? `${mins + 1}m 0s` : `${mins}m ${remSec}s`;
+}
+
+function formatTtft(ms: number | null): string {
+  if (ms == null || ms <= 0) return '—';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(2)}s`;
+}
+
+const TRIAL_AXIS_PRIORITY = [
+  'harness',
+  'benchmark',
+  'model',
+  'prompt',
+  'context',
+  'toolset',
+  'net_profile',
+];
+
+function orderedAxisKeys(allTrials: Trial[]): string[] {
+  const seen = new Set<string>();
+  for (const tr of allTrials) {
+    for (const k of Object.keys(tr.axes ?? {})) seen.add(k);
+  }
+  const rest = Array.from(seen).filter((k) => !TRIAL_AXIS_PRIORITY.includes(k)).sort();
+  return [...TRIAL_AXIS_PRIORITY.filter((k) => seen.has(k)), ...rest];
+}
+
+function formatTrialOptionLabel(
+  tr: Trial,
+  allTrials: Trial[],
+  fallbackCurrency: string | undefined,
+  locale: 'zh' | 'en'
+): string {
+  const keys = orderedAxisKeys(allTrials);
+  const varying = keys.filter((k) => {
+    const vals = new Set(allTrials.map((x) => x.axes?.[k] || ''));
+    return vals.size > 1;
+  });
+
+  // Prioritize varying axes first, then core identifying axes (benchmark, model, harness)
+  const pickedKeys: string[] = [...varying];
+  for (const core of ['harness', 'benchmark', 'model']) {
+    if (pickedKeys.length >= 4) break;
+    if (!pickedKeys.includes(core) && tr.axes?.[core]) {
+      pickedKeys.push(core);
+    }
+  }
+  if (pickedKeys.length === 0) {
+    for (const k of keys.slice(0, 3)) {
+      if (tr.axes?.[k]) pickedKeys.push(k);
+    }
+  }
+
+  const axisParts = pickedKeys
+    .map((k) => tr.axes?.[k])
+    .filter((v): v is string => Boolean(v && v !== 'default'));
+
+  const disp = getTrialDisplayStatus(tr);
+  const statusMark =
+    disp === 'passed'
+      ? '✓'
+      : disp === 'failed' || disp === 'abandoned' || disp === 'cancelled'
+        ? '✗'
+        : '⋯';
+
+  const turnsStr = `${tr.turns ?? 0}${locale === 'zh' ? '轮' : 't'}`;
+  const costStr = formatNativeCost(
+    tr.cost_native ?? tr.cost_usd,
+    tr.currency ?? fallbackCurrency
+  );
+  const repeatSuffix = tr.repeat_index > 1 ? ` r${tr.repeat_index}` : '';
+  const lead = axisParts.length > 0 ? axisParts.join(' · ') : tr.id;
+
+  return `${lead}${repeatSuffix} — ${statusMark} ${turnsStr} · ${costStr} (${tr.id})`;
 }
 
 function getAxisVal(tr: Trial, axis: string): string {
@@ -69,6 +159,17 @@ function aggregateTrials(trials: Trial[]): CellMetrics {
   const totalCached = trials.reduce((s, tr) => s + (tr.cached_tokens || 0), 0);
   const avgTurns = trials.reduce((s, tr) => s + (tr.turns || 0), 0) / n;
   const avgTools = trials.reduce((s, tr) => s + (tr.tool_calls || 0), 0) / n;
+  const avgDurationMs = trials.reduce((s, tr) => s + (tr.duration_ms || 0), 0) / n;
+  const ttftList = trials
+    .map((tr) => tr.avg_ttft_ms)
+    .filter((v): v is number => typeof v === 'number' && v > 0);
+  const tpsList = trials
+    .map((tr) => tr.tps)
+    .filter((v): v is number => typeof v === 'number' && v > 0);
+  const avgTtftMs =
+    ttftList.length > 0 ? ttftList.reduce((s, v) => s + v, 0) / ttftList.length : null;
+  const avgTps =
+    tpsList.length > 0 ? tpsList.reduce((s, v) => s + v, 0) / tpsList.length : null;
   const withSearch = trials.filter((tr) => (tr.net_requests || 0) > 0).length;
   const abandoned = trials.filter((tr) => tr.post_search_abandoned).length;
 
@@ -81,6 +182,9 @@ function aggregateTrials(trials: Trial[]): CellMetrics {
     cachePct: totalIn > 0 ? (totalCached / totalIn) * 100 : 0,
     avgTurns,
     avgTools,
+    avgDurationMs,
+    avgTtftMs,
+    avgTps,
     searchCoverage: (withSearch / n) * 100,
     abandonRate: (abandoned / n) * 100,
   };
@@ -97,7 +201,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   selectedTrialId,
   onSelectTrialId,
 }) => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const job = jobs.find((j) => j.id === selectedJobId) ?? jobs[0] ?? null;
 
   // Dynamically detect axes present on the real job's trials
@@ -138,6 +242,31 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   const [colAxis, setColAxis] = useState<string>('none');
   const [baselineKey, setBaselineKey] = useState<string>('');
   const [arenaEntries, setArenaEntries] = useState<ArenaLeaderboardRow[]>([]);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [exportMenuOpen]);
+
+  const triggerExportDownload = (format: 'zip' | 'csv' | 'json') => {
+    if (!job) return;
+    const url = `/api/v1/jobs/${encodeURIComponent(job.id)}/export?format=${format}`;
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = '';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setExportMenuOpen(false);
+  };
 
   useEffect(() => {
     if (!job) {
@@ -159,6 +288,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
   const hasNetworkMetrics = useMemo(
     () => trials.some((tr) => (tr.net_requests || 0) > 0 || tr.post_search_abandoned),
+    [trials]
+  );
+
+  const hasModelSpeedMetrics = useMemo(
+    () => trials.some((tr) => (tr.avg_ttft_ms || 0) > 0 || (tr.tps || 0) > 0),
     [trials]
   );
 
@@ -185,6 +319,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   };
 
   const effectiveRowAxis = availableAxes.includes(rowAxis) ? rowAxis : defaultRowAxis;
+  const showModelSpeedCols =
+    effectiveRowAxis === 'model' ||
+    (effectiveRowAxis === 'group_key' && hasModelSpeedMetrics);
   const effectiveColAxis =
     colAxis === 'none' || availableAxes.includes(colAxis) ? colAxis : 'none';
 
@@ -376,7 +513,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           })}
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <span className="text-[12.5px] font-medium text-[var(--pb-text-muted)]">
             {t.analytics.datasetLabel}:
           </span>
@@ -391,6 +528,74 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               </option>
             ))}
           </select>
+
+          {/* Export Data Dropdown */}
+          <div className="relative" ref={exportMenuRef}>
+            <button
+              type="button"
+              disabled={!job}
+              onClick={() => setExportMenuOpen((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-400 disabled:opacity-40 text-[12.5px] font-semibold text-[var(--pb-text)] transition cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+              <span>{t.analytics.exportDataBtn}</span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-[var(--pb-text-muted)] transition-transform ${
+                  exportMenuOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {exportMenuOpen && (
+              <div className="absolute right-0 mt-1.5 w-80 rounded-xl border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] shadow-lg p-1.5 z-30 space-y-1">
+                {(
+                  [
+                    {
+                      format: 'zip' as const,
+                      title: t.analytics.exportZipTitle,
+                      desc: t.analytics.exportZipDesc,
+                      icon: FileArchive,
+                      iconClass: 'text-blue-600 dark:text-blue-400',
+                    },
+                    {
+                      format: 'csv' as const,
+                      title: t.analytics.exportCsvTitle,
+                      desc: t.analytics.exportCsvDesc,
+                      icon: FileSpreadsheet,
+                      iconClass: 'text-emerald-600 dark:text-emerald-400',
+                    },
+                    {
+                      format: 'json' as const,
+                      title: t.analytics.exportJsonTitle,
+                      desc: t.analytics.exportJsonDesc,
+                      icon: FileJson,
+                      iconClass: 'text-indigo-600 dark:text-indigo-400',
+                    },
+                  ]
+                ).map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <button
+                      key={item.format}
+                      type="button"
+                      onClick={() => triggerExportDownload(item.format)}
+                      className="w-full text-left px-3 py-2 rounded-lg hover:bg-[var(--pb-surface-2)] flex items-start gap-2.5 transition cursor-pointer"
+                    >
+                      <Icon className={`w-4 h-4 shrink-0 mt-0.5 ${item.iconClass}`} />
+                      <div className="min-w-0">
+                        <div className="text-[12.5px] font-semibold text-[var(--pb-text)] leading-snug">
+                          {item.title}
+                        </div>
+                        <div className="text-[11px] text-[var(--pb-text-muted)] leading-snug mt-0.5">
+                          {item.desc}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
@@ -398,7 +603,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       {subTab === 'matrix' && (
         <div className="space-y-5">
           <div className="surface-card rounded-xl p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-3">
               <h2 className="text-[15.5px] font-bold">{t.analytics.pivotTitle}</h2>
               <div className="flex flex-wrap items-center gap-3 text-[12.5px]">
                 <label className="flex items-center gap-1.5">
@@ -460,6 +665,13 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                       <th className="py-3 px-3.5 text-right">{t.analytics.thTokens}</th>
                       <th className="py-3 px-3.5 text-right">{t.analytics.thTurns}</th>
                       <th className="py-3 px-3.5 text-right">{t.analytics.thTools}</th>
+                      <th className="py-3 px-3.5 text-right">{t.analytics.thDuration}</th>
+                      {showModelSpeedCols && (
+                        <>
+                          <th className="py-3 px-3.5 text-right">{t.analytics.thTtft}</th>
+                          <th className="py-3 px-3.5 text-right">{t.analytics.thTps}</th>
+                        </>
+                      )}
                       {hasNetworkMetrics && (
                         <>
                           <th className="py-3 px-3.5 text-right">{t.analytics.thSearchCov}</th>
@@ -532,6 +744,21 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                           </td>
                           <td className="py-3.5 px-3.5 text-right">{m.avgTurns.toFixed(1)}</td>
                           <td className="py-3.5 px-3.5 text-right">{m.avgTools.toFixed(1)}</td>
+                          <td className="py-3.5 px-3.5 text-right text-[var(--pb-text-secondary)]">
+                            {formatWallClock(m.avgDurationMs)}
+                          </td>
+                          {showModelSpeedCols && (
+                            <>
+                              <td className="py-3.5 px-3.5 text-right">
+                                {formatTtft(m.avgTtftMs)}
+                              </td>
+                              <td className="py-3.5 px-3.5 text-right">
+                                {m.avgTps != null && m.avgTps > 0
+                                  ? `${m.avgTps.toFixed(1)} tok/s`
+                                  : '—'}
+                              </td>
+                            </>
+                          )}
                           {hasNetworkMetrics && (
                             <>
                               <td className="py-3.5 px-3.5 text-right">{m.searchCoverage.toFixed(0)}%</td>
@@ -722,12 +949,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                   onSelectTrialId(e.target.value);
                   setSelectedSpanSeq(null);
                 }}
-                className="px-3 py-1.5 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] font-semibold cursor-pointer"
+                className="px-3 py-1.5 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px] font-semibold cursor-pointer max-w-full sm:max-w-[520px]"
               >
                 {trials.map((tr) => (
                   <option key={tr.id} value={tr.id}>
-                    {tr.id} · {tr.axes?.benchmark || '—'} · {tr.axes?.model || '—'} (
-                    {t.monitor.statuses[getTrialDisplayStatus(tr)]})
+                    {formatTrialOptionLabel(tr, trials, job.currency, locale)}
                   </option>
                 ))}
               </select>
@@ -1030,7 +1256,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       {/* TAB 3: LIVE SIDE-BY-SIDE TRIAL DIFF (ANY A vs ANY B) */}
       {subTab === 'diff' && (
         <div className="space-y-5">
-          <div className="surface-card rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+          <div className="surface-card rounded-xl p-5 space-y-4">
             <div>
               <h2 className="text-[15.5px] font-bold flex items-center gap-2">
                 <GitCompare className="w-4 h-4 text-blue-600 dark:text-blue-400" />
@@ -1041,41 +1267,156 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3 text-[12.5px]">
-              <label className="flex items-center gap-1.5">
-                <span className="font-semibold text-blue-700 dark:text-blue-400">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-[12.5px]">
+              <label className="flex flex-col sm:flex-row sm:items-center gap-1.5 min-w-0">
+                <span className="font-semibold text-blue-700 dark:text-blue-400 shrink-0">
                   {t.analytics.diffTrialA}:
                 </span>
                 <select
                   value={effectiveDiffA?.id ?? ''}
                   onChange={(e) => setDiffTrialAId(e.target.value)}
-                  className="px-2.5 py-1.5 rounded-lg border border-blue-300 dark:border-blue-700 bg-blue-50 dark:bg-blue-950/60 font-mono text-[12px] cursor-pointer"
+                  className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-blue-300 dark:border-blue-700 bg-blue-50 dark:bg-blue-950/60 font-mono text-[12px] cursor-pointer"
                 >
                   {trials.map((tr) => (
                     <option key={tr.id} value={tr.id}>
-                      {tr.id} · {tr.axes?.model || '—'} · {tr.axes?.net_profile || '—'}
+                      {formatTrialOptionLabel(tr, trials, job.currency, locale)}
                     </option>
                   ))}
                 </select>
               </label>
 
-              <label className="flex items-center gap-1.5">
-                <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+              <label className="flex flex-col sm:flex-row sm:items-center gap-1.5 min-w-0">
+                <span className="font-semibold text-emerald-700 dark:text-emerald-400 shrink-0">
                   {t.analytics.diffTrialB}:
                 </span>
                 <select
                   value={effectiveDiffB?.id ?? ''}
                   onChange={(e) => setDiffTrialBId(e.target.value)}
-                  className="px-2.5 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/60 font-mono text-[12px] cursor-pointer"
+                  className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/60 font-mono text-[12px] cursor-pointer"
                 >
                   {trials.map((tr) => (
                     <option key={tr.id} value={tr.id}>
-                      {tr.id} · {tr.axes?.model || '—'} · {tr.axes?.net_profile || '—'}
+                      {formatTrialOptionLabel(tr, trials, job.currency, locale)}
                     </option>
                   ))}
                 </select>
               </label>
             </div>
+
+            {/* A vs B Identity & Diff Summary Card */}
+            {effectiveDiffA && effectiveDiffB && (() => {
+              const allKeys = orderedAxisKeys([effectiveDiffA, effectiveDiffB]);
+              const diffAxes = allKeys.filter(
+                (k) => (effectiveDiffA.axes?.[k] || '—') !== (effectiveDiffB.axes?.[k] || '—')
+              );
+              const sharedAxes = allKeys.filter(
+                (k) => (effectiveDiffA.axes?.[k] || '—') === (effectiveDiffB.axes?.[k] || '—')
+              );
+              const dispA = getTrialDisplayStatus(effectiveDiffA);
+              const dispB = getTrialDisplayStatus(effectiveDiffB);
+
+              return (
+                <div className="rounded-lg border border-[var(--pb-border)] bg-[var(--pb-surface-2)] p-3.5 space-y-2.5">
+                  {/* Diff vs Shared Axes */}
+                  <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                    <span className="font-semibold text-[var(--pb-text-muted)] shrink-0">
+                      {t.analytics.diffDiffAxes}:
+                    </span>
+                    {diffAxes.length > 0 ? (
+                      diffAxes.map((k) => (
+                        <span
+                          key={k}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-[var(--pb-surface)] border border-[var(--pb-border-strong)] font-mono text-[11.5px]"
+                        >
+                          <span className="text-[var(--pb-text-muted)]">{k}:</span>
+                          <span className="font-semibold text-blue-700 dark:text-blue-400">
+                            {effectiveDiffA.axes?.[k] || '—'}
+                          </span>
+                          <span className="text-[var(--pb-text-muted)]">↔</span>
+                          <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                            {effectiveDiffB.axes?.[k] || '—'}
+                          </span>
+                        </span>
+                      ))
+                    ) : (
+                      <span className="text-[12px] text-[var(--pb-text-muted)]">
+                        {t.analytics.diffIdenticalNote}
+                      </span>
+                    )}
+                  </div>
+
+                  {sharedAxes.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] font-mono text-[var(--pb-text-muted)]">
+                      <span className="font-sans font-semibold">{t.analytics.diffSharedAxes}:</span>
+                      {sharedAxes.map((k, idx) => (
+                        <React.Fragment key={k}>
+                          {idx > 0 && <span>·</span>}
+                          <span>
+                            {k}={effectiveDiffA.axes?.[k] || '—'}
+                          </span>
+                        </React.Fragment>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Compact A vs B Metric Comparison Strip */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-[var(--pb-border)] font-mono text-[12px] tabular-nums">
+                    {[
+                      {
+                        tag: t.analytics.diffTrialA,
+                        tr: effectiveDiffA,
+                        disp: dispA,
+                        colorClass:
+                          'border-blue-200 dark:border-blue-800/80 bg-blue-50/50 dark:bg-blue-950/30',
+                        tagClass: 'text-blue-700 dark:text-blue-400',
+                      },
+                      {
+                        tag: t.analytics.diffTrialB,
+                        tr: effectiveDiffB,
+                        disp: dispB,
+                        colorClass:
+                          'border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/50 dark:bg-emerald-950/30',
+                        tagClass: 'text-emerald-700 dark:text-emerald-400',
+                      },
+                    ].map(({ tag, tr, disp, colorClass, tagClass }) => (
+                      <div
+                        key={tag}
+                        className={`rounded-md border px-3 py-2 flex flex-wrap items-center justify-between gap-2 ${colorClass}`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className={`font-sans font-bold ${tagClass}`}>{tag}</span>
+                          <span
+                            className={`font-sans text-[11px] font-semibold px-1.5 py-0.5 rounded ${
+                              disp === 'passed'
+                                ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
+                                : disp === 'abandoned'
+                                  ? 'bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300'
+                                  : 'bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300'
+                            }`}
+                          >
+                            {t.monitor.statuses[disp]}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 text-[var(--pb-text-secondary)]">
+                          <span>
+                            {tr.turns} {t.analytics.turnsShort}
+                          </span>
+                          <span>·</span>
+                          <span className="font-semibold text-[var(--pb-text)]">
+                            {formatNativeCost(
+                              tr.cost_native ?? tr.cost_usd,
+                              tr.currency ?? job.currency
+                            )}
+                          </span>
+                          <span>·</span>
+                          <span>{((tr.duration_ms || 0) / 1000).toFixed(1)}s</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
 
           {diffLoading ? (

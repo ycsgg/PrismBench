@@ -19,6 +19,7 @@ type Summary struct {
 	Currency            string  `json:"currency,omitempty"`
 	CostUSD             float64 `json:"cost_usd,omitempty"`
 	AvgTTFTMS           float64 `json:"avg_ttft_ms"`
+	TPS                 float64 `json:"tps"`
 	ToolCalls           int     `json:"tool_calls"`
 	ToolCallsSource     string  `json:"tool_calls_source"` // tool_trace | llm_trace | none
 	ToolTimeouts        int     `json:"tool_timeouts"`
@@ -68,6 +69,8 @@ func AnalyzeTrial(events []domain.TraceEvent, reward *domain.Reward) Summary {
 
 	var ttftSum int64
 	var ttftCount int
+	var tpsOutSum int
+	var tpsGenMSSum int64
 	var llmToolCalls int
 	var toolStreamCalls int
 	lastNetIdx := -1
@@ -104,6 +107,14 @@ func AnalyzeTrial(events []domain.TraceEvent, reward *domain.Reward) Summary {
 				ttftSum += ev.TTFTMS
 				ttftCount++
 			}
+			if ev.OutputTokens > 0 && ev.DurationMS > 0 {
+				genMS := ev.DurationMS - ev.TTFTMS
+				if ev.TTFTMS <= 0 || genMS <= 0 {
+					genMS = ev.DurationMS
+				}
+				tpsOutSum += ev.OutputTokens
+				tpsGenMSSum += genMS
+			}
 			llmToolCalls += len(ev.ToolCalls)
 
 		case domain.StreamTool:
@@ -133,6 +144,9 @@ func AnalyzeTrial(events []domain.TraceEvent, reward *domain.Reward) Summary {
 	}
 	if ttftCount > 0 {
 		s.AvgTTFTMS = math.Round((float64(ttftSum)/float64(ttftCount))*100) / 100
+	}
+	if tpsGenMSSum > 0 {
+		s.TPS = math.Round((float64(tpsOutSum)/(float64(tpsGenMSSum)/1000.0))*100) / 100
 	}
 
 	if toolStreamCalls > 0 {

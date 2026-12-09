@@ -12,6 +12,7 @@ import (
 
 	"github.com/prismbench/prismbench/internal/domain"
 	"github.com/prismbench/prismbench/internal/store"
+	"github.com/prismbench/prismbench/internal/telemetry"
 )
 
 // TrialRunResult summarizes the outcome of executing and grading a single Trial.
@@ -25,6 +26,8 @@ type TrialRunResult struct {
 	Currency            string
 	CostUSD             float64
 	DurationMS          int64
+	AvgTTFTMS           float64
+	TPS                 float64
 	ToolCalls           int
 	NetRequests         int
 	PostSearchAbandoned bool
@@ -303,6 +306,8 @@ func (s *Scheduler) runSingleTrial(ctx context.Context, job *domain.Job, trial *
 			trial.Currency = res.Currency
 			trial.CostUSD = res.CostUSD
 			trial.DurationMS = res.DurationMS
+			trial.AvgTTFTMS = res.AvgTTFTMS
+			trial.TPS = res.TPS
 			trial.ToolCalls = res.ToolCalls
 			trial.NetRequests = res.NetRequests
 			trial.PostSearchAbandoned = res.PostSearchAbandoned
@@ -423,6 +428,14 @@ func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domai
 	res := &TrialRunResult{}
 	baseTS := time.Now().UTC()
 	cursor := baseTS
+	var emitted []domain.TraceEvent
+	origEmit := emit
+	emit = func(ev domain.TraceEvent) {
+		emitted = append(emitted, ev)
+		if origEmit != nil {
+			origEmit(ev)
+		}
+	}
 
 	sleepStep := func() error {
 		if r.StepDelay <= 0 {
@@ -709,6 +722,9 @@ func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domai
 		GradedAt:       time.Now().UTC(),
 		Extra:          map[string]any{"mode": "dry_run"},
 	}
+	summary := telemetry.AnalyzeTrial(emitted, res.Reward)
+	res.AvgTTFTMS = summary.AvgTTFTMS
+	res.TPS = summary.TPS
 	return res, nil
 }
 

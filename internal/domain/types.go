@@ -302,6 +302,8 @@ type Trial struct {
 	Currency            string            `json:"currency,omitempty"`
 	CostUSD             float64           `json:"cost_usd,omitempty"`
 	DurationMS          int64             `json:"duration_ms"`
+	AvgTTFTMS           float64           `json:"avg_ttft_ms,omitempty"`
+	TPS                 float64           `json:"tps,omitempty"`
 	ToolCalls           int               `json:"tool_calls"`
 	NetRequests         int               `json:"net_requests"`
 	PostSearchAbandoned bool              `json:"post_search_abandoned"`
@@ -346,11 +348,15 @@ type TraceEvent struct {
 	IsAuxiliary      bool              `json:"is_auxiliary,omitempty"`
 	PromptMutations  []string          `json:"prompt_mutations,omitempty"`
 	StrippedTools    []string          `json:"stripped_tools,omitempty"`
-	TTFTMS           int64             `json:"ttft_ms,omitempty"`
-	InputTokens      int               `json:"input_tokens,omitempty"`
-	OutputTokens     int               `json:"output_tokens,omitempty"`
-	CachedTokens     int               `json:"cached_tokens,omitempty"`
-	CostNative       float64           `json:"cost_native,omitempty"`
+	TTFTMS             int64             `json:"ttft_ms,omitempty"`
+	TPS                float64           `json:"tps,omitempty"`
+	InputTokens        int               `json:"input_tokens,omitempty"`
+	OutputTokens       int               `json:"output_tokens,omitempty"`
+	CachedTokens       int               `json:"cached_tokens,omitempty"`
+	CacheWriteTokens   int               `json:"cache_write_tokens,omitempty"`
+	CacheWrite1hTokens int               `json:"cache_write_1h_tokens,omitempty"`
+	ReasoningTokens    int               `json:"reasoning_tokens,omitempty"`
+	CostNative         float64           `json:"cost_native,omitempty"`
 	Currency         string            `json:"currency,omitempty"`
 	CostUSD          float64           `json:"cost_usd,omitempty"`
 	StopReason       string            `json:"stop_reason,omitempty"`
@@ -404,6 +410,8 @@ type AblationGroup struct {
 	AvgOutputTokens           float64           `json:"avg_output_tokens"`
 	AvgTurns                  float64           `json:"avg_turns"`
 	AvgDurationMS             float64           `json:"avg_duration_ms"`
+	AvgTTFTMS                 float64           `json:"avg_ttft_ms,omitempty"`
+	AvgTPS                    float64           `json:"avg_tps,omitempty"`
 	AvgToolCalls              float64           `json:"avg_tool_calls"`
 	AvgNetRequests            float64           `json:"avg_net_requests"`
 	PostSearchAbandonmentRate float64           `json:"post_search_abandonment_rate"`

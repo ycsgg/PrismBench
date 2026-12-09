@@ -1511,3 +1511,94 @@ func TestZeroBudgetIsStrictlyUnlimited(t *testing.T) {
 		bt.RecordUsageNative("tr_unlim", Usage{UncachedInput: 1_000_000, Output: 500_000}, 500.0, "USD")
 	}
 }
+
+func TestLosslessRawTraceCacheWriteReasoningAndTPS(t *testing.T) {
+	// 1. OpenAI Chat upstream with completion_tokens_details.reasoning_tokens
+	mockChat := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(15 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-reason",
+			"model": "o3",
+			"choices": []map[string]any{{
+				"index":         0,
+				"message":       map[string]any{"role": "assistant", "content": "solved"},
+				"finish_reason": "stop",
+			}},
+			"usage": map[string]any{
+				"prompt_tokens":     1000,
+				"completion_tokens": 500,
+				"prompt_tokens_details": map[string]any{
+					"cached_tokens": 200,
+				},
+				"completion_tokens_details": map[string]any{
+					"reasoning_tokens": 320,
+				},
+			},
+		})
+	}))
+	defer mockChat.Close()
+
+	// 2. Anthropic upstream with cache_creation (5m + 1h)
+	mockAnth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(15 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":          "msg_cw",
+			"type":        "message",
+			"role":        "assistant",
+			"model":       "claude-sonnet-4-5",
+			"stop_reason": "end_turn",
+			"content":     []map[string]any{{"type": "text", "text": "hello"}},
+			"usage": map[string]any{
+				"input_tokens":                1000,
+				"output_tokens":               250,
+				"cache_read_input_tokens":     400,
+				"cache_creation_input_tokens": 900,
+				"cache_creation": map[string]any{
+					"ephemeral_5m_input_tokens": 600,
+					"ephemeral_1h_input_tokens": 300,
+				},
+			},
+		})
+	}))
+	defer mockAnth.Close()
+
+	tracePath := filepath.Join(t.TempDir(), "lossless_trace.jsonl")
+	gw, err := NewServer(&Config{
+		DefaultTrialID: "tr_lossless",
+		TracePath:      tracePath,
+		Upstream:       UpstreamConfig{Protocol: ProtocolOpenAIChat, BaseURL: mockChat.URL},
+		Routes: map[string]UpstreamConfig{
+			"claude-sonnet-4-5": {Protocol: ProtocolAnthropicMessages, BaseURL: mockAnth.URL},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer gw.Close()
+	gwSrv := httptest.NewServer(gw)
+	defer gwSrv.Close()
+
+	resp1 := postJSON(t, gwSrv.URL+"/v1/chat/completions", `{"model":"o3","messages":[{"role":"user","content":"solve"}]}`, nil)
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("o3 status=%d", resp1.StatusCode)
+	}
+	resp2 := postJSON(t, gwSrv.URL+"/v1/messages", `{"model":"claude-sonnet-4-5","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("claude status=%d", resp2.StatusCode)
+	}
+
+	recs := readTraceRecords(t, tracePath)
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 trace records, got %d", len(recs))
+	}
+	if recs[0].ReasoningTokens != 320 || recs[0].CachedTokens != 200 || recs[0].TPS <= 0 {
+		t.Fatalf("expected reasoning_tokens=320, cached=200, tps>0 on rec0, got %+v", recs[0])
+	}
+	if recs[1].CacheWriteTokens != 600 || recs[1].CacheWrite1hTokens != 300 || recs[1].CachedTokens != 400 || recs[1].TPS <= 0 {
+		t.Fatalf("expected cache_write_tokens=600, cache_write_1h_tokens=300, cached=400, tps>0 on rec1, got %+v", recs[1])
+	}
+}

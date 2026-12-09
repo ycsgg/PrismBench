@@ -868,6 +868,8 @@ func applyTelemetrySummary(res *api.TrialRunResult, s telemetry.Summary) {
 	res.CostNative = s.CostNative
 	res.Currency = s.Currency
 	res.CostUSD = s.CostUSD
+	res.AvgTTFTMS = s.AvgTTFTMS
+	res.TPS = s.TPS
 	res.ToolCalls = s.ToolCalls
 	res.NetRequests = s.NetRequests
 	res.PostSearchAbandoned = s.PostSearchAbandoned

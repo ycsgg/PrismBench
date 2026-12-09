@@ -217,6 +217,8 @@ export interface Trial {
   currency?: string;
   cost_usd: number;
   duration_ms: number;
+  avg_ttft_ms?: number;
+  tps?: number;
   tool_calls: number;
   net_requests: number;
   post_search_abandoned: boolean;

@@ -132,7 +132,22 @@ FROM observations WHERE trial_id = ? ORDER BY created_at ASC, id ASC
 		return nil, err
 	}
 	defer rows.Close()
+	return scanObservations(rows)
+}
 
+func (s *Store) ListObservationsByJob(ctx context.Context, jobID string) ([]domain.Observation, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, trial_id, job_id, source, judge_id, passed, score, metrics_json, rationale, created_at
+FROM observations WHERE job_id = ? ORDER BY trial_id ASC, created_at ASC, id ASC
+`, jobID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanObservations(rows)
+}
+
+func scanObservations(rows *sql.Rows) ([]domain.Observation, error) {
 	out := []domain.Observation{}
 	for rows.Next() {
 		var o domain.Observation

@@ -1,8 +1,10 @@
 package api
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -849,5 +851,275 @@ func TestBenchmarkGroupsCRUDAndValidation(t *testing.T) {
 	_ = json.Unmarshal(listAfter.Body.Bytes(), &listResp)
 	if len(listResp.Items) != 1 || listResp.Items[0].ID != "grp_custom_ui" {
 		t.Fatalf("expected 1 group remaining after delete, got %+v", listResp.Items)
+	}
+}
+
+func TestTrialTTFTAndTPSPersistenceAblationAndLegacyBackfill(t *testing.T) {
+	srv, sched, cleanup := newTestServer(t, 1*time.Millisecond)
+	defer cleanup()
+	h := srv.Handler()
+
+	// Create a dry_run job (which emits real LLM trace events with TTFTMS, DurationMS, OutputTokens)
+	expYAML := `
+version: "0.2"
+name: "latency-metrics-test"
+sweep:
+  model: ["m1"]
+  benchmark: ["b1", "b2"]
+`
+	payload, _ := json.Marshal(map[string]any{"yaml": expYAML, "mode": "dry_run"})
+	rec := doReq(h, http.MethodPost, "/api/v1/jobs", bytes.NewReader(payload), "application/json")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create job failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+	sched.Wait()
+
+	// 1. Freshly completed trials should have non-zero AvgTTFTMS & TPS persisted in SQLite
+	getRec := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID, nil, "")
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("get job failed: %d", getRec.Code)
+	}
+	var detail struct {
+		Job    *domain.Job    `json:"job"`
+		Trials []domain.Trial `json:"trials"`
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if len(detail.Trials) != 2 {
+		t.Fatalf("expected 2 trials, got %d", len(detail.Trials))
+	}
+	for _, tr := range detail.Trials {
+		if tr.AvgTTFTMS <= 0 || tr.TPS <= 0 {
+			t.Fatalf("expected positive avg_ttft_ms and tps on trial %s, got ttft=%v tps=%v", tr.ID, tr.AvgTTFTMS, tr.TPS)
+		}
+	}
+
+	// 2. Simulate legacy DB rows where avg_ttft_ms & tps were 0 before upgrade, then verify lazy backfill on GET /jobs/{id}
+	origTTFT := detail.Trials[0].AvgTTFTMS
+	origTPS := detail.Trials[0].TPS
+	for i := range detail.Trials {
+		tr := detail.Trials[i]
+		tr.AvgTTFTMS = 0
+		tr.TPS = 0
+		if err := srv.store.UpdateTrial(context.Background(), &tr); err != nil {
+			t.Fatalf("zero out legacy trial metrics: %v", err)
+		}
+	}
+
+	// GET /api/v1/jobs/{id} should backfill from llm_trace.jsonl and persist back to SQLite!
+	backfillRec := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID, nil, "")
+	var backfilled struct {
+		Trials []domain.Trial `json:"trials"`
+	}
+	_ = json.Unmarshal(backfillRec.Body.Bytes(), &backfilled)
+	if backfilled.Trials[0].AvgTTFTMS != origTTFT || backfilled.Trials[0].TPS != origTPS {
+		t.Fatalf("expected backfilled ttft=%v tps=%v, got ttft=%v tps=%v", origTTFT, origTPS, backfilled.Trials[0].AvgTTFTMS, backfilled.Trials[0].TPS)
+	}
+	// Confirm persisted in SQLite
+	persisted, err := srv.store.GetTrial(context.Background(), detail.Trials[0].ID)
+	if err != nil || persisted.AvgTTFTMS != origTTFT || persisted.TPS != origTPS {
+		t.Fatalf("expected backfilled metrics persisted to SQLite, got %+v (err=%v)", persisted, err)
+	}
+
+	// 3. Ablation endpoint should expose AvgTTFTMS & AvgTPS on AblationGroup
+	ablRec := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID+"/ablation", nil, "")
+	if ablRec.Code != http.StatusOK {
+		t.Fatalf("ablation failed: %d %s", ablRec.Code, ablRec.Body.String())
+	}
+	var abl domain.AblationReport
+	if err := json.Unmarshal(ablRec.Body.Bytes(), &abl); err != nil {
+		t.Fatal(err)
+	}
+	if len(abl.Groups) != 1 || abl.Groups[0].AvgTTFTMS <= 0 || abl.Groups[0].AvgTPS <= 0 {
+		t.Fatalf("expected positive avg_ttft_ms and avg_tps on ablation group, got %+v", abl.Groups)
+	}
+}
+
+func TestJobExportZipCSVAndJSON(t *testing.T) {
+	srv, sched, cleanup := newTestServer(t, 1*time.Millisecond)
+	defer cleanup()
+	h := srv.Handler()
+
+	expYAML := `
+version: "0.2"
+name: "export-lossless-test"
+sweep:
+  model: ["m-alpha", "m-beta"]
+  benchmark: ["task-1"]
+`
+	payload, _ := json.Marshal(map[string]any{"yaml": expYAML, "mode": "dry_run"})
+	rec := doReq(h, http.MethodPost, "/api/v1/jobs", bytes.NewReader(payload), "application/json")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create job failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		ID     string         `json:"id"`
+		Trials []domain.Trial `json:"trials"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+	sched.Wait()
+
+	// Add an observation, comparison, and deliverable so all JSONL files in export are populated
+	passed := true
+	score := 0.95
+	_ = srv.store.CreateObservation(context.Background(), &domain.Observation{
+		TrialID:   created.Trials[0].ID,
+		JobID:     created.ID,
+		Source:    "human",
+		JudgeID:   "reviewer-1",
+		Passed:    &passed,
+		Score:     &score,
+		Rationale: "Solid solution",
+	})
+	_ = srv.store.CreateComparison(context.Background(), &domain.Comparison{
+		JobID:     created.ID,
+		TaskID:    "task-1",
+		Mode:      "pairwise",
+		JudgeKind: "human",
+		Blind:     true,
+		TrialAID:  created.Trials[0].ID,
+		TrialBID:  created.Trials[1].ID,
+		Winner:    "a",
+	})
+	_ = srv.store.CreateDeliverable(context.Background(), &domain.Deliverable{
+		TrialID:   created.Trials[0].ID,
+		JobID:     created.ID,
+		Name:      "report",
+		Kind:      "markdown",
+		Path:      "report.md",
+		SizeBytes: 42,
+	})
+
+	// Zero out latency metrics on trial 0 to prove export triggers backfill before writing CSV/JSONL
+	tr0, _ := srv.store.GetTrial(context.Background(), created.Trials[0].ID)
+	tr0.AvgTTFTMS = 0
+	tr0.TPS = 0
+	_ = srv.store.UpdateTrial(context.Background(), tr0)
+
+	// 1. Invalid format -> 400; missing job -> 404
+	badFmt := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID+"/export?format=xml", nil, "")
+	if badFmt.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid format, got %d", badFmt.Code)
+	}
+	missingJob := doReq(h, http.MethodGet, "/api/v1/jobs/job_missing/export?format=zip", nil, "")
+	if missingJob.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing job, got %d", missingJob.Code)
+	}
+
+	// 2. format=zip (default)
+	zipRec := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID+"/export?format=zip", nil, "")
+	if zipRec.Code != http.StatusOK {
+		t.Fatalf("zip export failed: %d %s", zipRec.Code, zipRec.Body.String())
+	}
+	if ct := zipRec.Header().Get("Content-Type"); ct != "application/zip" {
+		t.Fatalf("unexpected zip Content-Type: %q", ct)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipRec.Body.Bytes()), int64(zipRec.Body.Len()))
+	if err != nil {
+		t.Fatalf("invalid zip archive: %v", err)
+	}
+	entryMap := map[string]*zip.File{}
+	for _, f := range zr.File {
+		entryMap[f.Name] = f
+	}
+	required := []string{
+		"schema.json",
+		"job.json",
+		"manifest.lock.json",
+		"experiment.yaml",
+		"trials.csv",
+		"trials.jsonl",
+		"ablation.json",
+		"arena_leaderboard.json",
+		"observations.jsonl",
+		"comparisons.jsonl",
+		"deliverables.jsonl",
+		"traces/" + created.Trials[0].ID + "/llm_trace.jsonl",
+		"traces/" + created.Trials[0].ID + "/reward.json",
+	}
+	for _, name := range required {
+		if _, ok := entryMap[name]; !ok {
+			t.Fatalf("zip export missing required file %q (present: %v)", name, entryMap)
+		}
+	}
+
+	// Verify schema.json content
+	readZipEntry := func(name string) []byte {
+		t.Helper()
+		rc, err := entryMap[name].Open()
+		if err != nil {
+			t.Fatalf("open zip entry %s: %v", name, err)
+		}
+		defer rc.Close()
+		b, _ := io.ReadAll(rc)
+		return b
+	}
+	var schemaDoc struct {
+		SchemaVersion string   `json:"schema_version"`
+		JobID         string   `json:"job_id"`
+		Files         []string `json:"files"`
+	}
+	if err := json.Unmarshal(readZipEntry("schema.json"), &schemaDoc); err != nil {
+		t.Fatal(err)
+	}
+	if schemaDoc.SchemaVersion != "prismbench.export.v1" || schemaDoc.JobID != created.ID || len(schemaDoc.Files) < len(required) {
+		t.Fatalf("unexpected schema.json: %+v", schemaDoc)
+	}
+	if !strings.Contains(string(readZipEntry("observations.jsonl")), "Solid solution") {
+		t.Fatalf("observations.jsonl missing expected observation")
+	}
+	if !strings.Contains(string(readZipEntry("comparisons.jsonl")), `"winner":"a"`) {
+		t.Fatalf("comparisons.jsonl missing expected comparison")
+	}
+
+	// 3. format=csv
+	csvRec := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID+"/export?format=csv", nil, "")
+	if csvRec.Code != http.StatusOK || !strings.Contains(csvRec.Header().Get("Content-Type"), "text/csv") {
+		t.Fatalf("csv export failed: %d ct=%q", csvRec.Code, csvRec.Header().Get("Content-Type"))
+	}
+	rows, err := csv.NewReader(bytes.NewReader(csvRec.Body.Bytes())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse exported csv: %v", err)
+	}
+	if len(rows) != 3 { // 1 header + 2 trials
+		t.Fatalf("expected 3 csv rows, got %d", len(rows))
+	}
+	headerIdx := map[string]int{}
+	for idx, col := range rows[0] {
+		headerIdx[col] = idx
+	}
+	for _, mustCol := range []string{"trial_id", "axis.benchmark", "axis.model", "avg_ttft_ms", "tps", "cache_hit_rate", "cost_native"} {
+		if _, ok := headerIdx[mustCol]; !ok {
+			t.Fatalf("csv missing header %q (headers=%v)", mustCol, rows[0])
+		}
+	}
+	// Backfilled avg_ttft_ms & tps must be non-zero in exported CSV!
+	if rows[1][headerIdx["avg_ttft_ms"]] == "0" || rows[1][headerIdx["tps"]] == "0" {
+		t.Fatalf("expected backfilled non-zero avg_ttft_ms and tps in csv row, got %v", rows[1])
+	}
+
+	// 4. format=json
+	jsonRec := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID+"/export?format=json", nil, "")
+	if jsonRec.Code != http.StatusOK || !strings.Contains(jsonRec.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("json export failed: %d ct=%q", jsonRec.Code, jsonRec.Header().Get("Content-Type"))
+	}
+	var snap struct {
+		SchemaVersion string               `json:"schema_version"`
+		Job           *domain.Job          `json:"job"`
+		Trials        []domain.Trial       `json:"trials"`
+		Observations  []domain.Observation `json:"observations"`
+		Comparisons   []domain.Comparison  `json:"comparisons"`
+		Deliverables  []domain.Deliverable `json:"deliverables"`
+	}
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("parse exported json: %v", err)
+	}
+	if snap.SchemaVersion != "prismbench.export.v1" || snap.Job == nil || len(snap.Trials) != 2 || len(snap.Observations) != 1 || len(snap.Comparisons) != 1 || len(snap.Deliverables) != 1 {
+		t.Fatalf("unexpected json export snapshot: %+v", snap)
 	}
 }

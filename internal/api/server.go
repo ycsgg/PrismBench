@@ -15,6 +15,7 @@ import (
 	"github.com/prismbench/prismbench/internal/compiler"
 	"github.com/prismbench/prismbench/internal/domain"
 	"github.com/prismbench/prismbench/internal/store"
+	"github.com/prismbench/prismbench/internal/telemetry"
 )
 
 // OracleRunnerFunc executes a Harbor Oracle self-check for a benchmark task directory
@@ -98,6 +99,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", s.handleCancelJob)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/events", s.handleJobEvents)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/ablation", s.handleJobAblation)
+	s.mux.HandleFunc("GET /api/v1/jobs/{id}/export", s.handleExportJob)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/comparisons", s.handleListJobComparisons)
 	s.mux.HandleFunc("POST /api/v1/jobs/{id}/comparisons", s.handleCreateJobComparison)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/arena/next", s.handleJobArenaNext)
@@ -452,6 +454,7 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.backfillTrialLatencyMetrics(r.Context(), jobID, trials)
 	passRate := 0.0
 	if job.CompletedTrials > 0 {
 		passRate = float64(job.PassedTrials) / float64(job.CompletedTrials)
@@ -545,6 +548,9 @@ func (s *Server) handleJobAblation(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if trials, listErr := s.store.ListTrialsByJob(r.Context(), jobID); listErr == nil && len(trials) > 0 {
+		s.backfillTrialLatencyMetrics(r.Context(), jobID, trials)
+	}
 	report, err := s.store.ComputeAblation(r.Context(), jobID, groupBy)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -605,7 +611,38 @@ func (s *Server) handleGetTrial(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", trialID))
 		return
 	}
+	single := []domain.Trial{*trial}
+	s.backfillTrialLatencyMetrics(r.Context(), trial.JobID, single)
+	*trial = single[0]
 	writeJSON(w, http.StatusOK, trial)
+}
+
+// backfillTrialLatencyMetrics lazily computes avg_ttft_ms and tps from llm_trace.jsonl
+// for legacy completed trials persisted before these columns existed, and saves them once.
+func (s *Server) backfillTrialLatencyMetrics(ctx context.Context, jobID string, trials []domain.Trial) {
+	if s.artifacts == nil || s.store == nil {
+		return
+	}
+	for i := range trials {
+		tr := &trials[i]
+		if tr.Turns <= 0 || tr.AvgTTFTMS > 0 || tr.TPS > 0 {
+			continue
+		}
+		if tr.Status != domain.StatusCompleted && tr.Status != domain.StatusFailed && tr.Status != domain.StatusCancelled {
+			continue
+		}
+		events, err := s.artifacts.ReadMergedTraces(jobID, tr.ID)
+		if err != nil || len(events) == 0 {
+			continue
+		}
+		summary := telemetry.AnalyzeTrial(events, tr.Reward)
+		if summary.AvgTTFTMS <= 0 && summary.TPS <= 0 {
+			continue
+		}
+		tr.AvgTTFTMS = summary.AvgTTFTMS
+		tr.TPS = summary.TPS
+		_ = s.store.UpdateTrial(ctx, tr)
+	}
 }
 
 func (s *Server) handleGetTrialTraces(w http.ResponseWriter, r *http.Request) {

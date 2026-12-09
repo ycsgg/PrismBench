@@ -32,12 +32,16 @@ type TraceRecord struct {
 	IsAuxiliary      bool            `json:"is_auxiliary"`
 	PromptMutations  []string        `json:"prompt_mutations"`
 	StrippedTools    []string        `json:"stripped_tools"`
-	TTFTMs           int64           `json:"ttft_ms"`
-	DurationMs       int64           `json:"duration_ms"`
-	InputTokens      int             `json:"input_tokens"`
-	OutputTokens     int             `json:"output_tokens"`
-	CachedTokens     int             `json:"cached_tokens"`
-	CostNative       float64         `json:"cost_native"`
+	TTFTMs             int64           `json:"ttft_ms"`
+	DurationMs         int64           `json:"duration_ms"`
+	TPS                float64         `json:"tps,omitempty"`
+	InputTokens        int             `json:"input_tokens"`
+	OutputTokens       int             `json:"output_tokens"`
+	CachedTokens       int             `json:"cached_tokens"`
+	CacheWriteTokens   int             `json:"cache_write_tokens,omitempty"`
+	CacheWrite1hTokens int             `json:"cache_write_1h_tokens,omitempty"`
+	ReasoningTokens    int             `json:"reasoning_tokens,omitempty"`
+	CostNative         float64         `json:"cost_native"`
 	Currency         string          `json:"currency,omitempty"`
 	CostUSD          float64         `json:"cost_usd,omitempty"`
 	StopReason       string          `json:"stop_reason"`

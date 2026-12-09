@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -413,7 +414,7 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(clientBody)
 
-		durMs := time.Since(start).Milliseconds()
+		durMs := max(time.Since(start).Milliseconds(), 1)
 		servedModel := firstNonEmpty(res.Model, upstreamModel)
 		costNative, currency := EstimateCost(reqIR.Model, servedModel, res.Usage, s.cfg.Pricing)
 		s.budget.RecordUsageNative(trialID, res.Usage, costNative, currency)
@@ -424,30 +425,34 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 		respPreview, toolCalls := buildResponsePreview(res, s.cfg.PreviewMaxChars)
 
 		_ = s.tracer.Write(TraceRecord{
-			TS:               start.UTC().Format(time.RFC3339Nano),
-			TrialID:          trialID,
-			Turn:             turn,
-			RequestID:        requestID,
-			ClientProtocol:   clientProto,
-			UpstreamProtocol: upstreamProto,
-			Model:            reqIR.Model,
-			UpstreamModel:    servedModel,
-			IsAuxiliary:      isAuxiliary,
-			PromptMutations:  promptMutations,
-			StrippedTools:    strippedTools,
-			TTFTMs:           durMs,
-			DurationMs:       durMs,
-			InputTokens:      res.Usage.TotalInput(),
-			OutputTokens:     res.Usage.Output,
-			CachedTokens:     res.Usage.CacheRead,
-			CostNative:       costNative,
-			Currency:         currency,
-			CostUSD:          costUSD,
-			StopReason:       traceStopReason(res.Stop),
-			StatusCode:       http.StatusOK,
-			RequestPreview:   reqPreview,
-			ResponsePreview:  respPreview,
-			ToolCalls:        toolCalls,
+			TS:                 start.UTC().Format(time.RFC3339Nano),
+			TrialID:            trialID,
+			Turn:               turn,
+			RequestID:          requestID,
+			ClientProtocol:     clientProto,
+			UpstreamProtocol:   upstreamProto,
+			Model:              reqIR.Model,
+			UpstreamModel:      servedModel,
+			IsAuxiliary:        isAuxiliary,
+			PromptMutations:    promptMutations,
+			StrippedTools:      strippedTools,
+			TTFTMs:             durMs,
+			DurationMs:         durMs,
+			TPS:                calcTurnTPS(res.Usage.Output, durMs, durMs),
+			InputTokens:        res.Usage.TotalInput(),
+			OutputTokens:       res.Usage.Output,
+			CachedTokens:       res.Usage.CacheRead,
+			CacheWriteTokens:   res.Usage.CacheWrite,
+			CacheWrite1hTokens: res.Usage.CacheWrite1h,
+			ReasoningTokens:    res.Usage.Reasoning,
+			CostNative:         costNative,
+			Currency:           currency,
+			CostUSD:            costUSD,
+			StopReason:         traceStopReason(res.Stop),
+			StatusCode:         http.StatusOK,
+			RequestPreview:     reqPreview,
+			ResponsePreview:    respPreview,
+			ToolCalls:          toolCalls,
 		})
 	}
 }
@@ -516,7 +521,7 @@ func (s *Server) handleStreamingResponse(w http.ResponseWriter, body io.Reader, 
 	}
 
 	res := col.Finish()
-	durMs := time.Since(sc.start).Milliseconds()
+	durMs := max(time.Since(sc.start).Milliseconds(), 1)
 	servedModel := firstNonEmpty(res.Model, sc.upstreamModel)
 	costNative, currency := EstimateCost(sc.model, servedModel, res.Usage, s.cfg.Pricing)
 	s.budget.RecordUsageNative(sc.trialID, res.Usage, costNative, currency)
@@ -534,32 +539,47 @@ func (s *Server) handleStreamingResponse(w http.ResponseWriter, body io.Reader, 
 	}
 
 	_ = s.tracer.Write(TraceRecord{
-		TS:               sc.start.UTC().Format(time.RFC3339Nano),
-		TrialID:          sc.trialID,
-		Turn:             sc.turn,
-		RequestID:        sc.requestID,
-		ClientProtocol:   sc.clientProto,
-		UpstreamProtocol: sc.upstreamProto,
-		Model:            sc.model,
-		UpstreamModel:    servedModel,
-		IsAuxiliary:      sc.isAuxiliary,
-		PromptMutations:  sc.promptMutations,
-		StrippedTools:    sc.strippedTools,
-		TTFTMs:           ttftMs,
-		DurationMs:       durMs,
-		InputTokens:      res.Usage.TotalInput(),
-		OutputTokens:     res.Usage.Output,
-		CachedTokens:     res.Usage.CacheRead,
-		CostNative:       costNative,
-		Currency:         currency,
-		CostUSD:          costUSD,
-		StopReason:       traceStopReason(res.Stop),
-		StatusCode:       http.StatusOK,
-		RequestPreview:   sc.reqPreview,
-		ResponsePreview:  respPreview,
-		ToolCalls:        toolCalls,
-		Error:            errStr,
+		TS:                 sc.start.UTC().Format(time.RFC3339Nano),
+		TrialID:            sc.trialID,
+		Turn:               sc.turn,
+		RequestID:          sc.requestID,
+		ClientProtocol:     sc.clientProto,
+		UpstreamProtocol:   sc.upstreamProto,
+		Model:              sc.model,
+		UpstreamModel:      servedModel,
+		IsAuxiliary:        sc.isAuxiliary,
+		PromptMutations:    sc.promptMutations,
+		StrippedTools:      sc.strippedTools,
+		TTFTMs:             ttftMs,
+		DurationMs:         durMs,
+		TPS:                calcTurnTPS(res.Usage.Output, durMs, ttftMs),
+		InputTokens:        res.Usage.TotalInput(),
+		OutputTokens:       res.Usage.Output,
+		CachedTokens:       res.Usage.CacheRead,
+		CacheWriteTokens:   res.Usage.CacheWrite,
+		CacheWrite1hTokens: res.Usage.CacheWrite1h,
+		ReasoningTokens:    res.Usage.Reasoning,
+		CostNative:         costNative,
+		Currency:           currency,
+		CostUSD:            costUSD,
+		StopReason:         traceStopReason(res.Stop),
+		StatusCode:         http.StatusOK,
+		RequestPreview:     sc.reqPreview,
+		ResponsePreview:    respPreview,
+		ToolCalls:          toolCalls,
+		Error:              errStr,
 	})
+}
+
+func calcTurnTPS(outputTokens int, durationMs, ttftMs int64) float64 {
+	if outputTokens <= 0 || durationMs <= 0 {
+		return 0
+	}
+	genMs := durationMs - ttftMs
+	if ttftMs <= 0 || genMs <= 0 {
+		genMs = durationMs
+	}
+	return math.Round((float64(outputTokens)/(float64(genMs)/1000.0))*100) / 100
 }
 
 func isContentEvent(k EventKind) bool {

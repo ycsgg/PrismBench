@@ -136,6 +136,8 @@ CREATE TABLE IF NOT EXISTS trials (
 	currency              TEXT NOT NULL DEFAULT '',
 	cost_usd              REAL NOT NULL DEFAULT 0,
 	duration_ms           INTEGER NOT NULL DEFAULT 0,
+	avg_ttft_ms           REAL NOT NULL DEFAULT 0,
+	tps                   REAL NOT NULL DEFAULT 0,
 	tool_calls            INTEGER NOT NULL DEFAULT 0,
 	net_requests          INTEGER NOT NULL DEFAULT 0,
 	post_search_abandoned INTEGER NOT NULL DEFAULT 0,
@@ -223,6 +225,8 @@ CREATE INDEX IF NOT EXISTS idx_benchmark_groups_updated_at ON benchmark_groups(u
 	_, _ = s.db.Exec(`ALTER TABLE trials ADD COLUMN model_slots_json TEXT NOT NULL DEFAULT '{}'`)
 	_, _ = s.db.Exec(`ALTER TABLE trials ADD COLUMN cost_native REAL NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE trials ADD COLUMN currency TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE trials ADD COLUMN avg_ttft_ms REAL NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE trials ADD COLUMN tps REAL NOT NULL DEFAULT 0`)
 	return nil
 }
 
@@ -393,14 +397,14 @@ INSERT INTO trials (
 	id, job_id, lock_trial_id, group_key, repeat_index, status,
 	axes_json, mounted_json, model_slots_json, digests_json, budget_json, reward_json,
 	passed, score, turns, input_tokens, output_tokens, cached_tokens,
-	cost_native, currency, cost_usd, duration_ms, tool_calls, net_requests, post_search_abandoned,
+	cost_native, currency, cost_usd, duration_ms, avg_ttft_ms, tps, tool_calls, net_requests, post_search_abandoned,
 	artifact_dir, started_at, finished_at, error, extra_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
 		tr.ID, tr.JobID, tr.LockTrialID, tr.GroupKey, tr.RepeatIndex, tr.Status,
 		mustJSON(tr.Axes, "{}"), mustJSON(tr.Mounted, "{}"), mustJSON(tr.ModelSlots, "{}"), mustJSON(tr.ResolvedDigests, "{}"), mustJSON(tr.Budget, "{}"), rewardJSON,
 		passed, score, tr.Turns, tr.InputTokens, tr.OutputTokens, tr.CachedTokens,
-		tr.CostNative, tr.Currency, tr.CostUSD, tr.DurationMS, tr.ToolCalls, tr.NetRequests, abandoned,
+		tr.CostNative, tr.Currency, tr.CostUSD, tr.DurationMS, tr.AvgTTFTMS, tr.TPS, tr.ToolCalls, tr.NetRequests, abandoned,
 		tr.ArtifactDir, formatNullableTime(tr.StartedAt), formatNullableTime(tr.FinishedAt),
 		tr.Error, mustJSON(tr.Extra, "{}"),
 	)
@@ -508,6 +512,8 @@ UPDATE trials SET
 	currency              = ?,
 	cost_usd              = ?,
 	duration_ms           = ?,
+	avg_ttft_ms           = ?,
+	tps                   = ?,
 	tool_calls            = ?,
 	net_requests          = ?,
 	post_search_abandoned = ?,
@@ -520,7 +526,7 @@ WHERE id = ?
 `,
 		tr.Status, rewardJSON, passed, score,
 		tr.Turns, tr.InputTokens, tr.OutputTokens, tr.CachedTokens,
-		tr.CostNative, tr.Currency, tr.CostUSD, tr.DurationMS, tr.ToolCalls, tr.NetRequests, abandoned,
+		tr.CostNative, tr.Currency, tr.CostUSD, tr.DurationMS, tr.AvgTTFTMS, tr.TPS, tr.ToolCalls, tr.NetRequests, abandoned,
 		tr.ArtifactDir, formatNullableTime(tr.StartedAt), formatNullableTime(tr.FinishedAt),
 		tr.Error, mustJSON(tr.Extra, "{}"), tr.ID,
 	)
@@ -532,7 +538,7 @@ func (s *Store) GetTrial(ctx context.Context, id string) (*domain.Trial, error) 
 SELECT id, job_id, lock_trial_id, group_key, repeat_index, status,
 	axes_json, mounted_json, model_slots_json, digests_json, budget_json, reward_json,
 	turns, input_tokens, output_tokens, cached_tokens,
-	cost_native, currency, cost_usd, duration_ms, tool_calls, net_requests, post_search_abandoned,
+	cost_native, currency, cost_usd, duration_ms, avg_ttft_ms, tps, tool_calls, net_requests, post_search_abandoned,
 	artifact_dir, started_at, finished_at, error, extra_json
 FROM trials WHERE id = ?
 `, id)
@@ -548,7 +554,7 @@ func (s *Store) ListTrialsByJob(ctx context.Context, jobID string) ([]domain.Tri
 SELECT id, job_id, lock_trial_id, group_key, repeat_index, status,
 	axes_json, mounted_json, model_slots_json, digests_json, budget_json, reward_json,
 	turns, input_tokens, output_tokens, cached_tokens,
-	cost_native, currency, cost_usd, duration_ms, tool_calls, net_requests, post_search_abandoned,
+	cost_native, currency, cost_usd, duration_ms, avg_ttft_ms, tps, tool_calls, net_requests, post_search_abandoned,
 	artifact_dir, started_at, finished_at, error, extra_json
 FROM trials WHERE job_id = ? ORDER BY group_key ASC, repeat_index ASC, id ASC
 `, jobID)
@@ -648,6 +654,10 @@ func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes [
 		outTokSum       int
 		turnsSum        int
 		durSum          int64
+		ttftSum         float64
+		ttftCount       int
+		tpsSum          float64
+		tpsCount        int
 		toolSum         int
 		netSum          int
 		searchTrials    int
@@ -715,6 +725,14 @@ func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes [
 		b.outTokSum += tr.OutputTokens
 		b.turnsSum += tr.Turns
 		b.durSum += tr.DurationMS
+		if tr.AvgTTFTMS > 0 {
+			b.ttftSum += tr.AvgTTFTMS
+			b.ttftCount++
+		}
+		if tr.TPS > 0 {
+			b.tpsSum += tr.TPS
+			b.tpsCount++
+		}
 		b.toolSum += tr.ToolCalls
 		b.netSum += tr.NetRequests
 		if tr.NetRequests > 0 {
@@ -753,6 +771,14 @@ func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes [
 		if b.searchTrials > 0 {
 			abandonRate = float64(b.abandonedTrials) / float64(b.searchTrials)
 		}
+		avgTTFT := 0.0
+		if b.ttftCount > 0 {
+			avgTTFT = round2(b.ttftSum / float64(b.ttftCount))
+		}
+		avgTPS := 0.0
+		if b.tpsCount > 0 {
+			avgTPS = round2(b.tpsSum / float64(b.tpsCount))
+		}
 		groups = append(groups, domain.AblationGroup{
 			GroupKey:                  b.groupKey,
 			Axes:                      b.axes,
@@ -770,6 +796,8 @@ func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes [
 			AvgOutputTokens:           round2(float64(b.outTokSum) / denom),
 			AvgTurns:                  round2(float64(b.turnsSum) / denom),
 			AvgDurationMS:             round2(float64(b.durSum) / denom),
+			AvgTTFTMS:                 avgTTFT,
+			AvgTPS:                    avgTPS,
 			AvgToolCalls:              round2(float64(b.toolSum) / denom),
 			AvgNetRequests:            round2(float64(b.netSum) / denom),
 			PostSearchAbandonmentRate: round4(abandonRate),
@@ -883,7 +911,7 @@ func scanTrial(r rowScanner) (*domain.Trial, error) {
 		&tr.ID, &tr.JobID, &tr.LockTrialID, &tr.GroupKey, &tr.RepeatIndex, &tr.Status,
 		&axesJSON, &mountedJSON, &modelSlotsJSON, &digestsJSON, &budgetJSON, &rewardJSON,
 		&tr.Turns, &tr.InputTokens, &tr.OutputTokens, &tr.CachedTokens,
-		&tr.CostNative, &tr.Currency, &tr.CostUSD, &tr.DurationMS, &tr.ToolCalls, &tr.NetRequests, &abandoned,
+		&tr.CostNative, &tr.Currency, &tr.CostUSD, &tr.DurationMS, &tr.AvgTTFTMS, &tr.TPS, &tr.ToolCalls, &tr.NetRequests, &abandoned,
 		&tr.ArtifactDir, &startedAt, &finishedAt, &tr.Error, &extraJSON,
 	); err != nil {
 		return nil, err

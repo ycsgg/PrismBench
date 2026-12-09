@@ -105,3 +105,27 @@ func TestAnalyzeTrialPassingNeverMarkedAbandoned(t *testing.T) {
 		t.Fatalf("passing trial must never be marked PostSearchAbandoned")
 	}
 }
+
+func TestAnalyzeTrialWeightedTPSAndAvgTTFT(t *testing.T) {
+	t0 := time.Date(2026, 12, 9, 5, 0, 0, 0, time.UTC)
+	events := []domain.TraceEvent{
+		// Normal streaming turn: genMS = 2500 - 500 = 2000ms, out = 200 -> 100 tok/s
+		{Seq: 1, TS: t0, Stream: domain.StreamLLM, Turn: 1, TTFTMS: 500, DurationMS: 2500, OutputTokens: 200},
+		// Fallback when TTFTMS == 0: genMS = DurationMS = 1000ms, out = 50 -> 50 tok/s
+		{Seq: 2, TS: t0.Add(3 * time.Second), Stream: domain.StreamLLM, Turn: 2, TTFTMS: 0, DurationMS: 1000, OutputTokens: 50},
+		// Fallback when TTFTMS >= DurationMS: genMS = DurationMS = 1000ms, out = 150
+		{Seq: 3, TS: t0.Add(5 * time.Second), Stream: domain.StreamLLM, Turn: 3, TTFTMS: 1100, DurationMS: 1000, OutputTokens: 150},
+		// Ignored for TPS (OutputTokens == 0)
+		{Seq: 4, TS: t0.Add(7 * time.Second), Stream: domain.StreamLLM, Turn: 4, TTFTMS: 200, DurationMS: 500, OutputTokens: 0},
+	}
+
+	s := AnalyzeTrial(events, nil)
+	// AvgTTFTMS = (500 + 1100 + 200) / 3 = 600.0
+	if s.AvgTTFTMS != 600 {
+		t.Fatalf("expected AvgTTFTMS=600, got %v", s.AvgTTFTMS)
+	}
+	// Weighted TPS = (200 + 50 + 150) / ((2000 + 1000 + 1000) / 1000.0) = 400 / 4.0 = 100.0
+	if s.TPS != 100 {
+		t.Fatalf("expected weighted TPS=100, got %v", s.TPS)
+	}
+}

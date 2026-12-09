@@ -13,7 +13,7 @@ Use this skill whenever you need to add or update PrismBench assets (models, har
 2. **Orthogonal Separation**:
    - Never bundle toolkits inside Harness images (tools belong in `ToolDock` / `toolset` or `mcp`).
    - Never hardcode benchmark suite membership inside `task.toml` (groups are managed by PrismBench via `prism groups` or WebUI).
-   - Never modify upstream open-source Harness source code — wrap non-single-shot Harnesses with a thin external adapter shim and declarative YAML.
+   - **Contract-Only Harness Boundary**: PrismBench is agnostic to how a Harness image/layer is produced (whether wrapping an unmodified upstream release or building a customized fork) — it only requires the resulting OCI layer/image and adapter YAML to honor the Layer 2 contract (route LLM calls via `model_binding`, keep runtime state inside `/run/prism-harness-home`, and execute via `invoke_cmd`).
 3. **Validate & Hot-Sync (or Upload Archive)**: After authoring any asset locally, validate and hot-sync into a running `prismd` without restarting — or upload a `.zip` / `.tar.gz` / `.yaml` directly via CLI or WebUI:
    ```bash
    ./bin/prism assets validate <path>

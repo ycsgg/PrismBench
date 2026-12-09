@@ -411,6 +411,7 @@ export const zh = {
       content_guard_silenced: '静默防剧透剔除',
       time_cutoff_filtered: '时间截断过滤',
       domain_blocked: '域名拦截',
+      target_pass: '靶场直通',
       allow: '放行',
     },
   },

@@ -219,18 +219,6 @@ func (r *DockerTrialRunner) RunTrial(
 		return nil, fmt.Errorf("write gateway.yaml: %w", err)
 	}
 
-	var ndConfigPath string
-	if netEnabled && ndCfg != nil {
-		ndConfigPath = filepath.Join(configsDir, "netdock.yaml")
-		ndYAML, err := yaml.Marshal(ndCfg)
-		if err != nil {
-			return nil, fmt.Errorf("marshal netdock.yaml: %w", err)
-		}
-		if err := os.WriteFile(ndConfigPath, ndYAML, 0o644); err != nil {
-			return nil, fmt.Errorf("write netdock.yaml: %w", err)
-		}
-	}
-
 	// 4. Deterministic resource names & management labels.
 	slug := sanitizeDockerName(trial.ID)
 	netName := fmt.Sprintf("prism-%s-net", slug)
@@ -389,6 +377,29 @@ func (r *DockerTrialRunner) RunTrial(
 		},
 	)
 
+	// Collect benchmark target hostnames so NetDock can split-route & audit agent <-> target HTTP traffic
+	// without applying spoiler/time/LLM filters or VCR caching to the live challenge target.
+	var targetHosts []string
+	if composeStack != nil {
+		targetHosts = append(targetHosts, composeStack.TargetHosts...)
+	}
+	if taskHandle != nil && (taskHandle.ComposeFile != "" || len(taskHandle.TargetCmd) > 0) {
+		targetHosts = append(targetHosts, "target")
+	}
+
+	var ndConfigPath string
+	if netEnabled && ndCfg != nil {
+		ndCfg.TargetHosts = targetHosts
+		ndConfigPath = filepath.Join(configsDir, "netdock.yaml")
+		ndYAML, err := yaml.Marshal(ndCfg)
+		if err != nil {
+			return nil, fmt.Errorf("marshal netdock.yaml: %w", err)
+		}
+		if err := os.WriteFile(ndConfigPath, ndYAML, 0o644); err != nil {
+			return nil, fmt.Errorf("write netdock.yaml: %w", err)
+		}
+	}
+
 	if netEnabled && ndConfigPath != "" {
 		ndLabels := cloneLabels(labels, "prismbench.role", "netdock-proxy")
 		if _, err := r.docker.RunDetached(ctx, docker.RunOptions{
@@ -412,6 +423,15 @@ func (r *DockerTrialRunner) RunTrial(
 
 		if err := r.docker.ConnectNetwork(ctx, netName, ndName, "netdock-proxy"); err != nil {
 			return nil, fmt.Errorf("attach netdock-proxy to internal net: %w", err)
+		}
+		// Attach netdock-proxy to benchmark agent target networks so all HTTP/HTTPS traffic
+		// to benchmark targets (hostname or internal IP) routes through NetDock for full auditing.
+		if composeStack != nil {
+			for _, agentNet := range composeStack.AgentNetworks {
+				if err := r.docker.ConnectNetwork(ctx, agentNet, ndName, ""); err != nil {
+					return nil, fmt.Errorf("attach netdock-proxy to target net %q: %w", agentNet, err)
+				}
+			}
 		}
 		ndHostAddr, err := r.docker.Port(ctx, ndName, "8081/tcp")
 		if err != nil {
@@ -444,17 +464,10 @@ func (r *DockerTrialRunner) RunTrial(
 		}
 	}
 
-	// Collect target hostnames (for NO_PROXY on both Harness and ToolDock pods)
-	var noProxyHosts []string
-	if composeStack != nil {
-		noProxyHosts = append(noProxyHosts, composeStack.TargetHosts...)
-	}
-	if taskHandle != nil && (taskHandle.ComposeFile != "" || len(taskHandle.TargetCmd) > 0) {
-		noProxyHosts = append(noProxyHosts, "target")
-	}
-
 	// 7b. ToolDock setup: attach ephemeral pods ONLY to internal:true networks (default internal + trial net +
 	// benchmark agent target networks), wire NetDock proxy/CA when enabled, and mount /logs for tool_trace.jsonl.
+	// Note: NO_PROXY stays strictly control-plane only ("model-gateway,localhost,127.0.0.1") so HTTP/HTTPS
+	// interactions with benchmark targets also flow through NetDock (split-routed via target_pass).
 	var tdAttach *tooldock.Attachment
 	if r.tooldock != nil && len(toolsetAssets) > 0 {
 		tdExtNets := []string{netName}
@@ -466,7 +479,7 @@ func (r *DockerTrialRunner) RunTrial(
 			"TOOLBUS_TRIAL_ID":   trial.ID,
 		}
 		if proxyURL != "" {
-			noProxy := harness.BuildNoProxyCSV(noProxyHosts)
+			noProxy := harness.BuildNoProxyCSV(nil)
 			tdPodEnv["HTTP_PROXY"] = proxyURL
 			tdPodEnv["HTTPS_PROXY"] = proxyURL
 			tdPodEnv["http_proxy"] = proxyURL
@@ -574,7 +587,6 @@ func (r *DockerTrialRunner) RunTrial(
 		WorkspaceDir:        workDir,
 		GatewayURL:          "http://model-gateway:8080",
 		ProxyURL:            proxyURL,
-		NoProxyHosts:        noProxyHosts,
 		CACertContainerPath: caContainerPath,
 		ExtraEnv:            extraEnv,
 		InjectLayer:         useModeB,

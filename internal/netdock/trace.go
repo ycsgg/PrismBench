@@ -13,6 +13,7 @@ import (
 // Action values emitted in net_trace.jsonl (docs/contracts.md Section 2.4).
 const (
 	ActionAllow                = "allow"
+	ActionTargetPass           = "target_pass"
 	ActionDomainBlocked        = "domain_blocked"
 	ActionTimeCutoffFiltered   = "time_cutoff_filtered"
 	ActionContentGuardSilenced = "content_guard_silenced"
@@ -67,7 +68,7 @@ func (m *Metrics) Record(action string, numBytes int64) {
 		m.bytes.Add(numBytes)
 	}
 	switch action {
-	case ActionAllow:
+	case ActionAllow, ActionTargetPass:
 		m.allowed.Add(1)
 	case ActionDomainBlocked:
 		m.domainBlocked.Add(1)

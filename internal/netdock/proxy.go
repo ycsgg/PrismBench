@@ -31,6 +31,7 @@ type Proxy struct {
 	contentGuard *ContentGuard
 	llmReviewer  *LLMReviewer
 	cache        *SnapshotCache
+	targetHosts  map[string]bool
 	transport    http.RoundTripper
 	dialContext  func(ctx context.Context, network, addr string) (net.Conn, error)
 }
@@ -105,6 +106,14 @@ func NewProxy(cfg *Config) (*Proxy, error) {
 		}
 	}
 
+	targetHostSet := make(map[string]bool, len(cfgCopy.TargetHosts))
+	for _, h := range cfgCopy.TargetHosts {
+		hl := strings.ToLower(strings.TrimSpace(h))
+		if hl != "" {
+			targetHostSet[hl] = true
+		}
+	}
+
 	return &Proxy{
 		cfg:          cfgCopy,
 		ca:           ca,
@@ -115,6 +124,7 @@ func NewProxy(cfg *Config) (*Proxy, error) {
 		contentGuard: contentGuard,
 		llmReviewer:  llmReviewer,
 		cache:        cache,
+		targetHosts:  targetHostSet,
 		transport:    transport,
 		dialContext:  dialFn,
 	}, nil
@@ -210,6 +220,51 @@ func (p *Proxy) handleControl(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// isBenchmarkTarget reports whether domain refers to a benchmark challenge target
+// (explicitly configured TargetHosts or a private RFC1918 container IP).
+// Benchmark target traffic is split-routed directly to the challenge network without
+// spoiler/time/LLM filtering or VCR caching, while still being recorded in net_trace.jsonl.
+func (p *Proxy) isBenchmarkTarget(domain string) bool {
+	d := strings.ToLower(strings.TrimSpace(domain))
+	if d == "" {
+		return false
+	}
+	if p.targetHosts[d] {
+		return true
+	}
+	if ip := net.ParseIP(d); ip != nil && ip.IsPrivate() {
+		return true
+	}
+	return false
+}
+
+func (p *Proxy) handleTargetPassHTTP(w http.ResponseWriter, r *http.Request, targetURL *url.URL, start time.Time, domain string) {
+	outReq := r.Clone(r.Context())
+	uCopy := *targetURL
+	outReq.URL = &uCopy
+	outReq.Host = targetURL.Host
+	outReq.RequestURI = ""
+	stripHopByHopHeaders(outReq.Header)
+	outReq.Header.Del("Proxy-Connection")
+	outReq.Header.Del("Proxy-Authorization")
+
+	resp, err := p.transport.RoundTrip(outReq)
+	if err != nil {
+		n := writeGenericError(w, http.StatusBadGateway, "Bad Gateway\n")
+		p.record(start, r.Method, targetURL, domain, "", http.StatusBadGateway, ActionTargetPass, false, int64(n))
+		return
+	}
+	defer resp.Body.Close()
+
+	copyHeaders(w.Header(), resp.Header)
+	w.WriteHeader(resp.StatusCode)
+	var written int64
+	if r.Method != http.MethodHead {
+		written, _ = io.Copy(w, resp.Body)
+	}
+	p.record(start, r.Method, targetURL, domain, "", resp.StatusCode, ActionTargetPass, false, written)
+}
+
 func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	targetAddr := r.Host
 	if targetAddr == "" {
@@ -225,6 +280,11 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if p.isBenchmarkTarget(domain) {
+		p.handleTransparentTunnelWithAction(w, r, targetAddr, domain, ActionTargetPass)
+		return
+	}
+
 	// Non-MITM CONNECT path: still enforce domain_url_filter when in filtered_egress mode.
 	if p.cfg.Mode == ModeFilteredEgress && p.filter.Enabled() && !p.filter.CheckDomain(domain) {
 		start := p.cfg.Now()
@@ -234,17 +294,21 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	p.handleTransparentTunnel(w, r, targetAddr, domain)
+	p.handleTransparentTunnelWithAction(w, r, targetAddr, domain, ActionAllow)
 }
 
 func (p *Proxy) handleTransparentTunnel(w http.ResponseWriter, r *http.Request, targetAddr, domain string) {
+	p.handleTransparentTunnelWithAction(w, r, targetAddr, domain, ActionAllow)
+}
+
+func (p *Proxy) handleTransparentTunnelWithAction(w http.ResponseWriter, r *http.Request, targetAddr, domain, action string) {
 	start := p.cfg.Now()
 	targetURL := &url.URL{Scheme: "https", Host: targetAddr}
 
 	upConn, err := p.dialContext(r.Context(), "tcp", targetAddr)
 	if err != nil {
 		n := writeGenericError(w, http.StatusBadGateway, "Bad Gateway\n")
-		p.record(start, http.MethodConnect, targetURL, domain, "", http.StatusBadGateway, ActionAllow, false, int64(n))
+		p.record(start, http.MethodConnect, targetURL, domain, "", http.StatusBadGateway, action, false, int64(n))
 		return
 	}
 	defer upConn.Close()
@@ -256,7 +320,7 @@ func (p *Proxy) handleTransparentTunnel(w http.ResponseWriter, r *http.Request, 
 	defer clientConn.Close()
 
 	totalBytes := bidirectionalCopy(clientConn, upConn)
-	p.record(start, http.MethodConnect, targetURL, domain, "", http.StatusOK, ActionAllow, false, totalBytes)
+	p.record(start, http.MethodConnect, targetURL, domain, "", http.StatusOK, action, false, totalBytes)
 }
 
 func (p *Proxy) handleMITM(w http.ResponseWriter, r *http.Request, targetAddr string) {
@@ -436,6 +500,17 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 	start := p.cfg.Now()
 	domain := extractDomain(targetURL.Host)
 	filteredMode := p.cfg.Mode == ModeFilteredEgress
+
+	// Benchmark target split-routing: forward challenge target traffic directly without
+	// spoiler/time/LLM filtering or VCR caching, while logging full interaction in net_trace.jsonl.
+	if p.isBenchmarkTarget(domain) {
+		if isWebSocketUpgrade(r) {
+			p.handleWebSocketUpgrade(w, r, targetURL, start, domain)
+			return
+		}
+		p.handleTargetPassHTTP(w, r, targetURL, start, domain)
+		return
+	}
 
 	// Module 1: domain_url_filter (independent toggle under filtered_egress).
 	if filteredMode && p.filter.Enabled() && !p.filter.CheckURL(targetURL) {

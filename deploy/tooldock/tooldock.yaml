@@ -222,6 +222,12 @@ pods:
           - --no-sandbox
           - --disable-gpu
           - --disable-dev-shm-usage
+          - --disable-background-networking
+          - --disable-component-update
+          - --disable-sync
+          - --disable-default-apps
+          - --metrics-recording-only
+          - --no-first-run
           - --remote-debugging-address=127.0.0.1
           - --remote-debugging-port=9222
           - about:blank
@@ -235,7 +241,7 @@ pods:
         summary: "Inspect running headless Chromium CDP daemon metadata"
       - name: browser-dump
         bin: /usr/bin/chromium
-        prepend_args: ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--dump-dom"]
+        prepend_args: ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking", "--disable-component-update", "--disable-sync", "--no-first-run", "--dump-dom"]
         summary: "Render URL or /workspace HTML with JS execution and output DOM"
 
   # 5b. Forensics & Misc CLI Toolkit (Wireshark tshark, binwalk, exiftool, jq, rg, xxd, 7z)

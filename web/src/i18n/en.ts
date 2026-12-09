@@ -413,6 +413,7 @@ export const en: I18nDict = {
       content_guard_silenced: 'SILENT DROP',
       time_cutoff_filtered: 'TIME CUTOFF',
       domain_blocked: 'DOMAIN BLOCK',
+      target_pass: 'TARGET',
       allow: 'ALLOW',
     },
   },

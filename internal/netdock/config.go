@@ -47,6 +47,7 @@ type Config struct {
 	TracePath   string            `yaml:"trace_path" json:"trace_path"`
 	CACertOut   string            `yaml:"ca_cert_out" json:"ca_cert_out"`
 	CacheDir    string            `yaml:"cache_dir" json:"cache_dir"`
+	TargetHosts []string          `yaml:"target_hosts,omitempty" json:"target_hosts,omitempty"`
 	ReviewerLLM ReviewerLLMConfig `yaml:"reviewer_llm,omitempty" json:"reviewer_llm,omitempty"`
 	Modules     ModulesConfig     `yaml:"modules" json:"modules"`
 

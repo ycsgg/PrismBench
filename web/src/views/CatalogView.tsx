@@ -46,7 +46,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   activeDock,
   onChangeDock,
 }) => {
-  const { t, locale, dockLabel, dockShort, dockDesc } = useI18n();
+  const { t, locale, dockShort } = useI18n();
   const items = catalog[activeDock] ?? [];
   const [selectedIdByDock, setSelectedIdByDock] = useState<Partial<Record<DockKind, string>>>({});
   const [benchDocTab, setBenchDocTab] = useState<'instruction' | 'task_toml' | 'prism_toml'>(
@@ -245,15 +245,6 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         })}
       </div>
 
-      {/* Section Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-        <div className="flex items-center gap-2.5">
-          <span className="w-3 h-3 rounded-[2px]" style={{ backgroundColor: meta.hex }} />
-          <h2 className="text-[15px] font-bold">{dockLabel(activeDock)}</h2>
-        </div>
-        <p className="text-[13px] text-[var(--pb-text-muted)]">{dockDesc(activeDock)}</p>
-      </div>
-
       {items.length === 0 ? (
         <div className="surface-card rounded-xl p-10 text-center text-[13.5px] text-[var(--pb-text-muted)]">
           {t.catalog.noAssets}
@@ -413,10 +404,10 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
             {/* Bounded Scrollable Asset List (Compact Single-Line OR Cards) */}
             <div
-              className={`max-h-[calc(100vh-220px)] overflow-y-auto pr-1 ${
+              className={`max-h-[calc(100vh-220px)] overflow-y-auto ${
                 effectiveViewMode === 'compact'
-                  ? 'rounded-xl border border-[var(--pb-border)] bg-[var(--pb-surface)] divide-y divide-[var(--pb-border)]'
-                  : 'space-y-2.5'
+                  ? 'rounded-xl border border-[var(--pb-border)] bg-[var(--pb-surface)] p-1.5 space-y-1'
+                  : 'pr-1 space-y-2.5'
               }`}
             >
               {filteredItems.length === 0 ? (
@@ -435,10 +426,10 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                       key={asset.id}
                       type="button"
                       onClick={() => handleSelect(asset.id)}
-                      className={`w-full h-[36px] px-3 flex items-center gap-2 text-left transition cursor-pointer ${
+                      className={`w-full h-[36px] px-2.5 rounded-md border flex items-center gap-2 text-left transition cursor-pointer ${
                         isSelected
-                          ? meta.selectedSurfaceClass
-                          : 'bg-[var(--pb-surface)] hover:bg-[var(--pb-surface-2)]'
+                          ? meta.compactSelectedClass
+                          : 'border-transparent bg-transparent hover:bg-[var(--pb-surface-2)]'
                       }`}
                     >
                       <span

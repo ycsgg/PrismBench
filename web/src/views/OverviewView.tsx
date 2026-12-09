@@ -38,7 +38,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   onOpenJobInAnalytics,
   onSelectDockInCatalog,
 }) => {
-  const { t, dockLabel, dockDesc } = useI18n();
+  const { t, dockLabel } = useI18n();
 
   const runningJobsCount = jobs.filter(
     (j) => j.status === 'running' || j.status === 'pending'
@@ -295,7 +295,6 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 kind={kind}
                 id={items[0]?.id ?? kind}
                 name={dockLabel(kind)}
-                subtitle={dockDesc(kind)}
                 sha256={items[0]?.sha256}
                 variant="deck-slot"
                 statusLabel={`${items.length} ${t.overview.unitsLabel}`}

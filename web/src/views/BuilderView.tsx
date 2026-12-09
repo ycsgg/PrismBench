@@ -1205,7 +1205,7 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                 ) : effectivePickerViewMode === 'compact' ? (
                   <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
                     {/* Compact Left: Single-Line Rows */}
-                    <div className="lg:col-span-7 max-h-[440px] overflow-y-auto rounded-xl border border-[var(--pb-border)] bg-[var(--pb-surface)] divide-y divide-[var(--pb-border)]">
+                    <div className="lg:col-span-7 max-h-[440px] overflow-y-auto rounded-xl border border-[var(--pb-border)] bg-[var(--pb-surface)] p-1.5 space-y-1">
                       {filteredPickerAssets.map((asset) => {
                         const dockMeta = DOCK_META[pickerDock];
                         const isFocused = focusedPickerAsset?.id === asset.id;
@@ -1251,14 +1251,14 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                                 [pickerDock]: asset.id,
                               }))
                             }
-                            className={`h-[36px] px-2.5 flex items-center gap-2 transition ${
+                            className={`h-[36px] px-2.5 rounded-md border flex items-center gap-2 transition ${
                               selState === 'ablated'
-                                ? 'bg-amber-50/75 dark:bg-amber-950/30'
+                                ? 'border-amber-500 bg-amber-50/80 dark:bg-amber-950/35'
                                 : selState === 'mounted'
-                                  ? dockMeta.selectedSurfaceClass.split(' ').slice(0, 2).join(' ')
+                                  ? dockMeta.compactSelectedClass
                                   : isFocused
-                                    ? 'bg-[var(--pb-surface-2)]'
-                                    : 'bg-[var(--pb-surface)] hover:bg-[var(--pb-surface-2)]'
+                                    ? 'border-transparent bg-[var(--pb-surface-2)]'
+                                    : 'border-transparent bg-transparent hover:bg-[var(--pb-surface-2)]'
                             } ${isFocused ? 'ring-1 ring-inset ring-blue-400/70' : ''}`}
                           >
                             <button

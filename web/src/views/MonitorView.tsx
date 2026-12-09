@@ -13,8 +13,6 @@ import {
   Globe,
   List,
   Package,
-  Pause,
-  Play,
   Radio,
   RefreshCw,
   RotateCcw,
@@ -65,8 +63,6 @@ interface MonitorViewProps {
   sseConnected: boolean;
   onSelectJob: (jobId: string) => void;
   onRefreshJob: () => void;
-  onPauseJob?: (jobId: string) => Promise<void>;
-  onResumeJob?: (jobId: string) => Promise<void>;
   onCancelJob: (jobId: string) => Promise<void>;
   onCancelTrial: (jobId: string, trialId: string) => Promise<void>;
   onRetryFailed: (jobId: string) => Promise<void>;
@@ -128,8 +124,6 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   sseConnected,
   onSelectJob,
   onRefreshJob,
-  onPauseJob,
-  onResumeJob,
   onCancelJob,
   onCancelTrial,
   onRetryFailed,
@@ -144,7 +138,6 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   const [searchText, setSearchText] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [cancelling, setCancelling] = useState(false);
-  const [togglingPause, setTogglingPause] = useState(false);
   const [retryingFailed, setRetryingFailed] = useState(false);
   const [confirmDeleteJob, setConfirmDeleteJob] = useState(false);
   const [deletingJob, setDeletingJob] = useState(false);
@@ -416,9 +409,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     );
   }
 
-  const isJobPaused = job.status === 'paused';
-  const isJobRunning = job.status === 'running' || job.status === 'pending';
-  const isJobActive = isJobRunning || isJobPaused;
+  const isJobActive = job.status === 'running' || job.status === 'pending';
   const hasRetryableTrials = useMemo(
     () =>
       trials.some((tr) => {
@@ -427,26 +418,6 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
       }),
     [trials]
   );
-
-  const handlePauseClick = async () => {
-    if (!onPauseJob) return;
-    setTogglingPause(true);
-    try {
-      await onPauseJob(job.id);
-    } finally {
-      setTogglingPause(false);
-    }
-  };
-
-  const handleResumeClick = async () => {
-    if (!onResumeJob) return;
-    setTogglingPause(true);
-    try {
-      await onResumeJob(job.id);
-    } finally {
-      setTogglingPause(false);
-    }
-  };
 
   const handleCancel = async () => {
     setCancelling(true);
@@ -604,30 +575,6 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
               </button>
             )}
 
-            {isJobRunning && onPauseJob && (
-              <button
-                type="button"
-                disabled={togglingPause}
-                onClick={() => void handlePauseClick()}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 disabled:opacity-40 text-amber-800 dark:text-amber-300 text-[12.5px] font-semibold transition cursor-pointer"
-              >
-                <Pause className="w-3.5 h-3.5" />
-                {togglingPause ? t.monitor.pausingJob : t.monitor.pauseJob}
-              </button>
-            )}
-
-            {isJobPaused && onResumeJob && (
-              <button
-                type="button"
-                disabled={togglingPause}
-                onClick={() => void handleResumeClick()}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 disabled:opacity-40 text-emerald-700 dark:text-emerald-300 text-[12.5px] font-semibold transition cursor-pointer"
-              >
-                <Play className="w-3.5 h-3.5" />
-                {togglingPause ? t.monitor.resumingJob : t.monitor.resumeJob}
-              </button>
-            )}
-
             {isJobActive && (
               <button
                 disabled={cancelling}
@@ -673,13 +620,6 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
             )}
           </div>
         </div>
-
-        {isJobPaused && (
-          <div className="flex items-center gap-2 px-3.5 py-2 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50/90 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 text-[12.5px] font-medium">
-            <Pause className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
-            <span>{t.monitor.pausedBanner}</span>
-          </div>
-        )}
 
         {/* Stacked Progress Bar */}
         <div className="space-y-2.5">

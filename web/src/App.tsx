@@ -36,9 +36,7 @@ import {
   getNetProfileMode,
   listBenchmarkGroups,
   openJobInPrismTraj,
-  pauseJob,
   PrismTrajUnavailableError,
-  resumeJob,
   retryFailedTrials,
   subscribeJobEvents,
   syncWorkspaceAssets,
@@ -327,10 +325,7 @@ export const App: React.FC = () => {
       return;
     }
     const isActive =
-      !monitorJob ||
-      monitorJob.status === 'running' ||
-      monitorJob.status === 'pending' ||
-      monitorJob.status === 'paused';
+      !monitorJob || monitorJob.status === 'running' || monitorJob.status === 'pending';
     if (!isActive) {
       setSseConnected(false);
       return;
@@ -407,24 +402,6 @@ export const App: React.FC = () => {
       setSubmittingJob(false);
     }
   }, []);
-
-  const handlePauseJob = useCallback(
-    async (jobId: string) => {
-      const updated = await pauseJob(jobId);
-      setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
-      void loadJobDetail(jobId);
-    },
-    [loadJobDetail]
-  );
-
-  const handleResumeJob = useCallback(
-    async (jobId: string) => {
-      const updated = await resumeJob(jobId);
-      setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
-      void loadJobDetail(jobId);
-    },
-    [loadJobDetail]
-  );
 
   const handleCancelJob = useCallback(
     async (jobId: string) => {
@@ -792,8 +769,6 @@ export const App: React.FC = () => {
                 void refreshAll();
                 if (activeMonitorJobId) void loadJobDetail(activeMonitorJobId);
               }}
-              onPauseJob={handlePauseJob}
-              onResumeJob={handleResumeJob}
               onCancelJob={handleCancelJob}
               onCancelTrial={handleCancelTrial}
               onRetryFailed={handleRetryFailedTrials}

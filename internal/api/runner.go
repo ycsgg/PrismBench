@@ -52,7 +52,6 @@ type Scheduler struct {
 	mu           sync.Mutex
 	cancels      map[string]context.CancelFunc
 	trialCancels map[string]context.CancelFunc
-	pauseCh      map[string]chan struct{}
 	jobDone      map[string]chan struct{}
 	wg           sync.WaitGroup
 }
@@ -71,7 +70,6 @@ func NewScheduler(st *store.Store, art *store.ArtifactStore, bus *EventBus, defa
 		defaultOp:    "dry_run",
 		cancels:      make(map[string]context.CancelFunc),
 		trialCancels: make(map[string]context.CancelFunc),
-		pauseCh:      make(map[string]chan struct{}),
 		jobDone:      make(map[string]chan struct{}),
 	}
 }
@@ -124,10 +122,6 @@ func (s *Scheduler) Enqueue(job *domain.Job, trials []domain.Trial) {
 			cancel()
 			s.mu.Lock()
 			delete(s.cancels, jobCopy.ID)
-			if ch, ok := s.pauseCh[jobCopy.ID]; ok {
-				close(ch)
-				delete(s.pauseCh, jobCopy.ID)
-			}
 			if s.jobDone[jobCopy.ID] == doneCh {
 				delete(s.jobDone, jobCopy.ID)
 			}
@@ -193,131 +187,10 @@ func (s *Scheduler) CancelTrial(ctx context.Context, trialID string) (*domain.Tr
 	return trial, nil
 }
 
-// PauseJob gracefully pauses dispatching new pending trials for jobID while letting
-// already in-flight trials finish cleanly.
-func (s *Scheduler) PauseJob(ctx context.Context, jobID string) (*domain.Job, error) {
-	job, err := s.store.GetJob(ctx, jobID)
-	if err != nil || job == nil {
-		return job, err
-	}
-	if job.Status == domain.StatusPaused {
-		return job, nil
-	}
-	if job.Status != domain.StatusRunning && job.Status != domain.StatusPending {
-		return nil, fmt.Errorf("job %q is %s and cannot be paused", jobID, job.Status)
-	}
-
-	s.mu.Lock()
-	if s.pauseCh[jobID] == nil {
-		s.pauseCh[jobID] = make(chan struct{})
-	}
-	s.mu.Unlock()
-
-	job.Status = domain.StatusPaused
-	if err := s.store.UpdateJob(ctx, job); err != nil {
-		return nil, err
-	}
-	s.bus.Publish(jobID, "job.updated", *job)
-	return job, nil
-}
-
-// ResumeJob resumes dispatching pending trials for a paused job. If the server restarted
-// while the job was paused, ResumeJob automatically re-enqueues all remaining pending trials.
-func (s *Scheduler) ResumeJob(ctx context.Context, jobID string) (*domain.Job, error) {
-	job, err := s.store.GetJob(ctx, jobID)
-	if err != nil || job == nil {
-		return job, err
-	}
-	if job.Status == domain.StatusRunning {
-		return job, nil
-	}
-	if job.Status != domain.StatusPaused {
-		return nil, fmt.Errorf("job %q is %s and cannot be resumed", jobID, job.Status)
-	}
-
-	s.mu.Lock()
-	if ch, ok := s.pauseCh[jobID]; ok {
-		close(ch)
-		delete(s.pauseCh, jobID)
-	}
-	_, active := s.cancels[jobID]
-	s.mu.Unlock()
-
-	if active {
-		job.Status = domain.StatusRunning
-		job.FinishedAt = nil
-		if err := s.store.UpdateJob(ctx, job); err != nil {
-			return nil, err
-		}
-		s.bus.Publish(jobID, "job.updated", *job)
-		return job, nil
-	}
-
-	// Job was paused across a prismd restart: re-enqueue remaining pending trials.
-	allTrials, err := s.store.ListTrialsByJob(ctx, jobID)
-	if err != nil {
-		return nil, err
-	}
-	var pending []domain.Trial
-	for _, tr := range allTrials {
-		if tr.Status == domain.StatusPending {
-			pending = append(pending, tr)
-		}
-	}
-	if len(pending) == 0 {
-		refreshed, _ := s.store.RecalculateJobSummary(ctx, jobID)
-		if refreshed != nil {
-			job = refreshed
-		}
-		now := time.Now().UTC()
-		job.Status = domain.StatusCompleted
-		job.FinishedAt = &now
-		_ = s.store.UpdateJob(ctx, job)
-		s.bus.Publish(jobID, "job.updated", *job)
-		return job, nil
-	}
-
-	job.Status = domain.StatusRunning
-	job.FinishedAt = nil
-	if err := s.store.UpdateJob(ctx, job); err != nil {
-		return nil, err
-	}
-	s.bus.Publish(jobID, "job.updated", *job)
-	s.Enqueue(job, pending)
-	return job, nil
-}
-
-func (s *Scheduler) isJobPaused(jobID string) bool {
-	s.mu.Lock()
-	_, paused := s.pauseCh[jobID]
-	s.mu.Unlock()
-	return paused
-}
-
-func (s *Scheduler) waitIfPaused(ctx context.Context, jobID string) bool {
-	for {
-		s.mu.Lock()
-		ch := s.pauseCh[jobID]
-		s.mu.Unlock()
-		if ch == nil {
-			return ctx.Err() == nil
-		}
-		select {
-		case <-ch:
-		case <-ctx.Done():
-			return false
-		}
-	}
-}
-
-// CancelJob cancels an in-flight or paused job.
+// CancelJob cancels an in-flight job if running.
 func (s *Scheduler) CancelJob(ctx context.Context, jobID string) (*domain.Job, error) {
 	s.mu.Lock()
 	cancel, active := s.cancels[jobID]
-	if ch, ok := s.pauseCh[jobID]; ok {
-		close(ch)
-		delete(s.pauseCh, jobID)
-	}
 	s.mu.Unlock()
 	if active {
 		cancel()
@@ -327,16 +200,7 @@ func (s *Scheduler) CancelJob(ctx context.Context, jobID string) (*domain.Job, e
 	if err != nil || job == nil {
 		return job, err
 	}
-	if job.Status == domain.StatusPending || job.Status == domain.StatusRunning || job.Status == domain.StatusPaused {
-		if !active {
-			if allTrials, lErr := s.store.ListTrialsByJob(ctx, jobID); lErr == nil {
-				for i := range allTrials {
-					if allTrials[i].Status == domain.StatusPending || allTrials[i].Status == domain.StatusRunning {
-						s.markTrialCancelled(ctx, jobID, &allTrials[i])
-					}
-				}
-			}
-		}
+	if job.Status == domain.StatusPending || job.Status == domain.StatusRunning {
 		now := time.Now().UTC()
 		job.Status = domain.StatusCancelled
 		job.FinishedAt = &now
@@ -455,26 +319,14 @@ func (s *Scheduler) executeJob(
 				delete(s.trialCancels, trial.ID)
 				s.mu.Unlock()
 			}()
-			for {
-				if !s.waitIfPaused(trialCtx, job.ID) {
-					s.markTrialCancelled(bg, job.ID, &trial)
-					return
-				}
-				select {
-				case sem <- struct{}{}:
-					if s.isJobPaused(job.ID) {
-						<-sem
-						continue
-					}
-					defer func() { <-sem }()
-					goto runTrial
-				case <-trialCtx.Done():
-					s.markTrialCancelled(bg, job.ID, &trial)
-					return
-				}
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-trialCtx.Done():
+				s.markTrialCancelled(bg, job.ID, &trial)
+				return
 			}
 
-		runTrial:
 			if trialCtx.Err() != nil {
 				s.markTrialCancelled(bg, job.ID, &trial)
 				return

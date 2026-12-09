@@ -1,6 +1,12 @@
-# PrismBench
+<p align="center">
+  <img src="docs/logo.svg" alt="PrismBench Logo" width="84" height="84" />
+</p>
 
-PrismBench is an orthogonal evaluation and ablation platform for AI Agents, Harnesses, Models, Prompts, Contexts, Tools/MCP, and Network Egress policies.
+<h1 align="center">PrismBench</h1>
+
+<p align="center">
+  Orthogonal evaluation and ablation platform for AI Agents, Harnesses, Models, Prompts, Contexts, Tools/MCP, and Network Egress policies.
+</p>
 
 Each trial runs inside an isolated Docker environment (`internal: true` network + dedicated `/28` subnet pool) routed through PrismBench's **Model Gateway** (3×3 protocol translation, native-currency billing, per-model FIFO concurrency limits, and lossless turn-by-turn telemetry), with optional **ToolDock** isolated tool pods, **MCPDock** multi-harness MCP projection, **NetDock** anti-contamination egress filtering, and **BenchDock** Harbor-compatible grading + Blind Arena / LLM-as-a-Judge evaluation.
 

@@ -638,11 +638,11 @@ export const App: React.FC = () => {
           )}
 
           {prismTrajNotice && (
-            <div className="mb-4 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50/90 dark:bg-blue-950/50 px-4 py-3 text-[13px] text-[var(--pb-text)] flex flex-wrap items-start justify-between gap-3 shadow-xs">
+            <div className="fixed top-16 right-5 z-50 w-[min(560px,calc(100vw-2.5rem))] rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50/95 dark:bg-slate-900/95 backdrop-blur px-4 py-3.5 text-[13px] text-[var(--pb-text)] flex items-start justify-between gap-3 shadow-2xl">
               <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                <AlertTriangle className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
                 <div className="space-y-1.5 min-w-0">
-                  <div className="font-semibold text-blue-900 dark:text-blue-200">
+                  <div className="font-semibold text-amber-950 dark:text-amber-200">
                     {prismTrajNotice.unavailable
                       ? t.prismTraj.unreachableTitle
                       : prismTrajNotice.message}

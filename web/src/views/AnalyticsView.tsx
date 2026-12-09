@@ -157,16 +157,23 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     };
   }, [job?.id]);
 
+  const hasNetworkMetrics = useMemo(
+    () => trials.some((tr) => (tr.net_requests || 0) > 0 || tr.post_search_abandoned),
+    [trials]
+  );
+
   const hasArenaScores = useMemo(
-    () => arenaEntries.some((e) => e.matches > 0 || e.elo != null),
+    () => arenaEntries.some((e) => (e.matches || 0) > 0),
     [arenaEntries]
   );
 
   const arenaStatsForRow = (rk: string) => {
-    const matched = arenaEntries.filter((e) =>
-      effectiveRowAxis === 'group_key'
-        ? e.group_key === rk
-        : (e.axes?.[effectiveRowAxis] || '—') === rk
+    const matched = arenaEntries.filter(
+      (e) =>
+        (e.matches || 0) > 0 &&
+        (effectiveRowAxis === 'group_key'
+          ? e.group_key === rk
+          : (e.axes?.[effectiveRowAxis] || '—') === rk)
     );
     if (matched.length === 0) return null;
     const totalMatches = matched.reduce((s, e) => s + (e.matches || 0), 0);
@@ -391,13 +398,8 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       {subTab === 'matrix' && (
         <div className="space-y-5">
           <div className="surface-card rounded-xl p-5 space-y-4">
-            <div className="flex flex-wrap items-start justify-between gap-4">
-              <div>
-                <h2 className="text-[15.5px] font-bold">{t.analytics.pivotTitle}</h2>
-                <p className="text-[13px] text-[var(--pb-text-muted)] mt-1">
-                  {t.analytics.pivotDesc}
-                </p>
-              </div>
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <h2 className="text-[15.5px] font-bold">{t.analytics.pivotTitle}</h2>
               <div className="flex flex-wrap items-center gap-3 text-[12.5px]">
                 <label className="flex items-center gap-1.5">
                   <span className="text-[var(--pb-text-muted)]">{t.analytics.rowAxis}:</span>
@@ -458,8 +460,12 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                       <th className="py-3 px-3.5 text-right">{t.analytics.thTokens}</th>
                       <th className="py-3 px-3.5 text-right">{t.analytics.thTurns}</th>
                       <th className="py-3 px-3.5 text-right">{t.analytics.thTools}</th>
-                      <th className="py-3 px-3.5 text-right">{t.analytics.thSearchCov}</th>
-                      <th className="py-3 px-3.5 text-right">{t.analytics.thAbandon}</th>
+                      {hasNetworkMetrics && (
+                        <>
+                          <th className="py-3 px-3.5 text-right">{t.analytics.thSearchCov}</th>
+                          <th className="py-3 px-3.5 text-right">{t.analytics.thAbandon}</th>
+                        </>
+                      )}
                       {hasArenaScores && (
                         <>
                           <th className="py-3 px-3.5 text-right">{t.analytics.thElo}</th>
@@ -526,21 +532,25 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                           </td>
                           <td className="py-3.5 px-3.5 text-right">{m.avgTurns.toFixed(1)}</td>
                           <td className="py-3.5 px-3.5 text-right">{m.avgTools.toFixed(1)}</td>
-                          <td className="py-3.5 px-3.5 text-right">{m.searchCoverage.toFixed(0)}%</td>
-                          <td className="py-3.5 px-3.5 text-right">
-                            <span
-                              className={`font-bold ${
-                                m.abandonRate > 0
-                                  ? 'text-rose-700 dark:text-rose-400'
-                                  : 'text-emerald-700 dark:text-emerald-400'
-                              }`}
-                            >
-                              {m.abandonRate.toFixed(1)}%
-                            </span>
-                            {!isBase && abandonDelta !== 0 && (
-                              <DeltaPill value={abandonDelta} suffix="%" higherIsBetter={false} />
-                            )}
-                          </td>
+                          {hasNetworkMetrics && (
+                            <>
+                              <td className="py-3.5 px-3.5 text-right">{m.searchCoverage.toFixed(0)}%</td>
+                              <td className="py-3.5 px-3.5 text-right">
+                                <span
+                                  className={`font-bold ${
+                                    m.abandonRate > 0
+                                      ? 'text-rose-700 dark:text-rose-400'
+                                      : 'text-emerald-700 dark:text-emerald-400'
+                                  }`}
+                                >
+                                  {m.abandonRate.toFixed(1)}%
+                                </span>
+                                {!isBase && abandonDelta !== 0 && (
+                                  <DeltaPill value={abandonDelta} suffix="%" higherIsBetter={false} />
+                                )}
+                              </td>
+                            </>
+                          )}
                           {hasArenaScores && (() => {
                             const st = arenaStatsForRow(rk);
                             return (

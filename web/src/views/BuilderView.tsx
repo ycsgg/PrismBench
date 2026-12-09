@@ -1307,8 +1307,6 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                           }
                         };
 
-                        const visibleTags = (asset.tags ?? []).slice(0, 2);
-
                         return (
                           <div
                             key={asset.id}
@@ -1359,23 +1357,10 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                               <span className="text-[12.5px] font-semibold text-[var(--pb-text)] truncate min-w-0 flex-1">
                                 {asset.name}
                               </span>
-                              <span className="font-mono text-[10.5px] text-[var(--pb-text-muted)] truncate max-w-[125px] shrink-0">
+                              <span className="font-mono text-[10.5px] text-[var(--pb-text-muted)] truncate max-w-[165px] shrink-0">
                                 {asset.id}
                               </span>
                             </button>
-
-                            {visibleTags.map((tg) => (
-                              <span
-                                key={tg}
-                                className={`hidden sm:inline-block font-mono text-[10px] px-1.5 py-0.5 rounded shrink-0 ${
-                                  tg.toLowerCase() === 'hard'
-                                    ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
-                                    : 'bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-muted)] border border-[var(--pb-border)]'
-                                }`}
-                              >
-                                {tg}
-                              </span>
-                            ))}
 
                             {isComposableDock(pickerDock) &&
                               activeComposableCfg?.mode === 'mount_ablate' &&

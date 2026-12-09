@@ -478,10 +478,6 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               ) : effectiveViewMode === 'compact' ? (
                 filteredItems.map((asset) => {
                   const isSelected = asset.id === selectedAsset?.id;
-                  const diffTag = (asset.tags ?? []).find((tg) =>
-                    ['hard', 'medium', 'easy'].includes(tg.toLowerCase())
-                  );
-                  const primaryTag = diffTag ?? asset.tags?.[0];
                   return (
                     <button
                       key={asset.id}
@@ -503,22 +499,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                       <span className="text-[12.5px] font-semibold text-[var(--pb-text)] truncate min-w-0 flex-1">
                         {asset.name}
                       </span>
-                      <span className="font-mono text-[11px] text-[var(--pb-text-muted)] truncate max-w-[140px] shrink-0">
+                      <span className="font-mono text-[11px] text-[var(--pb-text-muted)] truncate max-w-[180px] shrink-0">
                         {asset.id}
                       </span>
-                      {primaryTag && (
-                        <span
-                          className={`font-mono text-[10px] px-1.5 py-0.5 rounded shrink-0 ${
-                            primaryTag.toLowerCase() === 'hard'
-                              ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
-                              : primaryTag.toLowerCase() === 'medium'
-                                ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
-                                : 'bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-secondary)] border border-[var(--pb-border)]'
-                          }`}
-                        >
-                          {primaryTag}
-                        </span>
-                      )}
                     </button>
                   );
                 })

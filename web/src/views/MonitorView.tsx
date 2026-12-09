@@ -360,6 +360,24 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     () => trials.reduce((s, tr) => s + (tr.cost_native ?? tr.cost_usd ?? 0), 0),
     [trials]
   );
+  const tokenTotals = useMemo(() => {
+    let input = 0;
+    let output = 0;
+    let cached = 0;
+    for (const tr of trials) {
+      input += tr.input_tokens ?? 0;
+      output += tr.output_tokens ?? 0;
+      cached += tr.cached_tokens ?? 0;
+    }
+    const total = input + output;
+    const cachePct = input > 0 ? Math.round((cached / input) * 100) : 0;
+    return { total, input, output, cached, cachePct };
+  }, [trials]);
+  const formatCompactTokens = (n: number): string => {
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+    return String(n);
+  };
   const jobCurrency =
     job?.currency ?? trials.find((tr) => tr.currency)?.currency ?? 'USD';
 
@@ -610,11 +628,30 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                   </span>
                 ))}
             </div>
-            <div className="font-mono text-[12.5px] text-[var(--pb-text-muted)]">
-              {t.monitor.totalSpend}:{' '}
-              <strong className="text-blue-700 dark:text-blue-400">
-                {formatNativeCost(totalCost, jobCurrency)}
-              </strong>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[12.5px] text-[var(--pb-text-muted)]">
+              <span
+                title={`Input: ${tokenTotals.input.toLocaleString()} | Output: ${tokenTotals.output.toLocaleString()} | Cached: ${tokenTotals.cached.toLocaleString()}`}
+              >
+                {t.monitor.totalTokens}:{' '}
+                <strong className="text-[var(--pb-text)]">
+                  {formatCompactTokens(tokenTotals.total)}
+                </strong>{' '}
+                <span className="text-[11.5px]">
+                  ({t.monitor.tokenInput} {formatCompactTokens(tokenTotals.input)} ·{' '}
+                  {t.monitor.tokenOutput} {formatCompactTokens(tokenTotals.output)} ·{' '}
+                  <span className="text-emerald-700 dark:text-emerald-400">
+                    {t.monitor.tokenCached} {formatCompactTokens(tokenTotals.cached)}
+                    {tokenTotals.input > 0 ? ` ${tokenTotals.cachePct}%` : ''}
+                  </span>
+                  )
+                </span>
+              </span>
+              <span>
+                {t.monitor.totalSpend}:{' '}
+                <strong className="text-blue-700 dark:text-blue-400">
+                  {formatNativeCost(totalCost, jobCurrency)}
+                </strong>
+              </span>
             </div>
           </div>
 
@@ -1061,13 +1098,17 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                     {t.monitor.colTokens}
                   </div>
                   <div className="font-mono font-bold mt-1">
-                    {((traceTrial.input_tokens + traceTrial.output_tokens) / 1000).toFixed(1)}k{' '}
-                    <span className="text-[11px] text-emerald-700 dark:text-emerald-400 font-normal">
-                      (
-                      {traceTrial.input_tokens > 0
-                        ? Math.round((traceTrial.cached_tokens / traceTrial.input_tokens) * 100)
-                        : 0}
-                      %)
+                    {formatCompactTokens(traceTrial.input_tokens + traceTrial.output_tokens)}{' '}
+                    <span className="text-[11px] text-[var(--pb-text-muted)] font-normal">
+                      ({t.monitor.tokenInput} {formatCompactTokens(traceTrial.input_tokens)} ·{' '}
+                      {t.monitor.tokenOutput} {formatCompactTokens(traceTrial.output_tokens)} ·{' '}
+                      <span className="text-emerald-700 dark:text-emerald-400">
+                        {t.monitor.tokenCached} {formatCompactTokens(traceTrial.cached_tokens)}
+                        {traceTrial.input_tokens > 0
+                          ? ` ${Math.round((traceTrial.cached_tokens / traceTrial.input_tokens) * 100)}%`
+                          : ''}
+                      </span>
+                      )
                     </span>
                   </div>
                 </div>

@@ -1,0 +1,589 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/store"
+)
+
+type controllableTrialRunner struct {
+	mu       sync.Mutex
+	runCount map[string]int
+	started  map[string]chan struct{}
+	release  map[string]chan struct{}
+	handler  func(ctx context.Context, trial *domain.Trial, attempt int, emit func(domain.TraceEvent)) (*TrialRunResult, error)
+}
+
+func newControllableTrialRunner(
+	handler func(ctx context.Context, trial *domain.Trial, attempt int, emit func(domain.TraceEvent)) (*TrialRunResult, error),
+) *controllableTrialRunner {
+	return &controllableTrialRunner{
+		runCount: make(map[string]int),
+		started:  make(map[string]chan struct{}),
+		release:  make(map[string]chan struct{}),
+		handler:  handler,
+	}
+}
+
+func (r *controllableTrialRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domain.Trial, emit func(domain.TraceEvent)) (*TrialRunResult, error) {
+	r.mu.Lock()
+	r.runCount[trial.ID]++
+	attempt := r.runCount[trial.ID]
+	startCh := r.started[trial.ID]
+	relCh := r.release[trial.ID]
+	r.mu.Unlock()
+
+	if startCh != nil {
+		select {
+		case <-startCh:
+		default:
+			close(startCh)
+		}
+	}
+	if relCh != nil {
+		select {
+		case <-relCh:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if r.handler != nil {
+		return r.handler(ctx, trial, attempt, emit)
+	}
+	return &TrialRunResult{
+		Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
+		Turns:        2,
+		InputTokens:  1000,
+		OutputTokens: 200,
+		CostNative:   0.01,
+		Currency:     "USD",
+		CostUSD:      0.01,
+		DurationMS:   50,
+	}, nil
+}
+
+func (r *controllableTrialRunner) count(trialID string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.runCount[trialID]
+}
+
+func newOpsTestServer(t *testing.T, workspaceDir string, runner TrialRunner) (*Server, *Scheduler, *store.Store, *store.ArtifactStore, func()) {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := store.OpenSQLite(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	art, err := store.NewArtifactStore(filepath.Join(dir, "runs"))
+	if err != nil {
+		t.Fatalf("NewArtifactStore: %v", err)
+	}
+	bus := NewEventBus()
+	if runner == nil {
+		runner = NewDryRunRunner(0)
+	}
+	sched := NewScheduler(st, art, bus, runner)
+	srv := NewServer(ServerConfig{
+		Version:      "test-ops",
+		WorkspaceDir: workspaceDir,
+		Store:        st,
+		Artifacts:    art,
+		Scheduler:    sched,
+		Bus:          bus,
+		LeaseManager: NewLeaseManager(),
+	})
+	cleanup := func() {
+		sched.Wait()
+		_ = st.Close()
+	}
+	return srv, sched, st, art, cleanup
+}
+
+func createOpsJob(t *testing.T, h http.Handler, benchmarks []string, concurrency int) (string, []domain.Trial) {
+	t.Helper()
+	payload := map[string]any{
+		"mode": "dry_run",
+		"name": "ops-test-job",
+		"spec": map[string]any{
+			"name":        "ops-test-job",
+			"concurrency": concurrency,
+			"repeats":     1,
+			"matrix": map[string][]string{
+				"model":       {"test-model"},
+				"harness":     {"test-harness"},
+				"benchmark":   benchmarks,
+				"net_profile": {"offline"},
+			},
+		},
+	}
+	raw, _ := json.Marshal(payload)
+	rec := doReq(h, http.MethodPost, "/api/v1/jobs", bytes.NewReader(raw), "application/json")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create job status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		ID     string         `json:"id"`
+		Trials []domain.Trial `json:"trials"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode create job: %v", err)
+	}
+	return resp.ID, resp.Trials
+}
+
+func TestCancelSingleTrialLeavesSiblingsRunning(t *testing.T) {
+	gate := make(chan struct{})
+	startedCh := make(chan string, 3)
+
+	runner := newControllableTrialRunner(func(ctx context.Context, trial *domain.Trial, _ int, _ func(domain.TraceEvent)) (*TrialRunResult, error) {
+		startedCh <- trial.ID
+		select {
+		case <-gate:
+			return &TrialRunResult{
+				Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
+				Turns:        2,
+				InputTokens:  500,
+				OutputTokens: 100,
+				CostNative:   0.005,
+				Currency:     "USD",
+				CostUSD:      0.005,
+				DurationMS:   40,
+			}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+
+	srv, sched, _, _, cleanup := newOpsTestServer(t, "", runner)
+	defer cleanup()
+	h := srv.Handler()
+
+	// Cancelling unknown trial returns 404
+	rec404 := doReq(h, http.MethodPost, "/api/v1/trials/tr_does_not_exist/cancel", nil, "")
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown trial, got %d", rec404.Code)
+	}
+
+	jobID, trials := createOpsJob(t, h, []string{"task-a", "task-b", "task-c"}, 3)
+	if len(trials) != 3 {
+		t.Fatalf("expected 3 trials, got %d", len(trials))
+	}
+
+	// Wait for all 3 trials to enter RunTrial concurrently
+	for i := 0; i < 3; i++ {
+		select {
+		case <-startedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for trial %d to start", i+1)
+		}
+	}
+
+	targetTrial := trials[0]
+	// Acquire a model lease for targetTrial to verify cancellation frees it
+	if _, _, err := srv.LeaseManager().Acquire(context.Background(), "test-model", 1, targetTrial.ID, 60); err != nil {
+		t.Fatalf("acquire lease: %v", err)
+	}
+	if srv.LeaseManager().ActiveCount() != 1 {
+		t.Fatalf("expected 1 active lease, got %d", srv.LeaseManager().ActiveCount())
+	}
+
+	// Cancel ONLY targetTrial
+	rec := doReq(h, http.MethodPost, "/api/v1/trials/"+targetTrial.ID+"/cancel", nil, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cancel single trial status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var cancelled domain.Trial
+	if err := json.Unmarshal(rec.Body.Bytes(), &cancelled); err != nil {
+		t.Fatalf("decode cancel trial: %v", err)
+	}
+	if cancelled.Status != domain.StatusCancelled {
+		t.Fatalf("expected status=cancelled, got %q", cancelled.Status)
+	}
+	if srv.LeaseManager().ActiveCount() != 0 {
+		t.Fatalf("expected lease released after trial cancel, active=%d", srv.LeaseManager().ActiveCount())
+	}
+
+	// Unblock sibling trials and wait for job to finish
+	close(gate)
+	sched.Wait()
+
+	recJob := doReq(h, http.MethodGet, "/api/v1/jobs/"+jobID, nil, "")
+	if recJob.Code != http.StatusOK {
+		t.Fatalf("get job status=%d", recJob.Code)
+	}
+	var jobResp struct {
+		Job    domain.Job     `json:"job"`
+		Trials []domain.Trial `json:"trials"`
+	}
+	if err := json.Unmarshal(recJob.Body.Bytes(), &jobResp); err != nil {
+		t.Fatalf("decode job: %v", err)
+	}
+	if jobResp.Job.Status != domain.StatusCompleted {
+		t.Fatalf("expected job completed after sibling trials succeeded, got %q", jobResp.Job.Status)
+	}
+	if jobResp.Job.PassedTrials != 2 || jobResp.Job.CompletedTrials != 3 || jobResp.Job.FailedTrials != 0 {
+		t.Fatalf("unexpected job summary: completed=%d passed=%d failed=%d",
+			jobResp.Job.CompletedTrials, jobResp.Job.PassedTrials, jobResp.Job.FailedTrials)
+	}
+
+	statusByID := map[string]string{}
+	for _, tr := range jobResp.Trials {
+		statusByID[tr.ID] = tr.Status
+	}
+	if statusByID[trials[0].ID] != domain.StatusCancelled {
+		t.Fatalf("expected trial 0 cancelled, got %q", statusByID[trials[0].ID])
+	}
+	if statusByID[trials[1].ID] != domain.StatusCompleted || statusByID[trials[2].ID] != domain.StatusCompleted {
+		t.Fatalf("expected sibling trials completed, got %+v", statusByID)
+	}
+}
+
+func TestRetryFailedTrialsPreservesPassedAndRerunsFailures(t *testing.T) {
+	blockCh := make(chan struct{})
+	firstStart := make(chan struct{}, 3)
+
+	runner := newControllableTrialRunner(func(ctx context.Context, trial *domain.Trial, attempt int, _ func(domain.TraceEvent)) (*TrialRunResult, error) {
+		bench := trial.Axes[domain.AssetKindBenchmark]
+		if attempt == 1 {
+			firstStart <- struct{}{}
+			select {
+			case <-blockCh:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		switch bench {
+		case "task-pass":
+			return &TrialRunResult{
+				Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
+				Turns:        3,
+				InputTokens:  1200,
+				OutputTokens: 300,
+				CostNative:   0.02,
+				Currency:     "USD",
+				CostUSD:      0.02,
+				DurationMS:   100,
+			}, nil
+		case "task-fail":
+			if attempt == 1 {
+				return nil, errors.New("transient docker error")
+			}
+			return &TrialRunResult{
+				Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
+				Turns:        4,
+				InputTokens:  1500,
+				OutputTokens: 400,
+				CostNative:   0.03,
+				Currency:     "USD",
+				CostUSD:      0.03,
+				DurationMS:   120,
+			}, nil
+		case "task-timeout":
+			if attempt == 1 {
+				return &TrialRunResult{
+					Reward:       &domain.Reward{Passed: false, Score: 0.0, Status: "timeout", GradedAt: time.Now().UTC()},
+					Turns:        10,
+					InputTokens:  5000,
+					OutputTokens: 500,
+					CostNative:   0.05,
+					Currency:     "USD",
+					CostUSD:      0.05,
+					DurationMS:   500,
+				}, nil
+			}
+			return &TrialRunResult{
+				Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
+				Turns:        2,
+				InputTokens:  900,
+				OutputTokens: 200,
+				CostNative:   0.01,
+				Currency:     "USD",
+				CostUSD:      0.01,
+				DurationMS:   80,
+			}, nil
+		default:
+			return nil, errors.New("unexpected benchmark")
+		}
+	})
+
+	srv, sched, _, _, cleanup := newOpsTestServer(t, "", runner)
+	defer cleanup()
+	h := srv.Handler()
+
+	jobID, trials := createOpsJob(t, h, []string{"task-pass", "task-fail", "task-timeout"}, 3)
+	trialByBench := map[string]domain.Trial{}
+	for _, tr := range trials {
+		trialByBench[tr.Axes[domain.AssetKindBenchmark]] = tr
+	}
+
+	// Wait until all 3 trials are running
+	for i := 0; i < 3; i++ {
+		select {
+		case <-firstStart:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for initial trials to start")
+		}
+	}
+
+	// Retry while job is running must return 409 Conflict
+	rec409 := doReq(h, http.MethodPost, "/api/v1/jobs/"+jobID+"/retry-failed", nil, "")
+	if rec409.Code != http.StatusConflict {
+		t.Fatalf("expected 409 while job running, got %d body=%s", rec409.Code, rec409.Body.String())
+	}
+
+	// Let attempt 1 finish
+	close(blockCh)
+	sched.Wait()
+
+	// Retry failed/cancelled ONLY (default include_timeout=false)
+	recRetry1 := doReq(h, http.MethodPost, "/api/v1/jobs/"+jobID+"/retry-failed", strings.NewReader(`{}`), "application/json")
+	if recRetry1.Code != http.StatusOK {
+		t.Fatalf("retry-failed status=%d body=%s", recRetry1.Code, recRetry1.Body.String())
+	}
+	var retryResp1 struct {
+		Job             domain.Job `json:"job"`
+		RetriedTrialIDs []string   `json:"retried_trial_ids"`
+	}
+	if err := json.Unmarshal(recRetry1.Body.Bytes(), &retryResp1); err != nil {
+		t.Fatalf("decode retry resp: %v", err)
+	}
+	if len(retryResp1.RetriedTrialIDs) != 1 || retryResp1.RetriedTrialIDs[0] != trialByBench["task-fail"].ID {
+		t.Fatalf("expected only task-fail retried, got %v", retryResp1.RetriedTrialIDs)
+	}
+	sched.Wait()
+
+	// Verify task-pass was NOT re-executed and task-fail now passed
+	if runner.count(trialByBench["task-pass"].ID) != 1 {
+		t.Fatalf("passed trial should not have been re-run, count=%d", runner.count(trialByBench["task-pass"].ID))
+	}
+	if runner.count(trialByBench["task-fail"].ID) != 2 {
+		t.Fatalf("failed trial should have run twice, count=%d", runner.count(trialByBench["task-fail"].ID))
+	}
+	if runner.count(trialByBench["task-timeout"].ID) != 1 {
+		t.Fatalf("timeout trial should not have re-run with include_timeout=false, count=%d", runner.count(trialByBench["task-timeout"].ID))
+	}
+
+	// Now retry with include_timeout=true -> should pick up task-timeout and pass it
+	recRetry2 := doReq(h, http.MethodPost, "/api/v1/jobs/"+jobID+"/retry-failed", strings.NewReader(`{"include_timeout":true}`), "application/json")
+	if recRetry2.Code != http.StatusOK {
+		t.Fatalf("retry include_timeout status=%d body=%s", recRetry2.Code, recRetry2.Body.String())
+	}
+	var retryResp2 struct {
+		Job             domain.Job `json:"job"`
+		RetriedTrialIDs []string   `json:"retried_trial_ids"`
+	}
+	_ = json.Unmarshal(recRetry2.Body.Bytes(), &retryResp2)
+	if len(retryResp2.RetriedTrialIDs) != 1 || retryResp2.RetriedTrialIDs[0] != trialByBench["task-timeout"].ID {
+		t.Fatalf("expected only task-timeout retried, got %v", retryResp2.RetriedTrialIDs)
+	}
+	sched.Wait()
+
+	// Verify final job summary: all 3 passed, 0 failed!
+	recJob := doReq(h, http.MethodGet, "/api/v1/jobs/"+jobID, nil, "")
+	var jobResp struct {
+		Job domain.Job `json:"job"`
+	}
+	_ = json.Unmarshal(recJob.Body.Bytes(), &jobResp)
+	if jobResp.Job.Status != domain.StatusCompleted || jobResp.Job.PassedTrials != 3 || jobResp.Job.FailedTrials != 0 {
+		t.Fatalf("expected 3/3 passed after retries, got status=%s passed=%d failed=%d",
+			jobResp.Job.Status, jobResp.Job.PassedTrials, jobResp.Job.FailedTrials)
+	}
+
+	// Calling retry-failed again with no eligible trials returns 400
+	rec400 := doReq(h, http.MethodPost, "/api/v1/jobs/"+jobID+"/retry-failed", nil, "")
+	if rec400.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when no eligible trials, got %d body=%s", rec400.Code, rec400.Body.String())
+	}
+
+	// Explicit trial_ids can retry a specific trial
+	explicitBody, _ := json.Marshal(map[string]any{"trial_ids": []string{trialByBench["task-pass"].ID}})
+	recExplicit := doReq(h, http.MethodPost, "/api/v1/jobs/"+jobID+"/retry-failed", bytes.NewReader(explicitBody), "application/json")
+	if recExplicit.Code != http.StatusOK {
+		t.Fatalf("explicit trial_ids retry status=%d body=%s", recExplicit.Code, recExplicit.Body.String())
+	}
+	sched.Wait()
+	if runner.count(trialByBench["task-pass"].ID) != 2 {
+		t.Fatalf("expected explicit trial_id to re-run, count=%d", runner.count(trialByBench["task-pass"].ID))
+	}
+}
+
+func TestDeleteJobConflictForceAndCascadeCleanup(t *testing.T) {
+	started := make(chan struct{}, 2)
+	runner := newControllableTrialRunner(func(ctx context.Context, _ *domain.Trial, _ int, _ func(domain.TraceEvent)) (*TrialRunResult, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+
+	srv, sched, st, art, cleanup := newOpsTestServer(t, "", runner)
+	defer cleanup()
+	h := srv.Handler()
+
+	// 1. Running job: DELETE without ?force=true -> 409 Conflict
+	runningJobID, runningTrials := createOpsJob(t, h, []string{"task-1"}, 1)
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for running job to start")
+	}
+
+	rec409 := doReq(h, http.MethodDelete, "/api/v1/jobs/"+runningJobID, nil, "")
+	if rec409.Code != http.StatusConflict {
+		t.Fatalf("expected 409 deleting running job, got %d body=%s", rec409.Code, rec409.Body.String())
+	}
+
+	// Seed dependent rows (deliverable, observation, comparison) and disk dir
+	ctx := context.Background()
+	passed := true
+	score := 1.0
+	if err := st.CreateDeliverable(ctx, &domain.Deliverable{
+		TrialID: runningTrials[0].ID, JobID: runningJobID, Name: "report.md", Kind: "report", Path: "report.md",
+	}); err != nil {
+		t.Fatalf("CreateDeliverable: %v", err)
+	}
+	if err := st.CreateObservation(ctx, &domain.Observation{
+		TrialID: runningTrials[0].ID, JobID: runningJobID, Source: "human", JudgeID: "tester", Passed: &passed, Score: &score,
+	}); err != nil {
+		t.Fatalf("CreateObservation: %v", err)
+	}
+	if err := st.CreateComparison(ctx, &domain.Comparison{
+		JobID: runningJobID, TaskID: "task-1", TrialAID: runningTrials[0].ID, TrialBID: runningTrials[0].ID, Winner: "tie",
+	}); err != nil {
+		t.Fatalf("CreateComparison: %v", err)
+	}
+
+	runDir := art.JobDir(runningJobID)
+	if _, err := os.Stat(runDir); err != nil {
+		t.Fatalf("expected run dir %s to exist before delete: %v", runDir, err)
+	}
+
+	// 2. DELETE with ?force=true -> cancels, cleans SQLite cascade, removes disk dir
+	recForce := doReq(h, http.MethodDelete, "/api/v1/jobs/"+runningJobID+"?force=true", nil, "")
+	if recForce.Code != http.StatusOK {
+		t.Fatalf("force delete status=%d body=%s", recForce.Code, recForce.Body.String())
+	}
+	var delResp struct {
+		Deleted bool   `json:"deleted"`
+		ID      string `json:"id"`
+	}
+	if err := json.Unmarshal(recForce.Body.Bytes(), &delResp); err != nil {
+		t.Fatalf("decode delete resp: %v", err)
+	}
+	if !delResp.Deleted || delResp.ID != runningJobID {
+		t.Fatalf("unexpected delete response: %+v", delResp)
+	}
+
+	sched.Wait()
+
+	// Verify job & dependent rows are gone
+	if got, _ := st.GetJob(ctx, runningJobID); got != nil {
+		t.Fatalf("expected job deleted from sqlite")
+	}
+	if trials, _ := st.ListTrialsByJob(ctx, runningJobID); len(trials) != 0 {
+		t.Fatalf("expected 0 trials remaining, got %d", len(trials))
+	}
+	if dlvs, _ := st.ListDeliverablesByTrial(ctx, runningTrials[0].ID); len(dlvs) != 0 {
+		t.Fatalf("expected 0 deliverables remaining, got %d", len(dlvs))
+	}
+	if obs, _ := st.ListObservationsByTrial(ctx, runningTrials[0].ID); len(obs) != 0 {
+		t.Fatalf("expected 0 observations remaining, got %d", len(obs))
+	}
+	if cmps, _ := st.ListComparisonsByJob(ctx, runningJobID); len(cmps) != 0 {
+		t.Fatalf("expected 0 comparisons remaining, got %d", len(cmps))
+	}
+	if _, err := os.Stat(runDir); !os.IsNotExist(err) {
+		t.Fatalf("expected run dir %s removed from disk, stat err=%v", runDir, err)
+	}
+
+	// 3. Deleting again returns 404
+	rec404 := doReq(h, http.MethodDelete, "/api/v1/jobs/"+runningJobID, nil, "")
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 deleting already-deleted job, got %d", rec404.Code)
+	}
+}
+
+func TestHotSyncWorkspaceAssets(t *testing.T) {
+	ws := t.TempDir()
+	modelsDir := filepath.Join(ws, "adapters", "models")
+	promptsDir := filepath.Join(ws, "adapters", "prompts")
+	taskDir := filepath.Join(ws, "examples", "tasks", "hot-task-01")
+	for _, d := range []string{modelsDir, promptsDir, taskDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	modelYAML := "id: hot-model-01\nkind: model\nname: Hot Model\nspec:\n  provider: magpie\n"
+	if err := os.WriteFile(filepath.Join(modelsDir, "hot-model-01.yaml"), []byte(modelYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	taskTOML := "[metadata]\nid = \"hot-task-01\"\nname = \"Hot Task 01\"\ndifficulty = \"easy\"\n"
+	if err := os.WriteFile(filepath.Join(taskDir, "task.toml"), []byte(taskTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, _, _, _, cleanup := newOpsTestServer(t, ws, nil)
+	defer cleanup()
+	h := srv.Handler()
+
+	// Sync #1: picks up 1 YAML asset + 1 Harbor task
+	rec1 := doReq(h, http.MethodPost, "/api/v1/assets/sync", nil, "")
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("sync #1 status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	var sum1 struct {
+		AssetsLoaded int      `json:"assets_loaded"`
+		TasksLoaded  int      `json:"tasks_loaded"`
+		Warnings     []string `json:"warnings"`
+	}
+	if err := json.Unmarshal(rec1.Body.Bytes(), &sum1); err != nil {
+		t.Fatalf("decode sync #1: %v", err)
+	}
+	if sum1.AssetsLoaded != 1 || sum1.TasksLoaded != 1 {
+		t.Fatalf("expected 1 asset + 1 task, got %+v", sum1)
+	}
+	if sum1.Warnings == nil {
+		t.Fatalf("expected non-nil warnings slice in JSON")
+	}
+
+	if rec := doReq(h, http.MethodGet, "/api/v1/assets/model/hot-model-01", nil, ""); rec.Code != http.StatusOK {
+		t.Fatalf("expected hot-model-01 synced, got %d", rec.Code)
+	}
+	if rec := doReq(h, http.MethodGet, "/api/v1/assets/benchmark/hot-task-01", nil, ""); rec.Code != http.StatusOK {
+		t.Fatalf("expected hot-task-01 synced, got %d", rec.Code)
+	}
+
+	// Add a new prompt YAML live on disk and hot-sync again without restarting server
+	promptYAML := "id: hot-prompt-01\nkind: prompt\nname: Hot Prompt\nspec:\n  strategy: append\n  content: Stay focused.\n"
+	if err := os.WriteFile(filepath.Join(promptsDir, "hot-prompt-01.yaml"), []byte(promptYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rec2 := doReq(h, http.MethodPost, "/api/v1/assets/sync", nil, "")
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("sync #2 status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	var sum2 struct {
+		AssetsLoaded int `json:"assets_loaded"`
+		TasksLoaded  int `json:"tasks_loaded"`
+	}
+	_ = json.Unmarshal(rec2.Body.Bytes(), &sum2)
+	if sum2.AssetsLoaded != 2 || sum2.TasksLoaded != 1 {
+		t.Fatalf("expected 2 assets + 1 task on sync #2, got %+v", sum2)
+	}
+	if rec := doReq(h, http.MethodGet, "/api/v1/assets/prompt/hot-prompt-01", nil, ""); rec.Code != http.StatusOK {
+		t.Fatalf("expected hot-prompt-01 available immediately after hot-sync, got %d", rec.Code)
+	}
+}

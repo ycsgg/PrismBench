@@ -13,6 +13,9 @@ func TestLoadAndRenderDeclarativeHarnesses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFile claude-code: %v", err)
 	}
+	if claude.Spec.ContextProjection.MCPConfigFormat != "claude_json" {
+		t.Fatalf("expected claude-code mcp_config_format=claude_json, got %q", claude.Spec.ContextProjection.MCPConfigFormat)
+	}
 
 	inv, err := claude.Render(RenderContext{
 		JobID:       "job_1",
@@ -41,6 +44,9 @@ func TestLoadAndRenderDeclarativeHarnesses(t *testing.T) {
 	codex, err := LoadFile(codexPath)
 	if err != nil {
 		t.Fatalf("LoadFile codex-cli: %v", err)
+	}
+	if codex.Spec.ContextProjection.MCPConfigFormat != "codex_toml" {
+		t.Fatalf("expected codex-cli mcp_config_format=codex_toml, got %q", codex.Spec.ContextProjection.MCPConfigFormat)
 	}
 	inv2, err := codex.Render(RenderContext{
 		JobID:               "job_1",

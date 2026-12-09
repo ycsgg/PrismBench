@@ -1,0 +1,9 @@
+id: tooldock-mcp
+kind: mcp
+name: ToolDock MCP Bridge
+description: Exposes ToolDock's isolated container tools as MCP tools over stdio via toolbus-mcp for pure CLI-vs-MCP ablation.
+tags: ["mcp", "tooldock", "stdio", "ablation"]
+spec:
+  transport: tooldock_mcp
+  socket: /run/toolbus
+  catalog: /opt/tool-shims/catalog.json

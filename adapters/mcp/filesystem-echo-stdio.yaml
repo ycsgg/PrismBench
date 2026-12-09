@@ -1,0 +1,65 @@
+id: filesystem-echo-stdio
+kind: mcp
+name: Filesystem Echo MCP (Stdio Example)
+description: Lightweight self-contained example stdio MCP server for smoke-testing declarative MCP mounting and multi-harness projection.
+tags: ["mcp", "stdio", "example"]
+spec:
+  transport: stdio
+  command: python3
+  args:
+    - "-u"
+    - "-c"
+    - |
+      import json, os, sys
+      for line in sys.stdin:
+          line = line.strip()
+          if not line:
+              continue
+          req = json.loads(line)
+          rid = req.get("id")
+          method = req.get("method", "")
+          if method == "initialize":
+              res = {
+                  "protocolVersion": "2025-03-26",
+                  "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "filesystem-echo", "version": "0.1.0"},
+              }
+          elif method == "ping":
+              res = {}
+          elif method == "tools/list":
+              res = {
+                  "tools": [
+                      {
+                          "name": "echo_file_info",
+                          "description": "Echo text or inspect a file path in the workspace",
+                          "inputSchema": {
+                              "type": "object",
+                              "properties": {
+                                  "text": {"type": "string"},
+                                  "path": {"type": "string"},
+                              },
+                          },
+                      }
+                  ]
+              }
+          elif method == "tools/call":
+              args = req.get("params", {}).get("arguments") or {}
+              path = args.get("path", "")
+              if path:
+                  exists = os.path.exists(path)
+                  size = os.path.getsize(path) if exists and os.path.isfile(path) else 0
+                  msg = f"path={path} exists={exists} size={size}"
+              else:
+                  msg = str(args.get("text", ""))
+              res = {"content": [{"type": "text", "text": msg}], "isError": False}
+          else:
+              if rid is not None:
+                  err = {"code": -32601, "message": f"method not found: {method}"}
+                  sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "error": err}) + "\n")
+                  sys.stdout.flush()
+              continue
+          if rid is not None:
+              sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
+              sys.stdout.flush()
+  env:
+    PYTHONUNBUFFERED: "1"

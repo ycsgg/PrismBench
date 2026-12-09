@@ -1111,3 +1111,262 @@ func TestBuildGatewayConfigMaxConcurrencyAndLoopbackRewrite(t *testing.T) {
 		t.Fatalf("expected remote URL untouched, got %q", got)
 	}
 }
+
+func TestDockerTrialRunnerMCPProjectionMultiHarnessAndToolDockBridge(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.OpenSQLite(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	art, err := store.NewArtifactStore(filepath.Join(dir, "runs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Prepare fake ToolDock out_dir with catalog.json + fake toolbus-mcp binary.
+	tdOutDir := filepath.Join(dir, "td-out")
+	_ = os.MkdirAll(tdOutDir, 0o755)
+	_ = os.WriteFile(filepath.Join(tdOutDir, "catalog.json"), []byte(`{"tools":[{"name":"jq","pod":"data","summary":"JSON tool"}]}`), 0o644)
+	fakeMCPBin := filepath.Join(dir, "toolbus-mcp-linux")
+	_ = os.WriteFile(fakeMCPBin, []byte("#!/bin/sh\n"), 0o755)
+
+	ctx := context.Background()
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID:   "deepseek-flash",
+		Kind: domain.AssetKindModel,
+		Spec: map[string]any{
+			"provider":          "magpie",
+			"upstream_protocol": "openai_chat",
+			"base_url":          "http://host.docker.internal:3425/v1",
+			"api_key":           "magpie",
+			"upstream_model":    "dpsk-modelhub/deepseek-flash",
+		},
+	})
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID:   "shared-td",
+		Kind: domain.AssetKindToolset,
+		Spec: map[string]any{
+			"project": "shared-pool",
+			"out_dir": tdOutDir,
+		},
+	})
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID:   "tooldock-mcp",
+		Kind: "mcp",
+		Spec: map[string]any{
+			"transport": "tooldock_mcp",
+			"socket":    "/run/toolbus",
+			"catalog":   "/opt/tool-shims/catalog.json",
+		},
+	})
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID:   "filesystem-echo-stdio",
+		Kind: "mcp",
+		Spec: map[string]any{
+			"transport": "stdio",
+			"command":   "python3",
+			"args":      []any{"-u", "-c", "pass"},
+			"env":       map[string]any{"PYTHONUNBUFFERED": "1"},
+		},
+	})
+
+	// Register Codex, Claude Code, and Lancer harnesses.
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID:   "codex-cli",
+		Kind: domain.AssetKindHarness,
+		Spec: map[string]any{
+			"image": "tooldock/real-harness-codex:local",
+			"model_binding": map[string]any{
+				"protocol":        "openai_responses",
+				"base_url_env":    "OPENAI_BASE_URL",
+				"api_key_env":     "CODEX_API_KEY",
+				"model_env":       "OPENAI_MODEL",
+				"config_path":     "/root/.codex/config.toml",
+				"config_template": "model = \"{{slot.primary}}\"\nmodel_provider = \"prism_gateway\"\n",
+			},
+			"context_projection": map[string]any{
+				"mcp_config_path":   "/root/.codex/config.toml",
+				"mcp_config_format": "codex_toml",
+			},
+			"invoke_cmd": []any{"codex", "exec", "{{instruction}}"},
+		},
+	})
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID:   "claude-code",
+		Kind: domain.AssetKindHarness,
+		Spec: map[string]any{
+			"image": "prismbench/harness-claude-code:v0",
+			"model_binding": map[string]any{
+				"protocol":     "anthropic_messages",
+				"base_url_env": "ANTHROPIC_BASE_URL",
+				"api_key_env":  "ANTHROPIC_API_KEY",
+				"model_env":    "ANTHROPIC_MODEL",
+			},
+			"context_projection": map[string]any{
+				"mcp_config_path":   "/root/.claude/mcp.json",
+				"mcp_config_format": "claude_json",
+			},
+			"invoke_cmd": []any{"claude", "--print", "{{instruction}}"},
+		},
+	})
+	_ = st.UpsertAsset(ctx, &domain.Asset{
+		ID:   "lancer",
+		Kind: domain.AssetKindHarness,
+		Spec: map[string]any{
+			"image": "prismbench/harness-lancer:local",
+			"model_binding": map[string]any{
+				"protocol":        "openai_chat",
+				"base_url_env":    "OPENAI_BASE_URL",
+				"api_key_env":     "OPENAI_API_KEY",
+				"model_env":       "OPENAI_MODEL",
+				"config_path":     "/etc/prism-lancer/config.json",
+				"config_template": `{"providers":{"prism-gateway":{"base_url":"{{base_url}}"}},"lancer":{"cwd":"/workspace"},"mcp":{"servers":{}}}`,
+			},
+			"invoke_cmd": []any{"prism-lancer-run", "--config", "/etc/prism-lancer/config.json", "{{instruction}}"},
+		},
+	})
+
+	healthClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"status":"ok"}`))}, nil
+		}),
+	}
+
+	// 1. Codex CLI with composable [tooldock-mcp, filesystem-echo-stdio] + ToolDock attached
+	fxCodex := &fakeDockerExec{}
+	runnerCodex := NewDockerTrialRunner(DockerRunnerConfig{
+		Store:               st,
+		Artifacts:           art,
+		DataDir:             dir,
+		WorkspaceDir:        dir,
+		Docker:              docker.NewClientWithExecutor(fxCodex),
+		ToolBusMCPBin:       fakeMCPBin,
+		SidecarReadyTimeout: 2 * time.Second,
+		HealthCheckClient:   healthClient,
+	})
+	codexTrialDir := art.TrialDir("job_mcp", "tr_codex_mcp")
+	if _, err := runnerCodex.RunTrial(ctx, &domain.Job{ID: "job_mcp"}, &domain.Trial{
+		ID:          "tr_codex_mcp",
+		JobID:       "job_mcp",
+		ArtifactDir: codexTrialDir,
+		Axes: map[string]string{
+			domain.AssetKindModel:      "deepseek-flash",
+			domain.AssetKindHarness:    "codex-cli",
+			domain.AssetKindToolset:    "shared-td",
+			domain.AssetKindNetProfile: "offline",
+		},
+		Mounted: map[string][]string{
+			"mcp": {"tooldock-mcp", "filesystem-echo-stdio"},
+		},
+	}, nil); err != nil {
+		t.Fatalf("RunTrial codex MCP: %v", err)
+	}
+
+	codexCfgBytes, err := os.ReadFile(filepath.Join(codexTrialDir, "configs", "harness-model.conf"))
+	if err != nil {
+		t.Fatalf("read merged codex config.toml: %v", err)
+	}
+	codexCfg := string(codexCfgBytes)
+	for _, want := range []string{
+		`model = "slot/primary"`,
+		`[mcp_servers.tooldock-mcp]`,
+		`command = "/opt/prism-mcp/bin/toolbus-mcp"`,
+		`[mcp_servers.filesystem-echo-stdio]`,
+		`command = "python3"`,
+	} {
+		if !strings.Contains(codexCfg, want) {
+			t.Fatalf("merged codex config.toml missing %q:\n%s", want, codexCfg)
+		}
+	}
+	var sawToolBusBinMount, sawCatalogMount, sawCodexCfgMount bool
+	for _, call := range fxCodex.calls {
+		joined := strings.Join(call, " ")
+		if call[0] == "run" && strings.Contains(joined, "prism-tr_codex_mcp-harness") {
+			if strings.Contains(joined, fakeMCPBin+":/opt/prism-mcp/bin/toolbus-mcp:ro") {
+				sawToolBusBinMount = true
+			}
+			if strings.Contains(joined, "catalog.json:/opt/tool-shims/catalog.json:ro") {
+				sawCatalogMount = true
+			}
+			if strings.Contains(joined, "harness-model.conf:/run/prism-harness-home/.codex/config.toml:ro") {
+				sawCodexCfgMount = true
+			}
+		}
+	}
+	if !sawToolBusBinMount || !sawCatalogMount || !sawCodexCfgMount {
+		t.Fatalf("missing codex MCP mounts: bin=%v cat=%v cfg=%v", sawToolBusBinMount, sawCatalogMount, sawCodexCfgMount)
+	}
+
+	// 2. Claude Code with sweep.mcp (Axes["mcp"]) -> standalone mcp.json mount
+	fxClaude := &fakeDockerExec{}
+	runnerClaude := NewDockerTrialRunner(DockerRunnerConfig{
+		Store:               st,
+		Artifacts:           art,
+		DataDir:             dir,
+		WorkspaceDir:        dir,
+		Docker:              docker.NewClientWithExecutor(fxClaude),
+		SidecarReadyTimeout: 2 * time.Second,
+		HealthCheckClient:   healthClient,
+	})
+	claudeTrialDir := art.TrialDir("job_mcp", "tr_claude_mcp")
+	if _, err := runnerClaude.RunTrial(ctx, &domain.Job{ID: "job_mcp"}, &domain.Trial{
+		ID:          "tr_claude_mcp",
+		JobID:       "job_mcp",
+		ArtifactDir: claudeTrialDir,
+		Axes: map[string]string{
+			domain.AssetKindModel:      "deepseek-flash",
+			domain.AssetKindHarness:    "claude-code",
+			domain.AssetKindNetProfile: "offline",
+			"mcp":                      "filesystem-echo-stdio",
+		},
+	}, nil); err != nil {
+		t.Fatalf("RunTrial claude MCP: %v", err)
+	}
+	sawClaudeMCPMount := false
+	for _, call := range fxClaude.calls {
+		joined := strings.Join(call, " ")
+		if call[0] == "run" && strings.Contains(joined, "prism-tr_claude_mcp-harness") &&
+			strings.Contains(joined, "mcp.json:/run/prism-harness-home/.claude/mcp.json:ro") {
+			sawClaudeMCPMount = true
+		}
+	}
+	if !sawClaudeMCPMount {
+		t.Fatalf("expected Claude standalone mcp.json mounted read-only")
+	}
+
+	// 3. Lancer with Mounted["mcp"] -> merged into /etc/prism-lancer/config.json under mcp.servers
+	fxLancer := &fakeDockerExec{}
+	runnerLancer := NewDockerTrialRunner(DockerRunnerConfig{
+		Store:               st,
+		Artifacts:           art,
+		DataDir:             dir,
+		WorkspaceDir:        dir,
+		Docker:              docker.NewClientWithExecutor(fxLancer),
+		SidecarReadyTimeout: 2 * time.Second,
+		HealthCheckClient:   healthClient,
+	})
+	lancerTrialDir := art.TrialDir("job_mcp", "tr_lancer_mcp")
+	if _, err := runnerLancer.RunTrial(ctx, &domain.Job{ID: "job_mcp"}, &domain.Trial{
+		ID:          "tr_lancer_mcp",
+		JobID:       "job_mcp",
+		ArtifactDir: lancerTrialDir,
+		Axes: map[string]string{
+			domain.AssetKindModel:      "deepseek-flash",
+			domain.AssetKindHarness:    "lancer",
+			domain.AssetKindNetProfile: "offline",
+		},
+		Mounted: map[string][]string{
+			"mcp": {"filesystem-echo-stdio"},
+		},
+	}, nil); err != nil {
+		t.Fatalf("RunTrial lancer MCP: %v", err)
+	}
+	lancerCfgBytes, err := os.ReadFile(filepath.Join(lancerTrialDir, "configs", "harness-model.conf"))
+	if err != nil {
+		t.Fatalf("read merged lancer config.json: %v", err)
+	}
+	if !strings.Contains(string(lancerCfgBytes), `"filesystem-echo-stdio"`) || !strings.Contains(string(lancerCfgBytes), `"prism-gateway"`) {
+		t.Fatalf("expected Lancer config.json to preserve providers and inject mcp.servers, got:\n%s", string(lancerCfgBytes))
+	}
+}

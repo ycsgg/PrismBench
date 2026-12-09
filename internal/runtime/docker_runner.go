@@ -15,6 +15,7 @@ import (
 	"github.com/prismbench/prismbench/internal/runtime/contextdock"
 	"github.com/prismbench/prismbench/internal/runtime/docker"
 	"github.com/prismbench/prismbench/internal/runtime/harness"
+	"github.com/prismbench/prismbench/internal/runtime/mcpdock"
 	"github.com/prismbench/prismbench/internal/runtime/tooldock"
 	"github.com/prismbench/prismbench/internal/store"
 	"github.com/prismbench/prismbench/internal/telemetry"
@@ -37,6 +38,7 @@ type DockerRunnerConfig struct {
 	NetDockImage        string
 	ToolDockBin         string
 	ToolDockStack       string
+	ToolBusMCPBin       string
 	SidecarReadyTimeout time.Duration
 	DefaultWallTimeout  time.Duration
 	HealthCheckClient   *http.Client
@@ -58,6 +60,7 @@ type DockerTrialRunner struct {
 	docker              *docker.Client
 	tooldock            *tooldock.Manager
 	benchdock           *benchdock.Manager
+	toolBusMCPBin       string
 	gatewayImage        string
 	netDockImage        string
 	sidecarReadyTimeout time.Duration
@@ -106,6 +109,7 @@ func NewDockerTrialRunner(cfg DockerRunnerConfig) *DockerTrialRunner {
 			Docker:           cli,
 		}),
 		benchdock:           benchdock.NewManager(cli, cfg.WorkspaceDir),
+		toolBusMCPBin:       cfg.ToolBusMCPBin,
 		gatewayImage:        gwImg,
 		netDockImage:        ndImg,
 		sidecarReadyTimeout: readyTimeout,
@@ -130,8 +134,8 @@ func (r *DockerTrialRunner) RunTrial(
 ) (*api.TrialRunResult, error) {
 	startTime := time.Now()
 
-	// 1. Resolve declarative assets (including multi-model slots, stacked toolsets & contexts) from Store.
-	slotModels, slotModelIDs, harnessAsset, promptAssets, contextAssets, toolsetAssets, netAsset, benchAsset, err := r.resolveAssets(ctx, trial)
+	// 1. Resolve declarative assets (including multi-model slots, stacked toolsets, contexts & MCP servers) from Store.
+	slotModels, slotModelIDs, harnessAsset, promptAssets, contextAssets, toolsetAssets, mcpAssets, netAsset, benchAsset, err := r.resolveAssets(ctx, trial)
 	if err != nil {
 		return nil, err
 	}
@@ -490,6 +494,32 @@ func (r *DockerTrialRunner) RunTrial(
 		return nil, fmt.Errorf("render harness invocation: %w", err)
 	}
 
+	// 8b. MCPDock projection: resolve composable MCP servers, bind-mount toolbus-mcp when ToolDock is attached,
+	// and project or merge into the Harness's native MCP config (claude_json / codex_toml / lancer_json).
+	if len(mcpAssets) > 0 {
+		mcpProj, err := mcpdock.Prepare(mcpdock.PrepareOptions{
+			TrialDir:        absTrialDir,
+			TrialID:         trial.ID,
+			WorkspaceDir:    r.workspaceDir,
+			MCPAssets:       mcpAssets,
+			Adapter:         adapter,
+			ToolDockActive:  toolDockActive,
+			ToolDockCatalog: catalogPath,
+			ToolBusMCPBin:   r.toolBusMCPBin,
+			ExistingConfig:  inv.ConfigFile,
+			IsolatedHomeDir: harness.DefaultIsolatedHomeDir,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("mcpdock prepare: %w", err)
+		}
+		if mcpProj.MergedIntoBase && inv.ConfigFile != nil {
+			inv.ConfigFile.Content = mcpProj.MergedContent
+		}
+		if len(mcpProj.Mounts) > 0 {
+			harnessMounts = append(harnessMounts, mcpProj.Mounts...)
+		}
+	}
+
 	if useModeB {
 		// Mount read-only Harness OCI image layer (`--mount type=image,...,readonly`)
 		harnessMounts = append(harnessMounts, docker.Mount{
@@ -749,12 +779,13 @@ func (r *DockerTrialRunner) resolveAssets(ctx context.Context, trial *domain.Tri
 	promptAssets []*domain.Asset,
 	contextAssets []*domain.Asset,
 	toolsetAssets []*domain.Asset,
+	mcpAssets []*domain.Asset,
 	netAsset *domain.Asset,
 	benchAsset *domain.Asset,
 	err error,
 ) {
 	if r.store == nil {
-		return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("docker runner requires non-nil store")
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("docker runner requires non-nil store")
 	}
 
 	slotModels = map[string]*domain.Asset{}
@@ -782,14 +813,14 @@ func (r *DockerTrialRunner) resolveAssets(ctx context.Context, trial *domain.Tri
 
 	harnessID := trial.Axes[domain.AssetKindHarness]
 	if harnessID == "" {
-		return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("trial %s missing harness axis", trial.ID)
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("trial %s missing harness axis", trial.ID)
 	}
 	harnessAsset, err = r.store.GetAsset(ctx, domain.AssetKindHarness, harnessID)
 	if err != nil {
-		return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("lookup harness %q: %w", harnessID, err)
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("lookup harness %q: %w", harnessID, err)
 	}
 	if harnessAsset == nil {
-		return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("harness asset %q not found in registry", harnessID)
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("harness asset %q not found in registry", harnessID)
 	}
 
 	// Stacked prompts (v0.2 compose Mounted["prompt"] or v0.1 single Axes["prompt"])
@@ -841,6 +872,26 @@ func (r *DockerTrialRunner) resolveAssets(ctx context.Context, trial *domain.Tri
 		}
 	}
 
+	// Stacked MCP servers (v0.2 compose Mounted["mcp"|"mcp_servers"] or sweep Axes["mcp"|"mcp_servers"])
+	mcpIDs := trial.Mounted[mcpdock.AssetKindMCP]
+	if len(mcpIDs) == 0 {
+		mcpIDs = trial.Mounted["mcp_servers"]
+	}
+	if len(mcpIDs) == 0 {
+		single := trial.Axes[mcpdock.AssetKindMCP]
+		if single == "" {
+			single = trial.Axes["mcp_servers"]
+		}
+		if single != "" && single != "none" {
+			mcpIDs = []string{single}
+		}
+	}
+	for _, mid := range mcpIDs {
+		if ma, _ := r.store.GetAsset(ctx, mcpdock.AssetKindMCP, mid); ma != nil {
+			mcpAssets = append(mcpAssets, ma)
+		}
+	}
+
 	if netID := trial.Axes[domain.AssetKindNetProfile]; netID != "" {
 		netAsset, _ = r.store.GetAsset(ctx, domain.AssetKindNetProfile, netID)
 	}
@@ -848,7 +899,7 @@ func (r *DockerTrialRunner) resolveAssets(ctx context.Context, trial *domain.Tri
 		benchAsset, _ = r.store.GetAsset(ctx, domain.AssetKindBenchmark, benchID)
 	}
 
-	return slotModels, slotModelIDs, harnessAsset, promptAssets, contextAssets, toolsetAssets, netAsset, benchAsset, nil
+	return slotModels, slotModelIDs, harnessAsset, promptAssets, contextAssets, toolsetAssets, mcpAssets, netAsset, benchAsset, nil
 }
 
 func applyTelemetrySummary(res *api.TrialRunResult, s telemetry.Summary) {

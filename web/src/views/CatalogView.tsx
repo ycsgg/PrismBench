@@ -11,6 +11,7 @@ import {
   Lock,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
   X,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react';
 import type {
   AssetEnvelope,
+  AssetsSyncResponse,
   BenchmarkGroup,
   BenchmarkGroupInput,
   DockKind,
@@ -54,6 +56,7 @@ interface CatalogViewProps {
   onDeleteBenchmarkGroup: (id: string) => Promise<void>;
   onSaveModelAsset: (payload: ModelAssetPayload, editingId?: string) => Promise<void>;
   onDeleteModelAsset: (id: string) => Promise<void>;
+  onSyncAssets: () => Promise<AssetsSyncResponse>;
 }
 
 export const CatalogView: React.FC<CatalogViewProps> = ({
@@ -65,6 +68,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   onDeleteBenchmarkGroup,
   onSaveModelAsset,
   onDeleteModelAsset,
+  onSyncAssets,
 }) => {
   const { t, dockShort } = useI18n();
   const items = catalog[activeDock] ?? [];
@@ -85,6 +89,26 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   const [probingModelId, setProbingModelId] = useState<string | null>(null);
   const [probeByModelId, setProbeByModelId] = useState<Record<string, ModelProbeResponse>>({});
   const [deletingModelId, setDeletingModelId] = useState<string | null>(null);
+
+  // Workspace sync state
+  const [syncingAssets, setSyncingAssets] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+
+  const handleSyncWorkspace = async () => {
+    setSyncingAssets(true);
+    setSyncNotice(null);
+    try {
+      const res = await onSyncAssets();
+      setSyncNotice(
+        `${t.catalog.syncedPrefix} ${res.assets_loaded} ${t.catalog.syncedAssetsUnit} · ${res.tasks_loaded} ${t.catalog.syncedTasksUnit}`
+      );
+      window.setTimeout(() => setSyncNotice(null), 6000);
+    } catch (err) {
+      setSyncNotice(err instanceof Error ? err.message : t.common.loadError);
+    } finally {
+      setSyncingAssets(false);
+    }
+  };
 
   // Reset filters when switching dock category
   useEffect(() => {
@@ -247,38 +271,57 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* 7-Dock Tab Rail */}
-      <div className="surface-card rounded-xl p-2.5 flex flex-wrap gap-2">
-        {DOCK_ORDER.map((kind) => {
-          const m = DOCK_META[kind];
-          const active = kind === activeDock;
-          return (
-            <button
-              key={kind}
-              onClick={() => onChangeDock(kind)}
-              style={active ? { backgroundColor: m.hex, borderColor: m.hex } : undefined}
-              className={`flex items-center gap-2 px-3.5 py-2 rounded-lg border text-[13px] font-semibold transition cursor-pointer ${
-                active
-                  ? 'text-white'
-                  : 'border-[var(--pb-border)] bg-[var(--pb-surface-2)] text-[var(--pb-text-secondary)] hover:border-slate-400 hover:text-[var(--pb-text)]'
-              }`}
-            >
-              <span
-                className="w-2.5 h-2.5 rounded-[2px]"
-                style={{ backgroundColor: active ? '#FFFFFF' : m.hex }}
-              />
-              <span className="font-mono text-[11px] opacity-80">{m.isoPrefix}</span>
-              <span>{dockShort(kind)}</span>
-              <span
-                className={`font-mono text-[11px] px-1.5 py-0.5 rounded tabular-nums ${
-                  active ? 'bg-white/20 text-white' : 'bg-slate-200/70 dark:bg-slate-700'
+      {/* 7-Dock Tab Rail + Workspace Asset Sync */}
+      <div className="surface-card rounded-xl p-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap gap-2">
+          {DOCK_ORDER.map((kind) => {
+            const m = DOCK_META[kind];
+            const active = kind === activeDock;
+            return (
+              <button
+                key={kind}
+                onClick={() => onChangeDock(kind)}
+                style={active ? { backgroundColor: m.hex, borderColor: m.hex } : undefined}
+                className={`flex items-center gap-2 px-3.5 py-2 rounded-lg border text-[13px] font-semibold transition cursor-pointer ${
+                  active
+                    ? 'text-white'
+                    : 'border-[var(--pb-border)] bg-[var(--pb-surface-2)] text-[var(--pb-text-secondary)] hover:border-slate-400 hover:text-[var(--pb-text)]'
                 }`}
               >
-                {(catalog[kind] ?? []).length}
-              </span>
-            </button>
-          );
-        })}
+                <span
+                  className="w-2.5 h-2.5 rounded-[2px]"
+                  style={{ backgroundColor: active ? '#FFFFFF' : m.hex }}
+                />
+                <span className="font-mono text-[11px] opacity-80">{m.isoPrefix}</span>
+                <span>{dockShort(kind)}</span>
+                <span
+                  className={`font-mono text-[11px] px-1.5 py-0.5 rounded tabular-nums ${
+                    active ? 'bg-white/20 text-white' : 'bg-slate-200/70 dark:bg-slate-700'
+                  }`}
+                >
+                  {(catalog[kind] ?? []).length}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {syncNotice && (
+            <span className="font-mono text-[11.5px] font-semibold px-2.5 py-1 rounded-md bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300">
+              {syncNotice}
+            </span>
+          )}
+          <button
+            type="button"
+            disabled={syncingAssets}
+            onClick={() => void handleSyncWorkspace()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-400 disabled:opacity-50 text-[12.5px] font-semibold text-[var(--pb-text-secondary)] transition cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncingAssets ? 'animate-spin' : ''}`} />
+            <span>{syncingAssets ? t.catalog.syncingAssets : t.catalog.btnSyncAssets}</span>
+          </button>
+        </div>
       </div>
 
       {items.length === 0 ? (

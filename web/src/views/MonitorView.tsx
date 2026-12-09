@@ -15,9 +15,11 @@ import {
   Package,
   Radio,
   RefreshCw,
+  RotateCcw,
   Search,
   StopCircle,
   Terminal,
+  Trash2,
   UserCheck,
   X,
   XCircle,
@@ -61,6 +63,9 @@ interface MonitorViewProps {
   onSelectJob: (jobId: string) => void;
   onRefreshJob: () => void;
   onCancelJob: (jobId: string) => Promise<void>;
+  onCancelTrial: (jobId: string, trialId: string) => Promise<void>;
+  onRetryFailed: (jobId: string) => Promise<void>;
+  onDeleteJob: (jobId: string, force?: boolean) => Promise<void>;
   liveTraceEvents: TraceEvent[];
   onInspectTrial: (jobId: string, trialId: string) => void;
 }
@@ -117,6 +122,9 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   onSelectJob,
   onRefreshJob,
   onCancelJob,
+  onCancelTrial,
+  onRetryFailed,
+  onDeleteJob,
   liveTraceEvents,
   onInspectTrial,
 }) => {
@@ -125,6 +133,10 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   const [searchText, setSearchText] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [cancelling, setCancelling] = useState(false);
+  const [retryingFailed, setRetryingFailed] = useState(false);
+  const [confirmDeleteJob, setConfirmDeleteJob] = useState(false);
+  const [deletingJob, setDeletingJob] = useState(false);
+  const [stoppingTrialId, setStoppingTrialId] = useState<string | null>(null);
 
   // Tab 1 Deliverables drawer selection
   const [drawerTrialId, setDrawerTrialId] = useState<string | null>(null);
@@ -374,6 +386,14 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   }
 
   const isJobActive = job.status === 'running' || job.status === 'pending';
+  const hasRetryableTrials = useMemo(
+    () =>
+      trials.some((tr) => {
+        const d = getTrialDisplayStatus(tr);
+        return d === 'failed' || d === 'cancelled' || d === 'abandoned';
+      }),
+    [trials]
+  );
 
   const handleCancel = async () => {
     setCancelling(true);
@@ -381,6 +401,34 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
       await onCancelJob(job.id);
     } finally {
       setCancelling(false);
+    }
+  };
+
+  const handleRetryFailedClick = async () => {
+    setRetryingFailed(true);
+    try {
+      await onRetryFailed(job.id);
+    } finally {
+      setRetryingFailed(false);
+    }
+  };
+
+  const handleConfirmDeleteJob = async () => {
+    setDeletingJob(true);
+    try {
+      await onDeleteJob(job.id, isJobActive);
+      setConfirmDeleteJob(false);
+    } finally {
+      setDeletingJob(false);
+    }
+  };
+
+  const handleStopTrial = async (trialId: string) => {
+    setStoppingTrialId(trialId);
+    try {
+      await onCancelTrial(job.id, trialId);
+    } finally {
+      setStoppingTrialId(null);
     }
   };
 
@@ -457,6 +505,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                 setDrawerTrialId(null);
                 setTraceTrialId(null);
                 setFetchedTraces([]);
+                setConfirmDeleteJob(false);
                 onSelectJob(e.target.value);
               }}
               className="px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] font-semibold text-[var(--pb-text)] cursor-pointer"
@@ -477,14 +526,62 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
               {t.monitor.refreshJob}
             </button>
-            <button
-              disabled={!isJobActive || cancelling}
-              onClick={() => void handleCancel()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 disabled:opacity-40 text-rose-700 dark:text-rose-300 text-[12.5px] font-semibold transition cursor-pointer"
-            >
-              <StopCircle className="w-3.5 h-3.5" />
-              {t.monitor.cancelJob}
-            </button>
+
+            {!isJobActive && hasRetryableTrials && (
+              <button
+                type="button"
+                disabled={retryingFailed}
+                onClick={() => void handleRetryFailedClick()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 disabled:opacity-40 text-blue-700 dark:text-blue-300 text-[12.5px] font-semibold transition cursor-pointer"
+              >
+                <RotateCcw className={`w-3.5 h-3.5 ${retryingFailed ? 'animate-spin' : ''}`} />
+                {retryingFailed ? t.monitor.retryingFailed : t.monitor.btnRetryFailed}
+              </button>
+            )}
+
+            {isJobActive && (
+              <button
+                disabled={cancelling}
+                onClick={() => void handleCancel()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 disabled:opacity-40 text-rose-700 dark:text-rose-300 text-[12.5px] font-semibold transition cursor-pointer"
+              >
+                <StopCircle className="w-3.5 h-3.5" />
+                {t.monitor.cancelJob}
+              </button>
+            )}
+
+            {confirmDeleteJob ? (
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 text-[12px]">
+                <span className="font-semibold text-rose-700 dark:text-rose-300">
+                  {t.monitor.confirmDeleteJob}
+                </span>
+                <button
+                  type="button"
+                  disabled={deletingJob}
+                  onClick={() => void handleConfirmDeleteJob()}
+                  className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-semibold cursor-pointer"
+                >
+                  {deletingJob ? t.monitor.deletingJob : t.monitor.confirmYes}
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingJob}
+                  onClick={() => setConfirmDeleteJob(false)}
+                  className="px-2 py-0.5 rounded border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] text-[var(--pb-text-secondary)] font-semibold cursor-pointer"
+                >
+                  {t.monitor.confirmCancel}
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteJob(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-rose-400 hover:text-rose-600 text-[12.5px] font-semibold text-[var(--pb-text-secondary)] transition cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {t.monitor.btnDeleteJob}
+              </button>
+            )}
           </div>
         </div>
 
@@ -776,6 +873,20 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                         </td>
                         <td className="py-3 px-3.5 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
+                            {(disp === 'running' || disp === 'pending' || disp === 'grading') && (
+                              <button
+                                type="button"
+                                disabled={stoppingTrialId === tr.id}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleStopTrial(tr.id);
+                                }}
+                                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md border border-rose-300 dark:border-rose-800 bg-rose-50/70 dark:bg-rose-950/40 hover:bg-rose-100 disabled:opacity-50 text-rose-700 dark:text-rose-300 text-[11.5px] font-semibold cursor-pointer"
+                              >
+                                <StopCircle className="w-3 h-3" />
+                                {t.monitor.btnStopTrial}
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={(e) => {

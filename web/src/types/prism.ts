@@ -522,3 +522,42 @@ export interface ModelLeaseStatus {
   limit: number;
   queued: number;
 }
+
+export interface AssetsSyncResponse {
+  assets_loaded: number;
+  tasks_loaded: number;
+  warnings?: string[];
+}
+
+export interface JudgeRun {
+  id: string;
+  job_id: string;
+  kind: 'rubric' | 'pairwise';
+  judge_model_id: string;
+  status: 'running' | 'completed' | 'failed';
+  total: number;
+  completed: number;
+  failed: number;
+  created_at: string;
+  finished_at?: string;
+  error?: string;
+}
+
+export interface StartRubricJudgePayload {
+  judge_model_id: string;
+  task_id?: string;
+  trial_ids?: string[];
+  rubric?: string;
+  skip_existing?: boolean;
+  concurrency?: number;
+}
+
+export interface StartPairwiseJudgePayload {
+  judge_model_id: string;
+  task_id?: string;
+  rubric?: string;
+  max_pairs?: number;
+  position_swap?: boolean;
+  prioritize_subjective?: boolean;
+  concurrency?: number;
+}

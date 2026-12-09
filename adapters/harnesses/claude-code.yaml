@@ -28,6 +28,7 @@ spec:
     instruction_file: "/workspace/CLAUDE.md"
     skills_dir: "/root/.claude/skills"
     mcp_config_path: "/root/.claude/mcp.json"
+    mcp_config_format: "claude_json"
   toolbus_attach:
     socket_mount: "/run/toolbus"
     shims_bin: "/opt/tool-shims/bin"

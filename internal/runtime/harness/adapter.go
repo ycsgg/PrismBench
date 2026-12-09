@@ -59,6 +59,7 @@ type ContextProjection struct {
 	InstructionFile string `yaml:"instruction_file,omitempty" json:"instruction_file,omitempty"`
 	SkillsDir       string `yaml:"skills_dir,omitempty" json:"skills_dir,omitempty"`
 	MCPConfigPath   string `yaml:"mcp_config_path,omitempty" json:"mcp_config_path,omitempty"`
+	MCPConfigFormat string `yaml:"mcp_config_format,omitempty" json:"mcp_config_format,omitempty"`
 }
 
 // ToolbusAttach describes ToolDock Unix socket and shim mount points.

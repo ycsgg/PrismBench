@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AssetEnvelope,
+  AssetsSyncResponse,
   BenchmarkGroup,
   BenchmarkGroupInput,
   DockKind,
@@ -15,10 +16,12 @@ import type {
 } from './types/prism';
 import {
   cancelJob,
+  cancelTrial,
   createBenchmarkGroup,
   createJob,
   createModelAsset,
   deleteBenchmarkGroup,
+  deleteJob,
   deleteModelAsset,
   fetchAllAssets,
   fetchJobDetail,
@@ -27,7 +30,9 @@ import {
   getModelRoleMap,
   getNetProfileMode,
   listBenchmarkGroups,
+  retryFailedTrials,
   subscribeJobEvents,
+  syncWorkspaceAssets,
   updateBenchmarkGroup,
   updateModelAsset,
 } from './utils/apiClient';
@@ -381,6 +386,45 @@ export const App: React.FC = () => {
     [loadJobDetail]
   );
 
+  const handleCancelTrial = useCallback(
+    async (jobId: string, trialId: string) => {
+      await cancelTrial(trialId);
+      await loadJobDetail(jobId);
+    },
+    [loadJobDetail]
+  );
+
+  const handleRetryFailedTrials = useCallback(
+    async (jobId: string) => {
+      await retryFailedTrials(jobId, { include_timeout: true });
+      await loadJobDetail(jobId);
+    },
+    [loadJobDetail]
+  );
+
+  const handleDeleteJob = useCallback(async (jobId: string, force?: boolean) => {
+    await deleteJob(jobId, force);
+    setJobs((prev) => {
+      const remaining = prev.filter((j) => j.id !== jobId);
+      const nextId = remaining[0]?.id ?? null;
+      setMonitorJobId((cur) => (cur === jobId ? nextId : cur));
+      setAnalyticsJobId((cur) => (cur === jobId ? nextId : cur));
+      return remaining;
+    });
+    setTrialsByJobId((prev) => {
+      const next = { ...prev };
+      delete next[jobId];
+      return next;
+    });
+  }, []);
+
+  const handleSyncAssets = useCallback(async (): Promise<AssetsSyncResponse> => {
+    const res = await syncWorkspaceAssets();
+    const assetsData = await fetchAllAssets();
+    setCatalog(assetsData);
+    return res;
+  }, []);
+
   const runningTrialsCount = useMemo(() => {
     let total = 0;
     for (const j of jobs) {
@@ -465,6 +509,7 @@ export const App: React.FC = () => {
               onDeleteBenchmarkGroup={handleDeleteBenchmarkGroup}
               onSaveModelAsset={handleSaveModelAsset}
               onDeleteModelAsset={handleDeleteModelAsset}
+              onSyncAssets={handleSyncAssets}
             />
           )}
 
@@ -496,6 +541,9 @@ export const App: React.FC = () => {
                 if (activeMonitorJobId) void loadJobDetail(activeMonitorJobId);
               }}
               onCancelJob={handleCancelJob}
+              onCancelTrial={handleCancelTrial}
+              onRetryFailed={handleRetryFailedTrials}
+              onDeleteJob={handleDeleteJob}
               liveTraceEvents={liveTraceEvents}
               onInspectTrial={(jobId, trialId) => {
                 setAnalyticsJobId(jobId);
@@ -525,6 +573,7 @@ export const App: React.FC = () => {
               jobs={jobs}
               selectedJobId={activeAnalyticsJobId}
               trials={activeAnalyticsJobId ? trialsByJobId[activeAnalyticsJobId] ?? [] : []}
+              modelAssets={catalog.model}
               onSelectJob={setAnalyticsJobId}
             />
           )}

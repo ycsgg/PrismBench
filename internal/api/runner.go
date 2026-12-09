@@ -49,9 +49,11 @@ type Scheduler struct {
 	runners   map[string]TrialRunner
 	defaultOp string
 
-	mu      sync.Mutex
-	cancels map[string]context.CancelFunc
-	wg      sync.WaitGroup
+	mu           sync.Mutex
+	cancels      map[string]context.CancelFunc
+	trialCancels map[string]context.CancelFunc
+	jobDone      map[string]chan struct{}
+	wg           sync.WaitGroup
 }
 
 // NewScheduler constructs a Scheduler with a default TrialRunner (typically DryRunRunner in Phase 0).
@@ -61,12 +63,14 @@ func NewScheduler(st *store.Store, art *store.ArtifactStore, bus *EventBus, defa
 		runners["dry_run"] = defaultRunner
 	}
 	return &Scheduler{
-		store:     st,
-		artifacts: art,
-		bus:       bus,
-		runners:   runners,
-		defaultOp: "dry_run",
-		cancels:   make(map[string]context.CancelFunc),
+		store:        st,
+		artifacts:    art,
+		bus:          bus,
+		runners:      runners,
+		defaultOp:    "dry_run",
+		cancels:      make(map[string]context.CancelFunc),
+		trialCancels: make(map[string]context.CancelFunc),
+		jobDone:      make(map[string]chan struct{}),
 	}
 }
 
@@ -86,8 +90,19 @@ func (s *Scheduler) Enqueue(job *domain.Job, trials []domain.Trial) {
 	trialsCopy := make([]domain.Trial, len(trials))
 	copy(trialsCopy, trials)
 
+	trialCtxs := make(map[string]context.Context, len(trialsCopy))
+	trialCancelsLocal := make(map[string]context.CancelFunc, len(trialsCopy))
+	doneCh := make(chan struct{})
+
 	s.mu.Lock()
 	s.cancels[jobCopy.ID] = cancel
+	s.jobDone[jobCopy.ID] = doneCh
+	for _, tr := range trialsCopy {
+		tCtx, tCancel := context.WithCancel(ctx)
+		trialCtxs[tr.ID] = tCtx
+		trialCancelsLocal[tr.ID] = tCancel
+		s.trialCancels[tr.ID] = tCancel
+	}
 	runner := s.runners[jobCopy.Mode]
 	if runner == nil {
 		runner = s.runners[s.defaultOp]
@@ -98,13 +113,78 @@ func (s *Scheduler) Enqueue(job *domain.Job, trials []domain.Trial) {
 	go func() {
 		defer s.wg.Done()
 		defer func() {
+			for tid, tCancel := range trialCancelsLocal {
+				tCancel()
+				s.mu.Lock()
+				delete(s.trialCancels, tid)
+				s.mu.Unlock()
+			}
 			cancel()
 			s.mu.Lock()
 			delete(s.cancels, jobCopy.ID)
+			if s.jobDone[jobCopy.ID] == doneCh {
+				delete(s.jobDone, jobCopy.ID)
+			}
 			s.mu.Unlock()
+			close(doneCh)
 		}()
-		s.executeJob(ctx, cancel, &jobCopy, trialsCopy, runner)
+		s.executeJob(ctx, cancel, &jobCopy, trialsCopy, trialCtxs, trialCancelsLocal, runner)
 	}()
+}
+
+// IsJobActive reports whether jobID currently has an in-flight execution goroutine.
+func (s *Scheduler) IsJobActive(jobID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, active := s.cancels[jobID]
+	return active
+}
+
+// WaitJob waits until an active job goroutine exits or ctx expires.
+// Returns true if the job is no longer active when WaitJob returns.
+func (s *Scheduler) WaitJob(ctx context.Context, jobID string) bool {
+	s.mu.Lock()
+	doneCh, active := s.jobDone[jobID]
+	s.mu.Unlock()
+	if !active || doneCh == nil {
+		return true
+	}
+	select {
+	case <-doneCh:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// CancelTrial cancels a single running or pending trial without affecting sibling trials in the same job.
+func (s *Scheduler) CancelTrial(ctx context.Context, trialID string) (*domain.Trial, error) {
+	trial, err := s.store.GetTrial(ctx, trialID)
+	if err != nil || trial == nil {
+		return trial, err
+	}
+
+	s.mu.Lock()
+	tCancel, active := s.trialCancels[trialID]
+	s.mu.Unlock()
+	if active && tCancel != nil {
+		tCancel()
+	}
+
+	if trial.Status == domain.StatusPending || trial.Status == domain.StatusRunning {
+		now := time.Now().UTC()
+		trial.Status = domain.StatusCancelled
+		trial.Error = "cancelled"
+		trial.FinishedAt = &now
+		if err := s.store.UpdateTrial(ctx, trial); err != nil {
+			return nil, err
+		}
+		s.bus.Publish(trial.JobID, "trial.updated", *trial)
+		if updatedJob, err := s.store.RecalculateJobSummary(ctx, trial.JobID); err == nil && updatedJob != nil {
+			s.bus.Publish(trial.JobID, "job.updated", *updatedJob)
+		}
+	}
+	return trial, nil
 }
 
 // CancelJob cancels an in-flight job if running.
@@ -135,11 +215,23 @@ func (s *Scheduler) Wait() {
 	s.wg.Wait()
 }
 
-func (s *Scheduler) executeJob(ctx context.Context, jobCancel context.CancelFunc, job *domain.Job, trials []domain.Trial, runner TrialRunner) {
+func (s *Scheduler) executeJob(
+	ctx context.Context,
+	jobCancel context.CancelFunc,
+	job *domain.Job,
+	trials []domain.Trial,
+	trialCtxs map[string]context.Context,
+	trialCancels map[string]context.CancelFunc,
+	runner TrialRunner,
+) {
 	bg := context.Background()
 	now := time.Now().UTC()
 	job.Status = domain.StatusRunning
-	job.StartedAt = &now
+	if job.StartedAt == nil {
+		job.StartedAt = &now
+	}
+	job.FinishedAt = nil
+	job.Error = ""
 	_ = s.store.UpdateJob(bg, job)
 	s.bus.Publish(job.ID, "job.updated", *job)
 
@@ -211,24 +303,37 @@ func (s *Scheduler) executeJob(ctx context.Context, jobCancel context.CancelFunc
 
 	for i := range trials {
 		tr := trials[i]
+		tCtx := trialCtxs[tr.ID]
+		if tCtx == nil {
+			tCtx = ctx
+		}
+		tCancel := trialCancels[tr.ID]
 		trialWG.Add(1)
-		go func(trial domain.Trial) {
+		go func(trial domain.Trial, trialCtx context.Context, trialCancel context.CancelFunc) {
 			defer trialWG.Done()
+			defer func() {
+				if trialCancel != nil {
+					trialCancel()
+				}
+				s.mu.Lock()
+				delete(s.trialCancels, trial.ID)
+				s.mu.Unlock()
+			}()
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
-			case <-ctx.Done():
+			case <-trialCtx.Done():
 				s.markTrialCancelled(bg, job.ID, &trial)
 				return
 			}
 
-			if ctx.Err() != nil {
+			if trialCtx.Err() != nil {
 				s.markTrialCancelled(bg, job.ID, &trial)
 				return
 			}
 
-			s.runSingleTrial(ctx, job, &trial, runner, checkJobBudget)
-		}(tr)
+			s.runSingleTrial(trialCtx, job, &trial, runner, checkJobBudget)
+		}(tr, tCtx, tCancel)
 	}
 
 	trialWG.Wait()
@@ -259,9 +364,15 @@ func (s *Scheduler) executeJob(ctx context.Context, jobCancel context.CancelFunc
 func (s *Scheduler) markTrialCancelled(ctx context.Context, jobID string, trial *domain.Trial) {
 	now := time.Now().UTC()
 	trial.Status = domain.StatusCancelled
+	if trial.Error == "" {
+		trial.Error = "cancelled"
+	}
 	trial.FinishedAt = &now
 	_ = s.store.UpdateTrial(ctx, trial)
 	s.bus.Publish(jobID, "trial.updated", *trial)
+	if updatedJob, err := s.store.RecalculateJobSummary(ctx, jobID); err == nil && updatedJob != nil {
+		s.bus.Publish(jobID, "job.updated", *updatedJob)
+	}
 }
 
 func (s *Scheduler) runSingleTrial(ctx context.Context, job *domain.Job, trial *domain.Trial, runner TrialRunner, onSummary func(*domain.Job)) {
@@ -360,7 +471,7 @@ func (s *Scheduler) runSingleTrial(ctx context.Context, job *domain.Job, trial *
 		}
 		liveMu.Unlock()
 
-		if shouldPersist {
+		if shouldPersist && ctx.Err() == nil {
 			_ = s.store.UpdateTrial(bg, &snapshot)
 			s.bus.Publish(job.ID, "trial.updated", snapshot)
 		}

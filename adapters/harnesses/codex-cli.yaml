@@ -38,6 +38,7 @@ spec:
     instruction_file: "/workspace/AGENTS.md"
     skills_dir: "/root/.codex/skills"
     mcp_config_path: "/root/.codex/config.toml"
+    mcp_config_format: "codex_toml"
   toolbus_attach:
     socket_mount: "/run/toolbus"
     shims_bin: "/opt/tool-shims/bin"

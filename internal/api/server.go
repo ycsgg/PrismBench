@@ -97,6 +97,7 @@ func (s *Server) registerRoutes() {
 	// Assets (7 docks + any future custom kinds)
 	s.mux.HandleFunc("GET /api/v1/assets", s.handleListAssets)
 	s.mux.HandleFunc("POST /api/v1/assets", s.handleCreateAsset)
+	s.mux.HandleFunc("POST /api/v1/assets/sync", s.handleSyncAssets)
 	s.mux.HandleFunc("GET /api/v1/assets/{kind}/{id}", s.handleGetAsset)
 	s.mux.HandleFunc("PUT /api/v1/assets/{kind}/{id}", s.handleUpdateAsset)
 	s.mux.HandleFunc("DELETE /api/v1/assets/{kind}/{id}", s.handleDeleteAsset)
@@ -127,7 +128,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/jobs", s.handleListJobs)
 	s.mux.HandleFunc("POST /api/v1/jobs", s.handleCreateJob)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}", s.handleGetJob)
+	s.mux.HandleFunc("DELETE /api/v1/jobs/{id}", s.handleDeleteJob)
 	s.mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", s.handleCancelJob)
+	s.mux.HandleFunc("POST /api/v1/jobs/{id}/retry-failed", s.handleRetryFailedTrials)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/events", s.handleJobEvents)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/ablation", s.handleJobAblation)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/export", s.handleExportJob)
@@ -135,12 +138,14 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/jobs/{id}/comparisons", s.handleCreateJobComparison)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/arena/next", s.handleJobArenaNext)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/arena/leaderboard", s.handleJobArenaLeaderboard)
+	s.registerJudgeRoutes(s.mux)
 
 	// Benchmarks Oracle self-check (Harbor solution/solve.sh + Isolated Grader)
 	s.mux.HandleFunc("POST /api/v1/benchmarks/{id}/oracle", s.handleBenchmarkOracle)
 
 	// Trials + Merged Three-Stream Traces + ATIF export + Deliverables + Observations
 	s.mux.HandleFunc("GET /api/v1/trials/{id}", s.handleGetTrial)
+	s.mux.HandleFunc("POST /api/v1/trials/{id}/cancel", s.handleCancelTrial)
 	s.mux.HandleFunc("GET /api/v1/trials/{id}/traces", s.handleGetTrialTraces)
 	s.mux.HandleFunc("GET /api/v1/trials/{id}/atif", s.handleGetTrialATIF)
 	s.mux.HandleFunc("GET /api/v1/trials/{id}/deliverables", s.handleListTrialDeliverables)

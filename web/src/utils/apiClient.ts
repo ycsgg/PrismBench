@@ -3,6 +3,7 @@ import type {
   ArenaLeaderboard,
   ArenaNextResponse,
   AssetEnvelope,
+  AssetsSyncResponse,
   BenchmarkGroup,
   BenchmarkGroupInput,
   ComparisonRecord,
@@ -11,6 +12,7 @@ import type {
   DockKind,
   HarnessModelSlot,
   Job,
+  JudgeRun,
   ModelAssetPayload,
   ModelDiscoverResponse,
   ModelLeaseStatus,
@@ -21,6 +23,8 @@ import type {
   NetSwitches,
   Observation,
   RunMode,
+  StartPairwiseJudgePayload,
+  StartRubricJudgePayload,
   SubmitComparisonResponse,
   TraceEvent,
   Trial,
@@ -441,6 +445,87 @@ export async function deleteModelAsset(
 export async function getModelLeaseStatus(): Promise<ModelLeaseStatus[]> {
   const data = await apiJson<{ items?: ModelLeaseStatus[] }>(
     '/api/v1/runtime/model-leases/status'
+  );
+  return Array.isArray(data.items) ? data.items : [];
+}
+
+// =========================================================================
+// Batch Experiment Ops & Workspace Asset Sync
+// =========================================================================
+
+export async function cancelTrial(trialId: string): Promise<Trial> {
+  return apiJson<Trial>(`/api/v1/trials/${encodeURIComponent(trialId)}/cancel`, {
+    method: 'POST',
+  });
+}
+
+export async function retryFailedTrials(
+  jobId: string,
+  opts?: { trial_ids?: string[]; include_timeout?: boolean }
+): Promise<Record<string, unknown>> {
+  return apiJson<Record<string, unknown>>(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/retry-failed`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(opts ?? { include_timeout: true }),
+    }
+  );
+}
+
+export async function deleteJob(
+  jobId: string,
+  force?: boolean
+): Promise<{ deleted: boolean; id: string }> {
+  return apiJson<{ deleted: boolean; id: string }>(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}${force ? '?force=true' : ''}`,
+    {
+      method: 'DELETE',
+    }
+  );
+}
+
+export async function syncWorkspaceAssets(): Promise<AssetsSyncResponse> {
+  return apiJson<AssetsSyncResponse>('/api/v1/assets/sync', {
+    method: 'POST',
+  });
+}
+
+// =========================================================================
+// LLM-as-a-Judge (Rubric & Pairwise)
+// =========================================================================
+
+export async function startRubricJudge(
+  jobId: string,
+  payload: StartRubricJudgePayload
+): Promise<JudgeRun> {
+  return apiJson<JudgeRun>(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/judge/rubric`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function startPairwiseJudge(
+  jobId: string,
+  payload: StartPairwiseJudgePayload
+): Promise<JudgeRun> {
+  return apiJson<JudgeRun>(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/judge/pairwise`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function listJudgeRuns(jobId: string): Promise<JudgeRun[]> {
+  const data = await apiJson<{ items?: JudgeRun[] }>(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/judge/runs`
   );
   return Array.isArray(data.items) ? data.items : [];
 }

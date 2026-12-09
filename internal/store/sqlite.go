@@ -480,6 +480,40 @@ FROM jobs ORDER BY created_at DESC
 	return out, rows.Err()
 }
 
+// DeleteJob removes a job and all dependent rows (comparisons, observations,
+// deliverables, trials, and jobs) inside a single SQLite transaction.
+func (s *Store) DeleteJob(ctx context.Context, jobID string) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, stmt := range []string{
+		`DELETE FROM comparisons WHERE job_id = ?`,
+		`DELETE FROM observations WHERE job_id = ?`,
+		`DELETE FROM deliverables WHERE job_id = ?`,
+		`DELETE FROM trials WHERE job_id = ?`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt, jobID); err != nil {
+			return false, fmt.Errorf("delete job dependents (%s): %w", stmt, err)
+		}
+	}
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE id = ?`, jobID)
+	if err != nil {
+		return false, fmt.Errorf("delete job %q: %w", jobID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 // --- Trial Operations ---
 
 func (s *Store) UpdateTrial(ctx context.Context, tr *domain.Trial) error {
@@ -547,6 +581,63 @@ FROM trials WHERE id = ?
 		return nil, nil
 	}
 	return tr, err
+}
+
+// ResetTrialForRetry resets a single trial back to pending and clears execution
+// metrics, reward, timestamps, errors, and dependent deliverables/observations so
+// it can be cleanly re-executed without affecting sibling trials.
+func (s *Store) ResetTrialForRetry(ctx context.Context, trialID string) (*domain.Trial, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM deliverables WHERE trial_id = ?`, trialID); err != nil {
+		return nil, fmt.Errorf("clear deliverables for trial %q: %w", trialID, err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM observations WHERE trial_id = ?`, trialID); err != nil {
+		return nil, fmt.Errorf("clear observations for trial %q: %w", trialID, err)
+	}
+
+	res, err := tx.ExecContext(ctx, `
+UPDATE trials SET
+	status                = ?,
+	reward_json           = NULL,
+	passed                = 0,
+	score                 = 0,
+	turns                 = 0,
+	input_tokens          = 0,
+	output_tokens         = 0,
+	cached_tokens         = 0,
+	cost_native           = 0,
+	currency              = '',
+	cost_usd              = 0,
+	duration_ms           = 0,
+	avg_ttft_ms           = 0,
+	tps                   = 0,
+	tool_calls            = 0,
+	net_requests          = 0,
+	post_search_abandoned = 0,
+	started_at            = NULL,
+	finished_at           = NULL,
+	error                 = ''
+WHERE id = ?
+`, domain.StatusPending, trialID)
+	if err != nil {
+		return nil, fmt.Errorf("reset trial %q: %w", trialID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetTrial(ctx, trialID)
 }
 
 func (s *Store) ListTrialsByJob(ctx context.Context, jobID string) ([]domain.Trial, error) {

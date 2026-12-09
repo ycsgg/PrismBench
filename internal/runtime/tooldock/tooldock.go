@@ -89,6 +89,24 @@ func NewManager(cfg Config) *Manager {
 	}
 }
 
+// PrepareOptions controls sandbox networking, proxy/CA injection, and trace logging
+// for per-trial ephemeral ToolDock pods.
+type PrepareOptions struct {
+	// DefaultNetInternal marks ToolDock's own `networks.default` as `internal: true`
+	// so pods have kernel-level zero direct internet route (all external traffic must
+	// go through NetDock proxy when enabled, and offline mode has zero escape).
+	DefaultNetInternal bool
+	// ExternalNetworks lists existing Docker networks (e.g. trial internal net with
+	// netdock-proxy + benchmark target networks) to attach every ToolDock pod to.
+	ExternalNetworks []string
+	// PodEnv lists extra environment variables injected into every ToolDock pod
+	// (e.g. HTTP_PROXY/HTTPS_PROXY/NO_PROXY/SSL_CERT_FILE, TOOLBUS_TRACE_FILE).
+	PodEnv map[string]string
+	// PodMounts lists extra bind mounts injected into every ToolDock pod
+	// (e.g. NetDock CA cert :ro, trial logs dir :/logs).
+	PodMounts []docker.Mount
+}
+
 // Prepare inspects stacked toolset assets and prepares ToolDock mounts + env for the trial.
 // Returns a clean no-op Attachment when toolset assets are metadata-only (neither `project`
 // nor `tooldock_yaml` specified) so Stage 1 trials continue seamlessly.
@@ -97,6 +115,18 @@ func (m *Manager) Prepare(
 	trialID string,
 	trialDir string,
 	toolsetAssets []*domain.Asset,
+) (*Attachment, error) {
+	return m.PrepareWithOptions(ctx, trialID, trialDir, toolsetAssets, PrepareOptions{})
+}
+
+// PrepareWithOptions is Prepare with explicit per-trial sandbox networking, proxy/CA,
+// and trace-log injection options for ephemeral ToolDock stacks.
+func (m *Manager) PrepareWithOptions(
+	ctx context.Context,
+	trialID string,
+	trialDir string,
+	toolsetAssets []*domain.Asset,
+	opts PrepareOptions,
 ) (*Attachment, error) {
 	noop := &Attachment{
 		Mode:    ModeNone,
@@ -138,7 +168,7 @@ func (m *Manager) Prepare(
 		stackYAMLPath = m.defaultStackPath
 	}
 	if stackYAMLPath != "" {
-		return m.prepareEphemeralStack(ctx, trialID, trialDir, stackYAMLPath, mergedPods, mergedLayers)
+		return m.prepareEphemeralStack(ctx, trialID, trialDir, stackYAMLPath, mergedPods, mergedLayers, opts)
 	}
 
 	// Metadata-only starter toolset adapter (e.g. cyber-basic.yaml without live stack binding)
@@ -190,6 +220,7 @@ func (m *Manager) prepareEphemeralStack(
 	stackYAMLPath string,
 	pods []string,
 	layers []string,
+	opts PrepareOptions,
 ) (*Attachment, error) {
 	bin, err := m.resolveToolDockBin()
 	if err != nil {
@@ -261,10 +292,10 @@ func (m *Manager) prepareEphemeralStack(
 				releaseCollided()
 				return nil, fmt.Errorf("allocate tooldock compose subnet: %w", allocErr)
 			}
-			if injErr := injectComposeDefaultSubnet(composePath, cidr); injErr != nil {
+			if injErr := patchGeneratedCompose(composePath, cidr, opts); injErr != nil {
 				rel()
 				releaseCollided()
-				return nil, fmt.Errorf("inject tooldock compose subnet: %w", injErr)
+				return nil, fmt.Errorf("patch tooldock compose sandbox: %w", injErr)
 			}
 			upErr = m.docker.ComposeUp(ctx, composePath)
 			if upErr == nil {
@@ -408,6 +439,15 @@ func rewriteTrialStackYAML(raw []byte, projectName, workspaceHostPath string) ([
 // injectComposeDefaultSubnet merges a compact /28 IPAM subnet into `networks.default`
 // inside a generated docker-compose YAML file without disturbing existing services or networks.
 func injectComposeDefaultSubnet(composePath, subnet string) error {
+	return patchGeneratedCompose(composePath, subnet, PrepareOptions{})
+}
+
+// patchGeneratedCompose patches a ToolDock-rendered docker-compose.generated.yml in place:
+//   - assigns a compact /28 IPAM subnet to `networks.default` (and marks it `internal: true` when requested)
+//   - declares any ExternalNetworks (trial NetDock net + benchmark target nets) as `external: true`
+//   - attaches every ToolDock pod service to `default` + ExternalNetworks
+//   - injects PodEnv (proxy, NO_PROXY, CA cert env, TOOLBUS_TRACE_FILE) and PodMounts (CA cert, /logs)
+func patchGeneratedCompose(composePath, subnet string, opts PrepareOptions) error {
 	raw, err := os.ReadFile(composePath)
 	if err != nil {
 		return fmt.Errorf("read compose file %q: %w", composePath, err)
@@ -427,13 +467,127 @@ func injectComposeDefaultSubnet(composePath, subnet string) error {
 	if !ok || defNet == nil {
 		defNet = map[string]any{}
 	}
-	defNet["ipam"] = map[string]any{
-		"config": []map[string]any{
-			{"subnet": subnet},
-		},
+	if subnet != "" {
+		defNet["ipam"] = map[string]any{
+			"config": []map[string]any{
+				{"subnet": subnet},
+			},
+		}
+	}
+	if opts.DefaultNetInternal {
+		defNet["internal"] = true
 	}
 	networks["default"] = defNet
+
+	extNets := mergeUnique(nil, opts.ExternalNetworks)
+	for _, netName := range extNets {
+		networks[netName] = map[string]any{
+			"external": true,
+		}
+	}
 	doc["networks"] = networks
+
+	// Patch pod services with external networks, proxy/CA/trace env, and CA/logs mounts.
+	if services, ok := doc["services"].(map[string]any); ok && services != nil {
+		for svcName, rawSvc := range services {
+			if svcName == "tool-broker" {
+				continue
+			}
+			svc, ok := rawSvc.(map[string]any)
+			if !ok || svc == nil {
+				continue
+			}
+
+			if len(extNets) > 0 {
+				var svcNets []string
+				switch existing := svc["networks"].(type) {
+				case []any:
+					for _, item := range existing {
+						if s, ok := item.(string); ok {
+							svcNets = append(svcNets, s)
+						}
+					}
+				case []string:
+					svcNets = append(svcNets, existing...)
+				case map[string]any:
+					for k := range existing {
+						svcNets = append(svcNets, k)
+					}
+				}
+				svcNets = mergeUnique(append([]string{"default"}, svcNets...), extNets)
+				svc["networks"] = svcNets
+			}
+
+			if len(opts.PodEnv) > 0 {
+				envMap := map[string]string{}
+				switch existing := svc["environment"].(type) {
+				case map[string]any:
+					for k, v := range existing {
+						envMap[k] = fmt.Sprint(v)
+					}
+				case []any:
+					for _, item := range existing {
+						if s, ok := item.(string); ok {
+							if k, v, found := strings.Cut(s, "="); found {
+								envMap[k] = v
+							}
+						}
+					}
+				case []string:
+					for _, s := range existing {
+						if k, v, found := strings.Cut(s, "="); found {
+							envMap[k] = v
+						}
+					}
+				}
+				for k, v := range opts.PodEnv {
+					envMap[k] = v
+				}
+				svc["environment"] = envMap
+			}
+
+			if len(opts.PodMounts) > 0 {
+				var vols []any
+				switch existing := svc["volumes"].(type) {
+				case []any:
+					vols = append(vols, existing...)
+				case []string:
+					for _, s := range existing {
+						vols = append(vols, s)
+					}
+				}
+				seenTarget := map[string]bool{}
+				for _, v := range vols {
+					switch x := v.(type) {
+					case string:
+						parts := strings.Split(x, ":")
+						if len(parts) >= 2 {
+							seenTarget[parts[1]] = true
+						}
+					case map[string]any:
+						if tgt, ok := x["target"].(string); ok {
+							seenTarget[tgt] = true
+						}
+					}
+				}
+				for _, m := range opts.PodMounts {
+					if m.HostPath == "" || m.ContainerPath == "" || seenTarget[m.ContainerPath] {
+						continue
+					}
+					seenTarget[m.ContainerPath] = true
+					spec := m.HostPath + ":" + m.ContainerPath
+					if m.ReadOnly {
+						spec += ":ro"
+					}
+					vols = append(vols, spec)
+				}
+				svc["volumes"] = vols
+			}
+
+			services[svcName] = svc
+		}
+		doc["services"] = services
+	}
 
 	out, err := yaml.Marshal(doc)
 	if err != nil {

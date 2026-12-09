@@ -3,6 +3,7 @@ package tooldock
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -350,6 +351,86 @@ func TestEphemeralStackPassesNativeLayersFlags(t *testing.T) {
 			Spec: map[string]any{"tooldock_yaml": "tooldock.yaml", "pods": []any{"web", "net"}, "layers": []any{"pkg-web-py"}},
 		},
 	}, []string{"--pods pwn,web,net", "--layers pkg-pwn-py,pkg-crypto-py,pkg-web-py", "--no-harness"})
+}
+
+func TestPatchGeneratedComposeSandboxIsolation(t *testing.T) {
+	dir := t.TempDir()
+	composePath := filepath.Join(dir, "docker-compose.generated.yml")
+	orig := `services:
+  pod-web:
+    image: prismbench/tool-pod-web:local
+    environment:
+      - EXISTING=1
+    volumes:
+      - /tmp/ws:/workspace
+  pod-pwn:
+    image: prismbench/tool-pod-pwn:local
+    environment:
+      FOO: bar
+    volumes:
+      - /tmp/ws:/workspace
+  tool-broker:
+    image: tooldock/toolbus:local
+`
+	if err := os.WriteFile(composePath, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := patchGeneratedCompose(composePath, "10.200.9.0/28", PrepareOptions{
+		DefaultNetInternal: true,
+		ExternalNetworks:   []string{"prism-tr1-net", "prism-tr1-bench-target_net"},
+		PodEnv: map[string]string{
+			"HTTP_PROXY":         "http://netdock-proxy:8081",
+			"NO_PROXY":           "model-gateway,localhost,127.0.0.1,target",
+			"TOOLBUS_TRACE_FILE": "/logs/tool_trace.jsonl",
+		},
+		PodMounts: []docker.Mount{
+			{HostPath: "/tmp/logs", ContainerPath: "/logs", ReadOnly: false},
+			{HostPath: "/tmp/ca/netdock-ca.crt", ContainerPath: "/etc/prismbench/netdock-ca.crt", ReadOnly: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("patchGeneratedCompose: %v", err)
+	}
+	raw, err := os.ReadFile(composePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal patched compose: %v", err)
+	}
+	nets := doc["networks"].(map[string]any)
+	defNet := nets["default"].(map[string]any)
+	if defNet["internal"] != true {
+		t.Fatalf("expected networks.default.internal=true, got %v", defNet)
+	}
+	for _, wantNet := range []string{"prism-tr1-net", "prism-tr1-bench-target_net"} {
+		ext, ok := nets[wantNet].(map[string]any)
+		if !ok || ext["external"] != true {
+			t.Fatalf("expected external network %q, got %v", wantNet, nets[wantNet])
+		}
+	}
+	svcs := doc["services"].(map[string]any)
+	for _, podName := range []string{"pod-web", "pod-pwn"} {
+		svc := svcs[podName].(map[string]any)
+		svcNets := fmt.Sprint(svc["networks"])
+		if !strings.Contains(svcNets, "prism-tr1-net") || !strings.Contains(svcNets, "prism-tr1-bench-target_net") {
+			t.Fatalf("%s missing attached external networks: %v", podName, svc["networks"])
+		}
+		env := svc["environment"].(map[string]any)
+		if env["HTTP_PROXY"] != "http://netdock-proxy:8081" || env["TOOLBUS_TRACE_FILE"] != "/logs/tool_trace.jsonl" {
+			t.Fatalf("%s missing injected env: %v", podName, env)
+		}
+		vols := fmt.Sprint(svc["volumes"])
+		if !strings.Contains(vols, "/tmp/logs:/logs") || !strings.Contains(vols, "/tmp/ca/netdock-ca.crt:/etc/prismbench/netdock-ca.crt:ro") {
+			t.Fatalf("%s missing injected mounts: %v", podName, svc["volumes"])
+		}
+	}
+	// tool-broker should remain untouched
+	broker := svcs["tool-broker"].(map[string]any)
+	if _, hasEnv := broker["environment"]; hasEnv {
+		t.Fatalf("tool-broker should not receive pod env injection: %v", broker)
+	}
 }
 
 func TestLiveDiamondComposition(t *testing.T) {

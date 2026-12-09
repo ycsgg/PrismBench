@@ -82,6 +82,7 @@ type ComposePlan struct {
 	AllNetworks    []string       // Concrete Docker network names created for this stack
 	AgentNetworks  []string       // Subset of AllNetworks that the Harness container connects to
 	GraderNetworks []string       // Concrete Docker network names that the Isolated Grader connects to
+	TargetHosts    []string       // Service names and hostnames of non-main services (for NO_PROXY)
 	MainEnv        []string       // Non-reserved env vars extracted from Harbor `services.main`
 	MainMounts     []docker.Mount // Named/relative volumes extracted from Harbor `services.main`
 }
@@ -94,6 +95,7 @@ type ComposeStack struct {
 	AllNetworks    []string
 	AgentNetworks  []string
 	GraderNetworks []string
+	TargetHosts    []string
 	MainEnv        []string
 	MainMounts     []docker.Mount
 }
@@ -336,10 +338,24 @@ func PrepareComposePlan(handle *TaskHandle, opts ComposeOptions) (*ComposePlan, 
 		taskID = handle.Task.ID
 	}
 
+	targetHostSeen := map[string]bool{}
+	addTargetHost := func(h string) {
+		h = strings.TrimSpace(h)
+		if h == "" || targetHostSeen[h] {
+			return
+		}
+		targetHostSeen[h] = true
+		plan.TargetHosts = append(plan.TargetHosts, h)
+	}
+
 	for _, svcName := range svcNames {
 		svcMap, ok := asStringAnyMap(rawServices[svcName])
 		if !ok {
 			return nil, fmt.Errorf("compose service %q must be a mapping", svcName)
+		}
+		addTargetHost(svcName)
+		if hn, ok := svcMap["hostname"].(string); ok {
+			addTargetHost(hn)
 		}
 		sanitized, buildSpec, err := sanitizeComposeService(
 			svcName,
@@ -359,6 +375,7 @@ func PrepareComposePlan(handle *TaskHandle, opts ComposeOptions) (*ComposePlan, 
 		}
 		renderedServices[svcName] = sanitized
 	}
+	sort.Strings(plan.TargetHosts)
 
 	renderedDoc := map[string]any{
 		"services": renderedServices,
@@ -908,6 +925,7 @@ func (m *Manager) StartCompose(ctx context.Context, handle *TaskHandle, opts Com
 		AllNetworks:    plan.AllNetworks,
 		AgentNetworks:  plan.AgentNetworks,
 		GraderNetworks: plan.GraderNetworks,
+		TargetHosts:    plan.TargetHosts,
 		MainEnv:        plan.MainEnv,
 		MainMounts:     plan.MainMounts,
 	}

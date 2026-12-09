@@ -19,6 +19,21 @@ spec:
       model_provider = "prism_gateway"
       approval_policy = "never"
       sandbox_mode = "danger-full-access"
+      check_for_update_on_startup = false
+
+      [analytics]
+      enabled = false
+
+      [otel]
+      exporter = "none"
+      metrics_exporter = "none"
+      log_user_prompt = false
+
+      [features]
+      plugins = false
+      remote_plugin = false
+      plugin_sharing = false
+      in_app_updates = false
 
       [model_providers.prism_gateway]
       name = "PrismBench Model Gateway"

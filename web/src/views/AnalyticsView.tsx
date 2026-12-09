@@ -469,6 +469,8 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     if (subTab !== 'trace' || !activeTrial) return;
     let cancelled = false;
     setTracesLoading(true);
+    setActiveTraces([]);
+    setActiveDeliverables([]);
     setSelectedSpanSeq(null);
     Promise.all([
       fetchTrialTraces(activeTrial.id).catch(() => []),
@@ -476,7 +478,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     ])
       .then(([items, delivs]) => {
         if (!cancelled) {
-          setActiveTraces(items);
+          setActiveTraces(items.filter((ev) => !ev.trial_id || ev.trial_id === activeTrial.id));
           setActiveDeliverables(delivs);
         }
       })

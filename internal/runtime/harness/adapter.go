@@ -179,9 +179,10 @@ type RenderContext struct {
 	SlotAliases         map[string]string // Optional slot -> gateway alias (e.g. primary -> "slot/primary", subagent -> "slot/subagent")
 	Instruction         string
 	WorkspaceDir        string // Container workspace path, default "/workspace"
-	GatewayURL          string // Default "http://model-gateway:8080"
-	ProxyURL            string // Empty when offline; "http://netdock-proxy:8081" when NetDock active
-	CACertContainerPath string // e.g. "/etc/prismbench/netdock-ca.crt" when NetDock MITM CA exists
+	GatewayURL          string   // Default "http://model-gateway:8080"
+	ProxyURL            string   // Empty when offline; "http://netdock-proxy:8081" when NetDock active
+	NoProxyHosts        []string // Extra target/service hostnames that must bypass HTTP_PROXY
+	CACertContainerPath string   // e.g. "/etc/prismbench/netdock-ca.crt" when NetDock MITM CA exists
 	ExtraEnv            map[string]string
 
 	// Mode B (`inject_harness`) fields: inject read-only Harness layer into unmodified BenchPod.
@@ -342,14 +343,17 @@ func (a *Adapter) Render(rctx RenderContext) (*RenderedInvocation, error) {
 		envMap["HTTPS_PROXY"] = rctx.ProxyURL
 		envMap["http_proxy"] = rctx.ProxyURL
 		envMap["https_proxy"] = rctx.ProxyURL
-		envMap["NO_PROXY"] = "model-gateway,localhost,127.0.0.1"
-		envMap["no_proxy"] = "model-gateway,localhost,127.0.0.1"
+		noProxy := BuildNoProxyCSV(rctx.NoProxyHosts)
+		envMap["NO_PROXY"] = noProxy
+		envMap["no_proxy"] = noProxy
 	}
 	if rctx.CACertContainerPath != "" {
 		envMap["SSL_CERT_FILE"] = rctx.CACertContainerPath
 		envMap["NODE_EXTRA_CA_CERTS"] = rctx.CACertContainerPath
 		envMap["REQUESTS_CA_BUNDLE"] = rctx.CACertContainerPath
 		envMap["CURL_CA_BUNDLE"] = rctx.CACertContainerPath
+		envMap["PIP_CERT"] = rctx.CACertContainerPath
+		envMap["GIT_SSL_CAINFO"] = rctx.CACertContainerPath
 	}
 
 	// Caller-supplied extra env (e.g. smoke harness test URLs, ToolDock env)
@@ -439,6 +443,27 @@ func BuildModeBSuffixPATH(nativePath, layerBinDir string, toolDockEnabled bool) 
 		add("/opt/tool-shims/bin")
 	}
 	return strings.Join(segments, ":")
+}
+
+// BuildNoProxyCSV merges PrismBench internal control-plane hostnames with optional
+// benchmark target hostnames into a deduplicated NO_PROXY CSV list.
+func BuildNoProxyCSV(extraHosts []string) string {
+	base := []string{"model-gateway", "localhost", "127.0.0.1"}
+	seen := make(map[string]bool, len(base)+len(extraHosts))
+	out := make([]string, 0, len(base)+len(extraHosts))
+	for _, h := range base {
+		seen[h] = true
+		out = append(out, h)
+	}
+	for _, h := range extraHosts {
+		t := strings.TrimSpace(h)
+		if t == "" || seen[t] {
+			continue
+		}
+		seen[t] = true
+		out = append(out, t)
+	}
+	return strings.Join(out, ",")
 }
 
 func resolveSlotAlias(slotName string, specs map[string]ModelSlotSpec, aliases map[string]string, fallbackModel string) string {

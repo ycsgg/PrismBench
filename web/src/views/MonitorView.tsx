@@ -146,15 +146,20 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   // Tab 1 Deliverables drawer selection
   const [drawerTrialId, setDrawerTrialId] = useState<string | null>(null);
 
-  // Tab 2 Live Trace selection & state
+  // Tab 2 Live Trace selection & state (strictly bound to owning trialId + race-safe seq guard)
   const [traceTrialId, setTraceTrialId] = useState<string | null>(null);
-  const [fetchedTraces, setFetchedTraces] = useState<TraceEvent[]>([]);
+  const [fetchedTracesState, setFetchedTracesState] = useState<{
+    trialId: string | null;
+    items: TraceEvent[];
+  }>({ trialId: null, items: [] });
+  const traceReqSeqRef = useRef(0);
   const [loadingTraces, setLoadingTraces] = useState(false);
   const [streamFilter, setStreamFilter] = useState<StreamFilter>('all');
   const [newestFirst, setNewestFirst] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
   const traceScrollRef = useRef<HTMLDivElement | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   // Deliverables & Observations shared loader (for active drawer in Tab 1 OR traceTrial in Tab 2)
   const [deliverables, setDeliverables] = useState<Deliverable[]>([]);
@@ -261,16 +266,46 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     };
   }, [activeDetailTrial?.id, activeDetailTrial?.status]);
 
+  useEffect(() => {
+    if (!anyJobRunning) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [anyJobRunning]);
+
+  const getLiveDurationMs = useCallback(
+    (tr: Trial): number => {
+      if ((tr.status === 'running' || tr.status === 'grading') && tr.started_at) {
+        const started = Date.parse(tr.started_at);
+        if (!Number.isNaN(started) && started > 0) {
+          return Math.max(tr.duration_ms || 0, Math.max(0, nowMs - started));
+        }
+      }
+      return tr.duration_ms || 0;
+    },
+    [nowMs]
+  );
+
   // Fetch traces for Tab 2 selected trial (initial + gentle 2s backup polling while running)
   const loadTraces = useCallback(async (trialId: string, showSpinner: boolean) => {
-    if (showSpinner) setLoadingTraces(true);
+    const reqSeq = ++traceReqSeqRef.current;
+    if (showSpinner) {
+      setLoadingTraces(true);
+      setFetchedTracesState((prev) =>
+        prev.trialId === trialId ? prev : { trialId, items: [] }
+      );
+    }
     try {
       const items = await fetchTrialTraces(trialId);
-      setFetchedTraces(items);
+      if (traceReqSeqRef.current !== reqSeq) return;
+      setFetchedTracesState({ trialId, items });
     } catch {
-      if (showSpinner) setFetchedTraces([]);
+      if (traceReqSeqRef.current !== reqSeq) return;
+      if (showSpinner) setFetchedTracesState({ trialId, items: [] });
     } finally {
-      if (showSpinner) setLoadingTraces(false);
+      if (traceReqSeqRef.current === reqSeq && showSpinner) {
+        setLoadingTraces(false);
+      }
     }
   }, []);
 
@@ -283,13 +318,15 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   useEffect(() => {
     if (subTab !== 'live_trace' || !traceTrial) return;
     setExpandedKeys({});
+    setFetchedTracesState({ trialId: traceTrial.id, items: [] });
     void loadTraces(traceTrial.id, true);
   }, [subTab, traceTrial?.id, loadTraces]);
 
   useEffect(() => {
     if (subTab !== 'live_trace' || !traceTrial || !isTraceTrialActive) return;
+    const activeId = traceTrial.id;
     const timer = window.setInterval(() => {
-      void loadTraces(traceTrial.id, false);
+      void loadTraces(activeId, false);
     }, 2000);
     return () => window.clearInterval(timer);
   }, [subTab, traceTrial?.id, isTraceTrialActive, loadTraces]);
@@ -298,8 +335,11 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   const mergedTraces = useMemo(() => {
     if (!traceTrial) return [];
     const byKey = new Map<string, TraceEvent>();
-    for (const ev of fetchedTraces) {
-      byKey.set(`${ev.stream}:${ev.seq}`, ev);
+    if (fetchedTracesState.trialId === traceTrial.id) {
+      for (const ev of fetchedTracesState.items) {
+        if (ev.trial_id && ev.trial_id !== traceTrial.id) continue;
+        byKey.set(`${ev.stream}:${ev.seq}`, ev);
+      }
     }
     for (const ev of liveTraceEvents) {
       if (ev.trial_id !== traceTrial.id) continue;
@@ -313,7 +353,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
       return (a.seq ?? 0) - (b.seq ?? 0);
     });
     return list;
-  }, [traceTrial?.id, fetchedTraces, liveTraceEvents]);
+  }, [traceTrial?.id, fetchedTracesState, liveTraceEvents]);
 
   const streamCounts = useMemo(() => {
     const c = { all: mergedTraces.length, llm: 0, tool: 0, net: 0 };
@@ -401,6 +441,15 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     });
   }, [trials, statusFilter, searchText]);
 
+  const hasRetryableTrials = useMemo(
+    () =>
+      trials.some((tr) => {
+        const d = getTrialDisplayStatus(tr);
+        return d === 'failed' || d === 'cancelled' || d === 'abandoned';
+      }),
+    [trials]
+  );
+
   if (!job) {
     return (
       <div className="surface-card rounded-xl p-10 text-center text-[13.5px] text-[var(--pb-text-muted)]">
@@ -410,14 +459,6 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   }
 
   const isJobActive = job.status === 'running' || job.status === 'pending';
-  const hasRetryableTrials = useMemo(
-    () =>
-      trials.some((tr) => {
-        const d = getTrialDisplayStatus(tr);
-        return d === 'failed' || d === 'cancelled' || d === 'abandoned';
-      }),
-    [trials]
-  );
 
   const handleCancel = async () => {
     setCancelling(true);
@@ -457,6 +498,8 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   };
 
   const openTrialLiveTrace = (trialId: string) => {
+    traceReqSeqRef.current += 1;
+    setFetchedTracesState({ trialId, items: [] });
     setTraceTrialId(trialId);
     setSubTab('live_trace');
   };
@@ -526,9 +569,10 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
             <select
               value={job.id}
               onChange={(e) => {
+                traceReqSeqRef.current += 1;
                 setDrawerTrialId(null);
                 setTraceTrialId(null);
-                setFetchedTraces([]);
+                setFetchedTracesState({ trialId: null, items: [] });
                 setConfirmDeleteJob(false);
                 onSelectJob(e.target.value);
               }}
@@ -924,7 +968,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                           )}
                         </td>
                         <td className="py-3 px-3.5 text-right font-mono tabular-nums text-[12.5px] text-[var(--pb-text-secondary)] whitespace-nowrap">
-                          {formatWallClock(tr.duration_ms)}
+                          {formatWallClock(getLiveDurationMs(tr))}
                         </td>
                         <td className="py-3 px-3.5 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
@@ -1060,7 +1104,12 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                   </span>
                   <select
                     value={traceTrial.id}
-                    onChange={(e) => setTraceTrialId(e.target.value)}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      traceReqSeqRef.current += 1;
+                      setFetchedTracesState({ trialId: nextId, items: [] });
+                      setTraceTrialId(nextId);
+                    }}
                     className="px-3 py-1.5 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px] font-semibold cursor-pointer max-w-full sm:max-w-[540px]"
                   >
                     {trials.map((tr) => (
@@ -1180,7 +1229,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                     {t.monitor.colDuration}
                   </div>
                   <div className="font-mono font-bold mt-1">
-                    {formatWallClock(traceTrial.duration_ms)}
+                    {formatWallClock(getLiveDurationMs(traceTrial))}
                   </div>
                 </div>
                 <div className="surface-card rounded-xl p-3">
@@ -1283,7 +1332,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                     </div>
                   ) : (
                     visibleTraces.map((ev) => {
-                      const key = `${ev.stream}:${ev.seq}`;
+                      const key = `${traceTrial.id}:${ev.stream}:${ev.seq}`;
                       const expanded = Boolean(expandedKeys[key]);
                       return (
                         <LiveTraceEventCard
@@ -1330,6 +1379,38 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
 // Expandable Per-Trial Trace Event Card
 // =========================================================================
 
+function formatLocalTimeLabel(ts?: string): { short: string; full: string } {
+  if (!ts) return { short: '', full: '' };
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) {
+    return { short: ts.slice(11, 19), full: ts };
+  }
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return { short: `${hh}:${mm}:${ss}`, full: d.toLocaleString() };
+}
+
+function extractInlineLlmSummary(ev: TraceEvent): string {
+  const rp = ev.response_preview as Record<string, unknown> | string | undefined;
+  if (typeof rp === 'string' && rp.trim()) {
+    return rp.trim().replace(/\s+/g, ' ').slice(0, 96);
+  }
+  if (rp && typeof rp === 'object') {
+    const text =
+      (typeof rp.text === 'string' && rp.text.trim()) ||
+      (typeof rp.thinking === 'string' && rp.thinking.trim()) ||
+      '';
+    if (text) return text.replace(/\s+/g, ' ').slice(0, 96);
+  }
+  const reqp = ev.request_preview as Record<string, unknown> | string | undefined;
+  if (reqp && typeof reqp === 'object' && typeof reqp.last_user_preview === 'string') {
+    const u = reqp.last_user_preview.trim();
+    if (u) return u.replace(/\s+/g, ' ').slice(0, 96);
+  }
+  return '';
+}
+
 const LiveTraceEventCard: React.FC<{
   ev: TraceEvent;
   fallbackCurrency: string;
@@ -1337,7 +1418,8 @@ const LiveTraceEventCard: React.FC<{
   onToggle: () => void;
 }> = ({ ev, fallbackCurrency, expanded, onToggle }) => {
   const { t } = useI18n();
-  const timeLabel = ev.ts ? ev.ts.slice(11, 19) : '';
+  const { short: timeLabel, full: fullTimeLabel } = formatLocalTimeLabel(ev.ts);
+  const inlineSummary = ev.stream === 'llm' ? extractInlineLlmSummary(ev) : '';
 
   const badgeStyle =
     ev.stream === 'llm'
@@ -1396,7 +1478,7 @@ const LiveTraceEventCard: React.FC<{
                 </span>
               )}
               <span className="font-semibold text-[var(--pb-text)] truncate">
-                {ev.model || ev.upstream_model || 'llm'}
+                {ev.upstream_model || ev.model || 'llm'}
               </span>
               {ev.ttft_ms ? (
                 <span className="text-[11px] text-[var(--pb-text-muted)]">
@@ -1420,6 +1502,11 @@ const LiveTraceEventCard: React.FC<{
               {(ev.tool_calls ?? []).length > 0 && (
                 <span className="px-1.5 py-0.5 rounded bg-violet-50 dark:bg-violet-950/50 border border-violet-200 dark:border-violet-800 text-violet-700 dark:text-violet-300 text-[10.5px]">
                   {ev.tool_calls!.map((tc) => tc.name).join(', ')}
+                </span>
+              )}
+              {inlineSummary && (
+                <span className="text-[11px] text-[var(--pb-text-muted)] truncate max-w-[340px] font-sans">
+                  {inlineSummary}
                 </span>
               )}
             </>
@@ -1475,7 +1562,7 @@ const LiveTraceEventCard: React.FC<{
 
         <div className="flex items-center gap-2.5 font-mono text-[11.5px] text-[var(--pb-text-muted)] tabular-nums shrink-0">
           {ev.duration_ms !== undefined && <span>{ev.duration_ms}ms</span>}
-          {timeLabel && <span>{timeLabel}</span>}
+          {timeLabel && <span title={fullTimeLabel}>{timeLabel}</span>}
         </div>
       </button>
 

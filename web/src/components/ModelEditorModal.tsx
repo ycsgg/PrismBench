@@ -107,6 +107,7 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
   const [displayName, setDisplayName] = useState('');
   const [tagsText, setTagsText] = useState('');
   const [maxConcurrency, setMaxConcurrency] = useState<number>(0);
+  const [maxOutputTokens, setMaxOutputTokens] = useState<number>(0);
 
   // Section 4: Native Pricing
   const [pricingOpen, setPricingOpen] = useState(false);
@@ -164,6 +165,7 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
       setDisplayName(editingModel.name);
       setTagsText((editingModel.tags ?? []).join(', '));
       setMaxConcurrency(asNumber(spec.max_concurrency, 0));
+      setMaxOutputTokens(asNumber(spec.max_output_tokens, 0));
 
       if (pricing) {
         setPricingOpen(true);
@@ -196,6 +198,7 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
       setDisplayName('');
       setTagsText('');
       setMaxConcurrency(0);
+      setMaxOutputTokens(0);
       setPricingOpen(false);
       setCurrency('USD');
       setPerTokens(1_000_000);
@@ -354,6 +357,7 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
             ? { api_key: apiKey.trim() }
             : {}),
         max_concurrency: Math.max(0, Math.trunc(maxConcurrency)),
+        max_output_tokens: Math.max(0, Math.trunc(maxOutputTokens)),
         ...(hasPricing
           ? {
               pricing: {
@@ -704,20 +708,20 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                  {t.modelEditor.tagsLabel}
-                </label>
-                <input
-                  type="text"
-                  value={tagsText}
-                  onChange={(e) => setTagsText(e.target.value)}
-                  placeholder={t.modelEditor.tagsPlaceholder}
-                  className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-indigo-600"
-                />
-              </div>
+            <div>
+              <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+                {t.modelEditor.tagsLabel}
+              </label>
+              <input
+                type="text"
+                value={tagsText}
+                onChange={(e) => setTagsText(e.target.value)}
+                placeholder={t.modelEditor.tagsPlaceholder}
+                className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-indigo-600"
+              />
+            </div>
 
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
                   {t.modelEditor.maxConcurrencyLabel}
@@ -731,11 +735,28 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
                   onChange={setMaxConcurrency}
                   className="py-2 rounded-lg"
                 />
+                <p className="text-[11px] text-[var(--pb-text-muted)] mt-1">
+                  {t.modelEditor.maxConcurrencyHint}
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+                  {t.modelEditor.maxOutputTokensLabel}
+                </label>
+                <NumericInput
+                  min={0}
+                  value={maxOutputTokens}
+                  zeroMeansUnlimited
+                  unlimitedLabel={t.catalog.modelFields.maxOutputUnlimited}
+                  onChange={setMaxOutputTokens}
+                  className="py-2 rounded-lg"
+                />
+                <p className="text-[11px] text-[var(--pb-text-muted)] mt-1">
+                  {t.modelEditor.maxOutputTokensHint}
+                </p>
               </div>
             </div>
-            <p className="text-[11.5px] text-[var(--pb-text-muted)]">
-              {t.modelEditor.maxConcurrencyHint}
-            </p>
           </div>
 
           {/* Section 4: Native Currency Pricing (Collapsible) */}

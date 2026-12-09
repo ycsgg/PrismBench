@@ -296,21 +296,21 @@ func probeSingleProtocol(ctx context.Context, client *http.Client, baseURL, apiK
 		payload = map[string]any{
 			"model":      model,
 			"stream":     true,
-			"max_tokens": 8,
+			"max_tokens": 64,
 			"messages":   []map[string]any{{"role": "user", "content": "Reply OK"}},
 		}
 	case ProtocolOpenAIResponses:
 		payload = map[string]any{
 			"model":             model,
 			"stream":            true,
-			"max_output_tokens": 16,
+			"max_output_tokens": 64,
 			"input":             "Reply OK",
 		}
 	case ProtocolAnthropicMessages:
 		payload = map[string]any{
 			"model":      model,
 			"stream":     true,
-			"max_tokens": 8,
+			"max_tokens": 64,
 			"messages":   []map[string]any{{"role": "user", "content": "Reply OK"}},
 		}
 	}

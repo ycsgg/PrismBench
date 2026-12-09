@@ -506,6 +506,7 @@ export interface ModelAssetPayload {
     api_key?: string;
     api_key_env?: string;
     max_concurrency: number;
+    max_output_tokens?: number;
     reasoning_effort?: string;
     pricing?: ModelPricing;
     capabilities?: {

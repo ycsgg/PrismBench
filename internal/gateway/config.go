@@ -59,6 +59,7 @@ type UpstreamConfig struct {
 	Headers          map[string]string `yaml:"headers" json:"headers"`
 	TimeoutSec       int               `yaml:"timeout_sec" json:"timeout_sec"`
 	MaxConcurrency   int               `yaml:"max_concurrency,omitempty" json:"max_concurrency,omitempty"`
+	MaxOutputTokens  int               `yaml:"max_output_tokens,omitempty" json:"max_output_tokens,omitempty"`
 }
 
 // ResolvedAPIKey returns the effective API key, expanding environment variables if needed.

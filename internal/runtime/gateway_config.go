@@ -320,14 +320,16 @@ func resolveSlotUpstream(
 
 	stripPatterns = getStringSlice(spec, "strip_server_tools")
 	maxConcurrency := getInt(spec, "max_concurrency")
+	maxOutputTokens := getInt(spec, "max_output_tokens")
 
 	upstream = gateway.UpstreamConfig{
-		Protocol:       proto,
-		BaseURL:        baseURL,
-		APIKey:         inlineAPIKey,
-		APIKeyEnv:      apiKeyEnv,
-		Model:          upstreamModel,
-		MaxConcurrency: maxConcurrency,
+		Protocol:        proto,
+		BaseURL:         baseURL,
+		APIKey:          inlineAPIKey,
+		APIKeyEnv:       apiKeyEnv,
+		Model:           upstreamModel,
+		MaxConcurrency:  maxConcurrency,
+		MaxOutputTokens: maxOutputTokens,
 	}
 	return upstream, pricing, provider, secretEnvName, secretEnvVal, stripPatterns, nil
 }

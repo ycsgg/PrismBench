@@ -13,7 +13,7 @@ import (
 // Distilled from yetone/magpie/internal/gateway/anthropic.go.
 
 const (
-	defaultAnthropicMaxTokens = 4096
+	defaultAnthropicMaxTokens = 16384
 	anthropicIDMark           = "pb_"
 )
 

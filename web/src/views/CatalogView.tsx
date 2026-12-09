@@ -782,6 +782,7 @@ const ModelSpecInspector: React.FC<{
   const roleMap = getModelRoleMap(asset);
   const protocol = asString(spec.protocol) || asString(spec.upstream_protocol) || '—';
   const maxConc = asNumber(spec.max_concurrency, 0);
+  const maxOutTokens = asNumber(spec.max_output_tokens, 0);
   const supportedProtocols = asStringArray(caps.supported_protocols);
 
   return (
@@ -842,7 +843,7 @@ const ModelSpecInspector: React.FC<{
         </div>
       )}
 
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
         <div className="surface-panel rounded-lg p-3.5">
           <div className="text-[11.5px] text-[var(--pb-text-muted)]">{t.catalog.modelFields.provider}</div>
           <div className="font-mono text-[12.5px] font-bold mt-1">
@@ -867,6 +868,16 @@ const ModelSpecInspector: React.FC<{
             {maxConc > 0
               ? `${t.catalog.modelFields.concurrencyQueuedPrefix} ${maxConc} ${t.catalog.modelFields.concurrencyQueuedSuffix}`
               : t.catalog.modelFields.concurrencyUnlimited}
+          </div>
+        </div>
+        <div className="surface-panel rounded-lg p-3.5 sm:col-span-2">
+          <div className="text-[11.5px] text-[var(--pb-text-muted)]">
+            {t.catalog.modelFields.maxOutputTokens}
+          </div>
+          <div className="font-mono text-[12px] font-bold mt-1 text-[var(--pb-text)]">
+            {maxOutTokens > 0
+              ? `${maxOutTokens.toLocaleString()} tokens`
+              : t.catalog.modelFields.maxOutputUnlimited}
           </div>
         </div>
       </div>

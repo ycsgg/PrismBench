@@ -77,12 +77,12 @@ function makeInitialBuilderConfig(
     repeats: 1,
     concurrency: 4,
     budget: {
-      max_turns: 20,
-      max_tokens: 150000,
-      max_cost: 2.0,
-      max_cost_usd: 2.0,
-      wall_timeout_sec: 600,
-      token_accounting: 'total',
+      max_turns: 0,
+      max_tokens: 0,
+      max_cost: 0,
+      max_cost_usd: 0,
+      wall_timeout_sec: 0,
+      token_accounting: 'billable',
     },
     job_budget: {
       total_max_tokens: 0,

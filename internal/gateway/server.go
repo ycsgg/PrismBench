@@ -271,6 +271,19 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 			if upstream.Model != "" {
 				rawMap["model"] = upstream.Model
 			}
+			if upstream.MaxOutputTokens > 0 {
+				key := "max_tokens"
+				if upstreamProto == ProtocolOpenAIResponses {
+					key = "max_output_tokens"
+				}
+				if existing, ok := rawMap[key].(float64); ok {
+					if int(existing) <= 0 || int(existing) > upstream.MaxOutputTokens {
+						rawMap[key] = upstream.MaxOutputTokens
+					}
+				} else if upstreamProto == ProtocolAnthropicMessages {
+					rawMap[key] = upstream.MaxOutputTokens
+				}
+			}
 			if clientProto == ProtocolOpenAIChat && reqIR.Stream {
 				ensureChatStreamIncludeUsage(rawMap)
 			}
@@ -282,6 +295,11 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 		} else {
 			strippedTools = s.stripper.StripIR(reqIR)
 			promptMutations = s.rewriter.ApplyToIR(reqIR, isAuxiliary)
+			if upstream.MaxOutputTokens > 0 {
+				if reqIR.MaxTokens <= 0 || reqIR.MaxTokens > upstream.MaxOutputTokens {
+					reqIR.MaxTokens = upstream.MaxOutputTokens
+				}
+			}
 			outboundBody, err = buildOutboundRequest(upstreamProto, reqIR, upstreamModel)
 			if err != nil {
 				writeProtocolError(w, clientProto, http.StatusInternalServerError, "server_error", "translate_error", err.Error(), 0)

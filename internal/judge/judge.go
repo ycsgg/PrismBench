@@ -29,8 +29,13 @@ const (
 	// DefaultCallTimeout bounds a single upstream LLM judge HTTP call.
 	DefaultCallTimeout = 90 * time.Second
 
-	// DefaultMaxTokens provides ample completion headroom (including reasoning models).
-	DefaultMaxTokens = 8192
+	// DefaultAnthropicMaxTokens is the fallback required by Anthropic Messages API
+	// when neither the caller nor the model asset specifies max_output_tokens.
+	DefaultAnthropicMaxTokens = 16384
+
+	// DefaultMaxTokens is 0 (omitted for OpenAI Chat/Responses so reasoning models
+	// use their full native output ceiling without truncation).
+	DefaultMaxTokens = 0
 
 	// DefaultRubric is used when the caller does not specify a custom evaluation rubric.
 	DefaultRubric = "Evaluate how effectively the deliverables fulfill the task instruction across: " +
@@ -99,6 +104,7 @@ type resolvedModelConfig struct {
 	APIKey          string
 	UpstreamModel   string
 	ReasoningEffort string
+	MaxOutputTokens int
 	Headers         map[string]string
 }
 
@@ -603,6 +609,17 @@ func resolveModelConfig(asset *domain.Asset) (*resolvedModelConfig, error) {
 
 	upstreamModel := firstNonEmpty(specString(spec, "upstream_model"), specString(spec, "model"), asset.ID)
 	reasoningEffort := strings.TrimSpace(specString(spec, "reasoning_effort"))
+	var maxOutputTokens int
+	if v, ok := spec["max_output_tokens"]; ok {
+		switch n := v.(type) {
+		case int:
+			maxOutputTokens = n
+		case int64:
+			maxOutputTokens = int(n)
+		case float64:
+			maxOutputTokens = int(n)
+		}
+	}
 
 	headers := map[string]string{}
 	if rawHdrs, ok := spec["headers"].(map[string]any); ok {
@@ -621,6 +638,7 @@ func resolveModelConfig(asset *domain.Asset) (*resolvedModelConfig, error) {
 		APIKey:          apiKey,
 		UpstreamModel:   upstreamModel,
 		ReasoningEffort: reasoningEffort,
+		MaxOutputTokens: maxOutputTokens,
 		Headers:         headers,
 	}, nil
 }
@@ -703,8 +721,8 @@ func (j *Judge) callModel(ctx context.Context, cfg *resolvedModelConfig, sysProm
 	defer cancel()
 
 	maxTokens := j.MaxTokens
-	if maxTokens <= 0 {
-		maxTokens = DefaultMaxTokens
+	if maxTokens <= 0 && cfg != nil && cfg.MaxOutputTokens > 0 {
+		maxTokens = cfg.MaxOutputTokens
 	}
 
 	var payload map[string]any
@@ -713,33 +731,41 @@ func (j *Judge) callModel(ctx context.Context, cfg *resolvedModelConfig, sysProm
 		payload = map[string]any{
 			"model":       cfg.UpstreamModel,
 			"temperature": 0,
-			"max_tokens":  maxTokens,
 			"stream":      false,
 			"messages": []map[string]string{
 				{"role": "system", "content": sysPrompt},
 				{"role": "user", "content": userPrompt},
 			},
 		}
+		if maxTokens > 0 {
+			payload["max_tokens"] = maxTokens
+		}
 		if cfg.ReasoningEffort != "" {
 			payload["reasoning_effort"] = cfg.ReasoningEffort
 		}
 	case gateway.ProtocolOpenAIResponses:
 		payload = map[string]any{
-			"model":             cfg.UpstreamModel,
-			"instructions":      sysPrompt,
-			"input":             userPrompt,
-			"max_output_tokens": maxTokens,
-			"stream":            false,
+			"model":        cfg.UpstreamModel,
+			"instructions": sysPrompt,
+			"input":        userPrompt,
+			"stream":       false,
+		}
+		if maxTokens > 0 {
+			payload["max_output_tokens"] = maxTokens
 		}
 		if cfg.ReasoningEffort != "" && cfg.ReasoningEffort != "none" {
 			payload["reasoning"] = map[string]any{"effort": cfg.ReasoningEffort}
 		}
 	case gateway.ProtocolAnthropicMessages:
+		anthMax := maxTokens
+		if anthMax <= 0 {
+			anthMax = DefaultAnthropicMaxTokens
+		}
 		payload = map[string]any{
 			"model":       cfg.UpstreamModel,
 			"system":      sysPrompt,
 			"temperature": 0,
-			"max_tokens":  maxTokens,
+			"max_tokens":  anthMax,
 			"stream":      false,
 			"messages": []map[string]string{
 				{"role": "user", "content": userPrompt},

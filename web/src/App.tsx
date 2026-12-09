@@ -6,7 +6,6 @@ import type {
   DockKind,
   ExperimentConfig,
   Job,
-  LiveTickerEvent,
   NavView,
   RunMode,
   ThemeMode,
@@ -21,7 +20,6 @@ import {
   fetchAllAssets,
   fetchJobDetail,
   fetchJobs,
-  formatNativeCost,
   getDefaultNetModulesConfig,
   getModelRoleMap,
   getNetProfileMode,
@@ -114,10 +112,6 @@ function makeInitialBuilderConfig(
   };
 }
 
-function nowTimeStr(): string {
-  return new Date().toTimeString().slice(0, 8);
-}
-
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<ThemeMode>('light');
   const [activeView, setActiveView] = useState<NavView>('overview');
@@ -143,7 +137,7 @@ export const App: React.FC = () => {
   const [analyticsSubTab, setAnalyticsSubTab] = useState<AnalyticsSubTab>('matrix');
   const [selectedTrialId, setSelectedTrialId] = useState<string | null>(null);
 
-  const [tickerEvents, setTickerEvents] = useState<LiveTickerEvent[]>([]);
+  const [liveTraceEvents, setLiveTraceEvents] = useState<TraceEvent[]>([]);
   const [sseConnected, setSseConnected] = useState(false);
 
   // Sync dark/light class on <html>
@@ -249,6 +243,10 @@ export const App: React.FC = () => {
   );
 
   useEffect(() => {
+    setLiveTraceEvents([]);
+  }, [activeMonitorJobId]);
+
+  useEffect(() => {
     if (!activeMonitorJobId) {
       setSseConnected(false);
       return;
@@ -286,57 +284,18 @@ export const App: React.FC = () => {
               : [...list, updatedTrial],
           };
         });
-        setTickerEvents((prev) =>
-          [
-            {
-              id: `tr_${Date.now()}_${updatedTrial.id}_${updatedTrial.turns}`,
-              ts: nowTimeStr(),
-              trial_id: updatedTrial.id,
-              stream: 'system' as const,
-              summary: `Trial ${updatedTrial.status} · turns=${updatedTrial.turns} · ${formatNativeCost(
-                updatedTrial.cost_native ?? updatedTrial.cost_usd,
-                updatedTrial.currency
-              )}`,
-              badge: updatedTrial.reward
-                ? updatedTrial.reward.passed
-                  ? 'PASSED'
-                  : 'FAILED'
-                : updatedTrial.status.toUpperCase(),
-            },
-            ...prev,
-          ].slice(0, 60)
-        );
       },
       onTraceEvent: (ev: TraceEvent) => {
-        const stream: LiveTickerEvent['stream'] =
-          ev.stream === 'llm' || ev.stream === 'tool' || ev.stream === 'net'
-            ? ev.stream
-            : 'system';
-        let summary = `${ev.stream} #${ev.seq}`;
-        let badge: string | undefined;
-        if (ev.stream === 'llm') {
-          summary = `Turn ${ev.turn ?? 0} · ${ev.model || ev.upstream_model || 'llm'} (${ev.duration_ms}ms, ${formatNativeCost(ev.cost_native ?? ev.cost_usd, ev.currency)})`;
-          badge = ev.prompt_mutations?.[0] || ev.stop_reason || undefined;
-        } else if (ev.stream === 'tool') {
-          summary = `${ev.pod ? `${ev.pod} · ` : ''}${ev.cmd || 'tool'} (exit ${ev.exit_code ?? '—'}, ${ev.duration_ms}ms)`;
-          badge = ev.timed_out ? 'TIMEOUT' : undefined;
-        } else if (ev.stream === 'net') {
-          summary = `${ev.method || 'GET'} ${ev.url || ev.domain || ''}`;
-          badge = ev.action || undefined;
-        }
-        setTickerEvents((prev) =>
-          [
-            {
-              id: `ev_${Date.now()}_${ev.trial_id}_${ev.seq}`,
-              ts: nowTimeStr(),
-              trial_id: ev.trial_id,
-              stream,
-              summary,
-              badge,
-            },
-            ...prev,
-          ].slice(0, 60)
-        );
+        setLiveTraceEvents((prev) => {
+          const key = `${ev.trial_id}:${ev.stream}:${ev.seq}`;
+          const exists = prev.some((x) => `${x.trial_id}:${x.stream}:${x.seq}` === key);
+          if (exists) {
+            return prev.map((x) =>
+              `${x.trial_id}:${x.stream}:${x.seq}` === key ? ev : x
+            );
+          }
+          return [...prev, ev].slice(-600);
+        });
       },
       onError: () => {
         setSseConnected(false);
@@ -362,16 +321,7 @@ export const App: React.FC = () => {
         [res.job.id]: res.trials ?? [],
       }));
       setMonitorJobId(res.job.id);
-      setTickerEvents([
-        {
-          id: `launch_${Date.now()}`,
-          ts: nowTimeStr(),
-          trial_id: res.job.id,
-          stream: 'system',
-          summary: `Started "${res.job.name}" (${mode}) · ${res.job.total_trials} trials`,
-          badge: mode.toUpperCase(),
-        },
-      ]);
+      setLiveTraceEvents([]);
       setActiveView('monitor');
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : 'Failed to create job');
@@ -501,7 +451,7 @@ export const App: React.FC = () => {
                 if (activeMonitorJobId) void loadJobDetail(activeMonitorJobId);
               }}
               onCancelJob={handleCancelJob}
-              tickerEvents={tickerEvents}
+              liveTraceEvents={liveTraceEvents}
               onInspectTrial={(jobId, trialId) => {
                 setAnalyticsJobId(jobId);
                 setSelectedTrialId(trialId);

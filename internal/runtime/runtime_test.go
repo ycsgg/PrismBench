@@ -991,3 +991,92 @@ func TestDockerTrialRunnerWallTimeoutZeroIsUnlimited(t *testing.T) {
 	checkDeadline(t, "tr_unlimited", 0, false)
 	checkDeadline(t, "tr_bounded", 45, true)
 }
+
+func TestLiveTraceTailerStreamsIncrementallyWithoutDuplicates(t *testing.T) {
+	logsDir := t.TempDir()
+	llmPath := filepath.Join(logsDir, "llm_trace.jsonl")
+	toolPath := filepath.Join(logsDir, "tool_trace.jsonl")
+
+	var mu sync.Mutex
+	var emitted []domain.TraceEvent
+	emit := func(ev domain.TraceEvent) {
+		mu.Lock()
+		emitted = append(emitted, ev)
+		mu.Unlock()
+	}
+	countEmitted := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(emitted)
+	}
+
+	tailer := newLiveTraceTailer(logsDir, "tr_live", emit)
+	stop := tailer.Start(context.Background(), 20*time.Millisecond)
+	defer stop()
+
+	// 1. Write 1 complete line + 1 partial (mid-write) line without '\n'
+	line1 := `{"seq":1,"stream":"llm","turn":1,"output_tokens":42,"duration_ms":500,"ttft_ms":100}` + "\n"
+	line2PartA := `{"seq":2,"stream":"llm","turn":2,`
+	line2PartB := `"output_tokens":88,"duration_ms":800,"ttft_ms":120}` + "\n"
+	if err := os.WriteFile(llmPath, []byte(line1+line2PartA), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait for live tailer to pick up line 1 while skipping partial line 2
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && countEmitted() < 1 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(60 * time.Millisecond) // allow multiple ticks to prove no duplicate & no corruption
+	if got := countEmitted(); got != 1 {
+		t.Fatalf("expected exactly 1 live event while line 2 is partial, got %d", got)
+	}
+
+	// 2. Finish writing line 2 and append a tool_trace.jsonl line
+	f, err := os.OpenFile(llmPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(line2PartB)
+	_ = f.Close()
+
+	toolLine := `{"seq":1,"stream":"tool","cmd":"nmap","duration_ms":320}` + "\n"
+	if err := os.WriteFile(toolPath, []byte(toolLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && countEmitted() < 3 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := countEmitted(); got != 3 {
+		t.Fatalf("expected 3 live events after line 2 + tool line, got %d", got)
+	}
+
+	// 3. Stop tailer, append a final line WITHOUT trailing newline (simulating abrupt flush), then FlushFinal
+	stop()
+	f2, err := os.OpenFile(llmPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f2.WriteString(`{"seq":3,"stream":"llm","turn":3,"output_tokens":15,"duration_ms":200,"ttft_ms":50}`)
+	_ = f2.Close()
+
+	all := tailer.FlushFinal()
+	if len(all) != 4 || countEmitted() != 4 {
+		t.Fatalf("expected exactly 4 unique events total (zero duplicates), all=%d emitted=%d", len(all), countEmitted())
+	}
+
+	// Verify exact sequences & no duplicates
+	seen := map[string]bool{}
+	for _, ev := range all {
+		key := ev.Stream + "#" + string(rune('0'+ev.Seq))
+		if seen[key] {
+			t.Fatalf("duplicate event emitted: %+v", ev)
+		}
+		seen[key] = true
+		if ev.TrialID != "tr_live" {
+			t.Fatalf("expected TrialID=tr_live, got %q", ev.TrialID)
+		}
+	}
+}

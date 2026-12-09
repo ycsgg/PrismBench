@@ -1,9 +1,7 @@
 package runtime
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -584,6 +582,10 @@ func (r *DockerTrialRunner) RunTrial(
 	}
 	createdContainers = append(createdContainers, harnessName)
 
+	tailer := newLiveTraceTailer(logsDir, trial.ID, emit)
+	stopTailer := tailer.Start(runCtx, 400*time.Millisecond)
+	defer stopTailer()
+
 	exitCode, waitErr := r.docker.WaitContainer(runCtx, harnessName)
 	timedOut := runCtx.Err() == context.DeadlineExceeded
 
@@ -603,8 +605,9 @@ func (r *DockerTrialRunner) RunTrial(
 	}
 	logCancel()
 
-	// 9. Ingest real JSONL traces emitted by Model Gateway, NetDock, and ToolDock, emit to ArtifactStore + SSE.
-	allEvents := collectAndEmitSidecarTraces(logsDir, trial.ID, emit)
+	// 9. Halt background live trace tailer cleanly and flush any remaining unread JSONL lines (zero duplicates).
+	stopTailer()
+	allEvents := tailer.FlushFinal()
 	res := &api.TrialRunResult{
 		DurationMS: time.Since(startTime).Milliseconds(),
 	}
@@ -836,30 +839,6 @@ func (r *DockerTrialRunner) resolveAssets(ctx context.Context, trial *domain.Tri
 	return slotModels, slotModelIDs, harnessAsset, promptAssets, contextAssets, toolsetAssets, netAsset, benchAsset, nil
 }
 
-func collectAndEmitSidecarTraces(logsDir, trialID string, emit func(domain.TraceEvent)) []domain.TraceEvent {
-	var all []domain.TraceEvent
-	files := []struct {
-		name   string
-		stream string
-	}{
-		{name: "llm_trace.jsonl", stream: domain.StreamLLM},
-		{name: "net_trace.jsonl", stream: domain.StreamNet},
-		{name: "tool_trace.jsonl", stream: domain.StreamTool},
-	}
-
-	for _, f := range files {
-		path := filepath.Join(logsDir, f.name)
-		events := readTraceJSONL(path, trialID, f.stream)
-		for _, ev := range events {
-			if emit != nil {
-				emit(ev)
-			}
-			all = append(all, ev)
-		}
-	}
-	return all
-}
-
 func applyTelemetrySummary(res *api.TrialRunResult, s telemetry.Summary) {
 	res.Turns = s.Turns
 	res.InputTokens = s.InputTokens
@@ -873,44 +852,6 @@ func applyTelemetrySummary(res *api.TrialRunResult, s telemetry.Summary) {
 	res.ToolCalls = s.ToolCalls
 	res.NetRequests = s.NetRequests
 	res.PostSearchAbandoned = s.PostSearchAbandoned
-}
-
-func readTraceJSONL(path, trialID, defaultStream string) []domain.TraceEvent {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-
-	var out []domain.TraceEvent
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	seq := 0
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var ev domain.TraceEvent
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			continue
-		}
-		seq++
-		if ev.Seq == 0 {
-			ev.Seq = seq
-		}
-		if ev.TrialID == "" {
-			ev.TrialID = trialID
-		}
-		if ev.Stream == "" {
-			ev.Stream = defaultStream
-		}
-		if ev.TS.IsZero() {
-			ev.TS = time.Now().UTC()
-		}
-		out = append(out, ev)
-	}
-	return out
 }
 
 func collectHarnessExtraEnv(job *domain.Job, trial *domain.Trial) map[string]string {

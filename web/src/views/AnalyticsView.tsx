@@ -28,6 +28,11 @@ import {
   getTrialDeliverables,
   getTrialDisplayStatus,
 } from '../utils/apiClient';
+import {
+  formatTrialOptionLabel,
+  formatWallClock,
+  orderedAxisKeys,
+} from '../utils/trialFormat';
 import { DeliverablePreview } from '../components/DeliverablePreview';
 import { useI18n } from '../i18n';
 
@@ -61,87 +66,10 @@ interface CellMetrics {
   abandonRate: number;
 }
 
-function formatWallClock(ms: number): string {
-  if (!ms || ms <= 0) return '—';
-  const totalSec = ms / 1000;
-  if (totalSec < 60) return `${totalSec.toFixed(1)}s`;
-  const mins = Math.floor(totalSec / 60);
-  const remSec = Math.round(totalSec % 60);
-  return remSec === 60 ? `${mins + 1}m 0s` : `${mins}m ${remSec}s`;
-}
-
 function formatTtft(ms: number | null): string {
   if (ms == null || ms <= 0) return '—';
   if (ms < 1000) return `${Math.round(ms)}ms`;
   return `${(ms / 1000).toFixed(2)}s`;
-}
-
-const TRIAL_AXIS_PRIORITY = [
-  'harness',
-  'benchmark',
-  'model',
-  'prompt',
-  'context',
-  'toolset',
-  'net_profile',
-];
-
-function orderedAxisKeys(allTrials: Trial[]): string[] {
-  const seen = new Set<string>();
-  for (const tr of allTrials) {
-    for (const k of Object.keys(tr.axes ?? {})) seen.add(k);
-  }
-  const rest = Array.from(seen).filter((k) => !TRIAL_AXIS_PRIORITY.includes(k)).sort();
-  return [...TRIAL_AXIS_PRIORITY.filter((k) => seen.has(k)), ...rest];
-}
-
-function formatTrialOptionLabel(
-  tr: Trial,
-  allTrials: Trial[],
-  fallbackCurrency: string | undefined,
-  locale: 'zh' | 'en'
-): string {
-  const keys = orderedAxisKeys(allTrials);
-  const varying = keys.filter((k) => {
-    const vals = new Set(allTrials.map((x) => x.axes?.[k] || ''));
-    return vals.size > 1;
-  });
-
-  // Prioritize varying axes first, then core identifying axes (benchmark, model, harness)
-  const pickedKeys: string[] = [...varying];
-  for (const core of ['harness', 'benchmark', 'model']) {
-    if (pickedKeys.length >= 4) break;
-    if (!pickedKeys.includes(core) && tr.axes?.[core]) {
-      pickedKeys.push(core);
-    }
-  }
-  if (pickedKeys.length === 0) {
-    for (const k of keys.slice(0, 3)) {
-      if (tr.axes?.[k]) pickedKeys.push(k);
-    }
-  }
-
-  const axisParts = pickedKeys
-    .map((k) => tr.axes?.[k])
-    .filter((v): v is string => Boolean(v && v !== 'default'));
-
-  const disp = getTrialDisplayStatus(tr);
-  const statusMark =
-    disp === 'passed'
-      ? '✓'
-      : disp === 'failed' || disp === 'abandoned' || disp === 'cancelled'
-        ? '✗'
-        : '⋯';
-
-  const turnsStr = `${tr.turns ?? 0}${locale === 'zh' ? '轮' : 't'}`;
-  const costStr = formatNativeCost(
-    tr.cost_native ?? tr.cost_usd,
-    tr.currency ?? fallbackCurrency
-  );
-  const repeatSuffix = tr.repeat_index > 1 ? ` r${tr.repeat_index}` : '';
-  const lead = axisParts.length > 0 ? axisParts.join(' · ') : tr.id;
-
-  return `${lead}${repeatSuffix} — ${statusMark} ${turnsStr} · ${costStr} (${tr.id})`;
 }
 
 function getAxisVal(tr: Trial, axis: string): string {
@@ -204,39 +132,49 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   const { t, locale } = useI18n();
   const job = jobs.find((j) => j.id === selectedJobId) ?? jobs[0] ?? null;
 
-  // Dynamically detect axes present on the real job's trials
-  const availableAxes = useMemo(() => {
-    const keys = new Set<string>();
-    for (const tr of trials) {
-      for (const k of Object.keys(tr.axes ?? {})) {
-        keys.add(k);
-      }
-    }
-    const ordered = [
-      'model',
-      'harness',
-      'net_profile',
-      'prompt',
-      'context',
-      'toolset',
-      'benchmark',
-    ].filter((k) => keys.has(k));
-    for (const k of keys) {
-      if (!ordered.includes(k)) ordered.push(k);
-    }
-    ordered.push('group_key');
-    return ordered;
-  }, [trials]);
+  // Detect varying vs constant axes across the job's trials
+  const rawAxisKeys = useMemo(() => orderedAxisKeys(trials), [trials]);
 
-  // Pick a sensible initial row axis (prefer an axis with >1 unique values!)
+  const varyingAxes = useMemo(
+    () =>
+      rawAxisKeys.filter((ax) => {
+        const uniq = new Set(trials.map((tr) => tr.axes?.[ax] || ''));
+        return uniq.size > 1;
+      }),
+    [rawAxisKeys, trials]
+  );
+
+  const constantAxes = useMemo(() => {
+    if (trials.length === 0) return [] as Array<{ key: string; value: string }>;
+    return rawAxisKeys
+      .filter((ax) => {
+        const uniq = new Set(trials.map((tr) => tr.axes?.[ax] || ''));
+        return uniq.size === 1;
+      })
+      .map((ax) => ({ key: ax, value: trials[0]?.axes?.[ax] || '—' }))
+      .filter((item) => Boolean(item.value && item.value !== '—'));
+  }, [rawAxisKeys, trials]);
+
+  // Prioritize varying non-benchmark axes first in dropdowns
+  const availableAxes = useMemo(() => {
+    const varyingNonBench = varyingAxes.filter((ax) => ax !== 'benchmark');
+    const rest = rawAxisKeys.filter(
+      (ax) => !varyingNonBench.includes(ax) && ax !== 'benchmark'
+    );
+    const out = [...varyingNonBench];
+    if (rawAxisKeys.includes('benchmark')) out.push('benchmark');
+    out.push('group_key');
+    out.push(...rest);
+    return out;
+  }, [rawAxisKeys, varyingAxes]);
+
+  // Default row axis strictly to a varying non-benchmark axis when available
   const defaultRowAxis = useMemo(() => {
-    for (const ax of availableAxes) {
-      if (ax === 'benchmark') continue;
-      const uniq = new Set(trials.map((tr) => getAxisVal(tr, ax)));
-      if (uniq.size > 1) return ax;
-    }
+    const firstVaryingNonBench = varyingAxes.find((ax) => ax !== 'benchmark');
+    if (firstVaryingNonBench) return firstVaryingNonBench;
+    if (varyingAxes.length > 0) return varyingAxes[0];
     return availableAxes[0] ?? 'model';
-  }, [availableAxes, trials]);
+  }, [varyingAxes, availableAxes]);
 
   const [rowAxis, setRowAxis] = useState<string>(defaultRowAxis);
   const [colAxis, setColAxis] = useState<string>('none');
@@ -244,6 +182,13 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   const [arenaEntries, setArenaEntries] = useState<ArenaLeaderboardRow[]>([]);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // Reset rowAxis to the job's primary varying axis when switching datasets
+  useEffect(() => {
+    setRowAxis(defaultRowAxis);
+    setColAxis('none');
+    setBaselineKey('');
+  }, [job?.id, defaultRowAxis]);
 
   useEffect(() => {
     if (!exportMenuOpen) return;
@@ -352,22 +297,39 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     return map;
   }, [trials, effectiveRowAxis, effectiveColAxis, colKeys, effectiveBaseline]);
 
-  // Task Outcome Matrix (benchmarks × non-benchmark condition labels)
+  // Format row/group keys stripping constant axes so only differing axes are shown
+  const formatRowKeyDisplay = (rk: string, axis: string): string => {
+    if (axis !== 'group_key') return rk;
+    const sample = trials.find((tr) => getAxisVal(tr, 'group_key') === rk);
+    if (!sample) return rk;
+    const activeVarying = varyingAxes.filter((ax) => ax !== effectiveColAxis);
+    if (activeVarying.length === 0) return t.analytics.baselineConfigLabel;
+    return activeVarying
+      .map((ax) => `${ax}=${sample.axes?.[ax] || '—'}`)
+      .join(' · ');
+  };
+
+  // Task Outcome Matrix (benchmarks × differing non-benchmark axes only)
   const heatmapTasks = useMemo(
     () => Array.from(new Set(trials.map((tr) => tr.axes?.benchmark || '—'))),
     [trials]
   );
 
+  const varyingNonBenchAxes = useMemo(
+    () => varyingAxes.filter((ax) => ax !== 'benchmark'),
+    [varyingAxes]
+  );
+
   const conditionLabel = (tr: Trial) => {
-    const parts = Object.entries(tr.axes ?? {})
-      .filter(([k]) => k !== 'benchmark')
-      .map(([, v]) => v);
-    return parts.length > 0 ? parts.join(' · ') : tr.id;
+    if (varyingNonBenchAxes.length === 0) return t.analytics.baselineConfigLabel;
+    return varyingNonBenchAxes
+      .map((ax) => `${ax}=${tr.axes?.[ax] || '—'}`)
+      .join(' · ');
   };
 
   const heatmapConditions = useMemo(
     () => Array.from(new Set(trials.map(conditionLabel))),
-    [trials]
+    [trials, varyingNonBenchAxes, t.analytics.baselineConfigLabel]
   );
 
   // --- Tab 2: Live 3-Stream Trace Fetching ---
@@ -646,12 +608,29 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                   >
                     {rowKeys.map((rk) => (
                       <option key={rk} value={rk}>
-                        {rk}
+                        {formatRowKeyDisplay(rk, effectiveRowAxis)}
                       </option>
                     ))}
                   </select>
                 </label>
               </div>
+
+              {/* Fixed / Constant Configuration Axes Strip */}
+              {constantAxes.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] px-3 py-2 rounded-lg bg-[var(--pb-surface-2)] border border-[var(--pb-border)] text-[var(--pb-text-muted)]">
+                  <span className="font-semibold text-[var(--pb-text-secondary)]">
+                    {t.analytics.fixedConfigLabel}:
+                  </span>
+                  {constantAxes.map((item, idx) => (
+                    <React.Fragment key={item.key}>
+                      {idx > 0 && <span>·</span>}
+                      <span className="font-mono">
+                        {item.key}={item.value}
+                      </span>
+                    </React.Fragment>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="overflow-x-auto">
@@ -711,7 +690,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                         >
                           <td className="py-3.5 px-3.5 font-bold">
                             <div className="flex items-center gap-2">
-                              <span className="break-all">{rk}</span>
+                              <span className="break-all">
+                                {formatRowKeyDisplay(rk, effectiveRowAxis)}
+                              </span>
                               {isBase && (
                                 <span className="text-[11px] font-sans font-semibold px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300 shrink-0">
                                   {t.analytics.baseTag}
@@ -813,7 +794,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                   <tbody className="divide-y divide-[var(--pb-border)] font-mono text-[13px] tabular-nums">
                     {rowKeys.map((rk) => (
                       <tr key={rk}>
-                        <td className="py-3.5 px-3.5 font-bold">{rk}</td>
+                        <td className="py-3.5 px-3.5 font-bold">
+                          {formatRowKeyDisplay(rk, effectiveRowAxis)}
+                        </td>
                         {colKeys.map((ck) => {
                           const subset = trials.filter(
                             (tr) =>

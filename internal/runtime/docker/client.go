@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -86,20 +87,40 @@ type ReapResult struct {
 
 // Client is a clean, lightweight Docker CLI wrapper tailored for PrismBench trial sandboxes.
 type Client struct {
-	exec Executor
+	exec       Executor
+	pool       *SubnetPool
+	netMu      sync.Mutex
+	netRelease map[string]func()
 }
 
-// NewClient constructs a Client backed by the system `docker` CLI.
+// NewClient constructs a Client backed by the system `docker` CLI and the process-wide /28 SubnetPool.
 func NewClient() *Client {
-	return &Client{exec: &CLIExecutor{Binary: "docker"}}
+	return &Client{
+		exec:       &CLIExecutor{Binary: "docker"},
+		pool:       DefaultSubnetPool(),
+		netRelease: make(map[string]func()),
+	}
 }
 
-// NewClientWithExecutor constructs a Client with a custom Executor (useful for tests).
+// NewClientWithExecutor constructs a Client with a custom Executor and an isolated /28 SubnetPool (useful for tests).
 func NewClientWithExecutor(exec Executor) *Client {
 	if exec == nil {
 		exec = &CLIExecutor{Binary: "docker"}
 	}
-	return &Client{exec: exec}
+	pool, _ := NewSubnetPool(DefaultSubnetPoolCIDR, DefaultSubnetPrefix)
+	return &Client{
+		exec:       exec,
+		pool:       pool,
+		netRelease: make(map[string]func()),
+	}
+}
+
+// SubnetPool returns the /28 SubnetPool used by this Docker client (shared with ToolDock compose stacks).
+func (c *Client) SubnetPool() *SubnetPool {
+	if c == nil || c.pool == nil {
+		return DefaultSubnetPool()
+	}
+	return c.pool
 }
 
 // Ping verifies that the Docker daemon is reachable.
@@ -214,20 +235,57 @@ func (c *Client) ComposeDown(ctx context.Context, composeFile string, removeVolu
 	return nil
 }
 
-// CreateInternalNetwork creates a Docker bridge network with `--internal` (kernel-level zero external route).
+// CreateInternalNetwork creates a Docker bridge network with `--internal` (kernel-level zero external route)
+// and a dedicated /28 subnet from SubnetPool, automatically retrying up to 8 times on subnet overlap.
 func (c *Client) CreateInternalNetwork(ctx context.Context, name string, labels map[string]string) error {
-	args := []string{"network", "create", "--driver", "bridge", "--internal"}
-	args = append(args, formatLabelArgs(labels)...)
-	args = append(args, name)
-	_, stderr, _, err := c.exec.Run(ctx, args...)
-	if err != nil {
-		return fmt.Errorf("docker network create %q: %w (%s)", name, err, strings.TrimSpace(stderr))
+	const maxAttempts = 8
+	pool := c.SubnetPool()
+	var collidedReleases []func()
+	defer func() {
+		for _, rel := range collidedReleases {
+			rel()
+		}
+	}()
+
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		cidr, release, allocErr := pool.Allocate()
+		if allocErr != nil {
+			return fmt.Errorf("allocate subnet for network %q: %w", name, allocErr)
+		}
+
+		args := []string{"network", "create", "--driver", "bridge", "--internal", "--subnet", cidr}
+		args = append(args, formatLabelArgs(labels)...)
+		args = append(args, name)
+		_, stderr, _, err := c.exec.Run(ctx, args...)
+		if err == nil {
+			c.netMu.Lock()
+			if c.netRelease == nil {
+				c.netRelease = make(map[string]func())
+			}
+			if prev, ok := c.netRelease[name]; ok && prev != nil {
+				prev()
+			}
+			c.netRelease[name] = release
+			c.netMu.Unlock()
+			return nil
+		}
+
+		lastErr = fmt.Errorf("docker network create %q (subnet %s): %w (%s)", name, cidr, err, strings.TrimSpace(stderr))
+		if IsSubnetOverlapError(stderr) || IsSubnetOverlapError(err.Error()) {
+			// Hold collided subnet until retry loop ends so next attempt picks a distinct /28.
+			collidedReleases = append(collidedReleases, release)
+			continue
+		}
+		release()
+		return lastErr
 	}
-	return nil
+	return lastErr
 }
 
-// RemoveNetwork deletes a Docker network. Ignores not-found errors cleanly.
+// RemoveNetwork deletes a Docker network and recycles its allocated /28 subnet. Ignores not-found errors cleanly.
 func (c *Client) RemoveNetwork(ctx context.Context, name string) error {
+	defer c.releaseNetworkSubnet(name)
 	_, stderr, _, err := c.exec.Run(ctx, "network", "rm", name)
 	if err != nil {
 		lower := strings.ToLower(stderr)
@@ -237,6 +295,16 @@ func (c *Client) RemoveNetwork(ctx context.Context, name string) error {
 		return fmt.Errorf("docker network rm %q: %w (%s)", name, err, strings.TrimSpace(stderr))
 	}
 	return nil
+}
+
+func (c *Client) releaseNetworkSubnet(name string) {
+	c.netMu.Lock()
+	rel := c.netRelease[name]
+	delete(c.netRelease, name)
+	c.netMu.Unlock()
+	if rel != nil {
+		rel()
+	}
 }
 
 // ConnectNetwork attaches an existing container to an additional network (dual-NIC sidecar pattern).

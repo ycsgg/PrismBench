@@ -301,6 +301,8 @@ export interface TraceEvent {
   self_healed?: boolean;
   stdout_preview?: string;
   stderr_preview?: string;
+  stdout?: string;
+  stderr?: string;
 
   // Net fields
   mode?: string;
@@ -309,6 +311,8 @@ export interface TraceEvent {
   domain?: string;
   query?: string;
   action?: string;
+  reason?: string;
+  detail?: string;
   cache_hit?: boolean;
   bytes?: number;
 

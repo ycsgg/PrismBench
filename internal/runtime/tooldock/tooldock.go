@@ -232,8 +232,50 @@ func (m *Manager) prepareEphemeralStack(
 	}
 
 	composePath := filepath.Join(tdOutDir, "docker-compose.generated.yml")
-	if err := m.docker.ComposeUp(ctx, composePath); err != nil {
-		return nil, fmt.Errorf("start ephemeral tooldock stack: %w", err)
+	var releaseSubnet func()
+	if info, statErr := os.Stat(composePath); statErr == nil && !info.IsDir() {
+		const maxAttempts = 8
+		pool := m.docker.SubnetPool()
+		var collidedReleases []func()
+		releaseCollided := func() {
+			for _, rel := range collidedReleases {
+				rel()
+			}
+		}
+
+		var upErr error
+		for attempt := 0; attempt < maxAttempts; attempt++ {
+			cidr, rel, allocErr := pool.Allocate()
+			if allocErr != nil {
+				releaseCollided()
+				return nil, fmt.Errorf("allocate tooldock compose subnet: %w", allocErr)
+			}
+			if injErr := injectComposeDefaultSubnet(composePath, cidr); injErr != nil {
+				rel()
+				releaseCollided()
+				return nil, fmt.Errorf("inject tooldock compose subnet: %w", injErr)
+			}
+			upErr = m.docker.ComposeUp(ctx, composePath)
+			if upErr == nil {
+				releaseSubnet = rel
+				break
+			}
+			if docker.IsSubnetOverlapError(upErr.Error()) {
+				collidedReleases = append(collidedReleases, rel)
+				continue
+			}
+			rel()
+			releaseCollided()
+			return nil, fmt.Errorf("start ephemeral tooldock stack: %w", upErr)
+		}
+		releaseCollided()
+		if upErr != nil {
+			return nil, fmt.Errorf("start ephemeral tooldock stack: %w", upErr)
+		}
+	} else {
+		if err := m.docker.ComposeUp(ctx, composePath); err != nil {
+			return nil, fmt.Errorf("start ephemeral tooldock stack: %w", err)
+		}
 	}
 
 	mounts := []docker.Mount{
@@ -256,7 +298,11 @@ func (m *Manager) prepareEphemeralStack(
 	}
 
 	cleanup := func(cleanCtx context.Context) error {
-		return m.docker.ComposeDown(cleanCtx, composePath, true)
+		err := m.docker.ComposeDown(cleanCtx, composePath, true)
+		if releaseSubnet != nil {
+			releaseSubnet()
+		}
+		return err
 	}
 
 	return &Attachment{
@@ -346,6 +392,43 @@ func rewriteTrialStackYAML(raw []byte, projectName, workspaceHostPath string) ([
 	}
 	doc["workspace"] = ws
 	return yaml.Marshal(doc)
+}
+
+// injectComposeDefaultSubnet merges a compact /28 IPAM subnet into `networks.default`
+// inside a generated docker-compose YAML file without disturbing existing services or networks.
+func injectComposeDefaultSubnet(composePath, subnet string) error {
+	raw, err := os.ReadFile(composePath)
+	if err != nil {
+		return fmt.Errorf("read compose file %q: %w", composePath, err)
+	}
+	doc := map[string]any{}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("parse compose file %q: %w", composePath, err)
+	}
+	if doc == nil {
+		doc = map[string]any{}
+	}
+	networks, ok := doc["networks"].(map[string]any)
+	if !ok || networks == nil {
+		networks = map[string]any{}
+	}
+	defNet, ok := networks["default"].(map[string]any)
+	if !ok || defNet == nil {
+		defNet = map[string]any{}
+	}
+	defNet["ipam"] = map[string]any{
+		"config": []map[string]any{
+			{"subnet": subnet},
+		},
+	}
+	networks["default"] = defNet
+	doc["networks"] = networks
+
+	out, err := yaml.Marshal(doc)
+	if err != nil {
+		return fmt.Errorf("marshal compose file %q: %w", composePath, err)
+	}
+	return os.WriteFile(composePath, out, 0o644)
 }
 
 func getString(m map[string]any, key string) string {

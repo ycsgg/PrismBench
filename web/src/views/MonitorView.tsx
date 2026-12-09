@@ -1,37 +1,53 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   ArrowUpRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
+  Cpu,
   ExternalLink,
+  Globe,
+  List,
   Package,
   Radio,
   RefreshCw,
   Search,
   StopCircle,
+  Terminal,
   UserCheck,
   X,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import type {
   Deliverable,
   DisplayTrialStatus,
   Job,
-  LiveTickerEvent,
   Observation,
+  TraceEvent,
   Trial,
 } from '../types/prism';
 import {
   createTrialObservation,
+  fetchTrialTraces,
   formatNativeCost,
   getTrialDeliverables,
   getTrialDisplayStatus,
   getTrialObservations,
 } from '../utils/apiClient';
+import {
+  formatTracePreviewText,
+  formatTrialOptionLabel,
+  formatWallClock,
+} from '../utils/trialFormat';
 import { DeliverablePreview } from '../components/DeliverablePreview';
 import { useI18n } from '../i18n';
+
+type MonitorSubTab = 'trials' | 'live_trace';
+type StreamFilter = 'all' | 'llm' | 'tool' | 'net';
 
 interface MonitorViewProps {
   jobs: Job[];
@@ -42,37 +58,44 @@ interface MonitorViewProps {
   onSelectJob: (jobId: string) => void;
   onRefreshJob: () => void;
   onCancelJob: (jobId: string) => Promise<void>;
-  tickerEvents: LiveTickerEvent[];
+  liveTraceEvents: TraceEvent[];
   onInspectTrial: (jobId: string, trialId: string) => void;
 }
 
 const STATUS_STYLE: Record<DisplayTrialStatus, { badge: string; bar: string }> = {
   passed: {
-    badge: 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800',
+    badge:
+      'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800',
     bar: 'bg-emerald-600',
   },
   running: {
-    badge: 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800',
+    badge:
+      'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800',
     bar: 'bg-blue-600',
   },
   grading: {
-    badge: 'bg-cyan-50 dark:bg-cyan-950/60 text-cyan-800 dark:text-cyan-300 border-cyan-200 dark:border-cyan-800',
+    badge:
+      'bg-cyan-50 dark:bg-cyan-950/60 text-cyan-800 dark:text-cyan-300 border-cyan-200 dark:border-cyan-800',
     bar: 'bg-cyan-500',
   },
   pending: {
-    badge: 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700',
+    badge:
+      'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700',
     bar: 'bg-slate-300 dark:bg-slate-600',
   },
   abandoned: {
-    badge: 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800',
+    badge:
+      'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800',
     bar: 'bg-rose-600',
   },
   failed: {
-    badge: 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800',
+    badge:
+      'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800',
     bar: 'bg-amber-500',
   },
   cancelled: {
-    badge: 'bg-slate-100 dark:bg-slate-800 text-slate-500 border-slate-200 dark:border-slate-700',
+    badge:
+      'bg-slate-100 dark:bg-slate-800 text-slate-500 border-slate-200 dark:border-slate-700',
     bar: 'bg-slate-400',
   },
 };
@@ -86,16 +109,29 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   onSelectJob,
   onRefreshJob,
   onCancelJob,
-  tickerEvents,
+  liveTraceEvents,
   onInspectTrial,
 }) => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const [subTab, setSubTab] = useState<MonitorSubTab>('trials');
   const [searchText, setSearchText] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [cancelling, setCancelling] = useState(false);
 
-  // Selected trial for Deliverables & Human Observations panel
-  const [focusedTrialId, setFocusedTrialId] = useState<string | null>(null);
+  // Tab 1 Deliverables drawer selection
+  const [drawerTrialId, setDrawerTrialId] = useState<string | null>(null);
+
+  // Tab 2 Live Trace selection & state
+  const [traceTrialId, setTraceTrialId] = useState<string | null>(null);
+  const [fetchedTraces, setFetchedTraces] = useState<TraceEvent[]>([]);
+  const [loadingTraces, setLoadingTraces] = useState(false);
+  const [streamFilter, setStreamFilter] = useState<StreamFilter>('all');
+  const [newestFirst, setNewestFirst] = useState(false);
+  const [autoScroll, setAutoScroll] = useState(true);
+  const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
+  const traceScrollRef = useRef<HTMLDivElement | null>(null);
+
+  // Deliverables & Observations shared loader (for active drawer in Tab 1 OR traceTrial in Tab 2)
   const [deliverables, setDeliverables] = useState<Deliverable[]>([]);
   const [observations, setObservations] = useState<Observation[]>([]);
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -108,19 +144,40 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   const [obsError, setObsError] = useState<string | null>(null);
 
   const job = jobs.find((j) => j.id === selectedJobId) ?? jobs[0] ?? null;
-  const focusedTrial = useMemo(
-    () => (focusedTrialId ? trials.find((tr) => tr.id === focusedTrialId) ?? null : null),
-    [trials, focusedTrialId]
+
+  const drawerTrial = useMemo(
+    () => (drawerTrialId ? trials.find((tr) => tr.id === drawerTrialId) ?? null : null),
+    [trials, drawerTrialId]
   );
 
+  // Default traceTrial to explicit selection, or first running/grading trial, or first trial
+  const traceTrial = useMemo(() => {
+    if (traceTrialId) {
+      const exact = trials.find((tr) => tr.id === traceTrialId);
+      if (exact) return exact;
+    }
+    return (
+      trials.find((tr) => tr.status === 'running' || tr.status === 'grading') ??
+      trials[0] ??
+      null
+    );
+  }, [trials, traceTrialId]);
+
+  const activeDetailTrial = subTab === 'live_trace' ? traceTrial : drawerTrial;
+
+  // Fetch deliverables & observations for whichever trial is inspected
   useEffect(() => {
-    if (!focusedTrial) return;
+    if (!activeDetailTrial) {
+      setDeliverables([]);
+      setObservations([]);
+      return;
+    }
     let cancelled = false;
     setLoadingDetail(true);
     setObsError(null);
     Promise.all([
-      getTrialDeliverables(focusedTrial.id).catch(() => []),
-      getTrialObservations(focusedTrial.id).catch(() => []),
+      getTrialDeliverables(activeDetailTrial.id).catch(() => []),
+      getTrialObservations(activeDetailTrial.id).catch(() => []),
     ])
       .then(([delivs, obs]) => {
         if (cancelled) return;
@@ -133,7 +190,90 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [focusedTrial?.id]);
+  }, [activeDetailTrial?.id, activeDetailTrial?.status]);
+
+  // Fetch traces for Tab 2 selected trial (initial + gentle 2s backup polling while running)
+  const loadTraces = useCallback(async (trialId: string, showSpinner: boolean) => {
+    if (showSpinner) setLoadingTraces(true);
+    try {
+      const items = await fetchTrialTraces(trialId);
+      setFetchedTraces(items);
+    } catch {
+      if (showSpinner) setFetchedTraces([]);
+    } finally {
+      if (showSpinner) setLoadingTraces(false);
+    }
+  }, []);
+
+  const isTraceTrialActive =
+    traceTrial != null &&
+    (traceTrial.status === 'running' ||
+      traceTrial.status === 'grading' ||
+      traceTrial.status === 'pending');
+
+  useEffect(() => {
+    if (subTab !== 'live_trace' || !traceTrial) return;
+    setExpandedKeys({});
+    void loadTraces(traceTrial.id, true);
+  }, [subTab, traceTrial?.id, loadTraces]);
+
+  useEffect(() => {
+    if (subTab !== 'live_trace' || !traceTrial || !isTraceTrialActive) return;
+    const timer = window.setInterval(() => {
+      void loadTraces(traceTrial.id, false);
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [subTab, traceTrial?.id, isTraceTrialActive, loadTraces]);
+
+  // Merge fetched traces + live SSE trace events strictly for traceTrial.id, deduped by stream:seq
+  const mergedTraces = useMemo(() => {
+    if (!traceTrial) return [];
+    const byKey = new Map<string, TraceEvent>();
+    for (const ev of fetchedTraces) {
+      byKey.set(`${ev.stream}:${ev.seq}`, ev);
+    }
+    for (const ev of liveTraceEvents) {
+      if (ev.trial_id !== traceTrial.id) continue;
+      byKey.set(`${ev.stream}:${ev.seq}`, ev);
+    }
+    const list = Array.from(byKey.values());
+    list.sort((a, b) => {
+      const ta = Date.parse(a.ts || '') || 0;
+      const tb = Date.parse(b.ts || '') || 0;
+      if (ta !== tb) return ta - tb;
+      return (a.seq ?? 0) - (b.seq ?? 0);
+    });
+    return list;
+  }, [traceTrial?.id, fetchedTraces, liveTraceEvents]);
+
+  const streamCounts = useMemo(() => {
+    const c = { all: mergedTraces.length, llm: 0, tool: 0, net: 0 };
+    for (const ev of mergedTraces) {
+      if (ev.stream === 'llm') c.llm += 1;
+      else if (ev.stream === 'tool') c.tool += 1;
+      else if (ev.stream === 'net') c.net += 1;
+    }
+    return c;
+  }, [mergedTraces]);
+
+  const visibleTraces = useMemo(() => {
+    const filtered =
+      streamFilter === 'all'
+        ? mergedTraces
+        : mergedTraces.filter((ev) => ev.stream === streamFilter);
+    return newestFirst ? [...filtered].reverse() : filtered;
+  }, [mergedTraces, streamFilter, newestFirst]);
+
+  // Auto-scroll trace container when new events arrive
+  useEffect(() => {
+    if (subTab !== 'live_trace' || !autoScroll || !traceScrollRef.current) return;
+    const el = traceScrollRef.current;
+    if (newestFirst) {
+      el.scrollTop = 0;
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [visibleTraces.length, subTab, autoScroll, newestFirst]);
 
   const counts = useMemo(() => {
     const map: Record<DisplayTrialStatus, number> = {
@@ -165,7 +305,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
       if (searchText.trim()) {
         const q = searchText.toLowerCase();
         const axesText = Object.values(tr.axes ?? {}).join(' ');
-        const hay = `${tr.id} ${tr.group_key} ${axesText}`.toLowerCase();
+        const hay = `${tr.id} ${tr.group_key} ${axesText} ${tr.error ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -191,13 +331,18 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     }
   };
 
+  const openTrialLiveTrace = (trialId: string) => {
+    setTraceTrialId(trialId);
+    setSubTab('live_trace');
+  };
+
   const handleSubmitObservation = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!focusedTrial) return;
+    if (!activeDetailTrial) return;
     setSubmittingObs(true);
     setObsError(null);
     try {
-      const created = await createTrialObservation(focusedTrial.id, {
+      const created = await createTrialObservation(activeDetailTrial.id, {
         source: 'human',
         score: Math.max(0, Math.min(1, humanScore)),
         passed: humanPassed,
@@ -212,9 +357,13 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     }
   };
 
+  const toggleExpandEvent = (key: string) => {
+    setExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
   return (
-    <div className="space-y-5">
-      {/* Job Selector & Live Controls */}
+    <div className="space-y-4">
+      {/* Job Selector & Stacked Progress Bar */}
       <div className="surface-card rounded-xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-3">
@@ -224,7 +373,9 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
             <select
               value={job.id}
               onChange={(e) => {
-                setFocusedTrialId(null);
+                setDrawerTrialId(null);
+                setTraceTrialId(null);
+                setFetchedTraces([]);
                 onSelectJob(e.target.value);
               }}
               className="px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px] font-semibold text-[var(--pb-text)] cursor-pointer"
@@ -245,7 +396,6 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
               {t.monitor.refreshJob}
             </button>
-
             <button
               disabled={!isJobActive || cancelling}
               onClick={() => void handleCancel()}
@@ -261,7 +411,9 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
         <div className="space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px] tabular-nums">
             <div className="flex flex-wrap items-center gap-4">
-              {(['passed', 'running', 'grading', 'pending', 'abandoned', 'failed', 'cancelled'] as DisplayTrialStatus[])
+              {(
+                ['passed', 'running', 'grading', 'pending', 'abandoned', 'failed', 'cancelled'] as DisplayTrialStatus[]
+              )
                 .filter((st) => counts[st] > 0)
                 .map((st) => (
                   <span key={st} className="inline-flex items-center gap-1.5">
@@ -272,7 +424,6 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                 ))}
             </div>
             <div className="font-mono text-[12.5px] text-[var(--pb-text-muted)]">
-              {t.monitor.modeLabel}: <strong className="text-[var(--pb-text)]">{job.mode || 'docker'}</strong> ·{' '}
               {t.monitor.totalSpend}:{' '}
               <strong className="text-blue-700 dark:text-blue-400">
                 {formatNativeCost(totalCost, jobCurrency)}
@@ -281,30 +432,86 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
           </div>
 
           <div className="h-2.5 w-full rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden flex">
-            {(['passed', 'running', 'grading', 'abandoned', 'failed', 'cancelled', 'pending'] as DisplayTrialStatus[]).map(
-              (st) => {
-                const pct = (counts[st] / Math.max(1, trials.length)) * 100;
-                if (pct <= 0) return null;
-                return (
-                  <div
-                    key={st}
-                    style={{ width: `${pct}%` }}
-                    className={`${STATUS_STYLE[st].bar} transition-all duration-300`}
-                    title={`${t.monitor.statuses[st]}: ${counts[st]}`}
-                  />
-                );
-              }
-            )}
+            {(
+              ['passed', 'running', 'grading', 'abandoned', 'failed', 'cancelled', 'pending'] as DisplayTrialStatus[]
+            ).map((st) => {
+              const pct = (counts[st] / Math.max(1, trials.length)) * 100;
+              if (pct <= 0) return null;
+              return (
+                <div
+                  key={st}
+                  style={{ width: `${pct}%` }}
+                  className={`${STATUS_STYLE[st].bar} transition-all duration-300`}
+                  title={`${t.monitor.statuses[st]}: ${counts[st]}`}
+                />
+              );
+            })}
           </div>
         </div>
       </div>
 
-      {/* Main Split: Trial Table + Real SSE Ticker */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-        <div className="xl:col-span-8 space-y-5">
+      {/* 2 Crisp Sub-Tabs: 试验列表 | 实时轨迹 */}
+      <div className="surface-card rounded-xl p-2.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSubTab('trials')}
+            className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-[13px] font-semibold transition cursor-pointer ${
+              subTab === 'trials'
+                ? 'bg-blue-600 text-white'
+                : 'bg-[var(--pb-surface-2)] text-[var(--pb-text-secondary)] hover:border-blue-400 border border-[var(--pb-border)]'
+            }`}
+          >
+            <List className="w-4 h-4" />
+            <span>{t.monitor.tabTrials}</span>
+            <span
+              className={`font-mono text-[11px] px-1.5 py-0.5 rounded tabular-nums ${
+                subTab === 'trials'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-slate-200/75 dark:bg-slate-700 text-[var(--pb-text-secondary)]'
+              }`}
+            >
+              {trials.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSubTab('live_trace')}
+            className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-[13px] font-semibold transition cursor-pointer ${
+              subTab === 'live_trace'
+                ? 'bg-blue-600 text-white'
+                : 'bg-[var(--pb-surface-2)] text-[var(--pb-text-secondary)] hover:border-blue-400 border border-[var(--pb-border)]'
+            }`}
+          >
+            <Radio className="w-4 h-4" />
+            <span>{t.monitor.tabLiveTrace}</span>
+            {counts.running + counts.grading > 0 && (
+              <span
+                className={`w-2 h-2 rounded-full animate-pulse ${
+                  subTab === 'live_trace' ? 'bg-white' : 'bg-blue-600'
+                }`}
+              />
+            )}
+          </button>
+        </div>
+
+        {sseConnected && (
+          <span className="inline-flex items-center gap-1.5 font-mono text-[11.5px] font-semibold px-2.5 py-1 rounded-md bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300">
+            <span className="w-2 h-2 rounded-full bg-blue-600 animate-pulse" />
+            {t.monitor.liveStreaming}
+          </span>
+        )}
+      </div>
+
+      {/* ================================================================= */}
+      {/* TAB 1: FULL-WIDTH TRIALS TABLE                                    */}
+      {/* ================================================================= */}
+      {subTab === 'trials' && (
+        <div className="space-y-4">
           <div className="surface-card rounded-xl overflow-hidden">
             <div className="p-4 border-b border-[var(--pb-border)] flex flex-wrap items-center justify-between gap-3 bg-[var(--pb-surface-2)]">
-              <div className="relative flex-1 min-w-[220px]">
+              <div className="relative flex-1 min-w-[220px] max-w-md">
                 <Search className="w-4 h-4 text-[var(--pb-text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   value={searchText}
@@ -314,19 +521,21 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                 />
               </div>
               <div className="flex flex-wrap gap-1.5">
-                {(['all', 'running', 'passed', 'failed', 'abandoned', 'pending'] as const).map((st) => (
-                  <button
-                    key={st}
-                    onClick={() => setStatusFilter(st)}
-                    className={`px-2.5 py-1.5 rounded-md text-[12px] font-medium cursor-pointer transition ${
-                      statusFilter === st
-                        ? 'bg-blue-600 text-white'
-                        : 'bg-[var(--pb-surface)] border border-[var(--pb-border)] text-[var(--pb-text-secondary)] hover:border-blue-400'
-                    }`}
-                  >
-                    {st === 'all' ? t.monitor.filterAll : t.monitor.statuses[st]}
-                  </button>
-                ))}
+                {(['all', 'running', 'passed', 'failed', 'abandoned', 'pending'] as const).map(
+                  (st) => (
+                    <button
+                      key={st}
+                      onClick={() => setStatusFilter(st)}
+                      className={`px-2.5 py-1.5 rounded-md text-[12px] font-medium cursor-pointer transition ${
+                        statusFilter === st
+                          ? 'bg-blue-600 text-white'
+                          : 'bg-[var(--pb-surface)] border border-[var(--pb-border)] text-[var(--pb-text-secondary)] hover:border-blue-400'
+                      }`}
+                    >
+                      {st === 'all' ? t.monitor.filterAll : t.monitor.statuses[st]}
+                    </button>
+                  )
+                )}
               </div>
             </div>
 
@@ -340,7 +549,8 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                     <th className="py-3 px-3.5 text-right">{t.monitor.colTurns}</th>
                     <th className="py-3 px-3.5 text-right">{t.monitor.colTokens}</th>
                     <th className="py-3 px-3.5 text-right">{t.monitor.colCost}</th>
-                    <th className="py-3 px-3.5 text-right">{t.monitor.colTrace}</th>
+                    <th className="py-3 px-3.5 text-right">{t.monitor.colDuration}</th>
+                    <th className="py-3 px-3.5 text-right">{t.monitor.colActions}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--pb-border)] text-[13px]">
@@ -352,30 +562,32 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                         : 0;
                     const st = STATUS_STYLE[disp];
                     const maxTurns = tr.budget?.max_turns;
-                    const isFocused = focusedTrial?.id === tr.id;
+                    const isDrawerOpen = drawerTrial?.id === tr.id;
+                    const isPulsing = disp === 'running' || disp === 'grading';
 
                     return (
                       <tr
                         key={tr.id}
-                        onClick={() => setFocusedTrialId(tr.id)}
+                        onClick={() =>
+                          setDrawerTrialId((prev) => (prev === tr.id ? null : tr.id))
+                        }
                         className={`transition cursor-pointer ${
-                          isFocused
-                            ? 'bg-blue-50/80 dark:bg-blue-950/35'
+                          isDrawerOpen
+                            ? 'bg-blue-50/75 dark:bg-blue-950/35'
                             : 'hover:bg-blue-50/40 dark:hover:bg-blue-950/20'
                         }`}
                       >
-                        <td className="py-3 px-3.5 font-mono">
+                        <td className="py-3 px-3.5 font-mono whitespace-nowrap">
                           <button
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              onInspectTrial(job.id, tr.id);
+                              openTrialLiveTrace(tr.id);
                             }}
-                            title={t.monitor.btnInspect}
+                            title={t.monitor.btnLiveTrace}
                             className="group inline-flex items-center gap-1 font-semibold text-[12.5px] text-blue-600 dark:text-blue-400 hover:underline cursor-pointer text-left"
                           >
                             <span>{tr.id}</span>
-                            <ArrowUpRight className="w-3.5 h-3.5 opacity-65 group-hover:opacity-100 shrink-0 transition" />
                           </button>
                           {tr.repeat_index > 1 && (
                             <div className="text-[11px] text-[var(--pb-text-muted)]">
@@ -384,76 +596,107 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                           )}
                         </td>
                         <td className="py-3 px-3.5">
-                          <div className="font-mono text-[12.5px] font-semibold text-blue-700 dark:text-blue-400">
-                            {tr.axes?.benchmark || '—'}
-                          </div>
-                          <div className="font-mono text-[11.5px] text-[var(--pb-text-muted)] flex flex-wrap gap-1.5 mt-0.5">
-                            <span>{tr.axes?.model || '—'}</span>
-                            <span>·</span>
-                            <span>{tr.axes?.harness || '—'}</span>
+                          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11.5px]">
+                            {tr.axes?.harness && (
+                              <span className="px-1.5 py-0.5 rounded bg-cyan-50 dark:bg-cyan-950/60 text-cyan-800 dark:text-cyan-300 border border-cyan-200 dark:border-cyan-800 font-semibold">
+                                {tr.axes.harness}
+                              </span>
+                            )}
+                            {tr.axes?.benchmark && (
+                              <span className="px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300 border border-sky-200 dark:border-sky-800 font-semibold">
+                                {tr.axes.benchmark}
+                              </span>
+                            )}
+                            {tr.axes?.model && (
+                              <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                                {tr.axes.model}
+                              </span>
+                            )}
                             {tr.axes?.net_profile && (
-                              <>
-                                <span>·</span>
-                                <span>{tr.axes.net_profile}</span>
-                              </>
+                              <span className="text-[var(--pb-text-muted)]">
+                                {tr.axes.net_profile}
+                              </span>
                             )}
                           </div>
                           {tr.error && (
-                            <div className="text-[11.5px] text-rose-600 dark:text-rose-400 mt-0.5 truncate max-w-md">
+                            <div
+                              title={tr.error}
+                              className="text-[11.5px] text-rose-600 dark:text-rose-400 mt-1 truncate max-w-lg font-mono"
+                            >
                               {tr.error}
                             </div>
                           )}
                         </td>
-                        <td className="py-3 px-3.5">
+                        <td className="py-3 px-3.5 whitespace-nowrap">
                           <span
                             className={`inline-flex items-center gap-1.5 text-[11.5px] font-semibold px-2.5 py-0.5 rounded-md border ${st.badge}`}
                           >
-                            {disp === 'passed' && <CheckCircle2 className="w-3.5 h-3.5" />}
-                            {(disp === 'running' || disp === 'grading') && (
-                              <Activity className="w-3.5 h-3.5" />
+                            {isPulsing ? (
+                              <span className="w-2 h-2 rounded-full bg-current animate-pulse" />
+                            ) : disp === 'passed' ? (
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                            ) : disp === 'abandoned' ? (
+                              <AlertTriangle className="w-3.5 h-3.5" />
+                            ) : disp === 'failed' ? (
+                              <XCircle className="w-3.5 h-3.5" />
+                            ) : (
+                              <Clock className="w-3.5 h-3.5" />
                             )}
-                            {disp === 'abandoned' && <AlertTriangle className="w-3.5 h-3.5" />}
-                            {disp === 'failed' && <XCircle className="w-3.5 h-3.5" />}
-                            {disp === 'pending' && <Clock className="w-3.5 h-3.5" />}
                             {t.monitor.statuses[disp]}
                           </span>
                         </td>
-                        <td className="py-3 px-3.5 text-right font-mono tabular-nums text-[12.5px]">
-                          {maxTurns ? `${tr.turns}/${maxTurns}` : tr.turns}
+                        <td className="py-3 px-3.5 text-right font-mono tabular-nums text-[12.5px] whitespace-nowrap">
+                          {maxTurns && maxTurns > 0 ? `${tr.turns}/${maxTurns}` : tr.turns}
                         </td>
-                        <td className="py-3 px-3.5 text-right font-mono tabular-nums text-[12.5px]">
+                        <td className="py-3 px-3.5 text-right font-mono tabular-nums text-[12.5px] whitespace-nowrap">
                           <div>{((tr.input_tokens + tr.output_tokens) / 1000).toFixed(1)}k</div>
                           <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
                             {cachePct}% {t.monitor.cacheHitShort}
                           </div>
                         </td>
-                        <td className="py-3 px-3.5 text-right font-mono tabular-nums text-[12.5px]">
+                        <td className="py-3 px-3.5 text-right font-mono tabular-nums text-[12.5px] whitespace-nowrap">
                           {formatNativeCost(
                             tr.cost_native ?? tr.cost_usd,
                             tr.currency ?? jobCurrency
                           )}
                         </td>
-                        <td className="py-3 px-3.5 text-right">
+                        <td className="py-3 px-3.5 text-right font-mono tabular-nums text-[12.5px] text-[var(--pb-text-secondary)] whitespace-nowrap">
+                          {formatWallClock(tr.duration_ms)}
+                        </td>
+                        <td className="py-3 px-3.5 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
                             <button
+                              type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setFocusedTrialId(tr.id);
+                                openTrialLiveTrace(tr.id);
                               }}
-                              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-blue-500 text-[11.5px] font-medium cursor-pointer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 text-blue-700 dark:text-blue-300 text-[11.5px] font-semibold cursor-pointer"
+                            >
+                              <Radio className="w-3 h-3" />
+                              {t.monitor.btnLiveTrace}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setDrawerTrialId((prev) => (prev === tr.id ? null : tr.id));
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-blue-500 text-[11.5px] font-medium cursor-pointer"
                             >
                               <Package className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
                               {t.monitor.tabDeliverables}
                             </button>
                             <button
+                              type="button"
+                              title={t.monitor.btnJumpAnalytics}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onInspectTrial(job.id, tr.id);
                               }}
-                              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-blue-500 text-[11.5px] font-medium cursor-pointer"
+                              className="p-1.5 rounded-md border border-[var(--pb-border)] bg-[var(--pb-surface)] hover:border-blue-500 text-[var(--pb-text-muted)] hover:text-blue-600 cursor-pointer"
                             >
-                              {t.monitor.btnInspect}
-                              <ExternalLink className="w-3 h-3" />
+                              <ArrowUpRight className="w-3.5 h-3.5" />
                             </button>
                           </div>
                         </td>
@@ -465,236 +708,718 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
             </div>
           </div>
 
-          {/* Trial Deliverables & Pointwise Human Observation Panel */}
-          {focusedTrial && (
-            <div className="surface-card rounded-xl p-5 space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-3 pb-3.5 border-b border-[var(--pb-border)]">
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <Package className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                  <span className="text-[14.5px] font-bold">
-                    {t.monitor.detailTitle} ·{' '}
-                    <code className="font-mono text-blue-700 dark:text-blue-400">
-                      {focusedTrial.id}
-                    </code>
+          {/* Deliverables & Human Observation Drawer (Tab 1) */}
+          {drawerTrial && (
+            <TrialDeliverablesPanel
+              trial={drawerTrial}
+              deliverables={deliverables}
+              observations={observations}
+              loading={loadingDetail}
+              humanScore={humanScore}
+              humanPassed={humanPassed}
+              humanRationale={humanRationale}
+              submittingObs={submittingObs}
+              obsError={obsError}
+              onChangeScore={setHumanScore}
+              onChangePassed={setHumanPassed}
+              onChangeRationale={setHumanRationale}
+              onSubmit={handleSubmitObservation}
+              onJumpAnalytics={() => onInspectTrial(job.id, drawerTrial.id)}
+              onClose={() => setDrawerTrialId(null)}
+            />
+          )}
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB 2: PER-TRIAL LIVE TRACE                                       */}
+      {/* ================================================================= */}
+      {subTab === 'live_trace' && (
+        <div className="space-y-4">
+          {!traceTrial ? (
+            <div className="surface-card rounded-xl p-10 text-center text-[13.5px] text-[var(--pb-text-muted)]">
+              {t.common.empty}
+            </div>
+          ) : (
+            <>
+              {/* Top Trial Selector + Live Status Pill + Jump to Results */}
+              <div className="surface-card rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2.5 min-w-0 flex-1">
+                  <span className="text-[12.5px] font-semibold text-[var(--pb-text-muted)] shrink-0">
+                    {t.monitor.selectTrialLabel}:
                   </span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => onInspectTrial(job.id, focusedTrial.id)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 text-[12px] font-semibold cursor-pointer"
+                  <select
+                    value={traceTrial.id}
+                    onChange={(e) => setTraceTrialId(e.target.value)}
+                    className="px-3 py-1.5 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px] font-semibold cursor-pointer max-w-full sm:max-w-[540px]"
                   >
-                    {t.monitor.btnOpenTraces}
-                    <ExternalLink className="w-3.5 h-3.5" />
+                    {trials.map((tr) => (
+                      <option key={tr.id} value={tr.id}>
+                        {formatTrialOptionLabel(tr, trials, jobCurrency, locale)}
+                      </option>
+                    ))}
+                  </select>
+
+                  {isTraceTrialActive ? (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 text-[11.5px] font-semibold">
+                      <span className="w-2 h-2 rounded-full bg-blue-600 animate-pulse" />
+                      {t.monitor.liveStreaming}
+                    </span>
+                  ) : (
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11.5px] font-semibold ${
+                        STATUS_STYLE[getTrialDisplayStatus(traceTrial)].badge
+                      }`}
+                    >
+                      {t.monitor.statuses[getTrialDisplayStatus(traceTrial)]}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void loadTraces(traceTrial.id, true)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-blue-500 text-[12px] font-semibold cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingTraces ? 'animate-spin' : ''}`} />
+                    {t.common.refresh}
                   </button>
                   <button
-                    onClick={() => setFocusedTrialId(null)}
-                    className="p-1.5 rounded-md hover:bg-[var(--pb-surface-2)] text-[var(--pb-text-muted)] cursor-pointer"
+                    type="button"
+                    onClick={() => onInspectTrial(job.id, traceTrial.id)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[12px] font-semibold cursor-pointer"
                   >
-                    <X className="w-4 h-4" />
+                    {t.monitor.btnJumpAnalytics}
+                    <ExternalLink className="w-3.5 h-3.5" />
                   </button>
                 </div>
               </div>
 
-              {loadingDetail ? (
-                <div className="p-6 text-center text-[13px] text-[var(--pb-text-muted)]">
-                  {t.common.loading}
+              {/* Single-Trial Real-Time KPI Mini-Strip */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-[12.5px] tabular-nums">
+                <div className="surface-card rounded-xl p-3">
+                  <div className="text-[11px] text-[var(--pb-text-muted)]">
+                    {t.monitor.colStatus}
+                  </div>
+                  <div className="font-bold mt-1 flex items-center gap-1.5">
+                    {isTraceTrialActive && (
+                      <Activity className="w-3.5 h-3.5 text-blue-600 animate-pulse" />
+                    )}
+                    <span>{t.monitor.statuses[getTrialDisplayStatus(traceTrial)]}</span>
+                  </div>
                 </div>
-              ) : (
-                <div className="space-y-5">
-                  {/* Deliverables Preview */}
-                  <div className="space-y-2">
-                    <h4 className="text-[13px] font-bold text-[var(--pb-text)]">
-                      {t.monitor.deliverablesTitle} ({deliverables.length})
-                    </h4>
-                    <DeliverablePreview deliverables={deliverables} heightClass="h-[360px]" />
+                <div className="surface-card rounded-xl p-3">
+                  <div className="text-[11px] text-[var(--pb-text-muted)]">
+                    {t.monitor.colTurns}
                   </div>
-
-                  {/* Observations List */}
-                  <div className="space-y-2.5">
-                    <h4 className="text-[13px] font-bold text-[var(--pb-text)]">
-                      {t.monitor.observationsTitle} ({observations.length})
-                    </h4>
-                    {observations.length === 0 ? (
-                      <div className="rounded-lg border border-dashed border-[var(--pb-border-strong)] p-4 text-center text-[12.5px] text-[var(--pb-text-muted)]">
-                        {t.monitor.noObservations}
-                      </div>
-                    ) : (
-                      <div className="space-y-2">
-                        {observations.map((obs) => (
-                          <div
-                            key={obs.id}
-                            className="rounded-lg border border-[var(--pb-border)] bg-[var(--pb-surface-2)] p-3 flex flex-wrap items-start justify-between gap-2 text-[12.5px]"
-                          >
-                            <div className="space-y-1">
-                              <div className="flex flex-wrap items-center gap-2 font-mono">
-                                <span
-                                  className={`px-2 py-0.5 rounded text-[11px] font-semibold uppercase border ${
-                                    obs.source === 'human'
-                                      ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
-                                      : obs.source === 'llm'
-                                        ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
-                                        : 'bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-secondary)] border-[var(--pb-border)]'
-                                  }`}
-                                >
-                                  {obs.source}
-                                </span>
-                                <span className="font-bold tabular-nums">
-                                  score={obs.score.toFixed(2)}
-                                </span>
-                                <span
-                                  className={`px-2 py-0.5 rounded text-[11px] font-semibold ${
-                                    obs.passed
-                                      ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
-                                      : 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
-                                  }`}
-                                >
-                                  {obs.passed ? 'PASSED' : 'FAILED'}
-                                </span>
-                              </div>
-                              {obs.rationale && (
-                                <p className="text-[var(--pb-text-secondary)] leading-relaxed">
-                                  {obs.rationale}
-                                </p>
-                              )}
-                            </div>
-                            {obs.created_at && (
-                              <span className="font-mono text-[11px] text-[var(--pb-text-muted)]">
-                                {new Date(obs.created_at).toLocaleString()}
-                              </span>
-                            )}
-                          </div>
-                        ))}
-                      </div>
+                  <div className="font-mono font-bold mt-1">
+                    {traceTrial.budget?.max_turns && traceTrial.budget.max_turns > 0
+                      ? `${traceTrial.turns} / ${traceTrial.budget.max_turns}`
+                      : traceTrial.turns}
+                  </div>
+                </div>
+                <div className="surface-card rounded-xl p-3">
+                  <div className="text-[11px] text-[var(--pb-text-muted)]">
+                    {t.monitor.colTokens}
+                  </div>
+                  <div className="font-mono font-bold mt-1">
+                    {((traceTrial.input_tokens + traceTrial.output_tokens) / 1000).toFixed(1)}k{' '}
+                    <span className="text-[11px] text-emerald-700 dark:text-emerald-400 font-normal">
+                      (
+                      {traceTrial.input_tokens > 0
+                        ? Math.round((traceTrial.cached_tokens / traceTrial.input_tokens) * 100)
+                        : 0}
+                      %)
+                    </span>
+                  </div>
+                </div>
+                <div className="surface-card rounded-xl p-3">
+                  <div className="text-[11px] text-[var(--pb-text-muted)]">
+                    {t.monitor.colCost}
+                  </div>
+                  <div className="font-mono font-bold mt-1 text-blue-700 dark:text-blue-400">
+                    {formatNativeCost(
+                      traceTrial.cost_native ?? traceTrial.cost_usd,
+                      traceTrial.currency ?? jobCurrency
                     )}
                   </div>
+                </div>
+                <div className="surface-card rounded-xl p-3">
+                  <div className="text-[11px] text-[var(--pb-text-muted)]">
+                    {t.monitor.colDuration}
+                  </div>
+                  <div className="font-mono font-bold mt-1">
+                    {formatWallClock(traceTrial.duration_ms)}
+                  </div>
+                </div>
+                <div className="surface-card rounded-xl p-3">
+                  <div className="text-[11px] text-[var(--pb-text-muted)]">
+                    {t.analytics.metricNetTools}
+                  </div>
+                  <div className="font-mono font-bold mt-1">
+                    {traceTrial.tool_calls || 0} tools · {traceTrial.net_requests || 0} net
+                  </div>
+                </div>
+              </div>
 
-                  {/* Compact Pointwise Human Grading Form */}
-                  <form
-                    onSubmit={(e) => void handleSubmitObservation(e)}
-                    className="rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/40 dark:bg-blue-950/20 p-4 space-y-3"
-                  >
-                    <div className="flex items-center gap-2 text-[13px] font-bold text-blue-800 dark:text-blue-300">
-                      <UserCheck className="w-4 h-4" />
-                      {t.monitor.humanGradeTitle}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-4">
-                      <label className="flex items-center gap-2 text-[12.5px]">
-                        <span className="text-[var(--pb-text-secondary)] font-medium">
-                          {t.monitor.scoreLabel}:
-                        </span>
-                        <input
-                          type="number"
-                          min={0}
-                          max={1}
-                          step={0.05}
-                          value={humanScore}
-                          onChange={(e) => setHumanScore(Number(e.target.value))}
-                          className="w-24 px-2.5 py-1 rounded-md border border-[var(--pb-border-strong)] bg-white dark:bg-slate-900 font-mono text-[13px] tabular-nums"
-                        />
-                      </label>
-
-                      <label className="inline-flex items-center gap-2 text-[12.5px] font-medium cursor-pointer select-none">
-                        <input
-                          type="checkbox"
-                          checked={humanPassed}
-                          onChange={(e) => setHumanPassed(e.target.checked)}
-                          className="rounded border-blue-400 text-blue-600 focus:ring-blue-500"
-                        />
-                        <span>{t.monitor.passedLabel}</span>
-                      </label>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      <input
-                        value={humanRationale}
-                        onChange={(e) => setHumanRationale(e.target.value)}
-                        placeholder={t.monitor.rationalePlaceholder}
-                        className="flex-1 min-w-[200px] px-3 py-1.5 rounded-lg border border-[var(--pb-border-strong)] bg-white dark:bg-slate-900 text-[13px] focus:outline-none focus:border-blue-600"
-                      />
-                      <button
-                        type="submit"
-                        disabled={submittingObs}
-                        className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-[12.5px] font-semibold cursor-pointer"
-                      >
-                        {submittingObs ? t.monitor.submittingScore : t.monitor.btnSubmitScore}
-                      </button>
-                    </div>
-
-                    {obsError && (
-                      <div className="text-[12px] text-rose-600 dark:text-rose-400">{obsError}</div>
-                    )}
-                  </form>
+              {/* Error Banner if Failed */}
+              {traceTrial.error && (
+                <div className="rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 p-3.5 flex items-start gap-2.5 text-[12.5px] text-rose-800 dark:text-rose-200">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-bold">{t.monitor.errorBannerTitle}</div>
+                    <pre className="font-mono text-[12px] whitespace-pre-wrap break-words">
+                      {traceTrial.error}
+                    </pre>
+                  </div>
                 </div>
               )}
-            </div>
+
+              {/* Chronological Per-Trial Live Trace Timeline */}
+              <div className="surface-card rounded-xl overflow-hidden">
+                <div className="px-4 py-3 border-b border-[var(--pb-border)] bg-[var(--pb-surface-2)] flex flex-wrap items-center justify-between gap-3">
+                  {/* Stream Filter Chips */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        { id: 'all' as const, label: t.monitor.streamAll, count: streamCounts.all },
+                        { id: 'llm' as const, label: t.monitor.streamLlm, count: streamCounts.llm },
+                        {
+                          id: 'tool' as const,
+                          label: t.monitor.streamTool,
+                          count: streamCounts.tool,
+                        },
+                        { id: 'net' as const, label: t.monitor.streamNet, count: streamCounts.net },
+                      ]
+                    ).map((chip) => (
+                      <button
+                        key={chip.id}
+                        type="button"
+                        onClick={() => setStreamFilter(chip.id)}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
+                          streamFilter === chip.id
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-[var(--pb-surface)] border border-[var(--pb-border)] text-[var(--pb-text-secondary)] hover:border-blue-400'
+                        }`}
+                      >
+                        <span>{chip.label}</span>
+                        <span
+                          className={`font-mono text-[11px] tabular-nums ${
+                            streamFilter === chip.id ? 'opacity-90' : 'text-[var(--pb-text-muted)]'
+                          }`}
+                        >
+                          {chip.count}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Order & Auto-scroll Controls */}
+                  <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                    <button
+                      type="button"
+                      onClick={() => setNewestFirst((v) => !v)}
+                      className="px-2.5 py-1 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-blue-500 font-medium text-[var(--pb-text-secondary)] cursor-pointer"
+                    >
+                      {newestFirst ? t.monitor.newestFirst : t.monitor.oldestFirst}
+                    </button>
+                    <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[var(--pb-border)] bg-[var(--pb-surface)] text-[var(--pb-text-secondary)] cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={autoScroll}
+                        onChange={(e) => setAutoScroll(e.target.checked)}
+                        className="rounded border-blue-400 text-blue-600 focus:ring-blue-500"
+                      />
+                      <span>{t.monitor.autoScroll}</span>
+                    </label>
+                  </div>
+                </div>
+
+                {/* Trace Event List */}
+                <div
+                  ref={traceScrollRef}
+                  className="max-h-[560px] overflow-y-auto p-3 space-y-2 bg-[var(--pb-surface)]"
+                >
+                  {loadingTraces && mergedTraces.length === 0 ? (
+                    <div className="p-8 text-center text-[13px] text-[var(--pb-text-muted)]">
+                      {t.analytics.loadingTraces}
+                    </div>
+                  ) : visibleTraces.length === 0 ? (
+                    <div className="p-8 text-center text-[13px] text-[var(--pb-text-muted)]">
+                      {mergedTraces.length === 0
+                        ? t.monitor.waitingTrace
+                        : t.monitor.noTraceForFilter}
+                    </div>
+                  ) : (
+                    visibleTraces.map((ev) => {
+                      const key = `${ev.stream}:${ev.seq}`;
+                      const expanded = Boolean(expandedKeys[key]);
+                      return (
+                        <LiveTraceEventCard
+                          key={key}
+                          ev={ev}
+                          fallbackCurrency={traceTrial.currency ?? jobCurrency}
+                          expanded={expanded}
+                          onToggle={() => toggleExpandEvent(key)}
+                        />
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              {/* Deliverables & Human Observation Section (when trial has deliverables/observations or completed) */}
+              {(deliverables.length > 0 || observations.length > 0 || !isTraceTrialActive) && (
+                <TrialDeliverablesPanel
+                  trial={traceTrial}
+                  deliverables={deliverables}
+                  observations={observations}
+                  loading={loadingDetail}
+                  humanScore={humanScore}
+                  humanPassed={humanPassed}
+                  humanRationale={humanRationale}
+                  submittingObs={submittingObs}
+                  obsError={obsError}
+                  onChangeScore={setHumanScore}
+                  onChangePassed={setHumanPassed}
+                  onChangeRationale={setHumanRationale}
+                  onSubmit={handleSubmitObservation}
+                  onJumpAnalytics={() => onInspectTrial(job.id, traceTrial.id)}
+                />
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+// =========================================================================
+// Expandable Per-Trial Trace Event Card
+// =========================================================================
+
+const LiveTraceEventCard: React.FC<{
+  ev: TraceEvent;
+  fallbackCurrency: string;
+  expanded: boolean;
+  onToggle: () => void;
+}> = ({ ev, fallbackCurrency, expanded, onToggle }) => {
+  const { t } = useI18n();
+  const timeLabel = ev.ts ? ev.ts.slice(11, 19) : '';
+
+  const badgeStyle =
+    ev.stream === 'llm'
+      ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
+      : ev.stream === 'tool'
+        ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 border-violet-200 dark:border-violet-800'
+        : 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800';
+
+  const stdoutText = ev.stdout_preview || ev.stdout || '';
+  const stderrText = ev.stderr_preview || ev.stderr || '';
+
+  const hasDetails = Boolean(
+    ev.request_preview ||
+      ev.response_preview ||
+      stdoutText ||
+      stderrText ||
+      ev.url ||
+      ev.reason ||
+      ev.detail ||
+      ev.error ||
+      (ev.tool_calls && ev.tool_calls.length > 0)
+  );
+
+  return (
+    <div className="rounded-lg border border-[var(--pb-border)] bg-[var(--pb-surface-2)] overflow-hidden">
+      <button
+        type="button"
+        onClick={onToggle}
+        className="w-full px-3.5 py-2.5 text-left flex flex-wrap items-center justify-between gap-2 hover:bg-[var(--pb-surface)] transition cursor-pointer"
+      >
+        <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1 font-mono text-[12px]">
+          {hasDetails ? (
+            expanded ? (
+              <ChevronDown className="w-3.5 h-3.5 text-[var(--pb-text-muted)] shrink-0" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5 text-[var(--pb-text-muted)] shrink-0" />
+            )
+          ) : (
+            <span className="w-3.5 h-3.5 shrink-0" />
+          )}
+
+          <span
+            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10.5px] font-bold uppercase shrink-0 ${badgeStyle}`}
+          >
+            {ev.stream === 'llm' && <Cpu className="w-3 h-3" />}
+            {ev.stream === 'tool' && <Terminal className="w-3 h-3" />}
+            {ev.stream === 'net' && <Globe className="w-3 h-3" />}
+            {ev.stream} #{ev.seq}
+          </span>
+
+          {ev.stream === 'llm' && (
+            <>
+              {ev.turn !== undefined && (
+                <span className="px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-slate-700 text-[11px] font-semibold">
+                  T{ev.turn}
+                </span>
+              )}
+              <span className="font-semibold text-[var(--pb-text)] truncate">
+                {ev.model || ev.upstream_model || 'llm'}
+              </span>
+              {ev.ttft_ms ? (
+                <span className="text-[11px] text-[var(--pb-text-muted)]">
+                  TTFT {ev.ttft_ms}ms
+                </span>
+              ) : null}
+              <span className="text-[11px] text-[var(--pb-text-secondary)]">
+                in:{ev.input_tokens ?? 0} / out:{ev.output_tokens ?? 0}
+                {(ev.cached_tokens ?? 0) > 0 ? ` (cache:${ev.cached_tokens})` : ''}
+              </span>
+              {(ev.cost_native !== undefined || ev.cost_usd !== undefined) && (
+                <span className="text-[11px] font-semibold text-blue-700 dark:text-blue-400">
+                  {formatNativeCost(ev.cost_native ?? ev.cost_usd, ev.currency ?? fallbackCurrency)}
+                </span>
+              )}
+              {ev.stop_reason && (
+                <span className="px-1.5 py-0.5 rounded bg-[var(--pb-surface)] border border-[var(--pb-border)] text-[10.5px] text-[var(--pb-text-muted)]">
+                  {ev.stop_reason}
+                </span>
+              )}
+              {(ev.tool_calls ?? []).length > 0 && (
+                <span className="px-1.5 py-0.5 rounded bg-violet-50 dark:bg-violet-950/50 border border-violet-200 dark:border-violet-800 text-violet-700 dark:text-violet-300 text-[10.5px]">
+                  {ev.tool_calls!.map((tc) => tc.name).join(', ')}
+                </span>
+              )}
+            </>
+          )}
+
+          {ev.stream === 'tool' && (
+            <>
+              {ev.pod && (
+                <span className="text-[11px] text-violet-700 dark:text-violet-300 font-semibold">
+                  {ev.pod}
+                </span>
+              )}
+              <span className="font-semibold text-[var(--pb-text)] truncate">
+                $ {ev.cmd} {(ev.args ?? []).join(' ')}
+              </span>
+              {ev.exit_code !== undefined && (
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[10.5px] font-bold ${
+                    ev.exit_code === 0
+                      ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  exit {ev.exit_code}
+                </span>
+              )}
+              {(ev.cold_start_ms ?? 0) > 0 && (
+                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[10.5px]">
+                  <Zap className="w-3 h-3" />+{ev.cold_start_ms}ms
+                </span>
+              )}
+            </>
+          )}
+
+          {ev.stream === 'net' && (
+            <>
+              <span className="font-semibold text-[var(--pb-text)] break-all">
+                {ev.method || 'GET'} {ev.url || ev.domain || ''}
+              </span>
+              {ev.status_code !== undefined && (
+                <span className="text-[11px] text-[var(--pb-text-muted)]">
+                  HTTP {ev.status_code}
+                </span>
+              )}
+              {ev.action && (
+                <span className="px-1.5 py-0.5 rounded bg-[var(--pb-surface)] border border-[var(--pb-border)] text-[10.5px] font-semibold">
+                  {(t.analytics.netActions as Record<string, string>)[ev.action] ?? ev.action}
+                </span>
+              )}
+            </>
           )}
         </div>
 
-        {/* Real SSE Event Stream Ticker */}
-        <div className="xl:col-span-4 surface-card rounded-xl overflow-hidden flex flex-col">
-          <div className="px-4 py-3.5 border-b border-[var(--pb-border)] bg-[var(--pb-surface-2)] flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Radio
-                className={`w-4 h-4 ${
-                  sseConnected ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400'
-                }`}
-              />
-              <span className="text-[13px] font-bold">{t.monitor.tickerTitle}</span>
-            </div>
-            <span className="font-mono text-[11px] text-[var(--pb-text-muted)]">
-              {sseConnected ? t.monitor.sseConnected : t.monitor.sseIdle}
-            </span>
-          </div>
+        <div className="flex items-center gap-2.5 font-mono text-[11.5px] text-[var(--pb-text-muted)] tabular-nums shrink-0">
+          {ev.duration_ms !== undefined && <span>{ev.duration_ms}ms</span>}
+          {timeLabel && <span>{timeLabel}</span>}
+        </div>
+      </button>
 
-          <div className="divide-y divide-[var(--pb-border)] max-h-[540px] overflow-y-auto">
-            {tickerEvents.length === 0 ? (
-              <div className="p-6 text-center text-[12.5px] text-[var(--pb-text-muted)]">
-                {t.monitor.noEventsYet}
-              </div>
-            ) : (
-              tickerEvents.map((ev) => {
-                const streamColor =
-                  ev.stream === 'llm'
-                    ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
-                    : ev.stream === 'tool'
-                      ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 border-violet-200 dark:border-violet-800'
-                      : ev.stream === 'net'
-                        ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
-                        : 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800';
-
-                return (
-                  <div
-                    key={ev.id}
-                    className="p-3.5 space-y-1.5 hover:bg-[var(--pb-surface-2)] transition"
-                  >
-                    <div className="flex items-center justify-between gap-2 font-mono text-[11.5px]">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className={`px-1.5 py-0.5 rounded border uppercase font-bold text-[10.5px] ${streamColor}`}
-                        >
-                          {ev.stream}
-                        </span>
-                        <span className="text-[var(--pb-text)] font-semibold">{ev.trial_id}</span>
-                      </div>
-                      <span className="text-[var(--pb-text-muted)] tabular-nums">{ev.ts}</span>
-                    </div>
-                    <div className="text-[12.5px] text-[var(--pb-text-secondary)] leading-relaxed break-words">
-                      {ev.summary}
-                    </div>
-                    {ev.badge && (
-                      <div>
-                        <span className="inline-block font-mono text-[11px] font-medium px-2 py-0.5 rounded border bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-secondary)] border-[var(--pb-border)]">
-                          {ev.badge}
-                        </span>
-                      </div>
-                    )}
+      {expanded && hasDetails && (
+        <div className="px-4 py-3 border-t border-[var(--pb-border)] bg-[var(--pb-surface)] space-y-2.5 text-[12px]">
+          {ev.stream === 'llm' && (
+            <>
+              {(ev.prompt_mutations ?? []).length > 0 && (
+                <div className="font-mono text-[11.5px] text-amber-800 dark:text-amber-300">
+                  {t.analytics.gatewayMutationTitle}: {ev.prompt_mutations!.join(', ')}
+                </div>
+              )}
+              {ev.request_preview && (
+                <div className="space-y-1">
+                  <div className="text-[11px] font-semibold text-[var(--pb-text-muted)]">
+                    {t.analytics.requestPreviewTitle}
                   </div>
-                );
-              })
-            )}
-          </div>
+                  <pre className="p-2.5 rounded-md bg-[var(--pb-surface-2)] border border-[var(--pb-border)] font-mono text-[11.5px] whitespace-pre-wrap break-words max-h-48 overflow-auto">
+                    {formatTracePreviewText(ev.request_preview)}
+                  </pre>
+                </div>
+              )}
+              {ev.response_preview && (
+                <div className="space-y-1">
+                  <div className="text-[11px] font-semibold text-[var(--pb-text-muted)]">
+                    {t.analytics.responsePreviewTitle}
+                  </div>
+                  <pre className="p-2.5 rounded-md bg-[var(--pb-surface-2)] border border-[var(--pb-border)] font-mono text-[11.5px] whitespace-pre-wrap break-words max-h-60 overflow-auto">
+                    {formatTracePreviewText(ev.response_preview)}
+                  </pre>
+                </div>
+              )}
+            </>
+          )}
+
+          {ev.stream === 'tool' && (
+            <>
+              {stdoutText && (
+                <div className="space-y-1">
+                  <div className="text-[11px] font-semibold text-[var(--pb-text-muted)]">stdout</div>
+                  <pre className="p-2.5 rounded-md bg-[var(--pb-code-bg)] text-[var(--pb-code-text)] font-mono text-[11.5px] whitespace-pre-wrap break-words max-h-56 overflow-auto">
+                    {stdoutText}
+                  </pre>
+                </div>
+              )}
+              {stderrText && (
+                <div className="space-y-1">
+                  <div className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                    stderr
+                  </div>
+                  <pre className="p-2.5 rounded-md bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 font-mono text-[11.5px] whitespace-pre-wrap break-words max-h-48 overflow-auto">
+                    {stderrText}
+                  </pre>
+                </div>
+              )}
+            </>
+          )}
+
+          {ev.stream === 'net' && (
+            <div className="font-mono text-[11.5px] space-y-1 text-[var(--pb-text-secondary)]">
+              {ev.url && <div className="break-all">URL: {ev.url}</div>}
+              {ev.reason && <div>Reason: {ev.reason}</div>}
+              {ev.detail && <div>Detail: {ev.detail}</div>}
+            </div>
+          )}
+
+          {ev.error && (
+            <div className="font-mono text-[11.5px] text-rose-700 dark:text-rose-300 break-words">
+              Error: {ev.error}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+// =========================================================================
+// Shared Deliverables & Pointwise Human Observation Panel
+// =========================================================================
+
+const TrialDeliverablesPanel: React.FC<{
+  trial: Trial;
+  deliverables: Deliverable[];
+  observations: Observation[];
+  loading: boolean;
+  humanScore: number;
+  humanPassed: boolean;
+  humanRationale: string;
+  submittingObs: boolean;
+  obsError: string | null;
+  onChangeScore: (v: number) => void;
+  onChangePassed: (v: boolean) => void;
+  onChangeRationale: (v: string) => void;
+  onSubmit: (e: React.FormEvent) => void;
+  onJumpAnalytics: () => void;
+  onClose?: () => void;
+}> = ({
+  trial,
+  deliverables,
+  observations,
+  loading,
+  humanScore,
+  humanPassed,
+  humanRationale,
+  submittingObs,
+  obsError,
+  onChangeScore,
+  onChangePassed,
+  onChangeRationale,
+  onSubmit,
+  onJumpAnalytics,
+  onClose,
+}) => {
+  const { t } = useI18n();
+  return (
+    <div className="surface-card rounded-xl p-5 space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-3.5 border-b border-[var(--pb-border)]">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <Package className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+          <span className="text-[14.5px] font-bold">
+            {t.monitor.detailTitle} ·{' '}
+            <code className="font-mono text-blue-700 dark:text-blue-400">{trial.id}</code>
+          </span>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onJumpAnalytics}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 text-[12px] font-semibold cursor-pointer"
+          >
+            {t.monitor.btnOpenTraces}
+            <ExternalLink className="w-3.5 h-3.5" />
+          </button>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 rounded-md hover:bg-[var(--pb-surface-2)] text-[var(--pb-text-muted)] cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
         </div>
       </div>
+
+      {loading ? (
+        <div className="p-6 text-center text-[13px] text-[var(--pb-text-muted)]">
+          {t.common.loading}
+        </div>
+      ) : (
+        <div className="space-y-5">
+          <div className="space-y-2">
+            <h4 className="text-[13px] font-bold text-[var(--pb-text)]">
+              {t.monitor.deliverablesTitle} ({deliverables.length})
+            </h4>
+            <DeliverablePreview deliverables={deliverables} heightClass="h-[360px]" />
+          </div>
+
+          <div className="space-y-2.5">
+            <h4 className="text-[13px] font-bold text-[var(--pb-text)]">
+              {t.monitor.observationsTitle} ({observations.length})
+            </h4>
+            {observations.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-[var(--pb-border-strong)] p-4 text-center text-[12.5px] text-[var(--pb-text-muted)]">
+                {t.monitor.noObservations}
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {observations.map((obs) => (
+                  <div
+                    key={obs.id}
+                    className="rounded-lg border border-[var(--pb-border)] bg-[var(--pb-surface-2)] p-3 flex flex-wrap items-start justify-between gap-2 text-[12.5px]"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2 font-mono">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[11px] font-semibold uppercase border ${
+                            obs.source === 'human'
+                              ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
+                              : obs.source === 'llm'
+                                ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                                : 'bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-secondary)] border-[var(--pb-border)]'
+                          }`}
+                        >
+                          {obs.source}
+                        </span>
+                        <span className="font-bold tabular-nums">
+                          score={obs.score.toFixed(2)}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded text-[11px] font-semibold ${
+                            obs.passed
+                              ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                          }`}
+                        >
+                          {obs.passed ? 'PASSED' : 'FAILED'}
+                        </span>
+                      </div>
+                      {obs.rationale && (
+                        <p className="text-[var(--pb-text-secondary)] leading-relaxed">
+                          {obs.rationale}
+                        </p>
+                      )}
+                    </div>
+                    {obs.created_at && (
+                      <span className="font-mono text-[11px] text-[var(--pb-text-muted)]">
+                        {new Date(obs.created_at).toLocaleString()}
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <form
+            onSubmit={onSubmit}
+            className="rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/40 dark:bg-blue-950/20 p-4 space-y-3"
+          >
+            <div className="flex items-center gap-2 text-[13px] font-bold text-blue-800 dark:text-blue-300">
+              <UserCheck className="w-4 h-4" />
+              {t.monitor.humanGradeTitle}
+            </div>
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="flex items-center gap-2 text-[12.5px]">
+                <span className="text-[var(--pb-text-secondary)] font-medium">
+                  {t.monitor.scoreLabel}:
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={humanScore}
+                  onChange={(e) => onChangeScore(Number(e.target.value))}
+                  className="w-24 px-2.5 py-1 rounded-md border border-[var(--pb-border-strong)] bg-white dark:bg-slate-900 font-mono text-[13px] tabular-nums"
+                />
+              </label>
+
+              <label className="inline-flex items-center gap-2 text-[12.5px] font-medium cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={humanPassed}
+                  onChange={(e) => onChangePassed(e.target.checked)}
+                  className="rounded border-blue-400 text-blue-600 focus:ring-blue-500"
+                />
+                <span>{t.monitor.passedLabel}</span>
+              </label>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <input
+                value={humanRationale}
+                onChange={(e) => onChangeRationale(e.target.value)}
+                placeholder={t.monitor.rationalePlaceholder}
+                className="flex-1 min-w-[200px] px-3 py-1.5 rounded-lg border border-[var(--pb-border-strong)] bg-white dark:bg-slate-900 text-[13px] focus:outline-none focus:border-blue-600"
+              />
+              <button
+                type="submit"
+                disabled={submittingObs}
+                className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-[12.5px] font-semibold cursor-pointer"
+              >
+                {submittingObs ? t.monitor.submittingScore : t.monitor.btnSubmitScore}
+              </button>
+            </div>
+
+            {obsError && (
+              <div className="text-[12px] text-rose-600 dark:text-rose-400">{obsError}</div>
+            )}
+          </form>
+        </div>
+      )}
     </div>
   );
 };

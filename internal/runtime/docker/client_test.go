@@ -2,7 +2,9 @@ package docker
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -63,6 +65,7 @@ func TestDockerClientNetworkAndDualNIC(t *testing.T) {
 	}
 	wantNet := []string{
 		"network", "create", "--driver", "bridge", "--internal",
+		"--subnet", "10.200.0.0/28",
 		"--label", "prismbench.managed=true",
 		"--label", "prismbench.trial=tr_01",
 		"prism-tr_01-net",
@@ -211,5 +214,129 @@ func TestImageMountInspectEnvCommitAndRemoveImage(t *testing.T) {
 	}
 	if err := cli.RemoveImage(ctx, "prismbench/trial-state-tr:tmp", true); err != nil {
 		t.Fatalf("RemoveImage: %v", err)
+	}
+}
+
+func TestSubnetPoolAllocationRecyclingAndConcurrency(t *testing.T) {
+	pool, err := NewSubnetPool(DefaultSubnetPoolCIDR, DefaultSubnetPrefix)
+	if err != nil {
+		t.Fatalf("NewSubnetPool: %v", err)
+	}
+	if pool.Capacity() != 16384 {
+		t.Fatalf("expected 16384 /28 subnets in 10.200.0.0/14, got %d", pool.Capacity())
+	}
+
+	const workers = 200
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	seen := make(map[string]bool, workers)
+	releases := make([]func(), 0, workers)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cidr, rel, err := pool.Allocate()
+			if err != nil {
+				t.Errorf("Allocate: %v", err)
+				return
+			}
+			_, ipNet, parseErr := net.ParseCIDR(cidr)
+			if parseErr != nil {
+				t.Errorf("invalid CIDR %q: %v", cidr, parseErr)
+				return
+			}
+			ones, bits := ipNet.Mask.Size()
+			if ones != 28 || bits != 32 {
+				t.Errorf("expected /28 IPv4 CIDR, got %s", cidr)
+			}
+			mu.Lock()
+			if seen[cidr] {
+				t.Errorf("duplicate CIDR allocated concurrently: %s", cidr)
+			}
+			seen[cidr] = true
+			releases = append(releases, rel)
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+
+	if pool.InUseCount() != workers {
+		t.Fatalf("expected %d subnets in use, got %d", workers, pool.InUseCount())
+	}
+	// Release all (calling twice to verify idempotency)
+	for _, rel := range releases {
+		rel()
+		rel()
+	}
+	if pool.InUseCount() != 0 {
+		t.Fatalf("expected 0 subnets in use after release, got %d", pool.InUseCount())
+	}
+
+	// Exhaust a tiny /26 pool (4 /28 subnets) and verify recycling works
+	tiny, err := NewSubnetPool("10.200.0.0/26", 28)
+	if err != nil {
+		t.Fatalf("NewSubnetPool tiny: %v", err)
+	}
+	var tinyRel []func()
+	for i := 0; i < 4; i++ {
+		_, rel, err := tiny.Allocate()
+		if err != nil {
+			t.Fatalf("tiny alloc %d: %v", i, err)
+		}
+		tinyRel = append(tinyRel, rel)
+	}
+	if _, _, err := tiny.Allocate(); err == nil {
+		t.Fatalf("expected exhaustion error on 5th allocation")
+	}
+	tinyRel[1]()
+	recycled, relAgain, err := tiny.Allocate()
+	if err != nil || recycled != "10.200.0.16/28" {
+		t.Fatalf("expected recycled 10.200.0.16/28, got %q (err=%v)", recycled, err)
+	}
+	relAgain()
+}
+
+func TestCreateInternalNetworkOverlapRetryAndRecycle(t *testing.T) {
+	var seenSubnets []string
+	attempts := 0
+	fx := &fakeExecutor{
+		fn: func(args []string) (string, string, int, error) {
+			if len(args) >= 2 && args[0] == "network" && args[1] == "create" {
+				attempts++
+				for i := 0; i < len(args)-1; i++ {
+					if args[i] == "--subnet" {
+						seenSubnets = append(seenSubnets, args[i+1])
+					}
+				}
+				if attempts <= 2 {
+					return "", "Error response from daemon: Pool overlaps with other one on this address space", 1, errors.New("exit status 1")
+				}
+			}
+			return "", "", 0, nil
+		},
+	}
+
+	cli := NewClientWithExecutor(fx)
+	ctx := context.Background()
+	if err := cli.CreateInternalNetwork(ctx, "prism-retry-net", map[string]string{ManagedLabelKey: "true"}); err != nil {
+		t.Fatalf("CreateInternalNetwork should succeed on 3rd attempt: %v", err)
+	}
+	if attempts != 3 || len(seenSubnets) != 3 {
+		t.Fatalf("expected 3 attempts with 3 subnets, got attempts=%d subnets=%v", attempts, seenSubnets)
+	}
+	if seenSubnets[0] == seenSubnets[1] || seenSubnets[1] == seenSubnets[2] || seenSubnets[0] == seenSubnets[2] {
+		t.Fatalf("expected 3 distinct /28 subnets on overlap retry, got %v", seenSubnets)
+	}
+	// Only the winning network's subnet remains in use
+	if cli.SubnetPool().InUseCount() != 1 {
+		t.Fatalf("expected 1 subnet in use after winning retry, got %d", cli.SubnetPool().InUseCount())
+	}
+
+	if err := cli.RemoveNetwork(ctx, "prism-retry-net"); err != nil {
+		t.Fatalf("RemoveNetwork: %v", err)
+	}
+	if cli.SubnetPool().InUseCount() != 0 {
+		t.Fatalf("expected 0 subnets in use after RemoveNetwork, got %d", cli.SubnetPool().InUseCount())
 	}
 }

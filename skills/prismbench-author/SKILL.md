@@ -108,9 +108,10 @@ Required Harbor layout:
 benchmarks/<id>/
 ├── task.toml          # [metadata] id, name, description, tags
 ├── instruction.md     # Agent task prompt
-├── prism.toml         # Optional: [budget], [deliverables], [spoiler_guard], [runtime]
+├── prism.toml         # Optional: [budget], [deliverables], [spoiler_guard], [runtime], [benchpod]
 ├── environment/
-│   └── Dockerfile     # Lean FROM python:3.11-slim (avoid slow network installs)
+│   ├── Dockerfile           # Lean FROM python:3.11-slim (avoid slow network installs)
+│   └── docker-compose.yaml  # Optional multi-container sidecars/targets (Harbor `services.main` convention; ports/container_name auto-stripped, networks forced internal /28)
 ├── tests/
 │   └── test.sh        # Objective tasks only: writes /logs/verifier/reward.txt & reward.json
 └── solution/

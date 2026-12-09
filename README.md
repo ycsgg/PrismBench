@@ -18,7 +18,7 @@ Each trial runs inside an isolated Docker environment (`internal: true` network 
 5. **`TOOLS`** *(via independent sibling project `ToolDock`)*: Composable container tool pods mounted over Unix socket `/run/toolbus` + `/opt/tool-shims/bin`.
 6. **`MCP`**: Composable declarative MCP servers (`adapters/mcp/*.yaml`: `stdio`, `streamable_http`, or standalone ToolDock `toolbus-mcp`), automatically projected into each Harness's native config (`claude_json`, `codex_toml`, `lancer_json`).
 7. **`NETWORK`**: `offline`, `full`, or `filtered_egress` with 4 toggleable modules (`domain_url_filter`, `time_cutoff [rule|llm]`, `content_guard [rule|llm]`, `snapshot_cache`) and configurable `reviewer_llm`.
-8. **`BENCH` & Layer 7 Grading**: Harbor-compatible task directories (`task.toml`, `instruction.md`, `environment/`, `tests/test.sh`, `solution/solve.sh`, optional `prism.toml` including `[benchpod]` target services at internal alias `target`) plus 3 universal grading primitives:
+8. **`BENCH` & Layer 7 Grading**: Harbor-compatible task directories (`task.toml`, `instruction.md`, `environment/Dockerfile`, optional multi-container `environment/docker-compose.yaml` with forced `internal: true` `/28` networks and dual-network isolation, `tests/test.sh`, `solution/solve.sh`, optional `prism.toml`) plus 3 universal grading primitives:
    - **`Deliverables`** (`web_preview` rendered in CSP-sandboxed iframes, `markdown`, `text`, `code`, `diff`, `image`, `file`)
    - **`Observation`** (pointwise `script`, `llm` Rubric Judge, and `human` scores)
    - **`Comparison`** (single-blind 1v1 pairwise & listwise ranking with Elo leaderboard, plus position-swap debiased LLM pairwise judging)

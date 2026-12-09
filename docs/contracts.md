@@ -130,6 +130,10 @@ Harbor-compatible task directory:
 - `task.toml` (`[metadata] id, name, description, tags`)
 - `instruction.md`
 - `environment/Dockerfile` (optional; defaults to `debian:bookworm-slim` when omitted)
+- `environment/docker-compose.yaml` (optional; auto-detected `.yaml`/`.yml`/`compose.yaml`/`compose.yml` for multi-container sidecar/target topologies):
+  - Follows Harbor's `services.main` convention: non-reserved `environment`, named/relative `volumes`, and `networks` declared on `main` are merged onto the Harness/BenchPod container, while Compose launches all remaining sidecar/target services with `--wait` (honoring `healthcheck` and `service_completed_successfully`).
+  - Automatically strips `ports:` and `container_name:` (zero port/name collisions under concurrency), forces all networks `internal: true` with dedicated `/28` subnets from PrismBench's subnet pool, enforces `prismbench.managed=true` labels & fallback `ResourceLimits`, and rejects `privileged: true`, `network_mode: host`, and `..` bind-mount escapes.
+  - Network isolation: Harness attaches only to `services.main.networks` (or `prism.toml [benchpod].agent_networks`, falling back to `default`), preserving dual-network topologies such as `target_network` vs `private_network`; Isolated Grader attaches to all compose networks after Harness exits, and the stack is torn down (`down -v --remove-orphans`) with all `/28` subnets recycled.
 - `tests/test.sh` (objective tasks only — writes `/logs/verifier/reward.txt` and `/logs/verifier/reward.json`)
 - `solution/solve.sh` (optional Oracle solution verified via `prism oracle`)
 - `prism.toml` (optional extensions: `[budget]`, `[[deliverables.items]]`, `[spoiler_guard]`, `[runtime]`)

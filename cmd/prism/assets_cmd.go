@@ -18,6 +18,7 @@ import (
 
 	"github.com/prismbench/prismbench/internal/domain"
 	"github.com/prismbench/prismbench/internal/gateway"
+	"github.com/prismbench/prismbench/internal/runtime/benchdock"
 	"github.com/prismbench/prismbench/internal/store"
 	"gopkg.in/yaml.v3"
 )
@@ -725,6 +726,19 @@ func validateBenchmarkDir(dir string) validationReport {
 		}
 	} else {
 		rep.Warnings = append(rep.Warnings, "no tests/test.sh found (treated as subjective / pending_evaluation task)")
+	}
+	composeRel := ""
+	if ht.PrismConfig != nil {
+		if bp, ok := ht.PrismConfig["benchpod"].(map[string]any); ok {
+			if cf, ok := bp["compose_file"].(string); ok {
+				composeRel = strings.TrimSpace(cf)
+			}
+		}
+	}
+	if warnings, cerr := benchdock.ValidateComposeFile(dir, composeRel); cerr != nil {
+		rep.Errors = append(rep.Errors, "docker-compose: "+cerr.Error())
+	} else if len(warnings) > 0 {
+		rep.Warnings = append(rep.Warnings, warnings...)
 	}
 	rep.Valid = len(rep.Errors) == 0
 	return rep

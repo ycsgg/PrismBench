@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -39,18 +40,22 @@ type TaskHandle struct {
 	BenchPodWorkDir string // Working directory inside BenchPod (default "/workspace")
 	TargetCmd       []string
 	TargetPort      int
+	ComposeFile     string
+	AgentNetworks   []string
+	ReadyTimeoutSec int
 	Resources       domain.ResourceLimits
 }
 
 // GradeOptions configures post-trial Isolated Grader execution.
 type GradeOptions struct {
-	JobID        string
-	TrialID      string
-	NetworkName  string // internal:true trial network (or empty -> --network none)
-	WorkspaceDir string
-	VerifierDir  string
-	Labels       map[string]string
-	Resources    domain.ResourceLimits
+	JobID         string
+	TrialID       string
+	NetworkName   string   // internal:true trial network (or empty -> --network none)
+	ExtraNetworks []string // Optional compose internal networks attached BEFORE grader start
+	WorkspaceDir  string
+	VerifierDir   string
+	Labels        map[string]string
+	Resources     domain.ResourceLimits
 }
 
 // OracleResult summarizes an end-to-end Harbor Oracle (`solution/solve.sh` + Isolated Grader) check.
@@ -67,10 +72,12 @@ type OracleResult struct {
 }
 
 // Manager orchestrates Harbor task image builds, workspace seeding, target services,
-// Isolated Grader execution, and Oracle self-checks.
+// multi-container Compose stacks, Isolated Grader execution, and Oracle self-checks.
 type Manager struct {
 	docker       *docker.Client
 	workspaceDir string
+	buildMu      sync.Mutex
+	buildLocks   map[string]*sync.Mutex
 }
 
 // NewManager creates a BenchDock Manager.
@@ -81,7 +88,22 @@ func NewManager(cli *docker.Client, workspaceDir string) *Manager {
 	return &Manager{
 		docker:       cli,
 		workspaceDir: workspaceDir,
+		buildLocks:   make(map[string]*sync.Mutex),
 	}
+}
+
+func (m *Manager) lockForBuildTag(tag string) *sync.Mutex {
+	m.buildMu.Lock()
+	defer m.buildMu.Unlock()
+	if m.buildLocks == nil {
+		m.buildLocks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := m.buildLocks[tag]
+	if !ok {
+		mu = &sync.Mutex{}
+		m.buildLocks[tag] = mu
+	}
+	return mu
 }
 
 // ResolveTask loads a Harbor task directory (absolute or relative to workspaceDir).
@@ -125,6 +147,9 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 	benchPodWorkDir := "/workspace"
 	var targetCmd []string
 	targetPort := 0
+	var composeFileRel string
+	var agentNetworks []string
+	readyTimeoutSec := 0
 	var taskRes domain.ResourceLimits
 	if ht.PrismConfig != nil {
 		if rt, ok := ht.PrismConfig["runtime"].(map[string]any); ok {
@@ -161,7 +186,19 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 			}
 			targetCmd = toStringSlice(bp["target_cmd"])
 			targetPort = toInt(bp["target_port"])
+			if cf, ok := bp["compose_file"].(string); ok {
+				composeFileRel = strings.TrimSpace(cf)
+			}
+			agentNetworks = toStringSlice(bp["agent_networks"])
+			if rtSec := toInt(bp["ready_timeout_sec"]); rtSec > 0 {
+				readyTimeoutSec = rtSec
+			}
 		}
+	}
+
+	composeFile, err := findComposeFile(absDir, composeFileRel)
+	if err != nil {
+		return nil, err
 	}
 
 	dockerfilePath := filepath.Join(absDir, "environment", "Dockerfile")
@@ -180,6 +217,9 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 		BenchPodWorkDir: benchPodWorkDir,
 		TargetCmd:       targetCmd,
 		TargetPort:      targetPort,
+		ComposeFile:     composeFile,
+		AgentNetworks:   agentNetworks,
+		ReadyTimeoutSec: readyTimeoutSec,
 		Resources:       taskRes,
 	}, nil
 }
@@ -203,6 +243,12 @@ func (m *Manager) EnsureImage(ctx context.Context, handle *TaskHandle) (string, 
 	tag := fmt.Sprintf("prismbench/task-%s:%s", sanitizeImageName(handle.Task.ID), envHash[:12])
 	handle.ImageTag = tag
 
+	if m.docker.ImageExists(ctx, tag) {
+		return tag, nil
+	}
+	mu := m.lockForBuildTag(tag)
+	mu.Lock()
+	defer mu.Unlock()
 	if m.docker.ImageExists(ctx, tag) {
 		return tag, nil
 	}
@@ -306,8 +352,14 @@ func (m *Manager) Grade(ctx context.Context, handle *TaskHandle, opts GradeOptio
 	}
 
 	netName := opts.NetworkName
+	extraNets := append([]string(nil), opts.ExtraNetworks...)
 	if netName == "" {
-		netName = "none"
+		if len(extraNets) > 0 {
+			netName = extraNets[0]
+			extraNets = extraNets[1:]
+		} else {
+			netName = "none"
+		}
 	}
 
 	slug := sanitizeImageName(opts.TrialID)
@@ -340,10 +392,11 @@ func (m *Manager) Grade(ctx context.Context, handle *TaskHandle, opts GradeOptio
 	defer cancel()
 
 	if _, err := m.docker.RunDetached(gradeCtx, docker.RunOptions{
-		Name:       graderName,
-		Image:      image,
-		Network:    netName,
-		WorkDir:    "/workspace",
+		Name:          graderName,
+		Image:         image,
+		Network:       netName,
+		ExtraNetworks: extraNets,
+		WorkDir:       "/workspace",
 		Entrypoint: []string{"sh"},
 		Cmd:        []string{"/tests/test.sh"},
 		MemoryMB:   opts.Resources.MemoryMB,
@@ -484,19 +537,36 @@ func (m *Manager) RunOracle(ctx context.Context, taskDir string) (*OracleResult,
 		return nil, err
 	}
 	targetStarted := false
+	var composeStack *ComposeStack
 	defer func() {
-		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		_ = m.docker.RemoveContainer(cleanCtx, solveName, true)
 		if targetStarted {
 			_ = m.docker.RemoveContainer(cleanCtx, targetName, true)
 		}
+		if composeStack != nil {
+			_ = m.StopCompose(cleanCtx, composeStack)
+		}
 		_ = m.docker.RemoveNetwork(cleanCtx, netName)
 	}()
 
-	targetStarted, err = m.StartTarget(ctx, handle, netName, targetName, labels)
-	if err != nil {
-		return nil, err
+	if handle.ComposeFile != "" {
+		composeStack, err = m.StartCompose(ctx, handle, ComposeOptions{
+			ProjectName:     fmt.Sprintf("prism-%s-bench", sanitizeImageName(oracleTrialID)),
+			TrialDir:        tmpDir,
+			Labels:          labels,
+			Resources:       handle.Resources,
+			ReadyTimeoutSec: handle.ReadyTimeoutSec,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("start compose stack: %w", err)
+		}
+	} else {
+		targetStarted, err = m.StartTarget(ctx, handle, netName, targetName, labels)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Execute solution/solve.sh inside isolated task container (no tests/ mounted!)
@@ -510,18 +580,28 @@ func (m *Manager) RunOracle(ctx context.Context, taskDir string) (*OracleResult,
 
 	solveLabels := cloneMap(labels)
 	solveLabels["prismbench.role"] = "oracle-solve"
+	solveMounts := []docker.Mount{
+		{HostPath: workspaceDir, ContainerPath: "/workspace", ReadOnly: false},
+		{HostPath: filepath.Join(handle.TaskDir, "solution"), ContainerPath: "/solution", ReadOnly: true},
+	}
+	var solveExtraNets []string
+	var solveEnv []string
+	if composeStack != nil {
+		solveExtraNets = composeStack.AgentNetworks
+		solveEnv = append(solveEnv, composeStack.MainEnv...)
+		solveMounts = append(solveMounts, composeStack.MainMounts...)
+	}
 	if _, err := m.docker.RunDetached(solveCtx, docker.RunOptions{
-		Name:       solveName,
-		Image:      imageTag,
-		Network:    netName,
-		WorkDir:    workDir,
-		Entrypoint: []string{"sh"},
-		Cmd:        []string{"/solution/solve.sh"},
-		Mounts: []docker.Mount{
-			{HostPath: workspaceDir, ContainerPath: "/workspace", ReadOnly: false},
-			{HostPath: filepath.Join(handle.TaskDir, "solution"), ContainerPath: "/solution", ReadOnly: true},
-		},
-		Labels: solveLabels,
+		Name:          solveName,
+		Image:         imageTag,
+		Network:       netName,
+		ExtraNetworks: solveExtraNets,
+		WorkDir:       workDir,
+		Entrypoint:    []string{"sh"},
+		Cmd:           []string{"/solution/solve.sh"},
+		Env:           solveEnv,
+		Mounts:        solveMounts,
+		Labels:        solveLabels,
 	}); err != nil {
 		return nil, fmt.Errorf("start oracle solve container: %w", err)
 	}
@@ -536,12 +616,18 @@ func (m *Manager) RunOracle(ctx context.Context, taskDir string) (*OracleResult,
 		return nil, fmt.Errorf("oracle solve wait failed: %w", solveWaitErr)
 	}
 
+	var graderExtraNets []string
+	if composeStack != nil {
+		graderExtraNets = composeStack.GraderNetworks
+	}
 	gradeOpts := GradeOptions{
-		TrialID:      oracleTrialID,
-		NetworkName:  netName,
-		WorkspaceDir: workspaceDir,
-		VerifierDir:  verifierDir,
-		Labels:       labels,
+		TrialID:       oracleTrialID,
+		NetworkName:   netName,
+		ExtraNetworks: graderExtraNets,
+		WorkspaceDir:  workspaceDir,
+		VerifierDir:   verifierDir,
+		Labels:        labels,
+		Resources:     handle.Resources,
 	}
 
 	var reward *domain.Reward

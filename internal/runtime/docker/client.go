@@ -67,6 +67,7 @@ type RunOptions struct {
 	Image          string
 	Network        string
 	NetworkAliases []string
+	ExtraNetworks  []string // Additional networks attached BEFORE container start (via docker create + connect + start)
 	Entrypoint     []string
 	Cmd            []string
 	Env            []string
@@ -191,16 +192,46 @@ func (c *Client) RemoveImage(ctx context.Context, image string, force bool) erro
 	return nil
 }
 
+// BuildOptions configures `docker build` for task and compose service images.
+type BuildOptions struct {
+	Tag        string
+	ContextDir string
+	Dockerfile string
+	Platform   string
+	Target     string
+	Args       map[string]string
+}
+
 // BuildImage builds a Docker image from contextDir using dockerfilePath (optional).
 func (c *Client) BuildImage(ctx context.Context, tag, contextDir, dockerfilePath string) error {
-	args := []string{"build", "-t", tag}
-	if dockerfilePath != "" {
-		args = append(args, "-f", dockerfilePath)
+	return c.BuildImageWithOptions(ctx, BuildOptions{
+		Tag:        tag,
+		ContextDir: contextDir,
+		Dockerfile: dockerfilePath,
+	})
+}
+
+// BuildImageWithOptions builds a Docker image with optional platform, target, and build-args.
+func (c *Client) BuildImageWithOptions(ctx context.Context, opts BuildOptions) error {
+	args := []string{"build", "-t", opts.Tag}
+	if opts.Dockerfile != "" {
+		args = append(args, "-f", opts.Dockerfile)
 	}
-	args = append(args, contextDir)
+	if opts.Platform != "" {
+		args = append(args, "--platform", opts.Platform)
+	}
+	if opts.Target != "" {
+		args = append(args, "--target", opts.Target)
+	}
+	if len(opts.Args) > 0 {
+		for _, k := range sortedKeys(opts.Args) {
+			args = append(args, "--build-arg", fmt.Sprintf("%s=%s", k, opts.Args[k]))
+		}
+	}
+	args = append(args, opts.ContextDir)
 	_, stderr, _, err := c.exec.Run(ctx, args...)
 	if err != nil {
-		return fmt.Errorf("docker build %q: %w (%s)", tag, err, strings.TrimSpace(stderr))
+		return fmt.Errorf("docker build %q: %w (%s)", opts.Tag, err, strings.TrimSpace(stderr))
 	}
 	return nil
 }
@@ -234,6 +265,30 @@ func (c *Client) ComposeDown(ctx context.Context, composeFile string, removeVolu
 	_, stderr, _, err := c.exec.Run(ctx, args...)
 	if err != nil {
 		return fmt.Errorf("docker compose down %q: %w (%s)", composeFile, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// ComposeProjectUp launches an isolated Compose project and waits for service healthchecks / one-shot init containers.
+func (c *Client) ComposeProjectUp(ctx context.Context, projectName, composeFile string, waitTimeoutSec int) error {
+	args := []string{"compose", "-p", projectName, "-f", composeFile, "up", "-d", "--wait"}
+	if waitTimeoutSec > 0 {
+		args = append(args, "--wait-timeout", strconv.Itoa(waitTimeoutSec))
+	}
+	_, stderr, _, err := c.exec.Run(ctx, args...)
+	if err != nil {
+		return fmt.Errorf("docker compose up -p %q: %w (%s)", projectName, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// ComposeProjectDown tears down an isolated Compose project, removing all containers and anonymous/named volumes.
+// Uses `-t 2` so containers whose PID 1 ignores SIGTERM are force-killed promptly instead of exhausting cleanup budgets.
+func (c *Client) ComposeProjectDown(ctx context.Context, projectName, composeFile string) error {
+	args := []string{"compose", "-p", projectName, "-f", composeFile, "down", "-t", "2", "-v", "--remove-orphans"}
+	_, stderr, _, err := c.exec.Run(ctx, args...)
+	if err != nil {
+		return fmt.Errorf("docker compose down -p %q: %w (%s)", projectName, err, strings.TrimSpace(stderr))
 	}
 	return nil
 }
@@ -327,13 +382,48 @@ func (c *Client) ConnectNetwork(ctx context.Context, network, container string, 
 }
 
 // RunDetached starts a container in detached mode (`docker run -d`) and returns its container ID.
+// When ExtraNetworks is non-empty, it uses `docker create` -> `docker network connect` -> `docker start`
+// so all network interfaces and DNS aliases are attached BEFORE container PID 1 begins executing.
 func (c *Client) RunDetached(ctx context.Context, opts RunOptions) (string, error) {
-	args := buildRunArgs(opts, true)
-	stdout, stderr, _, err := c.exec.Run(ctx, args...)
-	if err != nil {
-		return "", fmt.Errorf("docker run -d %q (%s): %w (%s)", opts.Name, opts.Image, err, strings.TrimSpace(stderr))
+	var extraNets []string
+	seen := map[string]bool{opts.Network: true}
+	for _, n := range opts.ExtraNetworks {
+		n = strings.TrimSpace(n)
+		if n != "" && !seen[n] {
+			seen[n] = true
+			extraNets = append(extraNets, n)
+		}
 	}
-	return strings.TrimSpace(stdout), nil
+	if len(extraNets) == 0 {
+		args := buildRunArgs(opts, true)
+		stdout, stderr, _, err := c.exec.Run(ctx, args...)
+		if err != nil {
+			return "", fmt.Errorf("docker run -d %q (%s): %w (%s)", opts.Name, opts.Image, err, strings.TrimSpace(stderr))
+		}
+		return strings.TrimSpace(stdout), nil
+	}
+
+	createArgs := buildCreateArgs(opts)
+	stdout, stderr, _, err := c.exec.Run(ctx, createArgs...)
+	if err != nil {
+		return "", fmt.Errorf("docker create %q (%s): %w (%s)", opts.Name, opts.Image, err, strings.TrimSpace(stderr))
+	}
+	cid := strings.TrimSpace(stdout)
+	targetRef := opts.Name
+	if targetRef == "" {
+		targetRef = cid
+	}
+	for _, netName := range extraNets {
+		if connErr := c.ConnectNetwork(ctx, netName, targetRef); connErr != nil {
+			_ = c.RemoveContainer(context.Background(), targetRef, true)
+			return "", connErr
+		}
+	}
+	if _, startStderr, _, startErr := c.exec.Run(ctx, "start", targetRef); startErr != nil {
+		_ = c.RemoveContainer(context.Background(), targetRef, true)
+		return "", fmt.Errorf("docker start %q (%s): %w (%s)", opts.Name, opts.Image, startErr, strings.TrimSpace(startStderr))
+	}
+	return cid, nil
 }
 
 // WaitContainer blocks until container exits (or ctx cancels) and returns its numeric exit code.
@@ -552,6 +642,14 @@ func buildRunArgs(opts RunOptions, detached bool) []string {
 	if detached {
 		args = append(args, "-d")
 	}
+	return appendContainerSpecArgs(args, opts)
+}
+
+func buildCreateArgs(opts RunOptions) []string {
+	return appendContainerSpecArgs([]string{"create"}, opts)
+}
+
+func appendContainerSpecArgs(args []string, opts RunOptions) []string {
 	if opts.AutoRemove {
 		args = append(args, "--rm")
 	}

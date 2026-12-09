@@ -248,13 +248,17 @@ func (r *DockerTrialRunner) RunTrial(
 	var createdContainers []string
 	var networkCreated bool
 	var tdCleanup func(context.Context) error
+	var composeStack *benchdock.ComposeStack
 
 	defer func() {
-		cleanCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
-		// Remove in reverse order (harness -> target -> sidecars -> tooldock -> internal network)
+		// Remove in reverse order (harness -> target -> sidecars -> compose stack -> tooldock -> internal network)
 		for i := len(createdContainers) - 1; i >= 0; i-- {
 			_ = r.docker.RemoveContainer(cleanCtx, createdContainers[i], true)
+		}
+		if composeStack != nil {
+			_ = r.benchdock.StopCompose(cleanCtx, composeStack)
 		}
 		if tdCleanup != nil {
 			_ = tdCleanup(cleanCtx)
@@ -323,17 +327,32 @@ func (r *DockerTrialRunner) RunTrial(
 	// Resolve effective container resource limits: experiment-level overrides task prism.toml [runtime] defaults.
 	effectiveResources := resolveEffectiveResources(job, trial, taskHandle)
 
-	// 5b. Start optional Harbor target service on internal network (kept alive until AFTER grading).
+	// 5b. Start optional Harbor multi-container Compose environment OR single target container
+	// (kept alive on internal-only networks until AFTER Isolated Grader finishes).
 	if taskHandle != nil {
 		if !effectiveResources.IsZero() {
 			taskHandle.Resources = effectiveResources
 		}
-		started, err := r.benchdock.StartTarget(ctx, taskHandle, netName, targetName, labels)
-		if err != nil {
-			return nil, err
-		}
-		if started {
-			createdContainers = append(createdContainers, targetName)
+		if taskHandle.ComposeFile != "" {
+			cs, err := r.benchdock.StartCompose(ctx, taskHandle, benchdock.ComposeOptions{
+				ProjectName:     fmt.Sprintf("prism-%s-bench", slug),
+				TrialDir:        absTrialDir,
+				Labels:          labels,
+				Resources:       effectiveResources,
+				ReadyTimeoutSec: taskHandle.ReadyTimeoutSec,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("start benchmark compose stack: %w", err)
+			}
+			composeStack = cs
+		} else {
+			started, err := r.benchdock.StartTarget(ctx, taskHandle, netName, targetName, labels)
+			if err != nil {
+				return nil, err
+			}
+			if started {
+				createdContainers = append(createdContainers, targetName)
+			}
 		}
 	}
 
@@ -627,20 +646,30 @@ func (r *DockerTrialRunner) RunTrial(
 		hLabels["prismbench.benchpod_mode"] = benchdock.BenchPodModeExternal
 	}
 
+	var harnessExtraNets []string
+	harnessEnv := append([]string(nil), inv.Env...)
+	if composeStack != nil {
+		harnessExtraNets = composeStack.AgentNetworks
+		harnessMounts = append(harnessMounts, composeStack.MainMounts...)
+		// Prepend non-reserved Harbor main env vars so PrismBench's gateway/proxy env vars take precedence.
+		harnessEnv = append(append([]string(nil), composeStack.MainEnv...), harnessEnv...)
+	}
+
 	if _, err := r.docker.RunDetached(runCtx, docker.RunOptions{
-		Name:       harnessName,
-		Image:      runImage,
-		Network:    netName, // ONLY the internal:true network!
-		WorkDir:    inv.WorkDir,
-		Entrypoint: runEntrypoint,
-		Cmd:        runCmd,
-		Env:        inv.Env,
-		Mounts:     harnessMounts,
-		Labels:     hLabels,
-		AutoRemove: false,
-		MemoryMB:   effectiveResources.MemoryMB,
-		CPUs:       effectiveResources.CPUs,
-		PidsLimit:  effectiveResources.PidsLimit,
+		Name:          harnessName,
+		Image:         runImage,
+		Network:       netName, // ONLY the internal:true network!
+		ExtraNetworks: harnessExtraNets,
+		WorkDir:       inv.WorkDir,
+		Entrypoint:    runEntrypoint,
+		Cmd:           runCmd,
+		Env:           harnessEnv,
+		Mounts:        harnessMounts,
+		Labels:        hLabels,
+		AutoRemove:    false,
+		MemoryMB:      effectiveResources.MemoryMB,
+		CPUs:          effectiveResources.CPUs,
+		PidsLimit:     effectiveResources.PidsLimit,
 	}); err != nil {
 		return nil, fmt.Errorf("start harness container: %w", err)
 	}
@@ -694,14 +723,19 @@ func (r *DockerTrialRunner) RunTrial(
 	//     - Complete cleanly with status "pending_evaluation" so it enters Blind Arena / Human / LLM Observation!
 	//   - Otherwise (smoke run without Harbor task): Stage 1 exit-code check.
 	if taskHandle != nil && taskHandle.HasTestsScript {
+		var graderExtraNets []string
+		if composeStack != nil {
+			graderExtraNets = composeStack.GraderNetworks
+		}
 		gradeOpts := benchdock.GradeOptions{
-			JobID:        job.ID,
-			TrialID:      trial.ID,
-			NetworkName:  netName,
-			WorkspaceDir: workspaceDir,
-			VerifierDir:  verifierDir,
-			Labels:       labels,
-			Resources:    effectiveResources,
+			JobID:         job.ID,
+			TrialID:       trial.ID,
+			NetworkName:   netName,
+			ExtraNetworks: graderExtraNets,
+			WorkspaceDir:  workspaceDir,
+			VerifierDir:   verifierDir,
+			Labels:        labels,
+			Resources:     effectiveResources,
 		}
 		var reward *domain.Reward
 		var gradeErr error

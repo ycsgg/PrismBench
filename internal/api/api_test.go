@@ -736,3 +736,118 @@ func TestListAssetsFilterByQueryAndTag(t *testing.T) {
 		t.Fatalf("expected 2 benchmarks without filter, got %d", len(resp.Items))
 	}
 }
+
+func TestBenchmarkGroupsCRUDAndValidation(t *testing.T) {
+	srv, _, cleanup := newTestServer(t, 1*time.Millisecond)
+	defer cleanup()
+	h := srv.Handler()
+
+	// 1. Initial list returns [] (never null)
+	emptyRec := doReq(h, http.MethodGet, "/api/v1/benchmark-groups", nil, "")
+	if emptyRec.Code != http.StatusOK {
+		t.Fatalf("list empty groups status=%d body=%s", emptyRec.Code, emptyRec.Body.String())
+	}
+	if strings.Contains(emptyRec.Body.String(), `"items":null`) {
+		t.Fatalf("expected non-null empty items array, got %s", emptyRec.Body.String())
+	}
+
+	// 2. Create validation: empty name -> 400
+	badCreate := doReq(h, http.MethodPost, "/api/v1/benchmark-groups", strings.NewReader(`{"name":"   ","task_ids":["a"]}`), "application/json")
+	if badCreate.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on empty group name, got %d %s", badCreate.Code, badCreate.Body.String())
+	}
+
+	// 3. Create group with auto-generated ID and duplicate/blank task_ids -> 201
+	c1Rec := doReq(h, http.MethodPost, "/api/v1/benchmark-groups", strings.NewReader(`{
+		"name": "Cyber Core",
+		"description": "Priority cyber suite",
+		"task_ids": ["cve-1", "", "  ", "re-vault", "cve-1", "pwn-2"]
+	}`), "application/json")
+	if c1Rec.Code != http.StatusCreated {
+		t.Fatalf("create group 1 failed: %d %s", c1Rec.Code, c1Rec.Body.String())
+	}
+	var g1 domain.BenchmarkGroup
+	if err := json.Unmarshal(c1Rec.Body.Bytes(), &g1); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(g1.ID, "grp_") || len(g1.ID) != 12 {
+		t.Fatalf("expected auto-generated grp_<8hex> id, got %q", g1.ID)
+	}
+	if len(g1.TaskIDs) != 3 || g1.TaskIDs[0] != "cve-1" || g1.TaskIDs[1] != "re-vault" || g1.TaskIDs[2] != "pwn-2" {
+		t.Fatalf("expected deduplicated order-preserved task_ids, got %v", g1.TaskIDs)
+	}
+
+	// 4. Create second group with explicit custom ID and empty task_ids
+	time.Sleep(5 * time.Millisecond)
+	c2Rec := doReq(h, http.MethodPost, "/api/v1/benchmark-groups", strings.NewReader(`{
+		"id": "grp_custom_ui",
+		"name": "Frontend UI"
+	}`), "application/json")
+	if c2Rec.Code != http.StatusCreated {
+		t.Fatalf("create group 2 failed: %d %s", c2Rec.Code, c2Rec.Body.String())
+	}
+	if strings.Contains(c2Rec.Body.String(), `"task_ids":null`) {
+		t.Fatalf("expected non-null task_ids array, got %s", c2Rec.Body.String())
+	}
+
+	// 5. List returns most recently updated first
+	listRec := doReq(h, http.MethodGet, "/api/v1/benchmark-groups", nil, "")
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("list groups failed: %d", listRec.Code)
+	}
+	var listResp struct {
+		Items []domain.BenchmarkGroup `json:"items"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Items) != 2 || listResp.Items[0].ID != "grp_custom_ui" || listResp.Items[1].ID != g1.ID {
+		t.Fatalf("unexpected group list ordering: %+v", listResp.Items)
+	}
+
+	// 6. Update non-existent group -> 404; empty name -> 400
+	notFoundUpd := doReq(h, http.MethodPut, "/api/v1/benchmark-groups/grp_missing", strings.NewReader(`{"name":"X"}`), "application/json")
+	if notFoundUpd.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 updating missing group, got %d", notFoundUpd.Code)
+	}
+	badUpd := doReq(h, http.MethodPut, "/api/v1/benchmark-groups/"+g1.ID, strings.NewReader(`{"name":""}`), "application/json")
+	if badUpd.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 updating with empty name, got %d", badUpd.Code)
+	}
+
+	// 7. Valid update -> 200, deduplicates task_ids, preserves created_at
+	updRec := doReq(h, http.MethodPut, "/api/v1/benchmark-groups/"+g1.ID, strings.NewReader(`{
+		"name": "Cyber Core v2",
+		"description": "Updated",
+		"task_ids": ["re-vault", "re-vault", "new-task"]
+	}`), "application/json")
+	if updRec.Code != http.StatusOK {
+		t.Fatalf("update group failed: %d %s", updRec.Code, updRec.Body.String())
+	}
+	var updated domain.BenchmarkGroup
+	if err := json.Unmarshal(updRec.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Name != "Cyber Core v2" || len(updated.TaskIDs) != 2 || updated.TaskIDs[0] != "re-vault" || updated.TaskIDs[1] != "new-task" {
+		t.Fatalf("unexpected updated group: %+v", updated)
+	}
+	if !updated.CreatedAt.Equal(g1.CreatedAt) {
+		t.Fatalf("expected created_at preserved (%v vs %v)", updated.CreatedAt, g1.CreatedAt)
+	}
+
+	// 8. Delete missing -> 404; delete existing -> 200; verify removed
+	delMissing := doReq(h, http.MethodDelete, "/api/v1/benchmark-groups/grp_missing", nil, "")
+	if delMissing.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 deleting missing group, got %d", delMissing.Code)
+	}
+	delRec := doReq(h, http.MethodDelete, "/api/v1/benchmark-groups/"+g1.ID, nil, "")
+	if delRec.Code != http.StatusOK || !strings.Contains(delRec.Body.String(), `"deleted":true`) {
+		t.Fatalf("delete group failed: %d %s", delRec.Code, delRec.Body.String())
+	}
+
+	listAfter := doReq(h, http.MethodGet, "/api/v1/benchmark-groups", nil, "")
+	_ = json.Unmarshal(listAfter.Body.Bytes(), &listResp)
+	if len(listResp.Items) != 1 || listResp.Items[0].ID != "grp_custom_ui" {
+		t.Fatalf("expected 1 group remaining after delete, got %+v", listResp.Items)
+	}
+}

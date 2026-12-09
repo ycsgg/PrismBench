@@ -3,6 +3,8 @@ import type {
   ArenaLeaderboard,
   ArenaNextResponse,
   AssetEnvelope,
+  BenchmarkGroup,
+  BenchmarkGroupInput,
   ComparisonRecord,
   Deliverable,
   DisplayTrialStatus,
@@ -328,6 +330,47 @@ export async function getArenaLeaderboard(jobId: string): Promise<ArenaLeaderboa
     total_comparisons: asNumber(raw.total_comparisons, 0),
     entries,
   };
+}
+
+// =========================================================================
+// Prism-Managed Free Benchmark Groups CRUD
+// =========================================================================
+
+export async function listBenchmarkGroups(): Promise<BenchmarkGroup[]> {
+  const data = await apiJson<{ items?: BenchmarkGroup[] }>('/api/v1/benchmark-groups');
+  return Array.isArray(data.items) ? data.items : [];
+}
+
+export async function createBenchmarkGroup(
+  payload: BenchmarkGroupInput
+): Promise<BenchmarkGroup> {
+  return apiJson<BenchmarkGroup>('/api/v1/benchmark-groups', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateBenchmarkGroup(
+  id: string,
+  payload: BenchmarkGroupInput
+): Promise<BenchmarkGroup> {
+  return apiJson<BenchmarkGroup>(`/api/v1/benchmark-groups/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteBenchmarkGroup(
+  id: string
+): Promise<{ deleted: boolean; id: string }> {
+  return apiJson<{ deleted: boolean; id: string }>(
+    `/api/v1/benchmark-groups/${encodeURIComponent(id)}`,
+    {
+      method: 'DELETE',
+    }
+  );
 }
 
 export interface JobEventHandlers {

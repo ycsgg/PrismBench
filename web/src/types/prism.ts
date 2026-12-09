@@ -431,3 +431,18 @@ export interface ArenaLeaderboard {
   total_comparisons: number;
   entries: ArenaLeaderboardRow[];
 }
+
+export interface BenchmarkGroup {
+  id: string;
+  name: string;
+  description?: string;
+  task_ids: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BenchmarkGroupInput {
+  name: string;
+  description?: string;
+  task_ids: string[];
+}

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Anchor,
+  BookmarkPlus,
   Check,
   Copy,
   FileCode,
@@ -10,6 +11,7 @@ import {
   LayoutGrid,
   List,
   Lock,
+  Pencil,
   Plus,
   Rocket,
   Search,
@@ -21,6 +23,8 @@ import {
 import {
   isComposableDock,
   type AssetEnvelope,
+  type BenchmarkGroup,
+  type BenchmarkGroupInput,
   type ComposableDockConfig,
   type ComposableDockKind,
   type DockKind,
@@ -53,11 +57,8 @@ import {
   getModelSlotsFromHarness,
   getNetProfileMode,
 } from '../utils/apiClient';
-import {
-  deriveBenchmarkGroups,
-  extractTagCounts,
-  filterAssets,
-} from '../utils/assetGroups';
+import { extractTagCounts, filterAssets } from '../utils/assetGroups';
+import { BenchmarkGroupModal } from '../components/BenchmarkGroupModal';
 import { ContainerBlock, type SelectionState } from '../components/ContainerBlock';
 import { NumericInput } from '../components/NumericInput';
 import { useI18n } from '../i18n';
@@ -69,6 +70,9 @@ interface BuilderViewProps {
   submitting: boolean;
   submitError: string | null;
   onLaunchJob: (yamlText: string) => Promise<void>;
+  benchmarkGroups: BenchmarkGroup[];
+  onSaveBenchmarkGroup: (payload: BenchmarkGroupInput, editingId?: string) => Promise<void>;
+  onDeleteBenchmarkGroup: (id: string) => Promise<void>;
 }
 
 export const BuilderView: React.FC<BuilderViewProps> = ({
@@ -78,8 +82,11 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
   submitting,
   submitError,
   onLaunchJob,
+  benchmarkGroups,
+  onSaveBenchmarkGroup,
+  onDeleteBenchmarkGroup,
 }) => {
-  const { t, locale, dockShort, dockLabel } = useI18n();
+  const { t, dockShort, dockLabel } = useI18n();
   const [pickerDock, setPickerDock] = useState<DockKind>('model');
   const [pickerSearch, setPickerSearch] = useState('');
   const [pickerTag, setPickerTag] = useState<string | null>(null);
@@ -89,6 +96,9 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
   const [focusedAssetIdByDock, setFocusedAssetIdByDock] = useState<
     Partial<Record<DockKind, string>>
   >({});
+  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [editingGroup, setEditingGroup] = useState<BenchmarkGroup | null>(null);
+  const [modalInitialTaskIds, setModalInitialTaskIds] = useState<string[] | undefined>(undefined);
   const [activeVariantIdxByDock, setActiveVariantIdxByDock] = useState<
     Record<ComposableDockKind, number>
   >({
@@ -433,9 +443,9 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
   };
 
   const currentDockAssets = catalog[pickerDock] ?? [];
-  const benchGroups = useMemo(
-    () => (pickerDock === 'benchmark' ? deriveBenchmarkGroups(currentDockAssets) : []),
-    [pickerDock, currentDockAssets]
+  const validBenchIdSet = useMemo(
+    () => new Set((catalog.benchmark ?? []).map((b) => b.id)),
+    [catalog.benchmark]
   );
   const pickerTagCounts = useMemo(
     () => extractTagCounts(currentDockAssets),
@@ -1107,58 +1117,115 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                     </div>
                   </div>
 
-                  {/* Benchmark Suite Quick-Toggle Pills */}
-                  {pickerDock === 'benchmark' && benchGroups.length > 0 && (
+                  {/* Prism-Managed Free Benchmark Groups */}
+                  {pickerDock === 'benchmark' && (
                     <div className="pt-2 border-t border-[var(--pb-border)] space-y-1.5">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--pb-text-muted)]">
                         <span className="font-semibold text-[var(--pb-text-secondary)]">
-                          {t.builder.suiteQuickSelect}
+                          {t.groups.sectionTitle}
                         </span>
-                        <span>{t.builder.suiteHint}</span>
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {benchGroups.map((grp) => {
-                          const selectedCount = grp.assetIds.filter((id) =>
-                            config.sweep.benchmark.includes(id)
-                          ).length;
-                          const allSel =
-                            grp.assetIds.length > 0 && selectedCount === grp.assetIds.length;
-                          const partialSel = selectedCount > 0 && !allSel;
-
-                          return (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {config.sweep.benchmark.length > 0 && (
                             <button
-                              key={grp.id}
                               type="button"
-                              title={locale === 'zh' ? grp.labelZh : grp.labelEn}
-                              onClick={() => toggleBenchmarkGroup(grp.assetIds)}
-                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11.5px] font-semibold transition cursor-pointer ${
-                                allSel
-                                  ? 'bg-sky-600 border-sky-600 text-white'
-                                  : partialSel
-                                    ? 'bg-sky-50 dark:bg-sky-950/60 border-sky-400 text-sky-800 dark:text-sky-200'
-                                    : 'bg-[var(--pb-surface)] border-[var(--pb-border)] text-[var(--pb-text-secondary)] hover:border-sky-400'
-                              }`}
+                              onClick={() => {
+                                setEditingGroup(null);
+                                setModalInitialTaskIds(config.sweep.benchmark);
+                                setGroupModalOpen(true);
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/50 hover:bg-sky-100 text-[11px] font-semibold text-sky-700 dark:text-sky-300 cursor-pointer"
                             >
-                              <span>{locale === 'zh' ? grp.shortZh : grp.shortEn}</span>
-                              <span
-                                className={`font-mono text-[10.5px] px-1 py-0.2 rounded tabular-nums ${
+                              <BookmarkPlus className="w-3 h-3" />
+                              {t.groups.saveSelectedAsGroup} ({config.sweep.benchmark.length})
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingGroup(null);
+                              setModalInitialTaskIds(undefined);
+                              setGroupModalOpen(true);
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-dashed border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-sky-500 text-[11px] font-semibold text-sky-700 dark:text-sky-400 cursor-pointer"
+                          >
+                            <Plus className="w-3 h-3" />
+                            {t.groups.newGroup}
+                          </button>
+                        </div>
+                      </div>
+
+                      {benchmarkGroups.length === 0 ? (
+                        <div className="text-[11.5px] text-[var(--pb-text-muted)]">
+                          {t.groups.noGroupsYet}
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5">
+                          {benchmarkGroups.map((grp) => {
+                            const validIds = grp.task_ids.filter((id) => validBenchIdSet.has(id));
+                            const selectedCount = validIds.filter((id) =>
+                              config.sweep.benchmark.includes(id)
+                            ).length;
+                            const allSel =
+                              validIds.length > 0 && selectedCount === validIds.length;
+                            const partialSel = selectedCount > 0 && !allSel;
+
+                            return (
+                              <div
+                                key={grp.id}
+                                className={`inline-flex items-center rounded-md border text-[11.5px] font-semibold transition ${
                                   allSel
-                                    ? 'bg-white/20 text-white'
+                                    ? 'bg-sky-600 border-sky-600 text-white'
                                     : partialSel
-                                      ? 'bg-sky-200/70 dark:bg-sky-800 text-sky-900 dark:text-sky-100'
-                                      : 'bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-muted)]'
+                                      ? 'bg-sky-50 dark:bg-sky-950/60 border-sky-400 text-sky-800 dark:text-sky-200'
+                                      : 'bg-[var(--pb-surface)] border-[var(--pb-border)] text-[var(--pb-text-secondary)] hover:border-sky-400'
                                 }`}
                               >
-                                {allSel
-                                  ? `✓ ${selectedCount}/${grp.assetIds.length}`
-                                  : partialSel
-                                    ? `${selectedCount}/${grp.assetIds.length}`
-                                    : `+${grp.assetIds.length}`}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
+                                <button
+                                  type="button"
+                                  title={grp.description || grp.name}
+                                  disabled={validIds.length === 0}
+                                  onClick={() => toggleBenchmarkGroup(validIds)}
+                                  className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 disabled:opacity-50 cursor-pointer"
+                                >
+                                  <span>{grp.name}</span>
+                                  <span
+                                    className={`font-mono text-[10.5px] px-1 py-0.2 rounded tabular-nums ${
+                                      allSel
+                                        ? 'bg-white/20 text-white'
+                                        : partialSel
+                                          ? 'bg-sky-200/70 dark:bg-sky-800 text-sky-900 dark:text-sky-100'
+                                          : 'bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-muted)]'
+                                    }`}
+                                  >
+                                    {allSel
+                                      ? `✓ ${selectedCount}/${validIds.length}`
+                                      : partialSel
+                                        ? `${selectedCount}/${validIds.length}`
+                                        : `+${validIds.length}`}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  title={t.groups.editGroup}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setEditingGroup(grp);
+                                    setModalInitialTaskIds(undefined);
+                                    setGroupModalOpen(true);
+                                  }}
+                                  className={`pr-1.5 pl-0.5 py-1 cursor-pointer transition ${
+                                    allSel
+                                      ? 'text-white/80 hover:text-white'
+                                      : 'text-[var(--pb-text-muted)] hover:text-blue-600'
+                                  }`}
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -2120,6 +2187,16 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
           </div>
         </div>
       </div>
+
+      <BenchmarkGroupModal
+        open={groupModalOpen}
+        benchmarks={catalog.benchmark ?? []}
+        editingGroup={editingGroup}
+        initialTaskIds={modalInitialTaskIds}
+        onClose={() => setGroupModalOpen(false)}
+        onSave={onSaveBenchmarkGroup}
+        onDelete={onDeleteBenchmarkGroup}
+      />
     </div>
   );
 };

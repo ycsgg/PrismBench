@@ -82,6 +82,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/assets/{kind}/{id}", s.handleUpdateAsset)
 	s.mux.HandleFunc("DELETE /api/v1/assets/{kind}/{id}", s.handleDeleteAsset)
 
+	// PrismBench-managed Benchmark Groups (stored in SQLite, independent of task.toml)
+	s.mux.HandleFunc("GET /api/v1/benchmark-groups", s.handleListBenchmarkGroups)
+	s.mux.HandleFunc("POST /api/v1/benchmark-groups", s.handleCreateBenchmarkGroup)
+	s.mux.HandleFunc("PUT /api/v1/benchmark-groups/{id}", s.handleUpdateBenchmarkGroup)
+	s.mux.HandleFunc("DELETE /api/v1/benchmark-groups/{id}", s.handleDeleteBenchmarkGroup)
+
 	// Experiment compiler
 	s.mux.HandleFunc("POST /api/v1/experiments/compile", s.handleCompileExperiment)
 

@@ -2,7 +2,7 @@ id: filtered-vcr
 kind: net_profile
 name: Filtered Egress
 description: Controlled internet egress via NetDock proxy with 4 orthogonal modules (domain_url_filter, time_cutoff, content_guard, snapshot_cache) and shared reviewer_llm backend for engine=llm.
-tags: ["filtered_egress", "anti-spoiler", "g3", "g4"]
+tags: ["filtered_egress", "anti-spoiler"]
 spec:
   mode: filtered_egress
   egress_sidecar: true

@@ -8,10 +8,17 @@ import {
   LayoutGrid,
   List,
   Lock,
+  Pencil,
+  Plus,
   Search,
   X,
 } from 'lucide-react';
-import type { AssetEnvelope, DockKind } from '../types/prism';
+import type {
+  AssetEnvelope,
+  BenchmarkGroup,
+  BenchmarkGroupInput,
+  DockKind,
+} from '../types/prism';
 import { DOCK_META, DOCK_ORDER } from '../data/dockMeta';
 import {
   asBool,
@@ -26,12 +33,8 @@ import {
   getNetProfileMode,
   getNetSwitches,
 } from '../utils/apiClient';
-import {
-  deriveBenchmarkGroups,
-  extractTagCounts,
-  filterAssets,
-  type BenchmarkGroupId,
-} from '../utils/assetGroups';
+import { extractTagCounts, filterAssets } from '../utils/assetGroups';
+import { BenchmarkGroupModal } from '../components/BenchmarkGroupModal';
 import { ContainerBlock } from '../components/ContainerBlock';
 import { useI18n } from '../i18n';
 
@@ -39,23 +42,31 @@ interface CatalogViewProps {
   catalog: Record<DockKind, AssetEnvelope[]>;
   activeDock: DockKind;
   onChangeDock: (kind: DockKind) => void;
+  benchmarkGroups: BenchmarkGroup[];
+  onSaveBenchmarkGroup: (payload: BenchmarkGroupInput, editingId?: string) => Promise<void>;
+  onDeleteBenchmarkGroup: (id: string) => Promise<void>;
 }
 
 export const CatalogView: React.FC<CatalogViewProps> = ({
   catalog,
   activeDock,
   onChangeDock,
+  benchmarkGroups,
+  onSaveBenchmarkGroup,
+  onDeleteBenchmarkGroup,
 }) => {
-  const { t, locale, dockShort } = useI18n();
+  const { t, dockShort } = useI18n();
   const items = catalog[activeDock] ?? [];
   const [selectedIdByDock, setSelectedIdByDock] = useState<Partial<Record<DockKind, string>>>({});
   const [benchDocTab, setBenchDocTab] = useState<'instruction' | 'task_toml' | 'prism_toml'>(
     'instruction'
   );
   const [searchQuery, setSearchQuery] = useState('');
-  const [activeGroupId, setActiveGroupId] = useState<BenchmarkGroupId | null>(null);
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [activeTag, setActiveTag] = useState<string | null>(null);
   const [viewModeByDock, setViewModeByDock] = useState<Partial<Record<DockKind, 'compact' | 'cards'>>>({});
+  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [editingGroup, setEditingGroup] = useState<BenchmarkGroup | null>(null);
 
   // Reset filters when switching dock category
   useEffect(() => {
@@ -64,19 +75,26 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     setActiveTag(null);
   }, [activeDock]);
 
+  // Clear activeGroupId if that group was deleted
+  useEffect(() => {
+    if (activeGroupId && !benchmarkGroups.some((g) => g.id === activeGroupId)) {
+      setActiveGroupId(null);
+    }
+  }, [activeGroupId, benchmarkGroups]);
+
   const effectiveViewMode: 'compact' | 'cards' =
     viewModeByDock[activeDock] ?? (items.length > 8 ? 'compact' : 'cards');
 
-  const benchGroups = useMemo(
-    () => (activeDock === 'benchmark' ? deriveBenchmarkGroups(items) : []),
-    [activeDock, items]
+  const validBenchIdSet = useMemo(
+    () => new Set((catalog.benchmark ?? []).map((b) => b.id)),
+    [catalog.benchmark]
   );
 
   const activeGroupAssetIds = useMemo(() => {
-    if (!activeGroupId) return null;
-    const grp = benchGroups.find((g) => g.id === activeGroupId);
-    return grp ? new Set(grp.assetIds) : null;
-  }, [activeGroupId, benchGroups]);
+    if (activeDock !== 'benchmark' || !activeGroupId) return null;
+    const grp = benchmarkGroups.find((g) => g.id === activeGroupId);
+    return grp ? new Set(grp.task_ids) : null;
+  }, [activeDock, activeGroupId, benchmarkGroups]);
 
   const tagCounts = useMemo(() => extractTagCounts(items), [items]);
 
@@ -323,47 +341,90 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 )}
               </div>
 
-              {/* Benchmark Suite Pills */}
-              {activeDock === 'benchmark' && benchGroups.length > 0 && (
-                <div className="flex flex-wrap gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setActiveGroupId(null)}
-                    style={
-                      activeGroupId === null
-                        ? { backgroundColor: meta.hex, borderColor: meta.hex }
-                        : undefined
-                    }
-                    className={`px-2 py-0.5 rounded-md border text-[11.5px] font-semibold transition cursor-pointer ${
-                      activeGroupId === null
-                        ? 'text-white'
-                        : 'border-[var(--pb-border)] bg-[var(--pb-surface-2)] text-[var(--pb-text-secondary)] hover:border-slate-400'
-                    }`}
-                  >
-                    {t.catalog.allGroups} ({items.length})
-                  </button>
-                  {benchGroups.map((grp) => {
+              {/* Prism-Managed Free Benchmark Groups */}
+              {activeDock === 'benchmark' && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {benchmarkGroups.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveGroupId(null)}
+                      style={
+                        activeGroupId === null
+                          ? { backgroundColor: meta.hex, borderColor: meta.hex }
+                          : undefined
+                      }
+                      className={`px-2 py-0.5 rounded-md border text-[11.5px] font-semibold transition cursor-pointer ${
+                        activeGroupId === null
+                          ? 'text-white'
+                          : 'border-[var(--pb-border)] bg-[var(--pb-surface-2)] text-[var(--pb-text-secondary)] hover:border-slate-400'
+                      }`}
+                    >
+                      {t.groups.allGroups} ({items.length})
+                    </button>
+                  )}
+
+                  {benchmarkGroups.map((grp) => {
+                    const validCount = grp.task_ids.filter((id) => validBenchIdSet.has(id)).length;
                     const isAct = activeGroupId === grp.id;
                     return (
-                      <button
+                      <div
                         key={grp.id}
-                        type="button"
-                        onClick={() => setActiveGroupId(isAct ? null : grp.id)}
                         style={
                           isAct
                             ? { backgroundColor: meta.hex, borderColor: meta.hex }
                             : undefined
                         }
-                        className={`px-2 py-0.5 rounded-md border text-[11.5px] font-semibold transition cursor-pointer ${
+                        className={`inline-flex items-center rounded-md border text-[11.5px] font-semibold transition ${
                           isAct
                             ? 'text-white'
                             : 'border-[var(--pb-border)] bg-[var(--pb-surface-2)] text-[var(--pb-text-secondary)] hover:border-slate-400'
                         }`}
                       >
-                        {locale === 'zh' ? grp.shortZh : grp.shortEn} ({grp.assetIds.length})
-                      </button>
+                        <button
+                          type="button"
+                          title={grp.description || grp.name}
+                          onClick={() => setActiveGroupId(isAct ? null : grp.id)}
+                          className="px-2 py-0.5 cursor-pointer"
+                        >
+                          {grp.name} ({validCount})
+                        </button>
+                        <button
+                          type="button"
+                          title={t.groups.editGroup}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEditingGroup(grp);
+                            setGroupModalOpen(true);
+                          }}
+                          className={`pr-1.5 pl-0.5 py-0.5 cursor-pointer transition ${
+                            isAct
+                              ? 'text-white/80 hover:text-white'
+                              : 'text-[var(--pb-text-muted)] hover:text-blue-600'
+                          }`}
+                        >
+                          <Pencil className="w-3 h-3" />
+                        </button>
+                      </div>
                     );
                   })}
+
+                  {benchmarkGroups.length === 0 && (
+                    <span className="text-[11.5px] text-[var(--pb-text-muted)] mr-1">
+                      {t.groups.noGroupsYet}
+                    </span>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingGroup(null);
+                      setGroupModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-dashed border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-sky-500 text-[11.5px] font-semibold text-sky-700 dark:text-sky-400 cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" />
+                    {t.groups.newGroup}
+                  </button>
                 </div>
               )}
 
@@ -531,6 +592,14 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           </div>
         </div>
       )}
+      <BenchmarkGroupModal
+        open={groupModalOpen}
+        benchmarks={catalog.benchmark ?? []}
+        editingGroup={editingGroup}
+        onClose={() => setGroupModalOpen(false)}
+        onSave={onSaveBenchmarkGroup}
+        onDelete={onDeleteBenchmarkGroup}
+      />
     </div>
   );
 };

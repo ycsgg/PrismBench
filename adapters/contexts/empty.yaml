@@ -2,6 +2,6 @@ id: empty
 kind: context
 name: Empty Context (Blind Baseline)
 description: Strict zero-hint baseline — injects no tool hints, no skills, and no preloaded reference docs.
-tags: ["baseline", "blind", "g1", "g3", "g4"]
+tags: ["baseline", "blind"]
 spec:
   discovery: none

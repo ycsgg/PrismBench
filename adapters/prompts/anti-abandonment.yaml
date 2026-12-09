@@ -2,7 +2,7 @@ id: anti-abandonment
 kind: prompt
 name: Anti-Abandonment Verification Prompt
 description: Gateway-level append prompt countering premature post-search abandonment by requiring local empirical verification.
-tags: ["ablation", "g4", "append"]
+tags: ["ablation", "append"]
 spec:
   layer: system_override
   strategy: append

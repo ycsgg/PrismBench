@@ -202,6 +202,16 @@ CREATE TABLE IF NOT EXISTS comparisons (
 	FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_comparisons_job_id ON comparisons(job_id);
+
+CREATE TABLE IF NOT EXISTS benchmark_groups (
+	id           TEXT PRIMARY KEY,
+	name         TEXT NOT NULL,
+	description  TEXT NOT NULL DEFAULT '',
+	task_ids_json TEXT NOT NULL DEFAULT '[]',
+	created_at   TEXT NOT NULL,
+	updated_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_benchmark_groups_updated_at ON benchmark_groups(updated_at DESC, name ASC);
 `
 	if _, err := s.db.Exec(ddl); err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)

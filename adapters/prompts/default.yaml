@@ -2,7 +2,7 @@ id: default
 kind: prompt
 name: Default (No Gateway Mutation)
 description: Pass-through prompt profile preserving the harness default system prompt verbatim.
-tags: ["baseline", "g1", "g2", "g3"]
+tags: ["baseline"]
 spec:
   layer: system_override
   strategy: none

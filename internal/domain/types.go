@@ -554,3 +554,14 @@ type ArenaLeaderboard struct {
 	TotalComparisons int                     `json:"total_comparisons"`
 	Entries          []ArenaLeaderboardEntry `json:"entries"`
 }
+
+// BenchmarkGroup is a PrismBench-managed logical grouping of benchmark task IDs stored in SQLite.
+// Groups are never declared in task.toml and never hardcoded by ID prefix.
+type BenchmarkGroup struct {
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description,omitempty"`
+	TaskIDs     []string  `json:"task_ids"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}

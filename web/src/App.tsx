@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AssetEnvelope,
+  BenchmarkGroup,
+  BenchmarkGroupInput,
   DockKind,
   ExperimentConfig,
   Job,
@@ -13,7 +15,9 @@ import type {
 } from './types/prism';
 import {
   cancelJob,
+  createBenchmarkGroup,
   createJob,
+  deleteBenchmarkGroup,
   fetchAllAssets,
   fetchJobDetail,
   fetchJobs,
@@ -21,7 +25,9 @@ import {
   getDefaultNetModulesConfig,
   getModelRoleMap,
   getNetProfileMode,
+  listBenchmarkGroups,
   subscribeJobEvents,
+  updateBenchmarkGroup,
 } from './utils/apiClient';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
@@ -117,6 +123,7 @@ export const App: React.FC = () => {
   const [activeView, setActiveView] = useState<NavView>('overview');
 
   const [catalog, setCatalog] = useState<Record<DockKind, AssetEnvelope[]>>(EMPTY_CATALOG);
+  const [benchmarkGroups, setBenchmarkGroups] = useState<BenchmarkGroup[]>([]);
   const [catalogDock, setCatalogDock] = useState<DockKind>('model');
 
   const [builderConfig, setBuilderConfig] = useState<ExperimentConfig>(() =>
@@ -149,13 +156,18 @@ export const App: React.FC = () => {
     }
   }, [theme]);
 
-  // Load real assets & jobs from prismd
+  // Load real assets, benchmark groups & jobs from prismd
   const refreshAll = useCallback(async () => {
     setLoadingData(true);
     setLoadError(null);
     try {
-      const [assetsData, jobsData] = await Promise.all([fetchAllAssets(), fetchJobs()]);
+      const [assetsData, jobsData, groupsData] = await Promise.all([
+        fetchAllAssets(),
+        fetchJobs(),
+        listBenchmarkGroups().catch(() => [] as BenchmarkGroup[]),
+      ]);
       setCatalog(assetsData);
+      setBenchmarkGroups(groupsData);
       if (!builderInitialized.current) {
         builderInitialized.current = true;
         setBuilderConfig(makeInitialBuilderConfig(assetsData));
@@ -170,6 +182,26 @@ export const App: React.FC = () => {
     } finally {
       setLoadingData(false);
     }
+  }, []);
+
+  const handleSaveBenchmarkGroup = useCallback(
+    async (payload: BenchmarkGroupInput, editingId?: string) => {
+      if (editingId) {
+        const updated = await updateBenchmarkGroup(editingId, payload);
+        setBenchmarkGroups((prev) =>
+          prev.map((g) => (g.id === updated.id ? updated : g))
+        );
+      } else {
+        const created = await createBenchmarkGroup(payload);
+        setBenchmarkGroups((prev) => [created, ...prev]);
+      }
+    },
+    []
+  );
+
+  const handleDeleteBenchmarkGroup = useCallback(async (id: string) => {
+    await deleteBenchmarkGroup(id);
+    setBenchmarkGroups((prev) => prev.filter((g) => g.id !== id));
   }, []);
 
   useEffect(() => {
@@ -436,6 +468,9 @@ export const App: React.FC = () => {
               catalog={catalog}
               activeDock={catalogDock}
               onChangeDock={setCatalogDock}
+              benchmarkGroups={benchmarkGroups}
+              onSaveBenchmarkGroup={handleSaveBenchmarkGroup}
+              onDeleteBenchmarkGroup={handleDeleteBenchmarkGroup}
             />
           )}
 
@@ -447,6 +482,9 @@ export const App: React.FC = () => {
               submitting={submittingJob}
               submitError={submitError}
               onLaunchJob={handleLaunchJob}
+              benchmarkGroups={benchmarkGroups}
+              onSaveBenchmarkGroup={handleSaveBenchmarkGroup}
+              onDeleteBenchmarkGroup={handleDeleteBenchmarkGroup}
             />
           )}
 

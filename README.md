@@ -38,22 +38,20 @@ Each trial runs inside an isolated Docker environment (`internal: true` network 
 - Node.js 20+ & npm (for WebUI)
 - Docker Engine 26+ (Docker Desktop / OrbStack / Linux Docker; Docker 28+ recommended for Mode B OCI layer mounts)
 - [ToolDock](https://github.com/ycsgg/ToolDock) — PrismBench's standalone container tool bus dependency (provides isolated Layer 5 CLI tool pods and `toolbus-mcp`)
-- [PrismTraj](https://github.com/ycsgg/PrismTraj) *(optional companion)* — standalone deep trajectory auditing, full-text search, Pareto analytics, and A/B diff workbench (wired via `--prismtraj-url`)
+- [PrismTraj](https://github.com/ycsgg/PrismTraj) — PrismBench's standalone deep trajectory auditing, full-text search, Pareto analytics, and A/B diff workbench (built alongside `prismd` into `bin/prismtraj` and launched together via `make up`)
 
-### 1. Clone & Build ToolDock (Required Dependency)
+### 1. Clone Required Dependencies (`ToolDock` & `PrismTraj`)
 
 ```bash
 git clone https://github.com/ycsgg/ToolDock.git ../ToolDock
-cd ../ToolDock && make build
-# On macOS (or cross-arch hosts), also build the static Linux toolbus-mcp binary for Docker Harness containers:
-CGO_ENABLED=0 GOOS=linux GOARCH=$(go env GOARCH) go build -o bin/toolbus-mcp-linux-$(go env GOARCH) ./cmd/toolbus-mcp
-cd -
+git clone https://github.com/ycsgg/PrismTraj.git ../PrismTraj
+make build-tooldock
 ```
 
-### 2. Build PrismBench Binaries, WebUI, and Sidecar / Harness Images
+### 2. Build PrismBench, PrismTraj, WebUI, and Sidecar / Harness Images
 
 ```bash
-# Build Go control plane & CLI
+# Build Go control plane (bin/prismd, bin/prism) + compiled PrismTraj binary (bin/prismtraj)
 make build
 
 # Build WebUI static bundle
@@ -73,18 +71,16 @@ docker build -f deploy/Dockerfile.harness-layer-codex -t prismbench/harness-laye
 ```
 *(Tip: behind a China network mirror, pass `--build-arg NPM_REGISTRY=https://registry.npmmirror.com` and/or `--build-arg GOPROXY=https://goproxy.cn,direct`.)*
 
-### 3. (Optional) Clone, Build & Run PrismTraj (Companion Trajectory Workbench)
+### 3. Start `prismd` + `prismtraj`
 
 ```bash
-git clone https://github.com/ycsgg/PrismTraj.git ../PrismTraj
-cd ../PrismTraj && (cd web && npm install) && make build
-./bin/prismtraj --host 127.0.0.1 --port 8430
+# Launches both ./bin/prismtraj (:8430) and ./bin/prismd (:8420) together
+make up
 ```
-*(PrismBench runs cleanly without PrismTraj; when `prismtraj` is running on `--prismtraj-url`, one-click audit/analytics jump buttons in Overview, Monitor, and Results Analysis mount or upload the selected job automatically.)*
 
-### 4. Start `prismd`
-
+Or run them separately:
 ```bash
+./bin/prismtraj --host 127.0.0.1 --port 8430
 ./bin/prismd \
   --addr 127.0.0.1:8420 \
   --data-dir ./data \

@@ -133,6 +133,18 @@ export async function createJob(
   });
 }
 
+export async function pauseJob(jobId: string): Promise<Job> {
+  return apiJson<Job>(`/api/v1/jobs/${encodeURIComponent(jobId)}/pause`, {
+    method: 'POST',
+  });
+}
+
+export async function resumeJob(jobId: string): Promise<Job> {
+  return apiJson<Job>(`/api/v1/jobs/${encodeURIComponent(jobId)}/resume`, {
+    method: 'POST',
+  });
+}
+
 export async function cancelJob(jobId: string): Promise<Job> {
   return apiJson<Job>(`/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`, {
     method: 'POST',

@@ -140,6 +140,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/jobs", s.handleCreateJob)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}", s.handleGetJob)
 	s.mux.HandleFunc("DELETE /api/v1/jobs/{id}", s.handleDeleteJob)
+	s.mux.HandleFunc("POST /api/v1/jobs/{id}/pause", s.handlePauseJob)
+	s.mux.HandleFunc("POST /api/v1/jobs/{id}/resume", s.handleResumeJob)
 	s.mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", s.handleCancelJob)
 	s.mux.HandleFunc("POST /api/v1/jobs/{id}/retry-failed", s.handleRetryFailedTrials)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/events", s.handleJobEvents)

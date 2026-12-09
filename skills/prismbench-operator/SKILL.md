@@ -92,7 +92,11 @@ Keep benchmark groupings in PrismBench (never inside `task.toml`):
 # Retry ONLY failed/cancelled/timed-out trials while preserving passed results:
 ./bin/prism jobs retry-failed <job_id> --include-timeout
 
-# Cancel an entire running job:
+# Pause / resume dispatching new pending trials for a running job (in-flight trials finish gracefully):
+./bin/prism jobs pause <job_id>
+./bin/prism jobs resume <job_id>
+
+# Cancel an entire running or paused job:
 ./bin/prism jobs cancel <job_id>
 
 # Remove an obsolete job (SQLite rows + disk artifacts):

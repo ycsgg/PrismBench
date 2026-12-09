@@ -269,6 +269,11 @@ export const en: I18nDict = {
   },
   monitor: {
     activeJobLabel: 'Active Experiment',
+    pauseJob: 'Pause',
+    pausingJob: 'Pausing…',
+    resumeJob: 'Resume',
+    resumingJob: 'Resuming…',
+    pausedBanner: 'Dispatch paused: in-flight trials will finish cleanly; pending trials are held until resumed.',
     cancelJob: 'Cancel Job',
     btnRetryFailed: 'Retry Failed',
     retryingFailed: 'Retrying…',

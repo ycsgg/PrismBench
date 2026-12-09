@@ -253,6 +253,7 @@ type ManifestLock struct {
 const (
 	StatusPending   = "pending"
 	StatusRunning   = "running"
+	StatusPaused    = "paused"
 	StatusGrading   = "grading"
 	StatusCompleted = "completed"
 	StatusFailed    = "failed"

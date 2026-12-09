@@ -267,6 +267,11 @@ export const zh = {
   },
   monitor: {
     activeJobLabel: '当前监控实验',
+    pauseJob: '暂停调度',
+    pausingJob: '正在暂停…',
+    resumeJob: '继续运行',
+    resumingJob: '正在恢复…',
+    pausedBanner: '已暂停调度：运行中的试验将继续收尾，待执行试验将在恢复后继续派发。',
     cancelJob: '中止当前任务',
     btnRetryFailed: '重跑失败项',
     retryingFailed: '正在重跑…',

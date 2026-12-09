@@ -18,13 +18,17 @@ import (
 
 func runJobs(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: prism jobs <list|status|cancel|retry-failed|delete|ablation|export|judge> [flags]")
+		return fmt.Errorf("usage: prism jobs <list|status|pause|resume|cancel|retry-failed|delete|ablation|export|judge> [flags]")
 	}
 	switch args[0] {
 	case "list":
 		return runJobsList(args[1:])
 	case "status":
 		return runJobsStatus(args[1:])
+	case "pause":
+		return runJobsAction(args[1:], "pause")
+	case "resume":
+		return runJobsAction(args[1:], "resume")
 	case "cancel":
 		return runJobsCancel(args[1:])
 	case "retry-failed":
@@ -213,6 +217,31 @@ func formatNativeCost(native float64, currency string, usd float64) string {
 		return fmt.Sprintf("$%.4f", val)
 	}
 	return fmt.Sprintf("%.4f %s", val, cur)
+}
+
+func runJobsAction(args []string, action string) error {
+	fs := flag.NewFlagSet("jobs "+action, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	serverURL := fs.String("server", defaultServerURL(), "prismd server URL")
+	jsonOut := fs.Bool("json", false, "Output raw JSON")
+	pos, err := parseFlagsFlexible(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 1 || strings.TrimSpace(pos[0]) == "" {
+		return fmt.Errorf("usage: prism jobs %s <job_id> [--server ...] [--json]", action)
+	}
+	jobID := strings.TrimSpace(pos[0])
+	endpoint := strings.TrimRight(*serverURL, "/") + "/api/v1/jobs/" + jobID + "/" + action
+	var job domain.Job
+	if _, err := doAPIJSON(http.MethodPost, endpoint, nil, &job); err != nil {
+		return err
+	}
+	if *jsonOut {
+		return printJSON(job)
+	}
+	fmt.Fprintf(stdout, "Job %s status=%s\n", job.ID, job.Status)
+	return nil
 }
 
 func runJobsCancel(args []string) error {

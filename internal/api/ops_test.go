@@ -669,6 +669,7 @@ func TestOpsControlPlaneSentinelHTTPStatusTable(t *testing.T) {
 		{name: "pause_unknown_trial", method: http.MethodPost, path: "/api/v1/trials/tr_missing/pause", wantStatus: http.StatusNotFound},
 		{name: "resume_unknown_trial", method: http.MethodPost, path: "/api/v1/trials/tr_missing/resume", wantStatus: http.StatusNotFound},
 		{name: "cancel_unknown_trial", method: http.MethodPost, path: "/api/v1/trials/tr_missing/cancel", wantStatus: http.StatusNotFound},
+		{name: "retry_unknown_trial", method: http.MethodPost, path: "/api/v1/trials/tr_missing/retry", wantStatus: http.StatusNotFound},
 		{name: "retry_unknown_job", method: http.MethodPost, path: "/api/v1/jobs/job_missing/retry-failed", wantStatus: http.StatusNotFound},
 		{name: "delete_unknown_job", method: http.MethodDelete, path: "/api/v1/jobs/job_missing", wantStatus: http.StatusNotFound},
 
@@ -680,6 +681,7 @@ func TestOpsControlPlaneSentinelHTTPStatusTable(t *testing.T) {
 		{name: "pause_trial_of_inactive_job", method: http.MethodPost, path: "/api/v1/trials/" + staleTrial.ID + "/pause", wantStatus: http.StatusConflict},
 		{name: "resume_trial_of_inactive_job", method: http.MethodPost, path: "/api/v1/trials/" + staleTrial.ID + "/resume", wantStatus: http.StatusConflict},
 		{name: "retry_active_job", method: http.MethodPost, path: "/api/v1/jobs/" + activeJobID + "/retry-failed", wantStatus: http.StatusConflict},
+		{name: "retry_active_trial", method: http.MethodPost, path: "/api/v1/trials/" + activeTrials[0].ID + "/retry", wantStatus: http.StatusConflict},
 		{name: "delete_active_job_without_force", method: http.MethodDelete, path: "/api/v1/jobs/" + activeJobID, wantStatus: http.StatusConflict},
 
 		// 400 Bad Request
@@ -721,5 +723,123 @@ func TestOpsControlPlaneSentinelHTTPStatusTable(t *testing.T) {
 	}
 	if rec := doReq(h, http.MethodPost, "/api/v1/trials/"+activeTrials[0].ID+"/resume", nil, ""); rec.Code != http.StatusConflict {
 		t.Fatalf("expected 409 Conflict resuming trial while job paused, got %d (%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRetrySingleTrialCompletedAndWhileSiblingRunning(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		attempts = map[string]int{}
+		blockCh  = make(chan struct{})
+		slowUp   = make(chan struct{}, 1)
+		fastDone = make(chan struct{}, 2)
+	)
+	runner := newControllableTrialRunner(func(rCtx context.Context, trial *domain.Trial, _ int, _ func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
+		task := trial.Axes[domain.AssetKindBenchmark]
+		mu.Lock()
+		attempts[task]++
+		att := attempts[task]
+		mu.Unlock()
+
+		if task == "task-slow" {
+			select {
+			case slowUp <- struct{}{}:
+			default:
+			}
+			select {
+			case <-blockCh:
+				return &execution.TrialRunResult{Reward: &domain.Reward{Passed: true, Score: 1, Status: "pass"}, Turns: 1}, nil
+			case <-rCtx.Done():
+				return nil, rCtx.Err()
+			}
+		}
+		defer func() {
+			select {
+			case fastDone <- struct{}{}:
+			default:
+			}
+		}()
+		if att == 1 {
+			return nil, errors.New("simulated transient error")
+		}
+		return &execution.TrialRunResult{Reward: &domain.Reward{Passed: true, Score: 1, Status: "pass"}, Turns: 2}, nil
+	})
+
+	srv, sched, st, _, cleanup := newOpsTestServer(t, "", runner)
+	defer func() {
+		select {
+		case <-blockCh:
+		default:
+			close(blockCh)
+		}
+		cleanup()
+	}()
+	h := srv.Handler()
+	ctx := context.Background()
+
+	jobID, trials := createOpsJob(t, h, []string{"task-slow", "task-flaky"}, 2)
+	var flakyID, slowID string
+	for _, tr := range trials {
+		if tr.Axes[domain.AssetKindBenchmark] == "task-flaky" {
+			flakyID = tr.ID
+		} else {
+			slowID = tr.ID
+		}
+	}
+
+	// Wait until task-slow is running and task-flaky has finished attempt #1 (failed).
+	select {
+	case <-slowUp:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for task-slow to start")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tr, _ := st.GetTrial(ctx, flakyID)
+		if tr != nil && tr.Status == domain.StatusFailed {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Case 1: Retry single failed trial LIVE while sibling task-slow is still running!
+	rec := doReq(h, http.MethodPost, "/api/v1/trials/"+flakyID+"/retry", nil, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("live RetryTrial failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Unblock task-slow and wait for job to complete with BOTH trials passed.
+	close(blockCh)
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if !sched.WaitJob(waitCtx, jobID) {
+		t.Fatalf("job did not finish after live single-trial retry")
+	}
+	gotJob, _ := st.GetJob(ctx, jobID)
+	if gotJob.Status != domain.StatusCompleted || gotJob.PassedTrials != 2 || gotJob.FailedTrials != 0 {
+		t.Fatalf("expected completed 2/2 passed after live retry, got status=%s passed=%d failed=%d", gotJob.Status, gotJob.PassedTrials, gotJob.FailedTrials)
+	}
+
+	// Case 2: Retry a single COMPLETED trial on a terminal job (sibling task-slow must NOT re-run!).
+	rec2 := doReq(h, http.MethodPost, "/api/v1/trials/"+flakyID+"/retry", nil, "")
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("terminal RetryTrial failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+	waitCtx2, cancel2 := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel2()
+	if !sched.WaitJob(waitCtx2, jobID) {
+		t.Fatalf("job did not finish after terminal single-trial retry")
+	}
+
+	mu.Lock()
+	slowAtt := attempts["task-slow"]
+	flakyAtt := attempts["task-flaky"]
+	mu.Unlock()
+	if slowAtt != 1 || flakyAtt != 3 {
+		t.Fatalf("expected task-slow=1 attempt and task-flaky=3 attempts, got slow=%d flaky=%d", slowAtt, flakyAtt)
+	}
+	slowTr, _ := st.GetTrial(ctx, slowID)
+	if slowTr == nil || slowTr.Status != domain.StatusCompleted || slowTr.Reward == nil || !slowTr.Reward.Passed {
+		t.Fatalf("sibling trial should remain passed intact, got %+v", slowTr)
 	}
 }

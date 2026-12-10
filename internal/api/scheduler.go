@@ -47,11 +47,15 @@ type jobRuntimeState struct {
 	mu                sync.Mutex
 	cond              *sync.Cond
 	jobID             string
+	jobCtx            context.Context
 	jobPaused         bool
 	reportedAllPaused bool
 	dispatchLoopTicks atomic.Int64
 	userPausedTrials  map[string]bool
 	cancelledTrials   map[string]bool
+	retryingTrials    map[string]bool
+	trialCtxs         map[string]context.Context
+	trialCancels      map[string]context.CancelFunc
 	pendingQueue      []*scheduledTrial
 	pausedQueue       []*scheduledTrial
 	running           map[string]*runningTrialEntry
@@ -61,11 +65,15 @@ type jobRuntimeState struct {
 	frozenMem         *execution.FrozenMemoryTracker
 }
 
-func newJobRuntimeState(jobID string, trials []domain.Trial, maxPausedMemMB int) *jobRuntimeState {
+func newJobRuntimeState(jobID string, jobCtx context.Context, trials []domain.Trial, maxPausedMemMB int) *jobRuntimeState {
 	st := &jobRuntimeState{
 		jobID:            jobID,
+		jobCtx:           jobCtx,
 		userPausedTrials: make(map[string]bool),
 		cancelledTrials:  make(map[string]bool),
+		retryingTrials:   make(map[string]bool),
+		trialCtxs:        make(map[string]context.Context, len(trials)),
+		trialCancels:     make(map[string]context.CancelFunc, len(trials)),
 		pendingQueue:     make([]*scheduledTrial, 0, len(trials)),
 		running:          make(map[string]*runningTrialEntry),
 		remaining:        len(trials),
@@ -115,15 +123,13 @@ func (s *Scheduler) Enqueue(job *domain.Job, trials []domain.Trial) {
 	trialsCopy := make([]domain.Trial, len(trials))
 	copy(trialsCopy, trials)
 
-	trialCtxs := make(map[string]context.Context, len(trialsCopy))
-	trialCancelsLocal := make(map[string]context.CancelFunc, len(trialsCopy))
 	doneCh := make(chan struct{})
 
 	maxPausedMB := 0
 	if jobCopy.Manifest != nil {
 		maxPausedMB = jobCopy.Manifest.Preemption.MaxPausedMemoryMB
 	}
-	jState := newJobRuntimeState(jobCopy.ID, trialsCopy, maxPausedMB)
+	jState := newJobRuntimeState(jobCopy.ID, ctx, trialsCopy, maxPausedMB)
 
 	s.mu.Lock()
 	s.cancels[jobCopy.ID] = cancel
@@ -131,8 +137,8 @@ func (s *Scheduler) Enqueue(job *domain.Job, trials []domain.Trial) {
 	s.jobDone[jobCopy.ID] = doneCh
 	for _, tr := range trialsCopy {
 		tCtx, tCancel := context.WithCancel(ctx)
-		trialCtxs[tr.ID] = tCtx
-		trialCancelsLocal[tr.ID] = tCancel
+		jState.trialCtxs[tr.ID] = tCtx
+		jState.trialCancels[tr.ID] = tCancel
 		s.trialCancels[tr.ID] = tCancel
 		s.trialToJob[tr.ID] = jobCopy.ID
 	}
@@ -146,7 +152,13 @@ func (s *Scheduler) Enqueue(job *domain.Job, trials []domain.Trial) {
 	go func() {
 		defer s.wg.Done()
 		defer func() {
-			for tid, tCancel := range trialCancelsLocal {
+			jState.mu.Lock()
+			cancelsCopy := make(map[string]context.CancelFunc, len(jState.trialCancels))
+			for tid, tCancel := range jState.trialCancels {
+				cancelsCopy[tid] = tCancel
+			}
+			jState.mu.Unlock()
+			for tid, tCancel := range cancelsCopy {
 				tCancel()
 				s.mu.Lock()
 				delete(s.trialCancels, tid)
@@ -163,7 +175,7 @@ func (s *Scheduler) Enqueue(job *domain.Job, trials []domain.Trial) {
 			s.mu.Unlock()
 			close(doneCh)
 		}()
-		s.executeJob(ctx, cancel, &jobCopy, jState, trialCtxs, trialCancelsLocal, runner)
+		s.executeJob(ctx, cancel, &jobCopy, jState, runner)
 	}()
 }
 
@@ -396,6 +408,151 @@ func (s *Scheduler) ResumeTrial(ctx context.Context, trialID string) (*domain.Tr
 	return trial, nil
 }
 
+// RetryTrial resets a single terminal trial (completed, failed, or cancelled) back to pending
+// and re-schedules it — working seamlessly whether the parent job is finished OR still running/paused.
+func (s *Scheduler) RetryTrial(ctx context.Context, trialID string) (*domain.Job, *domain.Trial, error) {
+	trial, err := s.store.GetTrial(ctx, trialID)
+	if err != nil || trial == nil {
+		return nil, trial, err
+	}
+	if trial.Status != domain.StatusCompleted && trial.Status != domain.StatusFailed && trial.Status != domain.StatusCancelled {
+		return nil, nil, fmt.Errorf("trial %q (status=%s): %w", trialID, trial.Status, ErrTrialActive)
+	}
+
+	job, err := s.store.GetJob(ctx, trial.JobID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if job == nil {
+		return nil, nil, fmt.Errorf("job %q: %w", trial.JobID, ErrNotFound)
+	}
+
+	// Check if parent job currently has an active scheduler loop.
+	s.mu.Lock()
+	jState := s.jobStates[trial.JobID]
+	s.mu.Unlock()
+
+	injectedIntoActive := false
+	if jState != nil {
+		jState.mu.Lock()
+		_, isRunning := jState.running[trialID]
+		alreadyQueued := hasScheduledByID(jState.pendingQueue, trialID) || hasScheduledByID(jState.pausedQueue, trialID)
+		alreadyRetrying := jState.retryingTrials[trialID]
+		if isRunning || alreadyQueued || alreadyRetrying {
+			jState.mu.Unlock()
+			return nil, nil, fmt.Errorf("trial %q: %w", trialID, ErrTrialActive)
+		}
+		if jState.remaining > 0 && jState.jobCtx != nil && jState.jobCtx.Err() == nil {
+			// Reserve slot so executeJob cannot exit while we reset SQLite & artifacts.
+			jState.retryingTrials[trialID] = true
+			jState.remaining++
+			injectedIntoActive = true
+		}
+		jState.mu.Unlock()
+	}
+
+	if injectedIntoActive {
+		resetTrial, rErr := s.store.ResetTrialForRetry(ctx, trialID)
+		if rErr != nil || resetTrial == nil {
+			jState.mu.Lock()
+			delete(jState.retryingTrials, trialID)
+			jState.remaining--
+			jState.cond.Broadcast()
+			jState.mu.Unlock()
+			if rErr != nil {
+				return nil, nil, fmt.Errorf("reset trial %q: %w", trialID, rErr)
+			}
+			return nil, nil, nil
+		}
+		if s.artifacts != nil {
+			_ = os.RemoveAll(s.artifacts.TrialDir(job.ID, resetTrial.ID))
+		}
+		tCtx, tCancel := context.WithCancel(jState.jobCtx)
+		s.mu.Lock()
+		s.trialCancels[resetTrial.ID] = tCancel
+		s.trialToJob[resetTrial.ID] = job.ID
+		s.mu.Unlock()
+
+		jState.mu.Lock()
+		delete(jState.retryingTrials, trialID)
+		delete(jState.cancelledTrials, trialID)
+		delete(jState.userPausedTrials, trialID)
+		jState.reportedAllPaused = false
+		jState.trialCtxs[resetTrial.ID] = tCtx
+		jState.trialCancels[resetTrial.ID] = tCancel
+		jState.pendingQueue = append(jState.pendingQueue, &scheduledTrial{trial: *resetTrial})
+		isPaused := jState.jobPaused
+		jState.cond.Broadcast()
+		jState.mu.Unlock()
+
+		s.bus.Publish(job.ID, "trial.updated", *resetTrial)
+		refreshed, err := s.store.RecalculateJobSummary(ctx, job.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if refreshed == nil {
+			refreshed = job
+		}
+		if isPaused {
+			refreshed.Status = domain.StatusPaused
+		} else {
+			refreshed.Status = domain.StatusRunning
+		}
+		_ = s.store.UpdateJob(ctx, refreshed)
+		s.bus.Publish(job.ID, "job.updated", *refreshed)
+		return refreshed, resetTrial, nil
+	}
+
+	// If parent job was just finishing its goroutine, wait briefly for it to exit cleanly before re-enqueueing.
+	if s.IsJobActive(job.ID) {
+		waitCtx, cancelWait := context.WithTimeout(ctx, 5*time.Second)
+		ok := s.WaitJob(waitCtx, job.ID)
+		cancelWait()
+		if !ok {
+			return nil, nil, fmt.Errorf("job %q is still finalizing: %w", job.ID, ErrTrialActive)
+		}
+	}
+
+	resetTrial, err := s.store.ResetTrialForRetry(ctx, trialID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("reset trial %q: %w", trialID, err)
+	}
+	if resetTrial == nil {
+		return nil, nil, nil
+	}
+	if s.artifacts != nil {
+		_ = os.RemoveAll(s.artifacts.TrialDir(job.ID, resetTrial.ID))
+	}
+	s.bus.Publish(job.ID, "trial.updated", *resetTrial)
+
+	refreshed, err := s.store.RecalculateJobSummary(ctx, job.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if refreshed == nil {
+		refreshed = job
+	}
+	refreshed.Error = ""
+	refreshed.FinishedAt = nil
+	refreshed.Status = domain.StatusRunning
+	if err := s.store.UpdateJob(ctx, refreshed); err != nil {
+		return nil, nil, err
+	}
+	s.bus.Publish(job.ID, "job.updated", *refreshed)
+
+	s.Enqueue(refreshed, []domain.Trial{*resetTrial})
+	return refreshed, resetTrial, nil
+}
+
+func hasScheduledByID(queue []*scheduledTrial, trialID string) bool {
+	for _, item := range queue {
+		if item != nil && item.trial.ID == trialID {
+			return true
+		}
+	}
+	return false
+}
+
 // CancelJob cancels an in-flight (running or paused) job.
 func (s *Scheduler) CancelJob(ctx context.Context, jobID string) (*domain.Job, error) {
 	s.mu.Lock()
@@ -515,8 +672,6 @@ func (s *Scheduler) executeJob(
 	jobCancel context.CancelFunc,
 	job *domain.Job,
 	jState *jobRuntimeState,
-	trialCtxs map[string]context.Context,
-	trialCancels map[string]context.CancelFunc,
 	runner execution.TrialRunner,
 ) {
 	bg := context.Background()
@@ -718,8 +873,10 @@ func (s *Scheduler) executeJob(
 							_ = os.RemoveAll(s.artifacts.TrialDir(job.ID, resetTrial.ID))
 						}
 						tCtx, tCancel := context.WithCancel(ctx)
-						trialCtxs[resetTrial.ID] = tCtx
-						trialCancels[resetTrial.ID] = tCancel
+						jState.mu.Lock()
+						jState.trialCtxs[resetTrial.ID] = tCtx
+						jState.trialCancels[resetTrial.ID] = tCancel
+						jState.mu.Unlock()
 						s.mu.Lock()
 						s.trialCancels[resetTrial.ID] = tCancel
 						s.trialToJob[resetTrial.ID] = job.ID
@@ -786,11 +943,11 @@ func (s *Scheduler) executeJob(
 			}
 
 			// Case 2: Fresh launch OR Cold-Swap resume (`resumeCount > 0`).
-			tCtx := trialCtxs[tid]
+			tCtx := jState.trialCtxs[tid]
 			if tCtx == nil {
 				tCtx = ctx
 			}
-			tCancel := trialCancels[tid]
+			tCancel := jState.trialCancels[tid]
 			if tCtx.Err() != nil {
 				jState.cancelledTrials[tid] = true
 				jState.remaining--

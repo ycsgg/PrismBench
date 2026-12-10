@@ -589,6 +589,17 @@ export async function resumeTrial(trialId: string): Promise<Trial> {
   });
 }
 
+export async function retryTrial(
+  trialId: string
+): Promise<{ job: Job; trial: Trial }> {
+  return apiJson<{ job: Job; trial: Trial }>(
+    `/api/v1/trials/${encodeURIComponent(trialId)}/retry`,
+    {
+      method: 'POST',
+    }
+  );
+}
+
 export async function retryFailedTrials(
   jobId: string,
   opts?: { trial_ids?: string[]; include_timeout?: boolean }

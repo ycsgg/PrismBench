@@ -32,6 +32,7 @@ interface MonitorViewProps {
   onCancelTrial: (jobId: string, trialId: string) => Promise<void>;
   onPauseTrial?: (jobId: string, trialId: string) => Promise<void>;
   onResumeTrial?: (jobId: string, trialId: string) => Promise<void>;
+  onRetryTrial?: (jobId: string, trialId: string) => Promise<void>;
   onRetryFailed: (jobId: string) => Promise<void>;
   onDeleteJob: (jobId: string, force?: boolean) => Promise<void>;
   liveTraceEvents: TraceEvent[];
@@ -54,6 +55,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   onCancelTrial,
   onPauseTrial,
   onResumeTrial,
+  onRetryTrial,
   onRetryFailed,
   onDeleteJob,
   liveTraceEvents,
@@ -72,6 +74,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   const [deletingJob, setDeletingJob] = useState(false);
   const [stoppingTrialId, setStoppingTrialId] = useState<string | null>(null);
   const [pausingTrialId, setPausingTrialId] = useState<string | null>(null);
+  const [retryingTrialId, setRetryingTrialId] = useState<string | null>(null);
 
   const [drawerTrialId, setDrawerTrialId] = useState<string | null>(null);
   const [traceTrialId, setTraceTrialId] = useState<string | null>(null);
@@ -284,6 +287,16 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     }
   };
 
+  const handleRetryTrialClick = async (trialId: string) => {
+    if (!onRetryTrial) return;
+    setRetryingTrialId(trialId);
+    try {
+      await onRetryTrial(job.id, trialId);
+    } finally {
+      setRetryingTrialId(null);
+    }
+  };
+
   const openTrialLiveTrace = (trialId: string) => {
     setTraceTrialId(trialId);
     setSubTab('live_trace');
@@ -344,15 +357,18 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
             isJobPaused={isJobPaused}
             stoppingTrialId={stoppingTrialId}
             pausingTrialId={pausingTrialId}
+            retryingTrialId={retryingTrialId}
             openingPrismTraj={openingPrismTraj}
             canPauseTrial={Boolean(onPauseTrial)}
             canResumeTrial={Boolean(onResumeTrial)}
+            canRetryTrial={Boolean(onRetryTrial)}
             onChangeSearch={setSearchText}
             onChangeStatusFilter={setStatusFilter}
             onToggleDrawer={(tid) => setDrawerTrialId((prev) => (prev === tid ? null : tid))}
             onOpenLiveTrace={openTrialLiveTrace}
             onPauseOrResumeTrial={(tid, paused) => void handlePauseOrResumeTrial(tid, paused)}
             onStopTrial={(tid) => void handleStopTrial(tid)}
+            onRetryTrial={(tid) => void handleRetryTrialClick(tid)}
             onInspectTrial={onInspectTrial}
             onOpenInPrismTraj={onOpenInPrismTraj}
           />

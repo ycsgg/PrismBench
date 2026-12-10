@@ -290,6 +290,8 @@ export const en: I18nDict = {
     swapHotTag: 'Held in RAM',
     rotatedTag: 'Rotated',
     btnRetryFailed: 'Retry Failed',
+    btnRetryTrial: 'Retry',
+    confirmRetryTrial: 'Retry trial?',
     retryingFailed: 'Retrying…',
     btnDeleteJob: 'Delete Job',
     confirmDeleteJob: 'Delete job?',

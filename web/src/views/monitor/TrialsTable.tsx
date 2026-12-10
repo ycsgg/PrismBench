@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   ArrowUpRight,
   CheckCircle2,
@@ -9,6 +9,7 @@ import {
   Pause,
   Play,
   Radio,
+  RotateCcw,
   Search,
   StopCircle,
   XCircle,
@@ -45,15 +46,18 @@ export interface TrialsTableProps {
   isJobPaused: boolean;
   stoppingTrialId: string | null;
   pausingTrialId: string | null;
+  retryingTrialId: string | null;
   openingPrismTraj?: boolean;
   canPauseTrial: boolean;
   canResumeTrial: boolean;
+  canRetryTrial: boolean;
   onChangeSearch: (value: string) => void;
   onChangeStatusFilter: (status: string) => void;
   onToggleDrawer: (trialId: string) => void;
   onOpenLiveTrace: (trialId: string) => void;
   onPauseOrResumeTrial: (trialId: string, currentlyPaused: boolean) => void;
   onStopTrial: (trialId: string) => void;
+  onRetryTrial: (trialId: string) => void;
   onInspectTrial: (jobId: string, trialId: string) => void;
   onOpenInPrismTraj?: (jobId: string, opts?: OpenPrismTrajPayload) => void;
 }
@@ -69,19 +73,23 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
   isJobPaused,
   stoppingTrialId,
   pausingTrialId,
+  retryingTrialId,
   openingPrismTraj,
   canPauseTrial,
   canResumeTrial,
+  canRetryTrial,
   onChangeSearch,
   onChangeStatusFilter,
   onToggleDrawer,
   onOpenLiveTrace,
   onPauseOrResumeTrial,
   onStopTrial,
+  onRetryTrial,
   onInspectTrial,
   onOpenInPrismTraj,
 }) => {
   const { t } = useI18n();
+  const [confirmRetryTrialId, setConfirmRetryTrialId] = useState<string | null>(null);
 
   return (
     <div className="surface-card rounded-xl overflow-hidden">
@@ -299,6 +307,58 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
                           {t.monitor.btnStopTrial}
                         </button>
                       )}
+                      {canRetryTrial &&
+                        disp !== 'running' &&
+                        disp !== 'pending' &&
+                        disp !== 'paused' &&
+                        disp !== 'grading' &&
+                        (confirmRetryTrialId === tr.id ? (
+                          <span
+                            className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/50 text-[11px]"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <span className="text-amber-800 dark:text-amber-300 font-medium">
+                              {t.monitor.confirmRetryTrial}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={retryingTrialId === tr.id}
+                              onClick={() => {
+                                setConfirmRetryTrialId(null);
+                                onRetryTrial(tr.id);
+                              }}
+                              className="px-1.5 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white font-semibold cursor-pointer"
+                            >
+                              {t.monitor.confirmYes}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRetryTrialId(null)}
+                              className="px-1.5 py-0.5 rounded bg-[var(--pb-surface)] border border-[var(--pb-border)] text-[var(--pb-text-muted)] cursor-pointer"
+                            >
+                              {t.monitor.confirmCancel}
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={retryingTrialId === tr.id}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (disp === 'passed' || disp === 'pending_evaluation') {
+                                setConfirmRetryTrialId(tr.id);
+                              } else {
+                                onRetryTrial(tr.id);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/40 hover:bg-amber-100 disabled:opacity-50 text-amber-800 dark:text-amber-300 text-[11.5px] font-semibold cursor-pointer"
+                          >
+                            <RotateCcw
+                              className={`w-3 h-3 ${retryingTrialId === tr.id ? 'animate-spin' : ''}`}
+                            />
+                            {t.monitor.btnRetryTrial}
+                          </button>
+                        ))}
                       <button
                         type="button"
                         onClick={(e) => {

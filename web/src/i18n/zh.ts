@@ -288,6 +288,8 @@ export const zh = {
     swapHotTag: '内存驻留',
     rotatedTag: '已轮换',
     btnRetryFailed: '重跑失败项',
+    btnRetryTrial: '重跑',
+    confirmRetryTrial: '重跑此项？',
     retryingFailed: '正在重跑…',
     btnDeleteJob: '删除任务',
     confirmDeleteJob: '确认删除？',

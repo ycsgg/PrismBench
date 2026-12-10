@@ -8,6 +8,7 @@ import {
   formatNativeCost,
   openJobInPrismTraj,
   pauseTrial,
+  retryTrial,
 } from '../apiClient';
 
 function mockJsonResponse(status: number, body: unknown): Response {
@@ -160,5 +161,29 @@ describe('compileExperimentRemote & query encoding', () => {
     expect(formatNativeCost(12.3456, 'CNY', 4)).toBe('¥12.3456');
     expect(formatNativeCost(3.2, 'EUR', 2)).toBe('€3.20');
     expect(formatNativeCost(null, 'JPY', 0)).toBe('0 JPY');
+  });
+
+  it('posts single-trial retry and decodes 409 conflict', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        mockJsonResponse(200, {
+          job: { id: 'job_1', status: 'running' },
+          trial: { id: 'tr_1', status: 'pending' },
+        })
+      )
+      .mockResolvedValueOnce(
+        mockJsonResponse(409, { error: 'trial "tr_1" (status=running): trial is already active' })
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await retryTrial('tr_1');
+    expect(res.trial.status).toBe('pending');
+    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/v1/trials/tr_1/retry', { method: 'POST' });
+
+    await expect(retryTrial('tr_1')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 409,
+    });
   });
 });

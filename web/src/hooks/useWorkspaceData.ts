@@ -34,6 +34,7 @@ import {
   resumeJob,
   resumeTrial,
   retryFailedTrials,
+  retryTrial,
   syncWorkspaceAssets,
   updateAsset,
   updateBenchmarkGroup,
@@ -299,6 +300,16 @@ export function useWorkspaceData(options?: UseWorkspaceDataOptions) {
     [loadJobDetail]
   );
 
+  const handleRetryTrial = useCallback(
+    async (jobId: string, trialId: string) => {
+      const res = await retryTrial(trialId);
+      if (res?.job) applyJobUpdate(res.job);
+      if (res?.trial) applyTrialUpdate(res.trial);
+      await loadJobDetail(jobId);
+    },
+    [applyJobUpdate, applyTrialUpdate, loadJobDetail]
+  );
+
   const handleRetryFailedTrials = useCallback(
     async (jobId: string) => {
       await retryFailedTrials(jobId, { include_timeout: true });
@@ -351,6 +362,7 @@ export function useWorkspaceData(options?: UseWorkspaceDataOptions) {
     handleCancelTrial,
     handlePauseTrial,
     handleResumeTrial,
+    handleRetryTrial,
     handleRetryFailedTrials,
     handleDeleteJob,
   };

@@ -142,6 +142,38 @@ func (s *Server) handleCancelTrial(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, trial)
 }
 
+// handleRetryTrial handles POST /api/v1/trials/{id}/retry.
+// Resets a single terminal trial (completed, failed, or cancelled) and re-schedules it,
+// whether its parent job is terminal or still running/paused.
+func (s *Server) handleRetryTrial(w http.ResponseWriter, r *http.Request) {
+	trialID := strings.TrimSpace(r.PathValue("id"))
+	if trialID == "" {
+		writeError(w, http.StatusBadRequest, "trial id is required")
+		return
+	}
+	job, trial, err := s.scheduler.RetryTrial(r.Context(), trialID)
+	if err != nil {
+		if errors.Is(err, ErrTrialActive) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if errors.Is(err, ErrNotFound) {
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if trial == nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", trialID))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"job":   job,
+		"trial": trial,
+	})
+}
+
 // handleRetryFailedTrials handles POST /api/v1/jobs/{id}/retry-failed.
 // Resets failed/cancelled (or explicitly selected / timed-out) trials back to pending
 // while keeping already-completed sibling trials intact, then re-enqueues only those trials.

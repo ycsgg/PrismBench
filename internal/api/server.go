@@ -164,6 +164,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/trials/{id}/pause", s.handlePauseTrial)
 	s.mux.HandleFunc("POST /api/v1/trials/{id}/resume", s.handleResumeTrial)
 	s.mux.HandleFunc("POST /api/v1/trials/{id}/cancel", s.handleCancelTrial)
+	s.mux.HandleFunc("POST /api/v1/trials/{id}/retry", s.handleRetryTrial)
 	s.mux.HandleFunc("GET /api/v1/trials/{id}/traces", s.handleGetTrialTraces)
 	s.mux.HandleFunc("GET /api/v1/trials/{id}/atif", s.handleGetTrialATIF)
 	s.mux.HandleFunc("GET /api/v1/trials/{id}/deliverables", s.handleListTrialDeliverables)

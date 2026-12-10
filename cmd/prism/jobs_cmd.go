@@ -474,20 +474,58 @@ func runJobsJudge(args []string) error {
 
 func runTrials(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: prism trials <pause|resume|cancel|traces> <trial_id> [flags]")
+		return fmt.Errorf("usage: prism trials <pause|resume|retry|cancel|traces> <trial_id> [flags]")
 	}
 	switch args[0] {
 	case "pause":
 		return runTrialsAction("pause", "Paused", args[1:])
 	case "resume":
 		return runTrialsAction("resume", "Resumed", args[1:])
+	case "retry":
+		return runTrialsRetry(args[1:])
 	case "cancel":
 		return runTrialsCancel(args[1:])
 	case "traces":
 		return runTrialsTraces(args[1:])
 	default:
-		return fmt.Errorf("unknown trials subcommand %q (expected pause, resume, cancel, or traces)", args[0])
+		return fmt.Errorf("unknown trials subcommand %q (expected pause, resume, retry, cancel, or traces)", args[0])
 	}
+}
+
+func runTrialsRetry(args []string) error {
+	fs := flag.NewFlagSet("trials retry", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	serverURL := fs.String("server", defaultServerURL(), "prismd server URL")
+	jsonOut := fs.Bool("json", false, "Output raw JSON")
+	pos, err := parseFlagsFlexible(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 1 || strings.TrimSpace(pos[0]) == "" {
+		return fmt.Errorf("usage: prism trials retry <trial_id> [--server ...] [--json]")
+	}
+	trialID := strings.TrimSpace(pos[0])
+	endpoint := strings.TrimRight(*serverURL, "/") + "/api/v1/trials/" + trialID + "/retry"
+	var res struct {
+		Job   *domain.Job   `json:"job"`
+		Trial *domain.Trial `json:"trial"`
+	}
+	if _, err := doAPIJSON(http.MethodPost, endpoint, nil, &res); err != nil {
+		return err
+	}
+	if *jsonOut {
+		return printJSON(res)
+	}
+	jobID := ""
+	if res.Job != nil {
+		jobID = res.Job.ID
+	}
+	status := "pending"
+	if res.Trial != nil && res.Trial.Status != "" {
+		status = res.Trial.Status
+	}
+	fmt.Fprintf(stdout, "Retried trial %s (job=%s status=%s)\n", trialID, jobID, status)
+	return nil
 }
 
 func runTrialsAction(action, verb string, args []string) error {

@@ -19,6 +19,7 @@ import (
 	"github.com/prismbench/prismbench/internal/api"
 	"github.com/prismbench/prismbench/internal/compiler"
 	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/execution"
 	"github.com/prismbench/prismbench/internal/runtime"
 	"github.com/prismbench/prismbench/internal/runtime/benchdock"
 	"github.com/prismbench/prismbench/internal/runtime/docker"
@@ -571,7 +572,7 @@ func runServe(args []string) error {
 	})
 
 	defaultMode := strings.ToLower(strings.TrimSpace(*defaultRunnerMode))
-	var defaultRunner api.TrialRunner = dryRunner
+	var defaultRunner execution.TrialRunner = dryRunner
 	if defaultMode == "docker" {
 		defaultRunner = dockerRunner
 	}

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/execution"
 	"github.com/prismbench/prismbench/internal/store"
 )
 
@@ -599,7 +600,7 @@ func newBarrierTrialRunner(target int) *barrierTrialRunner {
 	}
 }
 
-func (b *barrierTrialRunner) RunTrial(ctx context.Context, _ *domain.Job, _ *domain.Trial, _ func(domain.TraceEvent)) (*TrialRunResult, error) {
+func (b *barrierTrialRunner) RunTrial(ctx context.Context, _ *domain.Job, _ *domain.Trial, _ *execution.TrialControl, _ func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
 	b.mu.Lock()
 	b.active++
 	if b.active > b.maxActive {
@@ -621,7 +622,7 @@ func (b *barrierTrialRunner) RunTrial(ctx context.Context, _ *domain.Job, _ *dom
 	b.active--
 	b.mu.Unlock()
 
-	return &TrialRunResult{
+	return &execution.TrialRunResult{
 		DurationMS: 5,
 		Reward:     &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
 	}, nil
@@ -1404,7 +1405,7 @@ type liveCountersRunner struct {
 	unblock      chan struct{}
 }
 
-func (r *liveCountersRunner) RunTrial(_ context.Context, _ *domain.Job, trial *domain.Trial, emit func(domain.TraceEvent)) (*TrialRunResult, error) {
+func (r *liveCountersRunner) RunTrial(_ context.Context, _ *domain.Job, trial *domain.Trial, _ *execution.TrialControl, emit func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
 	emit(domain.TraceEvent{
 		Seq: 1, Stream: domain.StreamLLM, Turn: 1,
 		InputTokens: 1000, OutputTokens: 200, CachedTokens: 300,
@@ -1423,7 +1424,7 @@ func (r *liveCountersRunner) RunTrial(_ context.Context, _ *domain.Job, trial *d
 	})
 	close(r.emittedReady)
 	<-r.unblock
-	return &TrialRunResult{
+	return &execution.TrialRunResult{
 		Turns: 2, InputTokens: 2500, OutputTokens: 500, CachedTokens: 800,
 		CostNative: 0.12, Currency: "USD", CostUSD: 0.12,
 		DurationMS: 2500, AvgTTFTMS: 150, TPS: 250, ToolCalls: 1, NetRequests: 1,

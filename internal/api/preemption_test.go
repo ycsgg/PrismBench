@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/execution"
 	"github.com/prismbench/prismbench/internal/store"
 )
 
@@ -44,8 +45,7 @@ func newControllableRunner() *controllableRunner {
 	}
 }
 
-func (r *controllableRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domain.Trial, emit func(domain.TraceEvent)) (*TrialRunResult, error) {
-	ctrl := TrialControlFromContext(ctx)
+func (r *controllableRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domain.Trial, ctrl *execution.TrialControl, emit func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
 	rc := 0
 	if ctrl != nil {
 		rc = ctrl.ResumeCount()
@@ -101,7 +101,7 @@ func (r *controllableRunner) RunTrial(ctx context.Context, _ *domain.Job, trial 
 					case r.unfrozenCh <- trial.ID:
 					default:
 					}
-					return &TrialRunResult{
+					return &execution.TrialRunResult{
 						Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass"},
 						Turns:        1,
 						InputTokens:  100,
@@ -113,7 +113,7 @@ func (r *controllableRunner) RunTrial(ctx context.Context, _ *domain.Job, trial 
 					}, nil
 				}
 			case <-r.releaseSlow:
-				return &TrialRunResult{
+				return &execution.TrialRunResult{
 					Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass"},
 					Turns:        1,
 					InputTokens:  100,
@@ -134,7 +134,7 @@ func (r *controllableRunner) RunTrial(ctx context.Context, _ *domain.Job, trial 
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-ctrl.PauseCh():
-				return &TrialRunResult{
+				return &execution.TrialRunResult{
 					Turns:        1,
 					InputTokens:  100,
 					OutputTokens: 20,
@@ -142,7 +142,7 @@ func (r *controllableRunner) RunTrial(ctx context.Context, _ *domain.Job, trial 
 					Currency:     "USD",
 					CostUSD:      0.01,
 					DurationMS:   100,
-				}, ErrTrialPreempted
+				}, execution.ErrTrialPreempted
 			case <-r.releaseSlow:
 			}
 		} else {
@@ -158,7 +158,7 @@ func (r *controllableRunner) RunTrial(ctx context.Context, _ *domain.Job, trial 
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-ctrl.PauseCh():
-			return &TrialRunResult{
+			return &execution.TrialRunResult{
 				Turns:        1,
 				InputTokens:  100,
 				OutputTokens: 20,
@@ -166,12 +166,12 @@ func (r *controllableRunner) RunTrial(ctx context.Context, _ *domain.Job, trial 
 				Currency:     "USD",
 				CostUSD:      0.01,
 				DurationMS:   50,
-			}, ErrTrialPreempted
+			}, execution.ErrTrialPreempted
 		case <-time.After(15 * time.Millisecond):
 		}
 	}
 
-	return &TrialRunResult{
+	return &execution.TrialRunResult{
 		Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass"},
 		Turns:        rc + 1,
 		InputTokens:  100 * (rc + 1),
@@ -183,7 +183,7 @@ func (r *controllableRunner) RunTrial(ctx context.Context, _ *domain.Job, trial 
 	}, nil
 }
 
-func setupPreemptionTestServer(t *testing.T, runner TrialRunner) (*Server, *store.Store, *Scheduler) {
+func setupPreemptionTestServer(t *testing.T, runner execution.TrialRunner) (*Server, *store.Store, *Scheduler) {
 	t.Helper()
 	dir := t.TempDir()
 	st, err := store.OpenSQLite(filepath.Join(dir, "test.db"))
@@ -277,8 +277,8 @@ func TestTimeSliceRoundRobinColdSwapFairness(t *testing.T) {
 	if trSlow.Status != domain.StatusCompleted {
 		t.Fatalf("expected tr_slow completed, got %s", trSlow.Status)
 	}
-	if trSlow.Extra["swap_mode"] != SwapModeColdSwap {
-		t.Fatalf("expected swap_mode=%q, got %v", SwapModeColdSwap, trSlow.Extra["swap_mode"])
+	if trSlow.Extra["swap_mode"] != execution.SwapModeColdSwap {
+		t.Fatalf("expected swap_mode=%q, got %v", execution.SwapModeColdSwap, trSlow.Extra["swap_mode"])
 	}
 	if trialPauseCount(trSlow) != 1 {
 		t.Fatalf("expected pause_count=1, got %d", trialPauseCount(trSlow))
@@ -451,8 +451,8 @@ func TestHotFreezeFallbackWithinAndOverMemoryLimit(t *testing.T) {
 		if trHot.Status != domain.StatusCompleted || trFast.Status != domain.StatusCompleted {
 			t.Fatalf("expected both completed, got hot=%s fast=%s", trHot.Status, trFast.Status)
 		}
-		if trHot.Extra["swap_mode"] != SwapModeHotFreeze {
-			t.Fatalf("expected swap_mode=%q, got %v", SwapModeHotFreeze, trHot.Extra["swap_mode"])
+		if trHot.Extra["swap_mode"] != execution.SwapModeHotFreeze {
+			t.Fatalf("expected swap_mode=%q, got %v", execution.SwapModeHotFreeze, trHot.Extra["swap_mode"])
 		}
 	})
 
@@ -508,7 +508,7 @@ func TestHotFreezeFallbackWithinAndOverMemoryLimit(t *testing.T) {
 			t2, _ := st.GetTrial(context.Background(), "tr_hot_2")
 			t.Fatalf("expected 1 failed + 1 paused, got t1=%s(%s) t2=%s(%s)", t1.Status, t1.Error, t2.Status, t2.Error)
 		}
-		if !strings.Contains(failedTrial.Error, ErrHotFreezeMemoryExceeded.Error()) {
+		if !strings.Contains(failedTrial.Error, execution.ErrHotFreezeMemoryExceeded.Error()) {
 			t.Fatalf("expected ErrHotFreezeMemoryExceeded in failed trial error, got %q", failedTrial.Error)
 		}
 
@@ -533,7 +533,7 @@ func TestHotFreezeFallbackWithinAndOverMemoryLimit(t *testing.T) {
 }
 
 func TestErrTrialPreemptedSentinel(t *testing.T) {
-	if !errors.Is(ErrTrialPreempted, ErrTrialPreempted) {
+	if !errors.Is(execution.ErrTrialPreempted, execution.ErrTrialPreempted) {
 		t.Fatal("sentinel check failed")
 	}
 }
@@ -547,8 +547,8 @@ func TestResetTrialForRetryClearsPreemptionMetadata(t *testing.T) {
 	tr.Extra = map[string]any{
 		"pause_count":             2,
 		"cold_swap_count":         2,
-		"swap_mode":               SwapModeColdSwap,
-		"paused_reason":           PauseReasonTimeSlice,
+		"swap_mode":               execution.SwapModeColdSwap,
+		"paused_reason":           execution.PauseReasonTimeSlice,
 		"frozen_memory_mb":        256,
 		"mode_b_checkpoint_image": "prismbench/trial-ckpt-tr_rm1:slice-2",
 		"harness_env":             map[string]any{"FOO": "bar"},
@@ -622,7 +622,7 @@ type flakyRetryRunner struct {
 	eventOrder   []string
 }
 
-func (r *flakyRetryRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domain.Trial, _ func(domain.TraceEvent)) (*TrialRunResult, error) {
+func (r *flakyRetryRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domain.Trial, _ *execution.TrialControl, _ func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
 	r.mu.Lock()
 	r.attempts[trial.ID]++
 	att := r.attempts[trial.ID]
@@ -646,7 +646,7 @@ func (r *flakyRetryRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *d
 	if att <= fb {
 		return nil, fmt.Errorf("simulated transient infra error on attempt %d", att)
 	}
-	return &TrialRunResult{
+	return &execution.TrialRunResult{
 		Reward: &domain.Reward{Passed: true, Score: 1, Status: "pass"},
 		Turns:  1,
 	}, nil

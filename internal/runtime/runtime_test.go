@@ -315,7 +315,7 @@ func TestDockerTrialRunnerOrchestrationAndTraceIngestion(t *testing.T) {
 	}
 
 	var emitted []domain.TraceEvent
-	res, err := runner.RunTrial(ctx, job, trial, func(ev domain.TraceEvent) {
+	res, err := runner.RunTrial(ctx, job, trial, nil, func(ev domain.TraceEvent) {
 		emitted = append(emitted, ev)
 	})
 	if err != nil {
@@ -532,7 +532,7 @@ func TestDockerTrialRunnerMultiSlotAndConfigFileMount(t *testing.T) {
 		},
 	}
 
-	if _, err := runner.RunTrial(ctx, &domain.Job{ID: "job_ms"}, trial, nil); err != nil {
+	if _, err := runner.RunTrial(ctx, &domain.Job{ID: "job_ms"}, trial, nil, nil); err != nil {
 		t.Fatalf("RunTrial: %v", err)
 	}
 
@@ -666,7 +666,7 @@ func TestDockerTrialRunnerModeBInjectHarnessAndCommitGrade(t *testing.T) {
 		},
 	}
 
-	res, err := runner.RunTrial(ctx, &domain.Job{ID: "job_mb"}, trial, nil)
+	res, err := runner.RunTrial(ctx, &domain.Job{ID: "job_mb"}, trial, nil, nil)
 	if err != nil {
 		t.Fatalf("RunTrial Mode B: %v", err)
 	}
@@ -898,7 +898,7 @@ func TestDockerTrialRunnerSingleModeLayerOnlyAndSubjectiveTask(t *testing.T) {
 		},
 	}
 
-	res, err := runner.RunTrial(ctx, &domain.Job{ID: "job_subj"}, trial, nil)
+	res, err := runner.RunTrial(ctx, &domain.Job{ID: "job_subj"}, trial, nil, nil)
 	if err != nil {
 		t.Fatalf("RunTrial subjective: %v", err)
 	}
@@ -992,7 +992,7 @@ func TestDockerTrialRunnerWallTimeoutZeroIsUnlimited(t *testing.T) {
 				domain.AssetKindNetProfile: "offline",
 			},
 		}
-		if _, err := runner.RunTrial(ctx, &domain.Job{ID: "job_wt"}, trial, nil); err != nil {
+		if _, err := runner.RunTrial(ctx, &domain.Job{ID: "job_wt"}, trial, nil, nil); err != nil {
 			t.Fatalf("RunTrial(%d): %v", wallTimeoutSec, err)
 		}
 		if !sawWait {
@@ -1274,7 +1274,7 @@ func TestDockerTrialRunnerMCPProjectionMultiHarnessAndToolDockBridge(t *testing.
 		Mounted: map[string][]string{
 			"mcp": {"tooldock-mcp", "filesystem-echo-stdio"},
 		},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatalf("RunTrial codex MCP: %v", err)
 	}
 
@@ -1335,7 +1335,7 @@ func TestDockerTrialRunnerMCPProjectionMultiHarnessAndToolDockBridge(t *testing.
 			domain.AssetKindNetProfile: "offline",
 			"mcp":                      "filesystem-echo-stdio",
 		},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatalf("RunTrial claude MCP: %v", err)
 	}
 	sawClaudeMCPMount := false
@@ -1374,7 +1374,7 @@ func TestDockerTrialRunnerMCPProjectionMultiHarnessAndToolDockBridge(t *testing.
 		Mounted: map[string][]string{
 			"mcp": {"filesystem-echo-stdio"},
 		},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatalf("RunTrial lancer MCP: %v", err)
 	}
 	lancerCfgBytes, err := os.ReadFile(filepath.Join(lancerTrialDir, "configs", "harness-model.conf"))

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/prismbench/prismbench/internal/api"
+	"github.com/prismbench/prismbench/internal/execution"
 	"github.com/prismbench/prismbench/internal/runtime"
 	"github.com/prismbench/prismbench/internal/store"
 )
@@ -79,7 +80,7 @@ func main() {
 	})
 
 	defaultMode := strings.ToLower(strings.TrimSpace(*defaultRunnerMode))
-	var defaultRunner api.TrialRunner = dryRunner
+	var defaultRunner execution.TrialRunner = dryRunner
 	if defaultMode == "docker" {
 		defaultRunner = dockerRunner
 	}

@@ -216,6 +216,17 @@ export type DisplayTrialStatus =
   | 'abandoned'
   | 'cancelled';
 
+export interface TrialRuntimeState {
+  pause_count?: number;
+  cold_swap_count?: number;
+  swap_mode?: 'cold_swap' | 'hot_freeze' | string;
+  paused_reason?: 'time_slice' | 'user_pause_job' | 'user_pause_trial' | string;
+  frozen_memory_mb?: number;
+  slice_started_at?: string;
+  mode_b_checkpoint_image?: string;
+  auto_retry_count?: number;
+}
+
 export interface Trial {
   id: string;
   job_id: string;
@@ -246,6 +257,7 @@ export interface Trial {
   started_at?: string | null;
   finished_at?: string | null;
   error?: string;
+  runtime?: TrialRuntimeState;
   extra?: Record<string, unknown>;
 }
 

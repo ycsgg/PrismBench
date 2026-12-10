@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/prismbench/prismbench/internal/api"
 	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/execution"
 	"github.com/prismbench/prismbench/internal/gateway"
 	"github.com/prismbench/prismbench/internal/runtime/benchdock"
 	"github.com/prismbench/prismbench/internal/runtime/contextdock"
@@ -72,7 +72,7 @@ type DockerTrialRunner struct {
 	onTrialCleanup      func(trialID string)
 }
 
-// NewDockerTrialRunner constructs a DockerTrialRunner implementing api.TrialRunner.
+// NewDockerTrialRunner constructs a DockerTrialRunner implementing execution.TrialRunner.
 func NewDockerTrialRunner(cfg DockerRunnerConfig) *DockerTrialRunner {
 	cli := cfg.Docker
 	if cli == nil {
@@ -140,15 +140,15 @@ func (r *DockerTrialRunner) ReapJob(ctx context.Context, jobID string) (*docker.
 	return r.docker.ReapManaged(ctx, filter)
 }
 
-// RunTrial implements api.TrialRunner using real Docker networks and containers.
+// RunTrial implements execution.TrialRunner using real Docker networks and containers.
 func (r *DockerTrialRunner) RunTrial(
 	ctx context.Context,
 	job *domain.Job,
 	trial *domain.Trial,
+	ctrl *execution.TrialControl,
 	emit func(domain.TraceEvent),
-) (*api.TrialRunResult, error) {
+) (*execution.TrialRunResult, error) {
 	startTime := time.Now()
-	ctrl := api.TrialControlFromContext(ctx)
 	isColdResume := ctrl != nil && ctrl.IsColdResume()
 	resumeCount := 0
 	if ctrl != nil {
@@ -242,8 +242,12 @@ func (r *DockerTrialRunner) RunTrial(
 	var tdCleanup func(context.Context) error
 	var composeStack *benchdock.ComposeStack
 	prevCheckpointImg := ""
-	if isColdResume && trial != nil && trial.Extra != nil {
-		prevCheckpointImg, _ = trial.Extra["mode_b_checkpoint_image"].(string)
+	if isColdResume && trial != nil {
+		if trial.Runtime != nil && trial.Runtime.ModeBCheckpointImage != "" {
+			prevCheckpointImg = trial.Runtime.ModeBCheckpointImage
+		} else if trial.Extra != nil {
+			prevCheckpointImg, _ = trial.Extra["mode_b_checkpoint_image"].(string)
+		}
 	}
 	keepCheckpointImg := ""
 
@@ -321,7 +325,7 @@ func (r *DockerTrialRunner) RunTrial(
 
 	if ctrl != nil && ctrl.PauseRequested() {
 		keepCheckpointImg = prevCheckpointImg
-		return nil, api.ErrTrialPreemptedPreLaunch
+		return nil, execution.ErrTrialPreemptedPreLaunch
 	}
 
 	// 5. Create internal:true trial network (kernel-level zero external route).
@@ -761,7 +765,7 @@ func (r *DockerTrialRunner) RunTrial(
 
 	if ctrl != nil && ctrl.PauseRequested() {
 		keepCheckpointImg = prevCheckpointImg
-		return nil, api.ErrTrialPreemptedPreLaunch
+		return nil, execution.ErrTrialPreemptedPreLaunch
 	}
 
 	if _, err := r.docker.RunDetached(ctx, docker.RunOptions{
@@ -930,12 +934,6 @@ func (r *DockerTrialRunner) RunTrial(
 					cCtx, cCancel := context.WithTimeout(context.Background(), 30*time.Second)
 					if cErr := r.docker.CommitContainer(cCtx, harnessName, ckptTag); cErr == nil {
 						keepCheckpointImg = ckptTag
-						if trial != nil {
-							if trial.Extra == nil {
-								trial.Extra = map[string]any{}
-							}
-							trial.Extra["mode_b_checkpoint_image"] = ckptTag
-						}
 					}
 					cCancel()
 				}
@@ -962,7 +960,7 @@ func (r *DockerTrialRunner) RunTrial(
 					if effectiveResources.MemoryMB > 0 {
 						memMB = effectiveResources.MemoryMB
 					} else {
-						hotFreezeErr = fmt.Errorf("%w: failed to measure container memory for hot-freeze: %v", api.ErrHotFreezeMemoryExceeded, memErr)
+						hotFreezeErr = fmt.Errorf("%w: failed to measure container memory for hot-freeze: %v", execution.ErrHotFreezeMemoryExceeded, memErr)
 						stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
 						_ = r.docker.StopContainer(stopCtx, harnessName, 2)
 						stopCancel()
@@ -1038,9 +1036,6 @@ func (r *DockerTrialRunner) RunTrial(
 	}
 
 doneWaiting:
-	if !preemptedColdSwap && trial != nil && trial.Extra != nil && prevCheckpointImg != "" {
-		trial.Extra["mode_b_checkpoint_image"] = ""
-	}
 	// Capture Harness logs (appending slice divider on cold-resume). In Mode A, remove Harness immediately BEFORE grading;
 	// in Mode B, CommitAndGrade commits the stopped container first, then removes it BEFORE grading!
 	logCtx, logCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1066,14 +1061,15 @@ doneWaiting:
 	if sliceDurationMS <= 0 {
 		sliceDurationMS = time.Since(startTime).Milliseconds()
 	}
-	res := &api.TrialRunResult{
-		DurationMS: sliceDurationMS,
+	res := &execution.TrialRunResult{
+		DurationMS:           sliceDurationMS,
+		ModeBCheckpointImage: keepCheckpointImg,
 	}
 
 	if preemptedColdSwap {
 		summary := telemetry.AnalyzeTrial(allEvents, nil)
 		applyTelemetrySummary(res, summary)
-		return res, api.ErrTrialPreempted
+		return res, execution.ErrTrialPreempted
 	}
 	if hotFreezeErr != nil {
 		summary := telemetry.AnalyzeTrial(allEvents, nil)
@@ -1335,7 +1331,7 @@ func (r *DockerTrialRunner) resolveAssets(ctx context.Context, trial *domain.Tri
 	return slotModels, slotModelIDs, harnessAsset, promptAssets, contextAssets, toolsetAssets, mcpAssets, netAsset, benchAsset, nil
 }
 
-func applyTelemetrySummary(res *api.TrialRunResult, s telemetry.Summary) {
+func applyTelemetrySummary(res *execution.TrialRunResult, s telemetry.Summary) {
 	res.Turns = s.Turns
 	res.InputTokens = s.InputTokens
 	res.OutputTokens = s.OutputTokens

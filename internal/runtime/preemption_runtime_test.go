@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/prismbench/prismbench/internal/api"
 	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/execution"
 	"github.com/prismbench/prismbench/internal/gateway"
 	"github.com/prismbench/prismbench/internal/runtime/docker"
 	"github.com/prismbench/prismbench/internal/store"
@@ -216,10 +216,10 @@ func TestDockerTrialRunnerColdSwapAndResumeHint(t *testing.T) {
 	runner, mockExec, job, trial, trialDir := setupRuntimePreemptionEnv(t, true, true)
 
 	// --- Slice 1: Pause requested mid-run -> clean Cold-Swap ---
-	ctrl1 := api.NewTrialControl(0, 8, nil, nil, nil, nil)
+	ctrl1 := execution.NewTrialControl(0, 8, nil, nil, nil, nil)
 	done1 := make(chan error, 1)
 	go func() {
-		_, err := runner.RunTrial(api.WithTrialControl(context.Background(), ctrl1), job, trial, nil)
+		_, err := runner.RunTrial(context.Background(), job, trial, ctrl1, nil)
 		done1 <- err
 	}()
 
@@ -237,11 +237,11 @@ func TestDockerTrialRunnerColdSwapAndResumeHint(t *testing.T) {
 	llmLog := filepath.Join(trialDir, "logs", "llm_trace.jsonl")
 	_ = os.WriteFile(llmLog, []byte(`{"seq":1,"stream":"llm","turn":1,"input_tokens":500,"output_tokens":50}`+"\n"), 0o644)
 
-	ctrl1.RequestPause(api.PauseReasonTimeSlice)
+	ctrl1.RequestPause(execution.PauseReasonTimeSlice)
 
 	select {
 	case err := <-done1:
-		if !errors.Is(err, api.ErrTrialPreempted) {
+		if !errors.Is(err, execution.ErrTrialPreempted) {
 			t.Fatalf("expected ErrTrialPreempted from slice 1, got %v", err)
 		}
 	case <-time.After(5 * time.Second):
@@ -267,10 +267,10 @@ func TestDockerTrialRunnerColdSwapAndResumeHint(t *testing.T) {
 	trial.DurationMS = 25000
 
 	var emittedSlice2 []domain.TraceEvent
-	ctrl2 := api.NewTrialControl(1, 8, nil, nil, nil, nil)
+	ctrl2 := execution.NewTrialControl(1, 8, nil, nil, nil, nil)
 	done2 := make(chan error, 1)
 	go func() {
-		_, err := runner.RunTrial(api.WithTrialControl(context.Background(), ctrl2), job, trial, func(ev domain.TraceEvent) {
+		_, err := runner.RunTrial(context.Background(), job, trial, ctrl2, func(ev domain.TraceEvent) {
 			emittedSlice2 = append(emittedSlice2, ev)
 		})
 		done2 <- err
@@ -324,20 +324,20 @@ func TestDockerTrialRunnerHotFreezeFallbackAndMemoryLimit(t *testing.T) {
 		runner, mockExec, job, trial, _ := setupRuntimePreemptionEnv(t, false, false)
 		mockExec.statsMemLine = "120MiB / 8GiB\n30MiB / 8GiB\n"
 
-		tracker := api.NewFrozenMemoryTracker(500)
+		tracker := execution.NewFrozenMemoryTracker(500)
 		frozenCh := make(chan int, 1)
-		ctrl := api.NewTrialControl(0, 5, tracker.TryReserve, tracker.Release, func(_ string, memMB int) {
+		ctrl := execution.NewTrialControl(0, 5, tracker.TryReserve, tracker.Release, func(_ string, memMB int) {
 			frozenCh <- memMB
 		}, nil)
 
 		done := make(chan error, 1)
 		go func() {
-			_, err := runner.RunTrial(api.WithTrialControl(context.Background(), ctrl), job, trial, nil)
+			_, err := runner.RunTrial(context.Background(), job, trial, ctrl, nil)
 			done <- err
 		}()
 
 		<-mockExec.waitStarted
-		ctrl.RequestPause(api.PauseReasonTimeSlice)
+		ctrl.RequestPause(execution.PauseReasonTimeSlice)
 
 		select {
 		case mem := <-frozenCh:
@@ -379,20 +379,20 @@ func TestDockerTrialRunnerHotFreezeFallbackAndMemoryLimit(t *testing.T) {
 		runner, mockExec, job, trial, _ := setupRuntimePreemptionEnv(t, false, false)
 		mockExec.statsMemLine = "450MiB / 8GiB\n"
 
-		tracker := api.NewFrozenMemoryTracker(300) // 450 > 300 -> must abort & fail!
-		ctrl := api.NewTrialControl(0, 5, tracker.TryReserve, tracker.Release, nil, nil)
+		tracker := execution.NewFrozenMemoryTracker(300) // 450 > 300 -> must abort & fail!
+		ctrl := execution.NewTrialControl(0, 5, tracker.TryReserve, tracker.Release, nil, nil)
 
 		done := make(chan error, 1)
 		go func() {
-			_, err := runner.RunTrial(api.WithTrialControl(context.Background(), ctrl), job, trial, nil)
+			_, err := runner.RunTrial(context.Background(), job, trial, ctrl, nil)
 			done <- err
 		}()
 
 		<-mockExec.waitStarted
-		ctrl.RequestPause(api.PauseReasonTimeSlice)
+		ctrl.RequestPause(execution.PauseReasonTimeSlice)
 
 		err := <-done
-		if !errors.Is(err, api.ErrHotFreezeMemoryExceeded) {
+		if !errors.Is(err, execution.ErrHotFreezeMemoryExceeded) {
 			t.Fatalf("expected ErrHotFreezeMemoryExceeded, got %v", err)
 		}
 		for _, c := range mockExec.recorded() {

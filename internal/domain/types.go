@@ -1,6 +1,23 @@
 package domain
 
-import "time"
+import (
+	"strings"
+	"time"
+)
+
+// InferClientProtocol infers the canonical wire protocol ("anthropic_messages",
+// "openai_responses", or "openai_chat") from a model ID, provider name, or harness hint.
+func InferClientProtocol(hint string) string {
+	lower := strings.ToLower(strings.TrimSpace(hint))
+	switch {
+	case lower == "anthropic" || strings.Contains(lower, "anthropic") || strings.Contains(lower, "claude"):
+		return "anthropic_messages"
+	case strings.Contains(lower, "codex") || lower == "responses" || lower == "openai_responses":
+		return "openai_responses"
+	default:
+		return "openai_chat"
+	}
+}
 
 // Well-known initial asset kinds representing the 7 orthogonal PrismBench docks.
 // Asset.Kind is intentionally an open string so future dimensions can be introduced
@@ -324,39 +341,79 @@ type Reward struct {
 	Extra          map[string]any     `json:"extra,omitempty"`
 }
 
+// TrialRuntimeState holds typed execution-control metadata for a Trial
+// (preemption, cold-swap/hot-freeze, time-slicing, Mode B checkpoints, auto-retry).
+type TrialRuntimeState struct {
+	PauseCount           int    `json:"pause_count,omitempty"`
+	ColdSwapCount        int    `json:"cold_swap_count,omitempty"`
+	SwapMode             string `json:"swap_mode,omitempty"`              // "cold_swap" | "hot_freeze"
+	PausedReason         string `json:"paused_reason,omitempty"`          // "time_slice" | "user_pause_job" | "user_pause_trial"
+	FrozenMemoryMB       int    `json:"frozen_memory_mb,omitempty"`
+	SliceStartedAt       string `json:"slice_started_at,omitempty"`       // RFC3339Nano
+	ModeBCheckpointImage string `json:"mode_b_checkpoint_image,omitempty"`
+	AutoRetryCount       int    `json:"auto_retry_count,omitempty"`
+}
+
+// IsZero reports whether all runtime state fields are unset/zero.
+func (s *TrialRuntimeState) IsZero() bool {
+	if s == nil {
+		return true
+	}
+	return s.PauseCount == 0 &&
+		s.ColdSwapCount == 0 &&
+		s.SwapMode == "" &&
+		s.PausedReason == "" &&
+		s.FrozenMemoryMB == 0 &&
+		s.SliceStartedAt == "" &&
+		s.ModeBCheckpointImage == "" &&
+		s.AutoRetryCount == 0
+}
+
 // Trial is the runtime state and aggregated telemetry of a single matrix cell execution.
 type Trial struct {
-	ID                  string            `json:"id"`
-	JobID               string            `json:"job_id"`
-	LockTrialID         string            `json:"lock_trial_id,omitempty"`
-	GroupKey            string            `json:"group_key"`
-	RepeatIndex         int               `json:"repeat_index"`
+	ID                  string              `json:"id"`
+	JobID               string              `json:"job_id"`
+	LockTrialID         string              `json:"lock_trial_id,omitempty"`
+	GroupKey            string              `json:"group_key"`
+	RepeatIndex         int                 `json:"repeat_index"`
 	Status              string              `json:"status"`
 	Axes                map[string]string   `json:"axes"`
 	Mounted             map[string][]string `json:"mounted,omitempty"`
 	ModelSlots          map[string]string   `json:"model_slots,omitempty"`
 	ResolvedDigests     map[string]string   `json:"resolved_digests,omitempty"`
-	Budget              BudgetPolicy      `json:"budget,omitempty"`
-	Resources           ResourceLimits    `json:"resources,omitempty"`
-	Reward              *Reward           `json:"reward,omitempty"`
-	Turns               int               `json:"turns"`
-	InputTokens         int               `json:"input_tokens"`
-	OutputTokens        int               `json:"output_tokens"`
-	CachedTokens        int               `json:"cached_tokens"`
-	CostNative          float64           `json:"cost_native"`
-	Currency            string            `json:"currency,omitempty"`
-	CostUSD             float64           `json:"cost_usd,omitempty"`
-	DurationMS          int64             `json:"duration_ms"`
-	AvgTTFTMS           float64           `json:"avg_ttft_ms,omitempty"`
-	TPS                 float64           `json:"tps,omitempty"`
-	ToolCalls           int               `json:"tool_calls"`
-	NetRequests         int               `json:"net_requests"`
-	PostSearchAbandoned bool              `json:"post_search_abandoned"`
-	ArtifactDir         string            `json:"artifact_dir,omitempty"`
-	StartedAt           *time.Time        `json:"started_at,omitempty"`
-	FinishedAt          *time.Time        `json:"finished_at,omitempty"`
-	Error               string            `json:"error,omitempty"`
-	Extra               map[string]any    `json:"extra,omitempty"`
+	Budget              BudgetPolicy        `json:"budget,omitempty"`
+	Resources           ResourceLimits      `json:"resources,omitempty"`
+	Reward              *Reward             `json:"reward,omitempty"`
+	Turns               int                 `json:"turns"`
+	InputTokens         int                 `json:"input_tokens"`
+	OutputTokens        int                 `json:"output_tokens"`
+	CachedTokens        int                 `json:"cached_tokens"`
+	CostNative          float64             `json:"cost_native"`
+	Currency            string              `json:"currency,omitempty"`
+	CostUSD             float64             `json:"cost_usd,omitempty"`
+	DurationMS          int64               `json:"duration_ms"`
+	AvgTTFTMS           float64             `json:"avg_ttft_ms,omitempty"`
+	TPS                 float64             `json:"tps,omitempty"`
+	ToolCalls           int                 `json:"tool_calls"`
+	NetRequests         int                 `json:"net_requests"`
+	PostSearchAbandoned bool                `json:"post_search_abandoned"`
+	ArtifactDir         string              `json:"artifact_dir,omitempty"`
+	StartedAt           *time.Time          `json:"started_at,omitempty"`
+	FinishedAt          *time.Time          `json:"finished_at,omitempty"`
+	Error               string              `json:"error,omitempty"`
+	Runtime             *TrialRuntimeState  `json:"runtime,omitempty"`
+	Extra               map[string]any      `json:"extra,omitempty"`
+}
+
+// EnsureRuntime lazily allocates and returns t.Runtime.
+func (t *Trial) EnsureRuntime() *TrialRuntimeState {
+	if t == nil {
+		return nil
+	}
+	if t.Runtime == nil {
+		t.Runtime = &TrialRuntimeState{}
+	}
+	return t.Runtime
 }
 
 // Telemetry stream identifiers.

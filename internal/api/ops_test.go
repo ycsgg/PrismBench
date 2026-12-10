@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/execution"
 	"github.com/prismbench/prismbench/internal/store"
 )
 
@@ -22,11 +23,11 @@ type controllableTrialRunner struct {
 	runCount map[string]int
 	started  map[string]chan struct{}
 	release  map[string]chan struct{}
-	handler  func(ctx context.Context, trial *domain.Trial, attempt int, emit func(domain.TraceEvent)) (*TrialRunResult, error)
+	handler  func(ctx context.Context, trial *domain.Trial, attempt int, emit func(domain.TraceEvent)) (*execution.TrialRunResult, error)
 }
 
 func newControllableTrialRunner(
-	handler func(ctx context.Context, trial *domain.Trial, attempt int, emit func(domain.TraceEvent)) (*TrialRunResult, error),
+	handler func(ctx context.Context, trial *domain.Trial, attempt int, emit func(domain.TraceEvent)) (*execution.TrialRunResult, error),
 ) *controllableTrialRunner {
 	return &controllableTrialRunner{
 		runCount: make(map[string]int),
@@ -36,7 +37,7 @@ func newControllableTrialRunner(
 	}
 }
 
-func (r *controllableTrialRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domain.Trial, emit func(domain.TraceEvent)) (*TrialRunResult, error) {
+func (r *controllableTrialRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domain.Trial, _ *execution.TrialControl, emit func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
 	r.mu.Lock()
 	r.runCount[trial.ID]++
 	attempt := r.runCount[trial.ID]
@@ -61,7 +62,7 @@ func (r *controllableTrialRunner) RunTrial(ctx context.Context, _ *domain.Job, t
 	if r.handler != nil {
 		return r.handler(ctx, trial, attempt, emit)
 	}
-	return &TrialRunResult{
+	return &execution.TrialRunResult{
 		Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
 		Turns:        2,
 		InputTokens:  1000,
@@ -79,7 +80,7 @@ func (r *controllableTrialRunner) count(trialID string) int {
 	return r.runCount[trialID]
 }
 
-func newOpsTestServer(t *testing.T, workspaceDir string, runner TrialRunner) (*Server, *Scheduler, *store.Store, *store.ArtifactStore, func()) {
+func newOpsTestServer(t *testing.T, workspaceDir string, runner execution.TrialRunner) (*Server, *Scheduler, *store.Store, *store.ArtifactStore, func()) {
 	t.Helper()
 	dir := t.TempDir()
 	st, err := store.OpenSQLite(filepath.Join(dir, "test.db"))
@@ -147,11 +148,11 @@ func TestCancelSingleTrialLeavesSiblingsRunning(t *testing.T) {
 	gate := make(chan struct{})
 	startedCh := make(chan string, 3)
 
-	runner := newControllableTrialRunner(func(ctx context.Context, trial *domain.Trial, _ int, _ func(domain.TraceEvent)) (*TrialRunResult, error) {
+	runner := newControllableTrialRunner(func(ctx context.Context, trial *domain.Trial, _ int, _ func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
 		startedCh <- trial.ID
 		select {
 		case <-gate:
-			return &TrialRunResult{
+			return &execution.TrialRunResult{
 				Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
 				Turns:        2,
 				InputTokens:  500,
@@ -254,7 +255,7 @@ func TestRetryFailedTrialsPreservesPassedAndRerunsFailures(t *testing.T) {
 	blockCh := make(chan struct{})
 	firstStart := make(chan struct{}, 3)
 
-	runner := newControllableTrialRunner(func(ctx context.Context, trial *domain.Trial, attempt int, _ func(domain.TraceEvent)) (*TrialRunResult, error) {
+	runner := newControllableTrialRunner(func(ctx context.Context, trial *domain.Trial, attempt int, _ func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
 		bench := trial.Axes[domain.AssetKindBenchmark]
 		if attempt == 1 {
 			firstStart <- struct{}{}
@@ -266,7 +267,7 @@ func TestRetryFailedTrialsPreservesPassedAndRerunsFailures(t *testing.T) {
 		}
 		switch bench {
 		case "task-pass":
-			return &TrialRunResult{
+			return &execution.TrialRunResult{
 				Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
 				Turns:        3,
 				InputTokens:  1200,
@@ -280,7 +281,7 @@ func TestRetryFailedTrialsPreservesPassedAndRerunsFailures(t *testing.T) {
 			if attempt == 1 {
 				return nil, errors.New("transient docker error")
 			}
-			return &TrialRunResult{
+			return &execution.TrialRunResult{
 				Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
 				Turns:        4,
 				InputTokens:  1500,
@@ -292,7 +293,7 @@ func TestRetryFailedTrialsPreservesPassedAndRerunsFailures(t *testing.T) {
 			}, nil
 		case "task-timeout":
 			if attempt == 1 {
-				return &TrialRunResult{
+				return &execution.TrialRunResult{
 					Reward:       &domain.Reward{Passed: false, Score: 0.0, Status: "timeout", GradedAt: time.Now().UTC()},
 					Turns:        10,
 					InputTokens:  5000,
@@ -303,7 +304,7 @@ func TestRetryFailedTrialsPreservesPassedAndRerunsFailures(t *testing.T) {
 					DurationMS:   500,
 				}, nil
 			}
-			return &TrialRunResult{
+			return &execution.TrialRunResult{
 				Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
 				Turns:        2,
 				InputTokens:  900,
@@ -421,7 +422,7 @@ func TestRetryFailedTrialsPreservesPassedAndRerunsFailures(t *testing.T) {
 
 func TestDeleteJobConflictForceAndCascadeCleanup(t *testing.T) {
 	started := make(chan struct{}, 2)
-	runner := newControllableTrialRunner(func(ctx context.Context, _ *domain.Trial, _ int, _ func(domain.TraceEvent)) (*TrialRunResult, error) {
+	runner := newControllableTrialRunner(func(ctx context.Context, _ *domain.Trial, _ int, _ func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
 		started <- struct{}{}
 		<-ctx.Done()
 		return nil, ctx.Err()

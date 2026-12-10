@@ -13,35 +13,10 @@ import (
 	"time"
 
 	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/execution"
 	"github.com/prismbench/prismbench/internal/store"
 	"github.com/prismbench/prismbench/internal/telemetry"
 )
-
-// TrialRunResult summarizes the outcome of executing and grading a single Trial.
-type TrialRunResult struct {
-	Reward              *domain.Reward
-	Turns               int
-	InputTokens         int
-	OutputTokens        int
-	CachedTokens        int
-	CostNative          float64
-	Currency            string
-	CostUSD             float64
-	DurationMS          int64
-	AvgTTFTMS           float64
-	TPS                 float64
-	ToolCalls           int
-	NetRequests         int
-	PostSearchAbandoned bool
-	Deliverables        []domain.Deliverable
-}
-
-// TrialRunner is the minimal pluggable execution seam for PrismBench.
-// Phase 0 ships with DryRunRunner; Phase 1+ swaps in a Docker + ToolDock + ModelGateway runner
-// without modifying the Scheduler, Store, or HTTP API.
-type TrialRunner interface {
-	RunTrial(ctx context.Context, job *domain.Job, trial *domain.Trial, emit func(domain.TraceEvent)) (*TrialRunResult, error)
-}
 
 // Scheduler coordinates concurrent Trial execution, round-robin time-slicing,
 // cooperative cold-swap / hot-freeze pause-resume, cancellation, persistence, and SSE broadcasting.
@@ -49,7 +24,7 @@ type Scheduler struct {
 	store     *store.Store
 	artifacts *store.ArtifactStore
 	bus       *EventBus
-	runners   map[string]TrialRunner
+	runners   map[string]execution.TrialRunner
 	defaultOp string
 
 	mu           sync.Mutex
@@ -63,29 +38,30 @@ type Scheduler struct {
 
 type scheduledTrial struct {
 	trial         domain.Trial
-	hotFrozenCtrl *TrialControl // non-nil when trial is hot-frozen in-place and awaiting unpause
+	hotFrozenCtrl *execution.TrialControl // non-nil when trial is hot-frozen in-place and awaiting unpause
 }
 
 type runningTrialEntry struct {
 	trial          *domain.Trial
-	ctrl           *TrialControl
+	ctrl           *execution.TrialControl
 	sliceStartedAt time.Time
 }
 
 type jobRuntimeState struct {
-	mu               sync.Mutex
-	cond             *sync.Cond
-	jobID            string
-	jobPaused        bool
-	userPausedTrials map[string]bool
-	cancelledTrials  map[string]bool
-	pendingQueue     []*scheduledTrial
-	pausedQueue      []*scheduledTrial
-	running          map[string]*runningTrialEntry
-	activeSlots      int
-	inFlight         int
-	remaining        int
-	frozenMem        *FrozenMemoryTracker
+	mu                sync.Mutex
+	cond              *sync.Cond
+	jobID             string
+	jobPaused         bool
+	reportedAllPaused bool
+	userPausedTrials  map[string]bool
+	cancelledTrials   map[string]bool
+	pendingQueue      []*scheduledTrial
+	pausedQueue       []*scheduledTrial
+	running           map[string]*runningTrialEntry
+	activeSlots       int
+	inFlight          int
+	remaining         int
+	frozenMem         *execution.FrozenMemoryTracker
 }
 
 func newJobRuntimeState(jobID string, trials []domain.Trial, maxPausedMemMB int) *jobRuntimeState {
@@ -96,7 +72,7 @@ func newJobRuntimeState(jobID string, trials []domain.Trial, maxPausedMemMB int)
 		pendingQueue:     make([]*scheduledTrial, 0, len(trials)),
 		running:          make(map[string]*runningTrialEntry),
 		remaining:        len(trials),
-		frozenMem:        NewFrozenMemoryTracker(maxPausedMemMB),
+		frozenMem:        execution.NewFrozenMemoryTracker(maxPausedMemMB),
 	}
 	st.cond = sync.NewCond(&st.mu)
 	for i := range trials {
@@ -107,8 +83,8 @@ func newJobRuntimeState(jobID string, trials []domain.Trial, maxPausedMemMB int)
 }
 
 // NewScheduler constructs a Scheduler with a default TrialRunner (typically DryRunRunner in Phase 0).
-func NewScheduler(st *store.Store, art *store.ArtifactStore, bus *EventBus, defaultRunner TrialRunner) *Scheduler {
-	runners := map[string]TrialRunner{}
+func NewScheduler(st *store.Store, art *store.ArtifactStore, bus *EventBus, defaultRunner execution.TrialRunner) *Scheduler {
+	runners := map[string]execution.TrialRunner{}
 	if defaultRunner != nil {
 		runners["dry_run"] = defaultRunner
 	}
@@ -127,7 +103,7 @@ func NewScheduler(st *store.Store, art *store.ArtifactStore, bus *EventBus, defa
 }
 
 // RegisterRunner registers a named runner mode (e.g. "dry_run", "docker", "tooldock").
-func (s *Scheduler) RegisterRunner(mode string, runner TrialRunner) {
+func (s *Scheduler) RegisterRunner(mode string, runner execution.TrialRunner) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.runners[mode] = runner
@@ -234,6 +210,7 @@ func (s *Scheduler) CancelTrial(ctx context.Context, trialID string) (*domain.Tr
 	removedQueued := false
 	if jState != nil {
 		jState.mu.Lock()
+		jState.reportedAllPaused = false
 		jState.cancelledTrials[trialID] = true
 		delete(jState.userPausedTrials, trialID)
 		// If the trial is queued (not running and not hot-frozen in a goroutine), remove it right here.
@@ -286,8 +263,9 @@ func (s *Scheduler) PauseJob(ctx context.Context, jobID string) (*domain.Job, er
 
 	jState.mu.Lock()
 	jState.jobPaused = true
+	jState.reportedAllPaused = false
 	for _, entry := range jState.running {
-		entry.ctrl.RequestPause(PauseReasonUserJob)
+		entry.ctrl.RequestPause(execution.PauseReasonUserJob)
 	}
 	jState.cond.Broadcast()
 	jState.mu.Unlock()
@@ -317,6 +295,7 @@ func (s *Scheduler) ResumeJob(ctx context.Context, jobID string) (*domain.Job, e
 
 	jState.mu.Lock()
 	jState.jobPaused = false
+	jState.reportedAllPaused = false
 	for k := range jState.userPausedTrials {
 		delete(jState.userPausedTrials, k)
 	}
@@ -359,12 +338,12 @@ func (s *Scheduler) PauseTrial(ctx context.Context, trialID string) (*domain.Tri
 	jState.mu.Lock()
 	jState.userPausedTrials[trialID] = true
 	if entry, isRunning := jState.running[trialID]; isRunning {
-		entry.ctrl.RequestPause(PauseReasonUserTrial)
+		entry.ctrl.RequestPause(execution.PauseReasonUserTrial)
 	} else if item, ok := removeScheduledByID(&jState.pendingQueue, trialID); ok {
 		item.trial.Status = domain.StatusPaused
 		existingMem := trialExtraInt(&item.trial, "frozen_memory_mb")
 		existingSwap := trialExtraString(&item.trial, "swap_mode")
-		setTrialPauseMeta(&item.trial, PauseReasonUserTrial, existingSwap, existingMem, false)
+		setTrialPauseMeta(&item.trial, execution.PauseReasonUserTrial, existingSwap, existingMem, false)
 		jState.pausedQueue = append(jState.pausedQueue, item)
 		cp := cloneTrialSnapshot(&item.trial)
 		queuedSnap = &cp
@@ -400,6 +379,7 @@ func (s *Scheduler) ResumeTrial(ctx context.Context, trialID string) (*domain.Tr
 		return nil, fmt.Errorf("job %q is paused; resume the job first", trial.JobID)
 	}
 	delete(jState.userPausedTrials, trialID)
+	jState.reportedAllPaused = false
 	if item, ok := removeScheduledByID(&jState.pausedQueue, trialID); ok {
 		jState.pendingQueue = append([]*scheduledTrial{item}, jState.pendingQueue...)
 	}
@@ -520,6 +500,10 @@ func cloneTrialSnapshot(tr *domain.Trial) domain.Trial {
 		return domain.Trial{}
 	}
 	snap := *tr
+	if tr.Runtime != nil {
+		rtCopy := *tr.Runtime
+		snap.Runtime = &rtCopy
+	}
 	if tr.Extra != nil {
 		cp := make(map[string]any, len(tr.Extra))
 		for k, v := range tr.Extra {
@@ -545,7 +529,7 @@ func (s *Scheduler) executeJob(
 	jState *jobRuntimeState,
 	trialCtxs map[string]context.Context,
 	trialCancels map[string]context.CancelFunc,
-	runner TrialRunner,
+	runner execution.TrialRunner,
 ) {
 	bg := context.Background()
 	now := time.Now().UTC()
@@ -668,7 +652,7 @@ func (s *Scheduler) executeJob(
 						nowTick := time.Now()
 						for _, entry := range jState.running {
 							if !entry.ctrl.PauseRequested() && nowTick.Sub(entry.sliceStartedAt) >= timeSlice {
-								entry.ctrl.RequestPause(PauseReasonTimeSlice)
+								entry.ctrl.RequestPause(execution.PauseReasonTimeSlice)
 							}
 						}
 					}
@@ -759,6 +743,7 @@ func (s *Scheduler) executeJob(
 					}
 					if len(requeued) > 0 {
 						jState.mu.Lock()
+						jState.reportedAllPaused = false
 						isPaused := jState.jobPaused
 						for _, item := range requeued {
 							delete(jState.cancelledTrials, item.trial.ID)
@@ -836,8 +821,8 @@ func (s *Scheduler) executeJob(
 			var hotFreezeStartedAt time.Time
 			var totalHotFrozenDur time.Duration
 			resumeCount := trialColdSwapCount(trialPtr)
-			var ctrl *TrialControl
-			ctrl = NewTrialControl(
+			var ctrl *execution.TrialControl
+			ctrl = execution.NewTrialControl(
 				resumeCount,
 				graceSec,
 				jState.frozenMem.TryReserve,
@@ -847,12 +832,13 @@ func (s *Scheduler) executeJob(
 					trialMu.Lock()
 					hotFreezeStartedAt = time.Now()
 					trialPtr.Status = domain.StatusPaused
-					setTrialPauseMeta(trialPtr, reason, SwapModeHotFreeze, memMB, true)
+					setTrialPauseMeta(trialPtr, reason, execution.SwapModeHotFreeze, memMB, true)
 					delete(trialPtr.Extra, "slice_started_at")
 					snap := cloneTrialSnapshot(trialPtr)
 					trialMu.Unlock()
 
 					jState.mu.Lock()
+					jState.reportedAllPaused = false
 					if _, ok := jState.running[tid]; ok {
 						delete(jState.running, tid)
 						jState.activeSlots--
@@ -908,11 +894,12 @@ func (s *Scheduler) executeJob(
 			dispatchedAny = true
 
 			trialWG.Add(1)
-			go func(tr *domain.Trial, trMu *sync.Mutex, tCtx context.Context, tCancel context.CancelFunc, ctrl *TrialControl) {
+			go func(tr *domain.Trial, trMu *sync.Mutex, tCtx context.Context, tCancel context.CancelFunc, ctrl *execution.TrialControl) {
 				defer trialWG.Done()
-				preempted := s.runSingleTrial(WithTrialControl(tCtx, ctrl), job, tr, trMu, &totalHotFrozenDur, ctrl, runner, checkJobBudget)
+				preempted := s.runSingleTrial(tCtx, job, tr, trMu, &totalHotFrozenDur, ctrl, runner, checkJobBudget)
 
 				jState.mu.Lock()
+				jState.reportedAllPaused = false
 				jState.inFlight--
 				if _, ok := jState.running[tr.ID]; ok {
 					delete(jState.running, tr.ID)
@@ -949,20 +936,24 @@ func (s *Scheduler) executeJob(
 		}
 
 		if dispatchedAny {
+			jState.reportedAllPaused = false
 			jState.mu.Unlock()
 			continue
 		}
 
 		// If no trials are running or runnable, and only individually-paused trials remain,
-		// surface paused status on the job while waiting for ResumeTrial / ResumeJob / CancelJob.
+		// surface paused status on the job once, then sleep on cond.Wait() until ResumeTrial / ResumeJob / CancelJob.
 		if !jState.jobPaused && jState.activeSlots == 0 && len(jState.pendingQueue) == 0 && len(jState.pausedQueue) > 0 && ctx.Err() == nil {
-			jState.mu.Unlock()
-			if updated, changed, err := s.store.SetJobStatusIfIn(bg, job.ID, domain.StatusPaused, domain.StatusRunning); err == nil && changed && updated != nil {
-				s.bus.Publish(job.ID, "job.updated", *updated)
+			if !jState.reportedAllPaused {
+				jState.reportedAllPaused = true
+				jState.mu.Unlock()
+				if updated, changed, err := s.store.SetJobStatusIfIn(bg, job.ID, domain.StatusPaused, domain.StatusRunning); err == nil && changed && updated != nil {
+					s.bus.Publish(job.ID, "job.updated", *updated)
+				}
+				// Re-evaluate predicates from the top of the loop so a concurrent ResumeTrial/ResumeJob
+				// during the DB update can never cause a lost wakeup!
+				continue
 			}
-			// Re-evaluate predicates from the top of the loop so a concurrent ResumeTrial/ResumeJob
-			// during the DB update can never cause a lost wakeup!
-			continue
 		}
 
 		if jState.remaining > 0 && ctx.Err() == nil {
@@ -1012,7 +1003,7 @@ func (s *Scheduler) markTrialCancelled(ctx context.Context, jobID string, trial 
 
 // runSingleTrial executes one trial attempt (either fresh or cold-resumed).
 // Returns true iff the trial was cleanly preempted (StatusPaused) and should be re-queued.
-func (s *Scheduler) runSingleTrial(ctx context.Context, job *domain.Job, trial *domain.Trial, liveMu *sync.Mutex, totalHotFrozenDur *time.Duration, ctrl *TrialControl, runner TrialRunner, onSummary func(*domain.Job)) bool {
+func (s *Scheduler) runSingleTrial(ctx context.Context, job *domain.Job, trial *domain.Trial, liveMu *sync.Mutex, totalHotFrozenDur *time.Duration, ctrl *execution.TrialControl, runner execution.TrialRunner, onSummary func(*domain.Job)) bool {
 	bg := context.Background()
 	sliceStart := time.Now().UTC()
 
@@ -1144,36 +1135,38 @@ func (s *Scheduler) runSingleTrial(ctx context.Context, job *domain.Job, trial *
 
 	// Pass an immutable snapshot of initial trial state into RunTrial so RunTrial never races with emit().
 	runTrialArg := startSnap
-	res, err := runner.RunTrial(ctx, job, &runTrialArg, emit)
+	res, err := runner.RunTrial(ctx, job, &runTrialArg, ctrl, emit)
 	if ctrl != nil {
 		ctrl.ReleaseHotFreeze()
 	}
 
-	// Propagate any Mode B checkpoint image recorded by RunTrial on runTrialArg.Extra.
-	if runTrialArg.Extra != nil {
-		if ckpt, ok := runTrialArg.Extra["mode_b_checkpoint_image"].(string); ok {
-			liveMu.Lock()
-			if trial.Extra == nil {
-				trial.Extra = map[string]any{}
-			}
-			if ckpt == "" {
-				delete(trial.Extra, "mode_b_checkpoint_image")
-			} else {
-				trial.Extra["mode_b_checkpoint_image"] = ckpt
-			}
-			liveMu.Unlock()
+	// Propagate any Mode B checkpoint image returned explicitly by RunTrial.
+	if res != nil && res.ModeBCheckpointImage != "" {
+		liveMu.Lock()
+		if trial.Extra == nil {
+			trial.Extra = map[string]any{}
 		}
+		trial.Extra["mode_b_checkpoint_image"] = res.ModeBCheckpointImage
+		trial.EnsureRuntime().ModeBCheckpointImage = res.ModeBCheckpointImage
+		liveMu.Unlock()
+	} else if !errors.Is(err, execution.ErrTrialPreempted) && !errors.Is(err, execution.ErrTrialPreemptedPreLaunch) {
+		liveMu.Lock()
+		delete(trial.Extra, "mode_b_checkpoint_image")
+		if trial.Runtime != nil {
+			trial.Runtime.ModeBCheckpointImage = ""
+		}
+		liveMu.Unlock()
 	}
 
 	// Handle clean Pre-Launch Preemption (paused during image/compose startup before Harness ran:
 	// do NOT increment cold_swap_count so next slice does a normal initial launch!).
-	if errors.Is(err, ErrTrialPreemptedPreLaunch) && ctx.Err() == nil {
+	if errors.Is(err, execution.ErrTrialPreemptedPreLaunch) && ctx.Err() == nil {
 		liveMu.Lock()
 		trial.Status = domain.StatusPaused
 		trial.FinishedAt = nil
 		trial.Error = ""
 		delete(trial.Extra, "slice_started_at")
-		reason := PauseReasonTimeSlice
+		reason := execution.PauseReasonTimeSlice
 		if ctrl != nil && ctrl.PauseReason() != "" {
 			reason = ctrl.PauseReason()
 		}
@@ -1187,7 +1180,7 @@ func (s *Scheduler) runSingleTrial(ctx context.Context, job *domain.Job, trial *
 	}
 
 	// Handle clean Cold-Swap Preemption (containers torn down, /workspace & harness-state preserved)
-	if errors.Is(err, ErrTrialPreempted) && ctx.Err() == nil {
+	if errors.Is(err, execution.ErrTrialPreempted) && ctx.Err() == nil {
 		liveMu.Lock()
 		trial.Status = domain.StatusPaused
 		trial.FinishedAt = nil
@@ -1231,11 +1224,11 @@ func (s *Scheduler) runSingleTrial(ctx context.Context, job *domain.Job, trial *
 				trial.NetRequests = res.NetRequests
 			}
 		}
-		reason := PauseReasonTimeSlice
+		reason := execution.PauseReasonTimeSlice
 		if ctrl != nil && ctrl.PauseReason() != "" {
 			reason = ctrl.PauseReason()
 		}
-		setTrialPauseMeta(trial, reason, SwapModeColdSwap, 0, true)
+		setTrialPauseMeta(trial, reason, execution.SwapModeColdSwap, 0, true)
 		trial.Extra["cold_swap_count"] = trialColdSwapCount(trial) + 1
 		snap := cloneTrialSnapshot(trial)
 		liveMu.Unlock()
@@ -1370,7 +1363,7 @@ func NewDryRunRunner(stepDelay time.Duration) *DryRunRunner {
 	return &DryRunRunner{StepDelay: stepDelay}
 }
 
-func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domain.Trial, emit func(domain.TraceEvent)) (*TrialRunResult, error) {
+func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domain.Trial, ctrl *execution.TrialControl, emit func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
 	seed := deterministicFloat(trial.LockTrialID + "|" + trial.GroupKey + "|" + fmt.Sprint(trial.RepeatIndex))
 	seed2 := deterministicFloat("behavior|" + trial.LockTrialID + "|" + fmt.Sprint(trial.RepeatIndex))
 
@@ -1422,7 +1415,7 @@ func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domai
 		return seq
 	}
 
-	res := &TrialRunResult{}
+	res := &execution.TrialRunResult{}
 	baseTS := time.Now().UTC()
 	cursor := baseTS
 	var emitted []domain.TraceEvent
@@ -1434,10 +1427,9 @@ func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domai
 		}
 	}
 
-	ctrl := TrialControlFromContext(ctx)
 	sleepStep := func() error {
 		if ctrl != nil && ctrl.PauseRequested() {
-			return ErrTrialPreempted
+			return execution.ErrTrialPreempted
 		}
 		if r.StepDelay <= 0 {
 			return ctx.Err()
@@ -1449,7 +1441,7 @@ func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domai
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-ctrl.PauseCh():
-				return ErrTrialPreempted
+				return execution.ErrTrialPreempted
 			case <-timer.C:
 				return nil
 			}

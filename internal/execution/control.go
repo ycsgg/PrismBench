@@ -1,7 +1,6 @@
-package api
+package execution
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -21,7 +20,7 @@ var ErrTrialPreemptedPreLaunch = errors.New("trial preempted before harness laun
 // hot-freeze (`docker pause`) but doing so would exceed `preemption.max_paused_memory_mb`.
 var ErrHotFreezeMemoryExceeded = errors.New("hot_freeze_memory_limit_exceeded")
 
-// Preemption reasons recorded on paused trials.
+// Preemption reasons and swap modes recorded on paused trials.
 const (
 	PauseReasonTimeSlice = "time_slice"
 	PauseReasonUserJob   = "user_pause_job"
@@ -31,11 +30,8 @@ const (
 	SwapModeHotFreeze = "hot_freeze"
 )
 
-type trialControlCtxKey struct{}
-
 // TrialControl coordinates cooperative pause/preemption and hot-freeze/unfreeze
-// between the Scheduler and an executing TrialRunner without breaking the
-// single-method TrialRunner interface.
+// between the Scheduler and an executing TrialRunner.
 type TrialControl struct {
 	mu                 sync.Mutex
 	resumeCount        int
@@ -103,23 +99,6 @@ func (c *TrialControl) NotifyHarnessStarted() {
 	if fn != nil {
 		fn()
 	}
-}
-
-// WithTrialControl attaches a TrialControl to ctx.
-func WithTrialControl(ctx context.Context, ctrl *TrialControl) context.Context {
-	if ctrl == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, trialControlCtxKey{}, ctrl)
-}
-
-// TrialControlFromContext retrieves the TrialControl attached to ctx, or nil if absent.
-func TrialControlFromContext(ctx context.Context) *TrialControl {
-	if ctx == nil {
-		return nil
-	}
-	ctrl, _ := ctx.Value(trialControlCtxKey{}).(*TrialControl)
-	return ctrl
 }
 
 // ResumeCount returns how many times this trial has already been cold-swapped out (0 on initial launch).

@@ -2,9 +2,11 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/prismbench/prismbench/internal/domain"
@@ -55,6 +57,7 @@ func (s *trialSession) collectGradeAndFinalize(ctx context.Context, outcome sess
 		return res, execution.ErrTrialPreempted
 	}
 	if outcome.hotFreezeErr != nil {
+		res.TerminationReason = domain.TerminationHotFreezeOOM
 		applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents))
 		return res, outcome.hotFreezeErr
 	}
@@ -64,23 +67,88 @@ func (s *trialSession) collectGradeAndFinalize(ctx context.Context, outcome sess
 	res.Deliverables = deliverables
 
 	if ctx.Err() != nil {
+		res.TerminationReason = domain.TerminationCancelled
 		applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents))
 		return res, ctx.Err()
 	}
 
 	// Post-trial Isolated Grader (Harbor tests/test.sh), subjective pending_evaluation, or Stage 1 exit-code check.
-	res.Reward = s.gradeObjective(ctx, outcome)
+	reward, gradeErr := s.gradeObjective(ctx, outcome)
+	res.Reward = reward
 
 	// Align three-stream telemetry into TrialRunResult metrics.
 	applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents))
 
-	if outcome.waitErr != nil && !outcome.timedOut {
-		return res, outcome.waitErr
-	}
-	return res, nil
+	// Classify execution validity independently from grading outcome (zero vendor/harness special cases).
+	reason, runErr := classifyOutcome(outcome, allEvents, reward, gradeErr)
+	res.TerminationReason = reason
+	return res, runErr
 }
 
-func (s *trialSession) gradeObjective(ctx context.Context, outcome sessionWaitResult) *domain.Reward {
+// classifyOutcome cleanly separates execution validity (trial.Status + TerminationReason)
+// from grading outcome (trial.Reward) using only process exit semantics, gateway telemetry,
+// and isolated grader status—with zero vendor or harness special cases.
+func classifyOutcome(outcome sessionWaitResult, events []domain.TraceEvent, reward *domain.Reward, gradeErr error) (string, error) {
+	if gradeErr != nil {
+		return domain.TerminationGraderError, fmt.Errorf("isolated grader error: %w", gradeErr)
+	}
+	if outcome.timedOut {
+		return domain.TerminationWallTimeout, nil
+	}
+	if hasBudgetTrippedEvent(events) {
+		return domain.TerminationBudgetTripped, nil
+	}
+	if outcome.waitErr != nil {
+		if reward != nil && reward.Passed {
+			return domain.TerminationNormal, nil
+		}
+		return domain.TerminationHarnessCrash, outcome.waitErr
+	}
+	if outcome.exitCode == 0 {
+		return domain.TerminationNormal, nil
+	}
+	if reward != nil && reward.Passed {
+		return domain.TerminationNormal, nil
+	}
+	msg := fmt.Sprintf("harness exited with code %d", outcome.exitCode)
+	if lastErr := lastLLMError(events); lastErr != "" {
+		msg += fmt.Sprintf(" (last LLM error: %s)", lastErr)
+	}
+	return domain.TerminationHarnessCrash, errors.New(msg)
+}
+
+func hasBudgetTrippedEvent(events []domain.TraceEvent) bool {
+	for i := len(events) - 1; i >= 0; i-- {
+		ev := events[i]
+		if ev.Stream == domain.StreamLLM && strings.TrimSpace(ev.BudgetTripped) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// lastLLMError returns the error from the final LLM trace event, if any.
+// Earlier recovered errors followed by a clean LLM turn are intentionally ignored.
+func lastLLMError(events []domain.TraceEvent) string {
+	for i := len(events) - 1; i >= 0; i-- {
+		ev := events[i]
+		if ev.Stream != domain.StreamLLM {
+			continue
+		}
+		errMsg := strings.TrimSpace(ev.Error)
+		if errMsg == "" {
+			return ""
+		}
+		errMsg = strings.Join(strings.Fields(errMsg), " ")
+		if len(errMsg) > 240 {
+			errMsg = errMsg[:240] + "..."
+		}
+		return errMsg
+	}
+	return ""
+}
+
+func (s *trialSession) gradeObjective(ctx context.Context, outcome sessionWaitResult) (*domain.Reward, error) {
 	if s.taskHandle != nil && s.taskHandle.HasTestsScript {
 		var graderExtraNets []string
 		if s.composeStack != nil {
@@ -104,14 +172,7 @@ func (s *trialSession) gradeObjective(ctx context.Context, outcome sessionWaitRe
 			reward, gradeErr = s.runner.benchdock.Grade(ctx, s.taskHandle, gradeOpts)
 		}
 		if gradeErr != nil {
-			return &domain.Reward{
-				Passed:         false,
-				Score:          0.0,
-				Status:         "grader_error",
-				VerifierOutput: fmt.Sprintf("isolated grader error: %v", gradeErr),
-				GradedAt:       time.Now().UTC(),
-				Extra:          map[string]any{"mode": "docker", "exit_code": outcome.exitCode, "timed_out": outcome.timedOut},
-			}
+			return nil, gradeErr
 		}
 		if reward.Extra == nil {
 			reward.Extra = map[string]any{}
@@ -120,7 +181,7 @@ func (s *trialSession) gradeObjective(ctx context.Context, outcome sessionWaitRe
 		reward.Extra["benchpod_mode"] = s.taskHandle.BenchPodMode
 		reward.Extra["harness_exit_code"] = outcome.exitCode
 		reward.Extra["timed_out"] = outcome.timedOut
-		return reward
+		return reward, nil
 	}
 
 	if s.taskHandle != nil && !s.taskHandle.HasTestsScript {
@@ -147,7 +208,7 @@ func (s *trialSession) gradeObjective(ctx context.Context, outcome sessionWaitRe
 				"timed_out":         outcome.timedOut,
 				"subjective":        true,
 			},
-		}
+		}, nil
 	}
 
 	passed := outcome.waitErr == nil && outcome.exitCode == 0 && !outcome.timedOut
@@ -177,7 +238,7 @@ func (s *trialSession) gradeObjective(ctx context.Context, outcome sessionWaitRe
 			"exit_code": outcome.exitCode,
 			"timed_out": outcome.timedOut,
 		},
-	}
+	}, nil
 }
 
 func applyTelemetrySummary(res *execution.TrialRunResult, s telemetry.Summary) {

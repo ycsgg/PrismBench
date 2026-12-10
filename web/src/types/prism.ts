@@ -213,6 +213,7 @@ export type DisplayTrialStatus =
   | 'pending_evaluation'
   | 'passed'
   | 'failed'
+  | 'error'
   | 'cancelled';
 
 export interface TrialRuntimeState {
@@ -224,6 +225,7 @@ export interface TrialRuntimeState {
   slice_started_at?: string;
   mode_b_checkpoint_image?: string;
   auto_retry_count?: number;
+  termination_reason?: string;
 }
 
 export interface Trial {

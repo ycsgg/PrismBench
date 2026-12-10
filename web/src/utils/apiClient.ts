@@ -1007,7 +1007,7 @@ export function getTrialDisplayStatus(trial: Trial): DisplayTrialStatus {
   if (trial.status === 'paused') return 'paused';
   if (trial.status === 'grading') return 'grading';
   if (trial.status === 'cancelled' || trial.status === 'canceled') return 'cancelled';
-  if (trial.status === 'failed') return 'failed';
+  if (trial.status === 'failed') return 'error';
   if (trial.status === 'completed') {
     if (
       !trial.reward ||
@@ -1019,7 +1019,7 @@ export function getTrialDisplayStatus(trial: Trial): DisplayTrialStatus {
     if (trial.reward.passed) return 'passed';
     return 'failed';
   }
-  return 'failed';
+  return 'error';
 }
 
 export function computeTraceOffsets(events: TraceEvent[]): TraceEvent[] {

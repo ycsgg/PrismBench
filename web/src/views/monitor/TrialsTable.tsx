@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUpRight,
   CheckCircle2,
   ClipboardCheck,
@@ -32,6 +33,7 @@ const STATUS_FILTER_OPTIONS = [
   'passed',
   'pending_evaluation',
   'failed',
+  'error',
   'pending',
 ] as const;
 
@@ -222,11 +224,22 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
                         <ClipboardCheck className="w-3.5 h-3.5" />
                       ) : disp === 'failed' ? (
                         <XCircle className="w-3.5 h-3.5" />
+                      ) : disp === 'error' ? (
+                        <AlertTriangle className="w-3.5 h-3.5" />
                       ) : (
                         <Clock className="w-3.5 h-3.5" />
                       )}
                       {t.monitor.statuses[disp]}
                     </span>
+                    {disp === 'failed' &&
+                      (rt.termination_reason === 'wall_timeout' ||
+                        rt.termination_reason === 'budget_tripped') && (
+                        <div className="mt-1 text-[10.5px] font-mono text-amber-700 dark:text-amber-400">
+                          {rt.termination_reason === 'wall_timeout'
+                            ? t.monitor.terminationTimeoutTag
+                            : t.monitor.terminationBudgetTag}
+                        </div>
+                      )}
                     {disp === 'paused' && rt.swap_mode && (
                       <div className="mt-1 text-[10.5px] font-mono text-violet-600 dark:text-violet-400">
                         {rt.swap_mode === 'hot_freeze'

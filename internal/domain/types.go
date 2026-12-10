@@ -352,7 +352,22 @@ type TrialRuntimeState struct {
 	SliceStartedAt       string `json:"slice_started_at,omitempty"`       // RFC3339Nano
 	ModeBCheckpointImage string `json:"mode_b_checkpoint_image,omitempty"`
 	AutoRetryCount       int    `json:"auto_retry_count,omitempty"`
+	TerminationReason    string `json:"termination_reason,omitempty"`
 }
+
+// Structured trial termination reasons distinguishing valid evaluable conclusions
+// from infrastructure/runtime failures (zero vendor/harness special cases).
+const (
+	TerminationNormal        = "normal"
+	TerminationWallTimeout   = "wall_timeout"
+	TerminationBudgetTripped = "budget_tripped"
+	TerminationHarnessCrash  = "harness_crash"
+	TerminationGraderError   = "grader_error"
+	TerminationSetupError    = "setup_error"
+	TerminationHotFreezeOOM  = "hot_freeze_oom"
+	TerminationCancelled     = "cancelled"
+	TerminationJobBudget     = "job_budget"
+)
 
 // IsZero reports whether all runtime state fields are unset/zero.
 func (s *TrialRuntimeState) IsZero() bool {
@@ -366,7 +381,8 @@ func (s *TrialRuntimeState) IsZero() bool {
 		s.FrozenMemoryMB == 0 &&
 		s.SliceStartedAt == "" &&
 		s.ModeBCheckpointImage == "" &&
-		s.AutoRetryCount == 0
+		s.AutoRetryCount == 0 &&
+		s.TerminationReason == ""
 }
 
 // Trial is the runtime state and aggregated telemetry of a single matrix cell execution.

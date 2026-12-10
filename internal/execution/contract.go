@@ -23,6 +23,7 @@ type TrialRunResult struct {
 	NetRequests          int
 	Deliverables         []domain.Deliverable
 	ModeBCheckpointImage string
+	TerminationReason    string
 }
 
 // TrialRunner is the pluggable execution seam between the Control Plane (internal/api)

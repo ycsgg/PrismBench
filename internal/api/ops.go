@@ -245,7 +245,9 @@ func (s *Server) handleRetryFailedTrials(w http.ResponseWriter, r *http.Request)
 				targets = append(targets, tr)
 				continue
 			}
-			if req.IncludeTimeout && tr.Status == domain.StatusCompleted && tr.Reward != nil && strings.EqualFold(strings.TrimSpace(tr.Reward.Status), "timeout") {
+			if req.IncludeTimeout && tr.Status == domain.StatusCompleted &&
+				((tr.Runtime != nil && tr.Runtime.TerminationReason == domain.TerminationWallTimeout) ||
+					(tr.Reward != nil && strings.EqualFold(strings.TrimSpace(tr.Reward.Status), "timeout"))) {
 				targets = append(targets, tr)
 			}
 		}

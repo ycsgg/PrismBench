@@ -37,6 +37,11 @@ export const STATUS_STYLE: Record<DisplayTrialStatus, { badge: string; bar: stri
       'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800',
     bar: 'bg-amber-500',
   },
+  error: {
+    badge:
+      'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800',
+    bar: 'bg-rose-600',
+  },
   cancelled: {
     badge:
       'bg-slate-100 dark:bg-slate-800 text-slate-500 border-slate-200 dark:border-slate-700',

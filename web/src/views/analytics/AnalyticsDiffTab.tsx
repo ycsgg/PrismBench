@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Download,
   ExternalLink,
@@ -220,7 +221,9 @@ export const AnalyticsDiffTab: React.FC<AnalyticsDiffTabProps> = ({
                               ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
                               : disp === 'pending_evaluation'
                                 ? 'bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300'
-                                : 'bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300'
+                                : disp === 'error'
+                                  ? 'bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300'
+                                  : 'bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300'
                           }`}
                         >
                           {t.monitor.statuses[disp]}
@@ -292,11 +295,15 @@ export const AnalyticsDiffTab: React.FC<AnalyticsDiffTabProps> = ({
                           ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
                           : disp === 'pending_evaluation'
                             ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800'
-                            : 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                            : disp === 'error'
+                              ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                              : 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
                       }`}
                     >
                       {disp === 'passed' ? (
                         <CheckCircle2 className="w-3.5 h-3.5" />
+                      ) : disp === 'error' ? (
+                        <AlertTriangle className="w-3.5 h-3.5" />
                       ) : (
                         <XCircle className="w-3.5 h-3.5" />
                       )}

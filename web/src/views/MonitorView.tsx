@@ -161,6 +161,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
       grading: 0,
       pending: 0,
       failed: 0,
+      error: 0,
       cancelled: 0,
     };
     for (const tr of trials) {
@@ -208,7 +209,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     () =>
       trials.some((tr) => {
         const d = getTrialDisplayStatus(tr);
-        return d === 'failed' || d === 'cancelled';
+        return d === 'error' || d === 'cancelled';
       }),
     [trials]
   );

@@ -6,6 +6,7 @@ import {
   deleteJob,
   fetchTrialTraces,
   formatNativeCost,
+  getTrialDisplayStatus,
   openJobInPrismTraj,
   pauseTrial,
   retryTrial,
@@ -185,5 +186,45 @@ describe('compileExperimentRemote & query encoding', () => {
       name: 'ApiError',
       status: 409,
     });
+  });
+
+  it('separates execution error from graded fail in getTrialDisplayStatus', () => {
+    const base = {
+      id: 'tr_1',
+      job_id: 'job_1',
+      group_key: 'g1',
+      repeat_index: 1,
+      axes: {},
+      turns: 1,
+      input_tokens: 0,
+      output_tokens: 0,
+      cached_tokens: 0,
+      cost_usd: 0,
+      duration_ms: 0,
+      tool_calls: 0,
+      net_requests: 0,
+    };
+    expect(getTrialDisplayStatus({ ...base, status: 'failed' })).toBe('error');
+    expect(
+      getTrialDisplayStatus({
+        ...base,
+        status: 'completed',
+        reward: { passed: false, score: 0, status: 'fail' },
+      })
+    ).toBe('failed');
+    expect(
+      getTrialDisplayStatus({
+        ...base,
+        status: 'completed',
+        reward: { passed: true, score: 1, status: 'pass' },
+      })
+    ).toBe('passed');
+    expect(
+      getTrialDisplayStatus({
+        ...base,
+        status: 'completed',
+        reward: { passed: false, score: 0, status: 'pending_evaluation' },
+      })
+    ).toBe('pending_evaluation');
   });
 });

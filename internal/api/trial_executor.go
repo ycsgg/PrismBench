@@ -242,55 +242,80 @@ func (s *Scheduler) runSingleTrial(
 		trial.Runtime.SliceStartedAt = ""
 	}
 
+	applyFinalMetrics := func() {
+		if res == nil {
+			return
+		}
+		if res.Reward != nil {
+			trial.Reward = res.Reward
+		}
+		if res.TerminationReason != "" {
+			trial.EnsureRuntime().TerminationReason = res.TerminationReason
+		}
+		if res.Turns > 0 || trial.Turns == 0 {
+			trial.Turns = res.Turns
+		}
+		if res.InputTokens > 0 || trial.InputTokens == 0 {
+			trial.InputTokens = res.InputTokens
+		}
+		if res.OutputTokens > 0 || trial.OutputTokens == 0 {
+			trial.OutputTokens = res.OutputTokens
+		}
+		if res.CachedTokens > 0 || trial.CachedTokens == 0 {
+			trial.CachedTokens = res.CachedTokens
+		}
+		if res.CostNative > 0 || trial.CostNative == 0 {
+			trial.CostNative = res.CostNative
+		}
+		if res.Currency != "" {
+			trial.Currency = res.Currency
+		}
+		if res.CostUSD > 0 || trial.CostUSD == 0 {
+			trial.CostUSD = res.CostUSD
+		}
+		if res.DurationMS > 0 {
+			trial.DurationMS = priorDurationMS + res.DurationMS
+		} else {
+			activeSliceMS := time.Since(sliceStart).Milliseconds() - totalHotFrozenDur.Milliseconds()
+			if activeSliceMS < 0 {
+				activeSliceMS = 0
+			}
+			trial.DurationMS = priorDurationMS + activeSliceMS
+		}
+		trial.AvgTTFTMS = res.AvgTTFTMS
+		trial.TPS = res.TPS
+		if res.ToolCalls > 0 || trial.ToolCalls == 0 {
+			trial.ToolCalls = res.ToolCalls
+		}
+		if res.NetRequests > 0 || trial.NetRequests == 0 {
+			trial.NetRequests = res.NetRequests
+		}
+	}
+
 	if ctx.Err() != nil {
+		applyFinalMetrics()
 		trial.Status = domain.StatusCancelled
 		trial.Error = "cancelled"
+		if trial.EnsureRuntime().TerminationReason == "" {
+			trial.EnsureRuntime().TerminationReason = domain.TerminationCancelled
+		}
 	} else if err != nil {
+		applyFinalMetrics()
 		trial.Status = domain.StatusFailed
 		trial.Error = err.Error()
+		if trial.EnsureRuntime().TerminationReason == "" {
+			if errors.Is(err, execution.ErrHotFreezeMemoryExceeded) {
+				trial.EnsureRuntime().TerminationReason = domain.TerminationHotFreezeOOM
+			} else {
+				trial.EnsureRuntime().TerminationReason = domain.TerminationSetupError
+			}
+		}
 	} else {
 		trial.Status = domain.StatusCompleted
 		clearTrialPauseActiveMeta(trial)
-		if res != nil {
-			trial.Reward = res.Reward
-			if res.Turns > 0 || trial.Turns == 0 {
-				trial.Turns = res.Turns
-			}
-			if res.InputTokens > 0 || trial.InputTokens == 0 {
-				trial.InputTokens = res.InputTokens
-			}
-			if res.OutputTokens > 0 || trial.OutputTokens == 0 {
-				trial.OutputTokens = res.OutputTokens
-			}
-			if res.CachedTokens > 0 || trial.CachedTokens == 0 {
-				trial.CachedTokens = res.CachedTokens
-			}
-			if res.CostNative > 0 || trial.CostNative == 0 {
-				trial.CostNative = res.CostNative
-			}
-			if res.Currency != "" {
-				trial.Currency = res.Currency
-			}
-			if res.CostUSD > 0 || trial.CostUSD == 0 {
-				trial.CostUSD = res.CostUSD
-			}
-			if res.DurationMS > 0 {
-				trial.DurationMS = priorDurationMS + res.DurationMS
-			} else {
-				activeSliceMS := time.Since(sliceStart).Milliseconds() - totalHotFrozenDur.Milliseconds()
-				if activeSliceMS < 0 {
-					activeSliceMS = 0
-				}
-				trial.DurationMS = priorDurationMS + activeSliceMS
-			}
-			trial.AvgTTFTMS = res.AvgTTFTMS
-			trial.TPS = res.TPS
-			if res.ToolCalls > 0 || trial.ToolCalls == 0 {
-				trial.ToolCalls = res.ToolCalls
-			}
-			if res.NetRequests > 0 || trial.NetRequests == 0 {
-				trial.NetRequests = res.NetRequests
-			}
+		applyFinalMetrics()
+		if trial.EnsureRuntime().TerminationReason == "" {
+			trial.EnsureRuntime().TerminationReason = domain.TerminationNormal
 		}
 	}
 	finalSnap := cloneTrialSnapshot(trial)

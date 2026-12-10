@@ -32,6 +32,7 @@ export function getTrialRuntime(trial: Trial): TrialRuntimeState {
     ex?.mode_b_checkpoint_image
   );
   const auto_retry_count = pickNumber(rt?.auto_retry_count, ex?.auto_retry_count);
+  const termination_reason = pickString(rt?.termination_reason, ex?.termination_reason);
 
   const out: TrialRuntimeState = {};
   if (pause_count !== undefined) out.pause_count = pause_count;
@@ -44,5 +45,6 @@ export function getTrialRuntime(trial: Trial): TrialRuntimeState {
     out.mode_b_checkpoint_image = mode_b_checkpoint_image;
   }
   if (auto_retry_count !== undefined) out.auto_retry_count = auto_retry_count;
+  if (termination_reason !== undefined) out.termination_reason = termination_reason;
   return out;
 }

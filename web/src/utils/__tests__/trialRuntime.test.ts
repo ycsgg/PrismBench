@@ -34,6 +34,7 @@ describe('getTrialRuntime', () => {
         slice_started_at: '2026-12-10T01:02:03Z',
         mode_b_checkpoint_image: 'prism-ckpt:tr_001',
         auto_retry_count: 1,
+        termination_reason: 'wall_timeout',
       },
       extra: {
         pause_count: 99,
@@ -44,6 +45,7 @@ describe('getTrialRuntime', () => {
         slice_started_at: '2025-01-01T00:00:00Z',
         mode_b_checkpoint_image: 'legacy-ckpt',
         auto_retry_count: 5,
+        termination_reason: 'harness_crash',
       },
     });
 
@@ -56,6 +58,7 @@ describe('getTrialRuntime', () => {
       slice_started_at: '2026-12-10T01:02:03Z',
       mode_b_checkpoint_image: 'prism-ckpt:tr_001',
       auto_retry_count: 1,
+      termination_reason: 'wall_timeout',
     });
   });
 
@@ -70,6 +73,7 @@ describe('getTrialRuntime', () => {
         slice_started_at: '2026-12-10T00:30:00Z',
         mode_b_checkpoint_image: 'prism-ckpt:legacy',
         auto_retry_count: 2,
+        termination_reason: 'budget_tripped',
         harness_env: { FOO: 'bar' },
       },
     });
@@ -83,6 +87,7 @@ describe('getTrialRuntime', () => {
       slice_started_at: '2026-12-10T00:30:00Z',
       mode_b_checkpoint_image: 'prism-ckpt:legacy',
       auto_retry_count: 2,
+      termination_reason: 'budget_tripped',
     });
   });
 

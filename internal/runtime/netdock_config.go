@@ -50,7 +50,6 @@ func BuildNetDockConfig(trial *domain.Trial, netProfile *domain.Asset, benchmark
 		Mode:       netdock.Mode(mode),
 		TracePath:  "/logs/net_trace.jsonl",
 		CACertOut:  "/ca/netdock-ca.crt",
-		CacheDir:   "/cache",
 	}
 
 	var spoilerGuard map[string]any
@@ -140,18 +139,6 @@ func BuildNetDockConfig(trial *domain.Trial, netProfile *domain.Asset, benchmark
 					ReviewPrompt:     reviewPrompt,
 				}
 			}
-
-			if sc, ok := asMap(mods["snapshot_cache"]); ok {
-				cacheMode := netdock.CacheMode(getString(sc, "mode"))
-				if cacheMode == "" {
-					cacheMode = netdock.CacheModeRecordOrReplay
-				}
-				cfg.Modules.SnapshotCache = netdock.SnapshotCacheConfig{
-					Enabled:        getBool(sc, "enabled"),
-					Mode:           cacheMode,
-					CacheNamespace: getString(sc, "cache_namespace"),
-				}
-			}
 		}
 	}
 
@@ -179,9 +166,6 @@ func ApplyNetModuleOverrides(cfg *netdock.Config, extra map[string]any) {
 		}
 		if eng := normalizeNetEngine(getString(overrides, "content_guard_engine")); eng != "" {
 			cfg.Modules.ContentGuard.Engine = eng
-		}
-		if b, ok := overrides["snapshot_cache"].(bool); ok {
-			cfg.Modules.SnapshotCache.Enabled = b
 		}
 		if rllm, ok := asMap(overrides["reviewer_llm"]); ok {
 			mergeReviewerLLMConfig(cfg, rllm)
@@ -295,6 +279,9 @@ func ResolveReviewerLLMAsset(
 				}
 			}
 		}
+	}
+	if rllm.BaseURL != "" {
+		rllm.BaseURL = rewriteLoopbackForDocker(rllm.BaseURL)
 	}
 	var env []string
 	if rllm.APIKeyEnv != "" {

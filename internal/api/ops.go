@@ -355,6 +355,9 @@ func (s *Server) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.liveSync != nil {
+		s.liveSync.CancelJob(jobID)
+	}
 	if s.artifacts != nil {
 		_ = os.RemoveAll(s.artifacts.JobDir(jobID))
 		_ = os.RemoveAll(filepath.Join(filepath.Dir(s.artifacts.RootDir()), "jobs", jobID))

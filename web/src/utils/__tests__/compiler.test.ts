@@ -265,7 +265,6 @@ describe('compiler YAML serialization', () => {
       time_cutoff_engine: 'llm',
       content_guard: false,
       content_guard_engine: 'rule',
-      snapshot_cache: true,
       reviewer_llm: { model_asset_id: 'claude-sonnet', model: 'fallback' },
       reviewer_disable_thinking: true,
     };
@@ -276,6 +275,14 @@ describe('compiler YAML serialization', () => {
     expect(parsed.preemption).toBeUndefined();
 
     const extra = parsed.extra as Record<string, Record<string, unknown>>;
+    expect(Object.keys(extra.net_modules).sort()).toEqual([
+      'content_guard',
+      'content_guard_engine',
+      'domain_url_filter',
+      'reviewer_llm',
+      'time_cutoff',
+      'time_cutoff_engine',
+    ]);
     expect(extra.net_modules.time_cutoff).toBe(true);
     expect(extra.net_modules.reviewer_llm).toMatchObject({
       model_asset_id: 'claude-sonnet',

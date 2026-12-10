@@ -51,9 +51,8 @@ export const DockMatrixGrid: React.FC<DockMatrixGridProps> = ({
         DOM: effectiveNetModules.domain_url_filter,
         CUT: effectiveNetModules.time_cutoff,
         GRD: effectiveNetModules.content_guard,
-        VCR: effectiveNetModules.snapshot_cache,
       }
-    : { DOM: false, CUT: false, GRD: false, VCR: false };
+    : { DOM: false, CUT: false, GRD: false };
 
   return (
     <div className="surface-card rounded-xl p-5 blueprint-grid">
@@ -75,7 +74,7 @@ export const DockMatrixGrid: React.FC<DockMatrixGridProps> = ({
               {t.builder.deck1Title}
             </span>
             <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
-              {(['DOM', 'CUT', 'GRD', 'VCR'] as const).map((led) => (
+              {(['DOM', 'CUT', 'GRD'] as const).map((led) => (
                 <span
                   key={led}
                   className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border ${
@@ -376,7 +375,6 @@ const NetworkAssemblySlot: React.FC<{
     { key: 'domain_url_filter', code: 'DOM' },
     { key: 'time_cutoff', code: 'CUT' },
     { key: 'content_guard', code: 'GRD' },
-    { key: 'snapshot_cache', code: 'VCR' },
   ];
 
   return (

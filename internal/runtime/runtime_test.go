@@ -202,11 +202,6 @@ func TestBuildNetDockConfigOfflineAndFilteredInheritTask(t *testing.T) {
 					"silent_drop_status":             404,
 					"inherit_fingerprints_from_task": true,
 				},
-				"snapshot_cache": map[string]any{
-					"enabled":         true,
-					"mode":            "record_or_replay",
-					"cache_namespace": "batch-1",
-				},
 			},
 		},
 	}
@@ -276,6 +271,61 @@ func TestBuildNetDockConfigOfflineAndFilteredInheritTask(t *testing.T) {
 	}
 	if len(env) != 1 || env[0] != "REVIEWER_SECRET_KEY=sk-rev-123" {
 		t.Fatalf("expected secret env for netdock reviewer, got %v", env)
+	}
+
+	// Verify loopback URL rewriting in ResolveReviewerLLMAsset:
+	// 1) From registered Model asset (http://127.0.0.1:3425/v1 -> http://host.docker.internal:3425/v1)
+	cfgAssetLoopback := &netdock.Config{}
+	ResolveReviewerLLMAsset(context.Background(), cfgAssetLoopback, "local-reviewer", func(_ context.Context, kind, id string) (*domain.Asset, error) {
+		if kind == domain.AssetKindModel && id == "local-reviewer" {
+			return &domain.Asset{
+				ID: id,
+				Spec: map[string]any{
+					"base_url":       "http://127.0.0.1:3425/v1",
+					"upstream_model": "deepseek-flash",
+				},
+			}, nil
+		}
+		return nil, nil
+	})
+	if cfgAssetLoopback.ReviewerLLM.BaseURL != "http://host.docker.internal:3425/v1" {
+		t.Fatalf("expected 127.0.0.1 base_url from model asset rewritten to host.docker.internal, got %q", cfgAssetLoopback.ReviewerLLM.BaseURL)
+	}
+
+	// 2) Directly from profile/override config (http://localhost:3425/v1 -> http://host.docker.internal:3425/v1)
+	cfgDirectLoopback := &netdock.Config{
+		ReviewerLLM: netdock.ReviewerLLMConfig{
+			BaseURL: "http://localhost:3425/v1",
+			Model:   "deepseek-flash",
+		},
+	}
+	ResolveReviewerLLMAsset(context.Background(), cfgDirectLoopback, "", nil)
+	if cfgDirectLoopback.ReviewerLLM.BaseURL != "http://host.docker.internal:3425/v1" {
+		t.Fatalf("expected localhost base_url from profile/override rewritten to host.docker.internal, got %q", cfgDirectLoopback.ReviewerLLM.BaseURL)
+	}
+
+	// 3) Direct 127.0.0.1 on profile/override config
+	cfgDirectIP := &netdock.Config{
+		ReviewerLLM: netdock.ReviewerLLMConfig{
+			BaseURL: "http://127.0.0.1:3425/v1",
+			Model:   "deepseek-flash",
+		},
+	}
+	ResolveReviewerLLMAsset(context.Background(), cfgDirectIP, "", nil)
+	if cfgDirectIP.ReviewerLLM.BaseURL != "http://host.docker.internal:3425/v1" {
+		t.Fatalf("expected 127.0.0.1 base_url from profile/override rewritten to host.docker.internal, got %q", cfgDirectIP.ReviewerLLM.BaseURL)
+	}
+
+	// 4) Non-loopback URL preserved unchanged
+	cfgRemote := &netdock.Config{
+		ReviewerLLM: netdock.ReviewerLLMConfig{
+			BaseURL: "https://api.openai.com/v1",
+			Model:   "gpt-4o-mini",
+		},
+	}
+	ResolveReviewerLLMAsset(context.Background(), cfgRemote, "", nil)
+	if cfgRemote.ReviewerLLM.BaseURL != "https://api.openai.com/v1" {
+		t.Fatalf("expected non-loopback URL preserved, got %q", cfgRemote.ReviewerLLM.BaseURL)
 	}
 }
 

@@ -514,14 +514,15 @@ type TraceEvent struct {
 	StderrPreview string   `json:"stderr_preview,omitempty"`
 
 	// Net stream fields (net_trace.jsonl)
-	Mode     string `json:"mode,omitempty"`
-	Method   string `json:"method,omitempty"`
-	URL      string `json:"url,omitempty"`
-	Domain   string `json:"domain,omitempty"`
-	Query    string `json:"query,omitempty"`
-	Action   string `json:"action,omitempty"`
-	CacheHit bool   `json:"cache_hit,omitempty"`
-	Bytes    int64  `json:"bytes,omitempty"`
+	Mode          string `json:"mode,omitempty"`
+	Method        string `json:"method,omitempty"`
+	URL           string `json:"url,omitempty"`
+	Domain        string `json:"domain,omitempty"`
+	Query         string `json:"query,omitempty"`
+	Action        string `json:"action,omitempty"`
+	CacheHit      bool   `json:"cache_hit,omitempty"`
+	Bytes         int64  `json:"bytes,omitempty"`
+	ReviewerError string `json:"reviewer_error,omitempty"`
 
 	// Open extension bag for future telemetry fields
 	Extra map[string]any `json:"extra,omitempty"`

@@ -218,7 +218,7 @@ func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domai
 			netMode = "full"
 		}
 
-		// First net request: allowed (VCR cache hit on filtered-vcr)
+		// First net request: allowed
 		res.NetRequests++
 		res.DurationMS += 185
 		emit(domain.TraceEvent{
@@ -233,8 +233,8 @@ func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domai
 			Query:      benchmark,
 			StatusCode: 200,
 			DurationMS: 185,
-			Action:     map[bool]string{true: "cache_hit", false: "allow"}[strings.Contains(netProfile, "vcr")],
-			CacheHit:   strings.Contains(netProfile, "vcr"),
+			Action:     "allow",
+			CacheHit:   false,
 			Bytes:      14820,
 		})
 

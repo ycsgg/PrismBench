@@ -18,6 +18,7 @@ type SSEEvent struct {
 type EventBus struct {
 	mu          sync.RWMutex
 	subscribers map[string]map[chan SSEEvent]struct{}
+	listeners   []func(SSEEvent)
 }
 
 // NewEventBus creates an initialized EventBus.
@@ -51,6 +52,17 @@ func (b *EventBus) Subscribe(jobID string) (<-chan SSEEvent, func()) {
 	return ch, unsubscribe
 }
 
+// AddListener registers a lightweight in-process observer invoked whenever Publish broadcasts an event.
+// Callbacks must be non-blocking.
+func (b *EventBus) AddListener(fn func(SSEEvent)) {
+	if b == nil || fn == nil {
+		return
+	}
+	b.mu.Lock()
+	b.listeners = append(b.listeners, fn)
+	b.mu.Unlock()
+}
+
 // Publish broadcasts an event to all active subscribers of jobID without blocking.
 func (b *EventBus) Publish(jobID, eventType string, data any) {
 	if b == nil {
@@ -71,7 +83,13 @@ func (b *EventBus) Publish(jobID, eventType string, data any) {
 			// Drop for slow consumers so runners never stall.
 		}
 	}
+	listeners := make([]func(SSEEvent), len(b.listeners))
+	copy(listeners, b.listeners)
 	b.mu.RUnlock()
+
+	for _, fn := range listeners {
+		fn(ev)
+	}
 }
 
 // MarshalData serializes the event payload as compact JSON.

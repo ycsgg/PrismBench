@@ -52,7 +52,6 @@ type trialSession struct {
 	harnessStateDir string
 	caDir           string
 	verifierDir     string
-	absNetCacheDir  string
 
 	// Sidecar configs & env
 	gwCfg       *gateway.Config
@@ -213,15 +212,6 @@ func (s *trialSession) prepareWorkspaceAndConfigs(ctx context.Context) error {
 		}
 	}
 
-	absNetCacheDir, err := filepath.Abs(filepath.Join(s.runner.dataDir, "netcache"))
-	if err != nil {
-		return fmt.Errorf("resolve netcache dir: %w", err)
-	}
-	if err := os.MkdirAll(absNetCacheDir, 0o755); err != nil {
-		return fmt.Errorf("mkdir netcache: %w", err)
-	}
-	s.absNetCacheDir = absNetCacheDir
-
 	// Build sidecar configs (gateway.yaml + optional netdock.yaml).
 	ndCfg, netEnabled := BuildNetDockConfig(s.trial, s.netAsset, s.benchAsset)
 	var manifestExtra map[string]any
@@ -230,10 +220,12 @@ func (s *trialSession) prepareWorkspaceAndConfigs(ctx context.Context) error {
 	}
 	if netEnabled && ndCfg != nil {
 		ApplyNetModuleOverrides(ndCfg, manifestExtra)
+		var lookup func(context.Context, string, string) (*domain.Asset, error)
 		if s.runner.store != nil {
-			modelAssetID := ResolveReviewerModelAssetID(s.netAsset, manifestExtra)
-			s.ndSecretEnv = ResolveReviewerLLMAsset(ctx, ndCfg, modelAssetID, s.runner.store.GetAsset)
+			lookup = s.runner.store.GetAsset
 		}
+		modelAssetID := ResolveReviewerModelAssetID(s.netAsset, manifestExtra)
+		s.ndSecretEnv = ResolveReviewerLLMAsset(ctx, ndCfg, modelAssetID, lookup)
 	}
 	s.ndCfg = ndCfg
 	s.netEnabled = netEnabled
@@ -415,7 +407,7 @@ func (s *trialSession) startSidecars(ctx context.Context) error {
 	}
 
 	// Collect benchmark target hostnames so NetDock can split-route & audit agent <-> target HTTP traffic
-	// without applying spoiler/time/LLM filters or VCR caching to the live challenge target.
+	// without applying spoiler/time/LLM filters to the live challenge target.
 	var targetHosts []string
 	if s.composeStack != nil {
 		targetHosts = append(targetHosts, s.composeStack.TargetHosts...)
@@ -449,7 +441,6 @@ func (s *trialSession) startSidecars(ctx context.Context) error {
 			{HostPath: ndConfigDir, ContainerPath: "/etc/netdock", ReadOnly: true},
 			{HostPath: s.logsDir, ContainerPath: "/logs", ReadOnly: false},
 			{HostPath: s.caDir, ContainerPath: "/ca", ReadOnly: false},
-			{HostPath: s.absNetCacheDir, ContainerPath: "/cache", ReadOnly: false},
 		},
 		Cmd: []string{"--config", "/etc/netdock/config.yaml"},
 	}); err != nil {

@@ -131,7 +131,7 @@ export const zh = {
     },
     netModes: {
       offline: { title: 'offline（纯离线）', desc: 'internal:true 零外网路由' },
-      filtered_egress: { title: 'filtered_egress（过滤出口）', desc: '4 开关防污染网络出口网关' },
+      filtered_egress: { title: 'filtered_egress（过滤出口）', desc: '3 开关防污染网络出口网关' },
       full: { title: 'full（全量审计）', desc: '仅记录 net_trace 审计日志' },
     },
     netSwitchesTitle: '默认防污染模块配置（可在实验编排中按需覆写）',
@@ -149,10 +149,6 @@ export const zh = {
       content_guard: {
         label: '正文静默过滤',
         desc: '网络出口网关静默剔除命中答案指纹的网页片段。',
-      },
-      snapshot_cache: {
-        label: 'VCR 快照回放',
-        desc: '录制或重放 HTTP 快照以保证对照试验一致性。',
       },
     },
     blockedPatterns: '拦截域名与 URL 规则',
@@ -510,7 +506,7 @@ export const zh = {
     turnsShort: '轮',
     netQueriesShort: '次请求',
     netActions: {
-      cache_hit: 'VCR 命中',
+      cache_hit: '缓存命中',
       content_guard_silenced: '静默防剧透剔除',
       time_cutoff_filtered: '时间截断过滤',
       domain_blocked: '域名拦截',

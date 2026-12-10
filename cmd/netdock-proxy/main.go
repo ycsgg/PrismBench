@@ -20,7 +20,6 @@ func main() {
 		listenAddr = flag.String("listen", os.Getenv("PRISM_NETDOCK_LISTEN"), "Listen address (overrides config, default :8081)")
 		tracePath  = flag.String("trace", os.Getenv("PRISM_NETDOCK_TRACE"), "Path to net_trace.jsonl (overrides config)")
 		caOut      = flag.String("ca-out", os.Getenv("PRISM_NETDOCK_CA_OUT"), "Path to write ephemeral Root CA PEM (overrides config)")
-		cacheDir   = flag.String("cache-dir", os.Getenv("PRISM_NETDOCK_CACHE_DIR"), "Path to snapshot_cache directory (overrides config)")
 		trialID    = flag.String("trial-id", os.Getenv("PRISM_TRIAL_ID"), "Trial ID for audit trace (overrides config)")
 		mode       = flag.String("mode", os.Getenv("PRISM_NETDOCK_MODE"), "Operating mode: filtered_egress | full (overrides config)")
 	)
@@ -48,9 +47,6 @@ func main() {
 	}
 	if *caOut != "" {
 		cfg.CACertOut = *caOut
-	}
-	if *cacheDir != "" {
-		cfg.CacheDir = *cacheDir
 	}
 	if *trialID != "" {
 		cfg.TrialID = *trialID

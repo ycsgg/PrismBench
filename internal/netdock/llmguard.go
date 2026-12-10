@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -39,6 +40,7 @@ type LLMReviewResult struct {
 	PublishedAfterCutoff bool   `json:"published_after_cutoff"`
 	IsSpoiler            bool   `json:"is_spoiler"`
 	Reason               string `json:"reason"`
+	ReviewerError        string `json:"reviewer_error,omitempty"`
 	PromptTokens         int    `json:"prompt_tokens"`
 	CompletionTokens     int    `json:"completion_tokens"`
 	ReasoningTokens      int    `json:"reasoning_tokens"`
@@ -74,7 +76,9 @@ func NewLLMReviewer(enabled bool, cfg ReviewerLLMConfig, customClient *http.Clie
 	}
 	maxTokens := cfg.MaxTokens
 	if maxTokens <= 0 {
-		maxTokens = 512
+		// Reasoning models may spend tokens on thinking before emitting the short JSON verdict;
+		// 2048 prevents mid-JSON truncation while keeping reviewer responses strictly bounded.
+		maxTokens = 2048
 	}
 
 	httpClient := customClient
@@ -118,13 +122,22 @@ func (r *LLMReviewer) Evaluate(ctx context.Context, req LLMReviewRequest) *LLMRe
 
 	res, err := r.Review(ctx, req)
 	if err != nil {
+		targetURL := ""
+		if req.URL != nil {
+			targetURL = req.URL.String()
+		}
+		log.Printf("netdock reviewer_llm error (fail_open=%v, url=%s, target=%s): %v", r.failOpen, r.endpoint, targetURL, err)
 		if r.failOpen {
-			return &LLMReviewResult{Reason: "fail_open: " + err.Error()}
+			return &LLMReviewResult{
+				Reason:        "fail_open: " + err.Error(),
+				ReviewerError: err.Error(),
+			}
 		}
 		return &LLMReviewResult{
 			PublishedAfterCutoff: req.CheckTimeCutoff,
 			IsSpoiler:            !req.CheckTimeCutoff && req.CheckSpoiler,
 			Reason:               "fail_closed: " + err.Error(),
+			ReviewerError:        err.Error(),
 		}
 	}
 	return res

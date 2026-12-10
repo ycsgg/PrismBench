@@ -795,7 +795,7 @@ export const AssetPickerDrawer: React.FC<AssetPickerDrawerProps> = ({
         </div>
       )}
 
-      {/* 4 Independent Anti-Contamination Switches */}
+      {/* 3 Independent Anti-Contamination Switches */}
       {pickerDock === 'net_profile' && hasFilteredEgress && (
         <NetModulesConfigPanel
           effectiveNetModules={effectiveNetModules}

@@ -20,7 +20,6 @@ export const NetProfileInspector: React.FC<{ asset: AssetEnvelope }> = ({ asset 
   const domMod = asRecord(modules.domain_url_filter);
   const cutMod = asRecord(modules.time_cutoff);
   const guardMod = asRecord(modules.content_guard);
-  const cacheMod = asRecord(modules.snapshot_cache);
 
   const blockedDomains = [
     ...asStringArray(domMod.block_domains),
@@ -28,7 +27,7 @@ export const NetProfileInspector: React.FC<{ asset: AssetEnvelope }> = ({ asset 
   ];
 
   const switchKeys: Array<{
-    key: 'domain_url_filter' | 'time_cutoff' | 'content_guard' | 'snapshot_cache';
+    key: 'domain_url_filter' | 'time_cutoff' | 'content_guard';
     extra?: string;
   }> = [
     { key: 'domain_url_filter', extra: `${blockedDomains.length} rules` },
@@ -39,10 +38,6 @@ export const NetProfileInspector: React.FC<{ asset: AssetEnvelope }> = ({ asset 
     {
       key: 'content_guard',
       extra: `silent HTTP ${asNumber(guardMod.silent_drop_status, 404)}`,
-    },
-    {
-      key: 'snapshot_cache',
-      extra: asString(cacheMod.mode, 'record_or_replay'),
     },
   ];
 
@@ -78,7 +73,7 @@ export const NetProfileInspector: React.FC<{ asset: AssetEnvelope }> = ({ asset 
           {t.catalog.netSwitchesTitle}
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
           {switchKeys.map(({ key, extra }) => {
             const on = switches[key];
             const copy = t.catalog.netSwitches[key];

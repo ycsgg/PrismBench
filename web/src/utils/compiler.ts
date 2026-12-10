@@ -238,7 +238,6 @@ export function serializeExperimentYaml(
       time_cutoff_engine: nm.time_cutoff_engine,
       content_guard: nm.content_guard,
       content_guard_engine: nm.content_guard_engine,
-      snapshot_cache: nm.snapshot_cache,
       ...(reviewerPayload ? { reviewer_llm: reviewerPayload } : {}),
     };
   }

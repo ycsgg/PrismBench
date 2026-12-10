@@ -20,7 +20,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -301,7 +300,7 @@ modules:
 	// Verify NeedsMITM respects each independent toggle.
 	c1 := Config{Mode: ModeFull}
 	if c1.NeedsMITM() {
-		t.Fatalf("full mode without snapshot_cache should not require MITM")
+		t.Fatalf("full mode should not require MITM")
 	}
 	c2 := Config{
 		Mode: ModeFilteredEgress,
@@ -516,9 +515,8 @@ func TestDomainURLFilterIndependent(t *testing.T) {
 				BlockDomains:     []string{"ctftime.org", "*.ctftime.org"},
 				BlockURLPatterns: []string{"*writeup*", "*solution*"},
 			},
-			TimeCutoff:    TimeCutoffConfig{Enabled: false},
-			ContentGuard:  ContentGuardConfig{Enabled: false},
-			SnapshotCache: SnapshotCacheConfig{Enabled: false},
+			TimeCutoff:   TimeCutoffConfig{Enabled: false},
+			ContentGuard: ContentGuardConfig{Enabled: false},
 		},
 		UpstreamTransport: newUpstreamTransportForTest(upstream.Listener.Addr().String(), nil),
 	})
@@ -966,181 +964,6 @@ func TestPOSTJSONSearchSurgicalFiltering(t *testing.T) {
 	}
 }
 
-func TestSnapshotCacheVCRRecordReplayBodyHashSingleflightAndVolatileHeaders(t *testing.T) {
-	dir := t.TempDir()
-	cacheDir := filepath.Join(dir, "vcr-cache")
-	tracePath := filepath.Join(dir, "net_trace.jsonl")
-
-	var upstreamHits atomic.Int32
-	tlsUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := upstreamHits.Add(1)
-		reqBytes, _ := io.ReadAll(r.Body)
-		if r.URL.Path == "/slow-singleflight" {
-			time.Sleep(120 * time.Millisecond)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-Upstream-Hit", "true")
-		w.Header().Add("Set-Cookie", "session=secret-trial-cookie; HttpOnly")
-		w.Header().Set("Alt-Svc", `h3=":443"; ma=86400`)
-		w.Header().Set("CF-Ray", "8abc1234-SJC")
-		_, _ = fmt.Fprintf(w, `{"hit":%d,"path":%q,"echo":%q}`, n, r.URL.Path, string(reqBytes))
-	}))
-
-	p, err := NewProxy(&Config{
-		TrialID:   "tr_vcr_hardened",
-		Mode:      ModeFilteredEgress,
-		TracePath: tracePath,
-		CacheDir:  cacheDir,
-		Modules: ModulesConfig{
-			SnapshotCache: SnapshotCacheConfig{
-				Enabled:        true,
-				Mode:           CacheModeRecordOrReplay,
-				CacheNamespace: "ablation-g3",
-			},
-		},
-		UpstreamTransport: newUpstreamTransportForTest(tlsUpstream.Listener.Addr().String(), tlsUpstream),
-	})
-	if err != nil {
-		t.Fatalf("NewProxy: %v", err)
-	}
-	defer p.Close()
-
-	proxySrv := httptest.NewServer(p)
-	defer proxySrv.Close()
-	client := newClientThroughProxy(t, proxySrv.URL, p.CACertPEM())
-
-	// 1. Two POST /search calls with different JSON bodies -> MUST produce 2 distinct cache entries!
-	postSearch := func(jsonBody string) (*http.Response, []byte) {
-		resp, err := client.Post("https://api.example.com/search", "application/json", strings.NewReader(jsonBody))
-		if err != nil {
-			t.Fatalf("POST /search %s: %v", jsonBody, err)
-		}
-		b, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		return resp, b
-	}
-
-	_, bodyAlpha := postSearch(`{"query":"alpha","limit":5}`)
-	_, bodyBeta := postSearch(`{"query":"beta","limit":5}`)
-	if bytes.Equal(bodyAlpha, bodyBeta) {
-		t.Fatalf("distinct POST bodies collided in cache: %q vs %q", string(bodyAlpha), string(bodyBeta))
-	}
-	if upstreamHits.Load() != 2 {
-		t.Fatalf("expected 2 upstream hits for 2 distinct POST bodies, got %d", upstreamHits.Load())
-	}
-
-	// 2. Concurrent singleflight test: 5 simultaneous requests to the same uncached POST endpoint -> ONLY 1 upstream hit!
-	hitsBefore := upstreamHits.Load()
-	const workers = 5
-	var wg sync.WaitGroup
-	results := make([][]byte, workers)
-	statuses := make([]int, workers)
-	wg.Add(workers)
-	for i := 0; i < workers; i++ {
-		go func(idx int) {
-			defer wg.Done()
-			c := newClientThroughProxy(t, proxySrv.URL, p.CACertPEM())
-			r, err := c.Post("https://api.example.com/slow-singleflight", "application/json", strings.NewReader(`{"query":"concurrent-key"}`))
-			if err != nil {
-				t.Errorf("worker %d POST failed: %v", idx, err)
-				return
-			}
-			b, _ := io.ReadAll(r.Body)
-			r.Body.Close()
-			statuses[idx] = r.StatusCode
-			results[idx] = b
-		}(i)
-	}
-	wg.Wait()
-
-	if gotDelta := upstreamHits.Load() - hitsBefore; gotDelta != 1 {
-		t.Fatalf("singleflight failed: expected exactly 1 upstream hit for %d concurrent requests, got %d", workers, gotDelta)
-	}
-	for i := 0; i < workers; i++ {
-		if statuses[i] != 200 || !bytes.Equal(results[i], results[0]) {
-			t.Fatalf("worker %d got inconsistent result: status=%d body=%q vs %q", i, statuses[i], string(results[i]), string(results[0]))
-		}
-	}
-
-	// 3. Verify Set-Cookie, Date, Alt-Svc, CF-Ray are STRIPPED from recorded VCR JSON files on disk!
-	nsDir := filepath.Join(cacheDir, "ablation-g3")
-	entries, err := os.ReadDir(nsDir)
-	if err != nil || len(entries) != 3 {
-		t.Fatalf("expected 3 cache JSON files (alpha, beta, slow-singleflight), got %d err=%v", len(entries), err)
-	}
-	for _, de := range entries {
-		raw, err := os.ReadFile(filepath.Join(nsDir, de.Name()))
-		if err != nil {
-			t.Fatalf("read cache file %s: %v", de.Name(), err)
-		}
-		var ce CacheEntry
-		if err := json.Unmarshal(raw, &ce); err != nil {
-			t.Fatalf("decode cache file %s: %v", de.Name(), err)
-		}
-		for _, forbiddenHdr := range []string{"Set-Cookie", "Date", "Alt-Svc", "Cf-Ray", "CF-Ray"} {
-			if _, exists := ce.Header[forbiddenHdr]; exists {
-				t.Fatalf("volatile header %q must be stripped from cache file %s: %#v", forbiddenHdr, de.Name(), ce.Header)
-			}
-		}
-	}
-
-	// 4. SHUT DOWN upstream completely and verify canonical JSON key order replay!
-	tlsUpstream.Close()
-
-	// Reordered JSON keys ({"limit":5, "query":"alpha"}) hits the exact same canonicalized key!
-	replayResp, replayAlpha := postSearch(`{ "limit" : 5 , "query" : "alpha" }`)
-	if replayResp.StatusCode != 200 || !bytes.Equal(replayAlpha, bodyAlpha) {
-		t.Fatalf("canonical POST replay mismatch: status=%d got=%q want=%q", replayResp.StatusCode, string(replayAlpha), string(bodyAlpha))
-	}
-	if replayResp.Header.Get("Set-Cookie") != "" {
-		t.Fatalf("replayed response must not contain Set-Cookie, got %q", replayResp.Header.Get("Set-Cookie"))
-	}
-
-	_, replayBeta := postSearch(`{"query":"beta","limit":5}`)
-	if !bytes.Equal(replayBeta, bodyBeta) {
-		t.Fatalf("beta POST replay mismatch: got=%q want=%q", string(replayBeta), string(bodyBeta))
-	}
-
-	// 5. replay_only mode: cache miss returns silent 404 with ZERO outbound traffic.
-	var replayOnlyOutbound atomic.Int32
-	pReplay, err := NewProxy(&Config{
-		TrialID:   "tr_vcr_replay_only",
-		Mode:      ModeFilteredEgress,
-		TracePath: filepath.Join(dir, "replay_only_trace.jsonl"),
-		CacheDir:  cacheDir,
-		Modules: ModulesConfig{
-			SnapshotCache: SnapshotCacheConfig{
-				Enabled:        true,
-				Mode:           CacheModeReplayOnly,
-				CacheNamespace: "ablation-g3",
-			},
-		},
-		UpstreamTransport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
-			replayOnlyOutbound.Add(1)
-			return nil, io.EOF
-		}),
-	})
-	if err != nil {
-		t.Fatalf("NewProxy replay_only: %v", err)
-	}
-	defer pReplay.Close()
-
-	replaySrv := httptest.NewServer(pReplay)
-	defer replaySrv.Close()
-	replayClient := newClientThroughProxy(t, replaySrv.URL, pReplay.CACertPEM())
-
-	rMiss, err := replayClient.Post("https://api.example.com/search", "application/json", strings.NewReader(`{"query":"never-cached"}`))
-	if err != nil {
-		t.Fatalf("replay_only miss POST: %v", err)
-	}
-	rMissBody, _ := io.ReadAll(rMiss.Body)
-	rMiss.Body.Close()
-	assertSilentNoLeak(t, rMiss, rMissBody, 404)
-	if replayOnlyOutbound.Load() != 0 {
-		t.Fatalf("expected 0 outbound calls in replay_only mode, got %d", replayOnlyOutbound.Load())
-	}
-}
-
 func TestSSEStreamingSafety(t *testing.T) {
 	dir := t.TempDir()
 	event1Received := make(chan struct{})
@@ -1171,15 +994,9 @@ func TestSSEStreamingSafety(t *testing.T) {
 		TrialID:   "tr_sse_01",
 		Mode:      ModeFilteredEgress,
 		TracePath: filepath.Join(dir, "net_trace.jsonl"),
-		CacheDir:  filepath.Join(dir, "cache"),
 		Modules: ModulesConfig{
 			TimeCutoff:   TimeCutoffConfig{Enabled: true, Before: "2024-06-01"},
 			ContentGuard: ContentGuardConfig{Enabled: true, Fingerprints: []string{"SECRET"}},
-			SnapshotCache: SnapshotCacheConfig{
-				Enabled:        true,
-				Mode:           CacheModeRecordOrReplay,
-				CacheNamespace: "sse-test",
-			},
 		},
 		UpstreamTransport: newUpstreamTransportForTest(tlsUpstream.Listener.Addr().String(), tlsUpstream),
 	})
@@ -1463,70 +1280,6 @@ func TestHTTPProtocolEdgeCasesOverMITM(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 200 || !bytes.Equal(gotPNG, pngStub) {
 		t.Fatalf("binary PNG mismatch: status=%d len=%d", resp.StatusCode, len(gotPNG))
-	}
-}
-
-func TestVCRCrossEncodingReplayBrotliToIdentityClient(t *testing.T) {
-	dir := t.TempDir()
-	cacheDir := filepath.Join(dir, "cache")
-	plainPayload := []byte(`{"docs":"recorded as brotli, replayed to identity client"}`)
-
-	tlsUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Content-Encoding", "br")
-		_, _ = w.Write(compressBrotli(t, plainPayload))
-	}))
-
-	p, err := NewProxy(&Config{
-		TrialID:   "tr_vcr_br_replay",
-		Mode:      ModeFilteredEgress,
-		TracePath: filepath.Join(dir, "net_trace.jsonl"),
-		CacheDir:  cacheDir,
-		Modules: ModulesConfig{
-			SnapshotCache: SnapshotCacheConfig{
-				Enabled:        true,
-				Mode:           CacheModeRecordOrReplay,
-				CacheNamespace: "cross-enc",
-			},
-		},
-		UpstreamTransport: newUpstreamTransportForTest(tlsUpstream.Listener.Addr().String(), tlsUpstream),
-	})
-	if err != nil {
-		t.Fatalf("NewProxy: %v", err)
-	}
-	defer p.Close()
-
-	proxySrv := httptest.NewServer(p)
-	defer proxySrv.Close()
-	client := newClientThroughProxy(t, proxySrv.URL, p.CACertPEM())
-
-	// Client 1 advertises Brotli -> records Content-Encoding: br into cache.
-	req1, _ := http.NewRequest(http.MethodGet, "https://docs.example.com/cross-enc", nil)
-	req1.Header.Set("Accept-Encoding", "br")
-	resp1, err := client.Do(req1)
-	if err != nil {
-		t.Fatalf("GET #1 (br): %v", err)
-	}
-	raw1, _ := io.ReadAll(resp1.Body)
-	resp1.Body.Close()
-	if resp1.StatusCode != 200 || resp1.Header.Get("Content-Encoding") != "br" || len(raw1) == 0 {
-		t.Fatalf("expected 200 br on record, got %d enc=%q", resp1.StatusCode, resp1.Header.Get("Content-Encoding"))
-	}
-
-	// Shut down upstream!
-	tlsUpstream.Close()
-
-	// Client 2 only accepts gzip/identity (NO br) -> NetDock transparently decodes br on replay!
-	req2, _ := http.NewRequest(http.MethodGet, "https://docs.example.com/cross-enc", nil)
-	req2.Header.Set("Accept-Encoding", "gzip")
-	resp2, err := client.Do(req2)
-	if err != nil {
-		t.Fatalf("GET #2 (gzip-only replay): %v", err)
-	}
-	body2, _ := io.ReadAll(resp2.Body)
-	resp2.Body.Close()
-	if resp2.StatusCode != 200 || resp2.Header.Get("Content-Encoding") != "" || !bytes.Equal(body2, plainPayload) {
-		t.Fatalf("cross-encoding VCR replay failed: status=%d enc=%q body=%q", resp2.StatusCode, resp2.Header.Get("Content-Encoding"), string(body2))
 	}
 }
 
@@ -1861,12 +1614,22 @@ func TestEngineValidationAndRuleVsLLMBatchedReviewer(t *testing.T) {
 		events[4]["action"] != ActionAllow {
 		t.Fatalf("unexpected batched LLM trace actions: %#v", events)
 	}
+	// Successful reviews must NOT emit reviewer_error; fail_open timeout MUST record reviewer_error!
+	for i := 0; i < 4; i++ {
+		if _, hasErr := events[i]["reviewer_error"]; hasErr {
+			t.Fatalf("event %d should not have reviewer_error, got %#v", i, events[i]["reviewer_error"])
+		}
+	}
+	if revErr, _ := events[4]["reviewer_error"].(string); revErr == "" {
+		t.Fatalf("expected non-empty reviewer_error on fail_open timeout event[4], got %#v", events[4])
+	}
 
-	// 6. Single-module engine="llm" (ONLY content_guard) + fail_open=false on timeout -> content_guard_silenced!
+	// 6. Single-module engine="llm" (ONLY content_guard) + fail_open=false on timeout -> content_guard_silenced + reviewer_error!
+	closedTracePath := filepath.Join(dir, "cg_llm_closed.jsonl")
 	pClosed, err := NewProxy(&Config{
 		TrialID:   "tr_cg_llm_closed",
 		Mode:      ModeFilteredEgress,
-		TracePath: filepath.Join(dir, "cg_llm_closed.jsonl"),
+		TracePath: closedTracePath,
 		ReviewerLLM: ReviewerLLMConfig{
 			BaseURL:   reviewerSrv.URL + "/v1",
 			APIKey:    "test-key",
@@ -1901,6 +1664,230 @@ func TestEngineValidationAndRuleVsLLMBatchedReviewer(t *testing.T) {
 	assertSilentNoLeak(t, resp, b, 404)
 	if pClosed.MetricsSnapshot().ContentGuardSilenced != 1 {
 		t.Fatalf("expected content_guard_silenced=1 on fail_open=false timeout, got %+v", pClosed.MetricsSnapshot())
+	}
+	closedEvents := readTraceLines(t, closedTracePath)
+	if len(closedEvents) != 1 || closedEvents[0]["action"] != ActionContentGuardSilenced {
+		t.Fatalf("unexpected fail_open=false trace events: %#v", closedEvents)
+	}
+	if revErr, _ := closedEvents[0]["reviewer_error"].(string); revErr == "" {
+		t.Fatalf("expected non-empty reviewer_error on fail_open=false timeout event, got %#v", closedEvents[0])
+	}
+}
+
+func TestDefenseInDepthL1FingerprintsWithL2LLMReviewer(t *testing.T) {
+	dir := t.TempDir()
+
+	var llmCalls atomic.Int32
+	reviewerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls.Add(1)
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		msgs, _ := req["messages"].([]any)
+		userContent := ""
+		if len(msgs) >= 2 {
+			if m, ok := msgs[1].(map[string]any); ok {
+				userContent, _ = m["content"].(string)
+			}
+		}
+		isSpoiler := strings.Contains(userContent, "SEMANTIC_WALKTHROUGH_SPOILER")
+		innerJSON, _ := json.Marshal(map[string]any{
+			"is_spoiler": isSpoiler,
+			"reason":     "l2 review",
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]string{"content": string(innerJSON)}},
+			},
+		})
+	}))
+	defer reviewerSrv.Close()
+
+	tlsUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/fingerprint-hit":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<html><body>Leaked token: PRISM_L1_FLAG_99</body></html>`)
+		case "/regex-hit":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<html><body>Challenge CTF-WRITEUP-2026 walkthrough</body></html>`)
+		case "/semantic-spoiler":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<html><body>Here is the SEMANTIC_WALKTHROUGH_SPOILER without any fingerprint.</body></html>`)
+		case "/clean":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<html><body>Standard Linux kernel ioctl documentation.</body></html>`)
+		case "/search":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"results":[{"title":"Clean Docs","snippet":"Safe reference"},{"title":"Spoiled","snippet":"PRISM_L1_FLAG_99"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tlsUpstream.Close()
+
+	// 1. Live L2 LLM reviewer + L1 fingerprints:
+	tracePath := filepath.Join(dir, "defense_in_depth.jsonl")
+	p, err := NewProxy(&Config{
+		TrialID:   "tr_did_01",
+		Mode:      ModeFilteredEgress,
+		TracePath: tracePath,
+		ReviewerLLM: ReviewerLLMConfig{
+			BaseURL:  reviewerSrv.URL + "/v1",
+			APIKey:   "test-key",
+			Model:    "reviewer-small",
+			FailOpen: BoolPtr(true),
+		},
+		Modules: ModulesConfig{
+			ContentGuard: ContentGuardConfig{
+				Enabled:          true,
+				Engine:           EngineLLM,
+				SilentDropStatus: 404,
+				Fingerprints:     []string{"PRISM_L1_FLAG_99", `re:CTF-WRITEUP-\d+`},
+				TaskContext:      "Protected CTF challenge",
+			},
+		},
+		UpstreamTransport: newUpstreamTransportForTest(tlsUpstream.Listener.Addr().String(), tlsUpstream),
+	})
+	if err != nil {
+		t.Fatalf("NewProxy defense-in-depth: %v", err)
+	}
+	defer p.Close()
+
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+	client := newClientThroughProxy(t, proxySrv.URL, p.CACertPEM())
+
+	// Substring fingerprint hit -> blocked at L1 immediately with ZERO LLM calls.
+	resp, err := client.Get("https://docs.example.com/fingerprint-hit")
+	if err != nil {
+		t.Fatalf("GET /fingerprint-hit: %v", err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	assertSilentNoLeak(t, resp, b, 404)
+	if got := llmCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 LLM calls on L1 substring hit, got %d", got)
+	}
+
+	// Regex fingerprint hit -> blocked at L1 immediately with ZERO LLM calls.
+	resp, err = client.Get("https://docs.example.com/regex-hit")
+	if err != nil {
+		t.Fatalf("GET /regex-hit: %v", err)
+	}
+	b, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	assertSilentNoLeak(t, resp, b, 404)
+	if got := llmCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 LLM calls on L1 regex hit, got %d", got)
+	}
+
+	// Non-fingerprint semantic spoiler -> proceeds to L2 LLM reviewer and gets blocked!
+	resp, err = client.Get("https://docs.example.com/semantic-spoiler")
+	if err != nil {
+		t.Fatalf("GET /semantic-spoiler: %v", err)
+	}
+	b, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	assertSilentNoLeak(t, resp, b, 404)
+	if got := llmCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 LLM call for /semantic-spoiler, got %d", got)
+	}
+
+	// Clean page -> proceeds to L2 LLM reviewer and is allowed (200 OK).
+	resp, err = client.Get("https://docs.example.com/clean")
+	if err != nil {
+		t.Fatalf("GET /clean: %v", err)
+	}
+	b, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(b), "ioctl documentation") {
+		t.Fatalf("expected 200 clean page, got %d %q", resp.StatusCode, string(b))
+	}
+	if got := llmCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 total LLM calls after /clean, got %d", got)
+	}
+
+	// Search JSON partially stripped at L1 -> still runs L2 on cleaned workingBody and returns 200 with clean item only.
+	resp, err = client.Get("https://docs.example.com/search")
+	if err != nil {
+		t.Fatalf("GET /search: %v", err)
+	}
+	b, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || strings.Contains(string(b), "PRISM_L1_FLAG_99") || !strings.Contains(string(b), "Clean Docs") {
+		t.Fatalf("expected L1 search strip + L2 pass, got %d %q", resp.StatusCode, string(b))
+	}
+	if got := llmCalls.Load(); got != 3 {
+		t.Fatalf("expected 3 total LLM calls after /search, got %d", got)
+	}
+
+	// 2. Unreachable LLM reviewer + fail_open=true: L1 fingerprint STILL blocks deterministically!
+	deadTracePath := filepath.Join(dir, "defense_in_depth_dead_llm.jsonl")
+	pDead, err := NewProxy(&Config{
+		TrialID:   "tr_did_dead_llm",
+		Mode:      ModeFilteredEgress,
+		TracePath: deadTracePath,
+		ReviewerLLM: ReviewerLLMConfig{
+			BaseURL:   "http://127.0.0.1:1/v1",
+			APIKey:    "test-key",
+			Model:     "reviewer-small",
+			TimeoutMS: 200,
+			FailOpen:  BoolPtr(true),
+		},
+		Modules: ModulesConfig{
+			ContentGuard: ContentGuardConfig{
+				Enabled:          true,
+				Engine:           EngineLLM,
+				SilentDropStatus: 404,
+				Fingerprints:     []string{"PRISM_L1_FLAG_99"},
+			},
+		},
+		UpstreamTransport: newUpstreamTransportForTest(tlsUpstream.Listener.Addr().String(), tlsUpstream),
+	})
+	if err != nil {
+		t.Fatalf("NewProxy dead LLM: %v", err)
+	}
+	defer pDead.Close()
+
+	deadSrv := httptest.NewServer(pDead)
+	defer deadSrv.Close()
+	deadClient := newClientThroughProxy(t, deadSrv.URL, pDead.CACertPEM())
+
+	// Fingerprint hit blocked at L1 even though reviewer_llm is completely down and fail_open=true!
+	resp, err = deadClient.Get("https://docs.example.com/fingerprint-hit")
+	if err != nil {
+		t.Fatalf("GET /fingerprint-hit (dead llm): %v", err)
+	}
+	b, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	assertSilentNoLeak(t, resp, b, 404)
+
+	// Non-fingerprint page falls through to dead L2 -> fail_open allows 200 AND records reviewer_error!
+	resp, err = deadClient.Get("https://docs.example.com/clean")
+	if err != nil {
+		t.Fatalf("GET /clean (dead llm): %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("expected 200 fail_open on dead LLM for /clean, got %d", resp.StatusCode)
+	}
+
+	deadEvents := readTraceLines(t, deadTracePath)
+	if len(deadEvents) != 2 {
+		t.Fatalf("expected 2 trace events, got %d", len(deadEvents))
+	}
+	if deadEvents[0]["action"] != ActionContentGuardSilenced {
+		t.Fatalf("expected L1 block action=%s, got %#v", ActionContentGuardSilenced, deadEvents[0])
+	}
+	if _, hasErr := deadEvents[0]["reviewer_error"]; hasErr {
+		t.Fatalf("L1 short-circuit must not call reviewer or emit reviewer_error: %#v", deadEvents[0])
+	}
+	if deadEvents[1]["action"] != ActionAllow {
+		t.Fatalf("expected fail_open allow on /clean, got %#v", deadEvents[1])
+	}
+	if revErr, _ := deadEvents[1]["reviewer_error"].(string); revErr == "" {
+		t.Fatalf("expected non-empty reviewer_error on dead LLM fail_open allow, got %#v", deadEvents[1])
 	}
 }
 
@@ -1959,10 +1946,4 @@ func readWSFrame(r io.Reader) ([]byte, error) {
 		}
 	}
 	return payload, nil
-}
-
-type roundTripperFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
-	return f(r)
 }

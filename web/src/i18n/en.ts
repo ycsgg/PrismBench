@@ -133,7 +133,7 @@ export const en: I18nDict = {
     },
     netModes: {
       offline: { title: 'offline', desc: 'internal:true zero public route' },
-      filtered_egress: { title: 'filtered_egress', desc: '4-switch anti-contamination egress gateway' },
+      filtered_egress: { title: 'filtered_egress', desc: '3-switch anti-contamination egress gateway' },
       full: { title: 'full', desc: 'audit-only transparent proxy' },
     },
     netSwitchesTitle: 'Default Anti-Contamination Modules (configurable per experiment in Builder)',
@@ -151,10 +151,6 @@ export const en: I18nDict = {
       content_guard: {
         label: 'Silent Content Guard',
         desc: 'Silently redacts matched answer fingerprints without tipping off the agent.',
-      },
-      snapshot_cache: {
-        label: 'VCR Snapshot Replay',
-        desc: 'Records or replays HTTP cassettes for deterministic comparison runs.',
       },
     },
     blockedPatterns: 'Blocked Domain & URL Patterns',
@@ -513,7 +509,7 @@ export const en: I18nDict = {
     turnsShort: 'turns',
     netQueriesShort: 'reqs',
     netActions: {
-      cache_hit: 'VCR HIT',
+      cache_hit: 'CACHE HIT',
       content_guard_silenced: 'SILENT DROP',
       time_cutoff_filtered: 'TIME CUTOFF',
       domain_blocked: 'DOMAIN BLOCK',

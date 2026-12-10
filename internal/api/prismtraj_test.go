@@ -259,3 +259,109 @@ func TestPrismTrajUnreachableReturns503(t *testing.T) {
 		t.Fatalf("expected prismtraj_unreachable code, got %+v", payload)
 	}
 }
+
+func TestPrismTrajLiveDeepLinkAndIncrementalMetadataSync(t *testing.T) {
+	mockHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/datasets":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"dataset": map[string]any{
+					"id":          "ds_job_live_1",
+					"label":       "Live Job",
+					"trial_count": 1,
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/datasets/ds_job_live_1/trials":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"trials": []map[string]any{{"id": "tr_live_001"}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	srv, _ := newTestUploadServer(t)
+	srv.prismTrajURL = "http://127.0.0.1:8430"
+	srv.prismTrajClient = handlerTransport(mockHandler)
+	srv.liveSync.debounce = 50 * time.Millisecond
+
+	ctx := context.Background()
+	job := &domain.Job{ID: "job_live_1", Name: "Live Job", Status: domain.StatusRunning, TotalTrials: 1, CreatedAt: time.Now().UTC()}
+	trial := domain.Trial{ID: "tr_live_001", JobID: "job_live_1", Status: domain.StatusRunning, Turns: 2}
+	if err := srv.store.CreateJob(ctx, job, []domain.Trial{trial}); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+
+	// 1. Opening a running local_mount job must attach &live=1 to the PrismTraj URL.
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/v1/jobs/job_live_1/prismtraj", strings.NewReader(`{"trial_id":"tr_live_001"}`)))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("open running job status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var openResp openPrismTrajResponse
+	_ = json.Unmarshal(rr.Body.Bytes(), &openResp)
+	parsedURL, err := url.Parse(openResp.URL)
+	if err != nil {
+		t.Fatalf("parse url: %v", err)
+	}
+	if parsedURL.Query().Get("live") != "1" {
+		t.Fatalf("expected live=1 for running local_mount job, got URL=%s", openResp.URL)
+	}
+
+	// Record observations.jsonl mtime before live sync triggers.
+	jobDir := srv.artifacts.JobDir("job_live_1")
+	obsPath := filepath.Join(jobDir, "observations.jsonl")
+	obsInfoBefore, err := os.Stat(obsPath)
+	if err != nil {
+		t.Fatalf("stat observations.jsonl: %v", err)
+	}
+
+	// 2. Publish trial.updated transitioning running -> completed; liveSync must flush job.json + trials.jsonl
+	// WITHOUT modifying observations.jsonl so PrismTraj stays on its fast incremental path.
+	time.Sleep(25 * time.Millisecond)
+	trial.Status = domain.StatusCompleted
+	trial.Turns = 7
+	trial.Reward = &domain.Reward{Passed: true, Score: 1.0}
+	if err := srv.store.UpdateTrial(ctx, &trial); err != nil {
+		t.Fatalf("UpdateTrial: %v", err)
+	}
+	job.Status = domain.StatusCompleted
+	if err := srv.store.UpdateJob(ctx, job); err != nil {
+		t.Fatalf("UpdateJob: %v", err)
+	}
+	srv.bus.Publish(job.ID, "trial.updated", trial)
+	srv.bus.Publish(job.ID, "job.updated", *job)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(filepath.Join(jobDir, "trials.jsonl"))
+		if err == nil && strings.Contains(string(raw), `"turns":7`) && strings.Contains(string(raw), `"status":"completed"`) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	trialsRaw, err := os.ReadFile(filepath.Join(jobDir, "trials.jsonl"))
+	if err != nil || !strings.Contains(string(trialsRaw), `"turns":7`) || !strings.Contains(string(trialsRaw), `"status":"completed"`) {
+		t.Fatalf("expected live-synced trials.jsonl with turns=7 completed, got err=%v body=%s", err, string(trialsRaw))
+	}
+	obsInfoAfter, err := os.Stat(obsPath)
+	if err != nil {
+		t.Fatalf("stat observations.jsonl after: %v", err)
+	}
+	if !obsInfoAfter.ModTime().Equal(obsInfoBefore.ModTime()) {
+		t.Fatalf("expected observations.jsonl mtime untouched during live progress sync, before=%v after=%v", obsInfoBefore.ModTime(), obsInfoAfter.ModTime())
+	}
+
+	// 3. Opening the now-completed job must omit live=1.
+	rrDone := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrDone, httptest.NewRequest(http.MethodPost, "/api/v1/jobs/job_live_1/prismtraj", strings.NewReader(`{"trial_id":"tr_live_001"}`)))
+	if rrDone.Code != http.StatusOK {
+		t.Fatalf("open completed job status=%d body=%s", rrDone.Code, rrDone.Body.String())
+	}
+	var doneResp openPrismTrajResponse
+	_ = json.Unmarshal(rrDone.Body.Bytes(), &doneResp)
+	parsedDone, _ := url.Parse(doneResp.URL)
+	if parsedDone.Query().Get("live") != "" {
+		t.Fatalf("expected no live param for completed job, got URL=%s", doneResp.URL)
+	}
+}

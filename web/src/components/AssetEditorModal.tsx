@@ -62,7 +62,6 @@ interface NetProfileFormState {
   domFilter: boolean;
   timeCutoff: boolean;
   contentGuard: boolean;
-  snapshotCache: boolean;
   blockedText: string;
 }
 
@@ -205,7 +204,6 @@ function hydrateSpecSlice(
       domFilter: asBool(asRecord(mods.domain_url_filter).enabled, true),
       timeCutoff: asBool(asRecord(mods.time_cutoff).enabled, false),
       contentGuard: asBool(asRecord(mods.content_guard).enabled, true),
-      snapshotCache: asBool(asRecord(mods.snapshot_cache).enabled, false),
       blockedText: asStringArray(spec.blocked_patterns).join('\n'),
     };
   }
@@ -250,7 +248,6 @@ function createInitialState(
       domFilter: true,
       timeCutoff: false,
       contentGuard: true,
-      snapshotCache: false,
       blockedText: '',
     },
     saving: false,
@@ -390,7 +387,6 @@ function buildSpecFromState(
         domain_url_filter: { ...asRecord(existingMods.domain_url_filter), enabled: n.domFilter },
         time_cutoff: { ...asRecord(existingMods.time_cutoff), enabled: n.timeCutoff },
         content_guard: { ...asRecord(existingMods.content_guard), enabled: n.contentGuard },
-        snapshot_cache: { ...asRecord(existingMods.snapshot_cache), enabled: n.snapshotCache },
       };
       const patterns = n.blockedText
         .split('\n')
@@ -1148,13 +1144,12 @@ const NetProfileSpecForm: React.FC<{
 }> = ({ form, onPatch }) => {
   const { t } = useI18n();
   const switches: Array<{
-    key: 'domain_url_filter' | 'time_cutoff' | 'content_guard' | 'snapshot_cache';
-    field: 'domFilter' | 'timeCutoff' | 'contentGuard' | 'snapshotCache';
+    key: 'domain_url_filter' | 'time_cutoff' | 'content_guard';
+    field: 'domFilter' | 'timeCutoff' | 'contentGuard';
   }> = [
     { key: 'domain_url_filter', field: 'domFilter' },
     { key: 'time_cutoff', field: 'timeCutoff' },
     { key: 'content_guard', field: 'contentGuard' },
-    { key: 'snapshot_cache', field: 'snapshotCache' },
   ];
 
   return (
@@ -1183,7 +1178,7 @@ const NetProfileSpecForm: React.FC<{
 
       {form.mode === 'filtered_egress' && (
         <>
-          <div className="grid grid-cols-2 gap-2.5 text-[12.5px]">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-[12.5px]">
             {switches.map(({ key, field }) => (
               <label
                 key={key}

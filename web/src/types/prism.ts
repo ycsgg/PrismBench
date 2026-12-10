@@ -100,7 +100,6 @@ export interface NetSwitches {
   domain_url_filter: boolean;
   time_cutoff: boolean;
   content_guard: boolean;
-  snapshot_cache: boolean;
 }
 
 export interface ReviewerLLMConfig {

@@ -179,8 +179,8 @@ export const DOCK_META: Record<DockKind, DockMeta> = {
     shortZh: '网络策略',
     isoPrefix: 'NETWORK',
     deckZone: 'upper',
-    descEn: 'Egress Gateway: offline / filtered_egress (4 anti-contamination switches) / full',
-    descZh: '网络出口网关：纯离线 / 过滤出口（4 个防污染开关）/ 全放行审计',
+    descEn: 'Egress Gateway: offline / filtered_egress (3 anti-contamination switches) / full',
+    descZh: '网络出口网关：纯离线 / 过滤出口（3 个防污染开关）/ 全放行审计',
     hex: '#E11D48',
     badgeClass:
       'bg-rose-50 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300 border border-rose-200 dark:border-rose-800',

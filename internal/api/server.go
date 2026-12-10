@@ -56,6 +56,7 @@ type Server struct {
 	prismTrajURL       string
 	prismTrajPublicURL string
 	prismTrajClient    *http.Client
+	liveSync           *liveMetadataSyncer
 	oracleRunner       OracleRunnerFunc
 	mux                *http.ServeMux
 }
@@ -84,8 +85,12 @@ func NewServer(cfg ServerConfig) *Server {
 		prismTrajURL:       cfg.PrismTrajURL,
 		prismTrajPublicURL: cfg.PrismTrajPublicURL,
 		prismTrajClient:    cfg.PrismTrajHTTPClient,
+		liveSync:           newLiveMetadataSyncer(cfg.Store, cfg.Artifacts),
 		oracleRunner:       cfg.OracleRunner,
 		mux:                http.NewServeMux(),
+	}
+	if s.bus != nil && s.liveSync != nil {
+		s.bus.AddListener(s.liveSync.HandleEvent)
 	}
 	s.registerRoutes()
 	return s

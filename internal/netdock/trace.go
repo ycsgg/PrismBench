@@ -18,26 +18,25 @@ const (
 	ActionDomainBlocked        = "domain_blocked"
 	ActionTimeCutoffFiltered   = "time_cutoff_filtered"
 	ActionContentGuardSilenced = "content_guard_silenced"
-	ActionCacheHit             = "cache_hit"
-	ActionCacheMiss            = "cache_miss"
 )
 
 // TraceEvent represents one line in net_trace.jsonl matching docs/contracts.md Section 2.4.
 type TraceEvent struct {
-	Seq        int64  `json:"seq"`
-	TS         string `json:"ts"`
-	TrialID    string `json:"trial_id"`
-	Stream     string `json:"stream"`
-	Mode       string `json:"mode"`
-	Method     string `json:"method"`
-	URL        string `json:"url"`
-	Domain     string `json:"domain"`
-	Query      string `json:"query"`
-	StatusCode int    `json:"status_code"`
-	DurationMS int64  `json:"duration_ms"`
-	Action     string `json:"action"`
-	CacheHit   bool   `json:"cache_hit"`
-	Bytes      int64  `json:"bytes"`
+	Seq           int64  `json:"seq"`
+	TS            string `json:"ts"`
+	TrialID       string `json:"trial_id"`
+	Stream        string `json:"stream"`
+	Mode          string `json:"mode"`
+	Method        string `json:"method"`
+	URL           string `json:"url"`
+	Domain        string `json:"domain"`
+	Query         string `json:"query"`
+	StatusCode    int    `json:"status_code"`
+	DurationMS    int64  `json:"duration_ms"`
+	Action        string `json:"action"`
+	CacheHit      bool   `json:"cache_hit"`
+	Bytes         int64  `json:"bytes"`
+	ReviewerError string `json:"reviewer_error,omitempty"`
 }
 
 // MetricsSnapshot is served by GET /metrics.
@@ -47,7 +46,6 @@ type MetricsSnapshot struct {
 	DomainBlocked        int64 `json:"domain_blocked"`
 	TimeCutoffFiltered   int64 `json:"time_cutoff_filtered"`
 	ContentGuardSilenced int64 `json:"content_guard_silenced"`
-	CacheHits            int64 `json:"cache_hits"`
 	Bytes                int64 `json:"bytes"`
 }
 
@@ -58,7 +56,6 @@ type Metrics struct {
 	domainBlocked        atomic.Int64
 	timeCutoffFiltered   atomic.Int64
 	contentGuardSilenced atomic.Int64
-	cacheHits            atomic.Int64
 	bytes                atomic.Int64
 }
 
@@ -77,8 +74,6 @@ func (m *Metrics) Record(action string, numBytes int64) {
 		m.timeCutoffFiltered.Add(1)
 	case ActionContentGuardSilenced:
 		m.contentGuardSilenced.Add(1)
-	case ActionCacheHit:
-		m.cacheHits.Add(1)
 	}
 }
 
@@ -90,7 +85,6 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 		DomainBlocked:        m.domainBlocked.Load(),
 		TimeCutoffFiltered:   m.timeCutoffFiltered.Load(),
 		ContentGuardSilenced: m.contentGuardSilenced.Load(),
-		CacheHits:            m.cacheHits.Load(),
 		Bytes:                m.bytes.Load(),
 	}
 }

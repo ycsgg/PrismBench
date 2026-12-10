@@ -30,15 +30,6 @@ const (
 	EngineLLM  Engine = "llm"
 )
 
-// CacheMode controls VCR snapshot cache behavior.
-type CacheMode string
-
-const (
-	CacheModeRecordOrReplay CacheMode = "record_or_replay"
-	CacheModeReplayOnly     CacheMode = "replay_only"
-	CacheModeRecordOnly     CacheMode = "record_only"
-)
-
 // Config defines the shared YAML/JSON configuration for NetDock Egress Sidecar.
 type Config struct {
 	ListenAddr  string            `yaml:"listen_addr" json:"listen_addr"`
@@ -46,7 +37,6 @@ type Config struct {
 	Mode        Mode              `yaml:"mode" json:"mode"`
 	TracePath   string            `yaml:"trace_path" json:"trace_path"`
 	CACertOut   string            `yaml:"ca_cert_out" json:"ca_cert_out"`
-	CacheDir    string            `yaml:"cache_dir" json:"cache_dir"`
 	TargetHosts []string          `yaml:"target_hosts,omitempty" json:"target_hosts,omitempty"`
 	ReviewerLLM ReviewerLLMConfig `yaml:"reviewer_llm,omitempty" json:"reviewer_llm,omitempty"`
 	Modules     ModulesConfig     `yaml:"modules" json:"modules"`
@@ -91,12 +81,11 @@ func (c ReviewerLLMConfig) EffectiveAPIKey() string {
 	return ""
 }
 
-// ModulesConfig holds the 4 completely orthogonal toggleable modules under filtered_egress.
+// ModulesConfig holds the 3 completely orthogonal toggleable modules under filtered_egress.
 type ModulesConfig struct {
 	DomainURLFilter DomainURLFilterConfig `yaml:"domain_url_filter" json:"domain_url_filter"`
 	TimeCutoff      TimeCutoffConfig      `yaml:"time_cutoff" json:"time_cutoff"`
 	ContentGuard    ContentGuardConfig    `yaml:"content_guard" json:"content_guard"`
-	SnapshotCache   SnapshotCacheConfig   `yaml:"snapshot_cache" json:"snapshot_cache"`
 }
 
 // DomainURLFilterConfig controls domain allowlist/blocklist and URL pattern blocking.
@@ -125,22 +114,15 @@ func (c TimeCutoffConfig) EffectiveBefore() string {
 }
 
 // ContentGuardConfig controls anti-spoiler inspection using either engine="rule" (default) or engine="llm".
+// When Fingerprints are configured, L1 deterministic matching always runs before L2 LLM review (defense-in-depth).
 type ContentGuardConfig struct {
 	Enabled          bool     `yaml:"enabled" json:"enabled"`
 	Engine           Engine   `yaml:"engine,omitempty" json:"engine,omitempty"`
 	SilentDropStatus int      `yaml:"silent_drop_status" json:"silent_drop_status"`
-	Fingerprints     []string `yaml:"fingerprints" json:"fingerprints"`             // used when engine == "rule"
+	Fingerprints     []string `yaml:"fingerprints" json:"fingerprints"`
 	TaskContext      string   `yaml:"task_context,omitempty" json:"task_context"`   // used when engine == "llm"
 	ReviewPrompt     string   `yaml:"review_prompt,omitempty" json:"review_prompt"` // optional task-specific LLM review instructions
 	MaxInspectBytes  int64    `yaml:"max_inspect_bytes,omitempty" json:"max_inspect_bytes,omitempty"`
-}
-
-// SnapshotCacheConfig controls VCR record/replay snapshotting.
-type SnapshotCacheConfig struct {
-	Enabled        bool      `yaml:"enabled" json:"enabled"`
-	Mode           CacheMode `yaml:"mode" json:"mode"`
-	CacheNamespace string    `yaml:"cache_namespace" json:"cache_namespace"`
-	MaxBodyBytes   int64     `yaml:"max_body_bytes,omitempty" json:"max_body_bytes,omitempty"`
 }
 
 // BoolPtr is a convenience helper for constructing optional *bool config fields.
@@ -209,26 +191,6 @@ func (c *Config) Normalize() error {
 		c.Modules.TimeCutoff.DateHeader = "X-Published-At"
 	}
 
-	if c.Modules.SnapshotCache.Enabled {
-		if c.Modules.SnapshotCache.Mode == "" {
-			c.Modules.SnapshotCache.Mode = CacheModeRecordOrReplay
-		}
-		switch c.Modules.SnapshotCache.Mode {
-		case CacheModeRecordOrReplay, CacheModeReplayOnly, CacheModeRecordOnly:
-		default:
-			return fmt.Errorf("unsupported snapshot_cache mode %q", c.Modules.SnapshotCache.Mode)
-		}
-		if strings.TrimSpace(c.Modules.SnapshotCache.CacheNamespace) == "" {
-			c.Modules.SnapshotCache.CacheNamespace = "default"
-		}
-		if c.Modules.SnapshotCache.MaxBodyBytes <= 0 {
-			c.Modules.SnapshotCache.MaxBodyBytes = 16 << 20 // 16 MiB
-		}
-		if strings.TrimSpace(c.CacheDir) == "" {
-			return fmt.Errorf("cache_dir is required when snapshot_cache is enabled")
-		}
-	}
-
 	if c.UsesLLMReviewer() {
 		if strings.TrimSpace(c.ReviewerLLM.BaseURL) == "" {
 			return fmt.Errorf("reviewer_llm.base_url is required when time_cutoff or content_guard uses engine=%q", EngineLLM)
@@ -265,10 +227,10 @@ func (c *Config) UsesLLMReviewer() bool {
 // NeedsMITM reports whether HTTPS CONNECT tunnels should be MITM'd using the ephemeral CA.
 func (c *Config) NeedsMITM() bool {
 	if c.Mode == ModeFull {
-		return c.Modules.SnapshotCache.Enabled
+		return false
 	}
 	// filtered_egress mode: MITM if any HTTPS-inspecting module is enabled.
-	if c.Modules.ContentGuard.Enabled || c.Modules.SnapshotCache.Enabled || c.Modules.TimeCutoff.Enabled {
+	if c.Modules.ContentGuard.Enabled || c.Modules.TimeCutoff.Enabled {
 		return true
 	}
 	if c.Modules.DomainURLFilter.Enabled && len(c.Modules.DomainURLFilter.BlockURLPatterns) > 0 {

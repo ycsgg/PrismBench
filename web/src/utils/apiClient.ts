@@ -1196,7 +1196,6 @@ export function getNetSwitches(asset: AssetEnvelope): NetSwitches {
     domain_url_filter: asBool(asRecord(modules.domain_url_filter).enabled, false),
     time_cutoff: asBool(asRecord(modules.time_cutoff).enabled, false),
     content_guard: asBool(asRecord(modules.content_guard).enabled, false),
-    snapshot_cache: asBool(asRecord(modules.snapshot_cache).enabled, false),
   };
 }
 
@@ -1208,7 +1207,6 @@ export function getDefaultNetModulesConfig(asset?: AssetEnvelope): NetModulesCon
       time_cutoff_engine: 'rule',
       content_guard: true,
       content_guard_engine: 'rule',
-      snapshot_cache: false,
       reviewer_disable_thinking: true,
     };
   }
@@ -1218,12 +1216,11 @@ export function getDefaultNetModulesConfig(asset?: AssetEnvelope): NetModulesCon
   const cgMod = asRecord(modules.content_guard);
   return {
     domain_url_filter: asBool(asRecord(modules.domain_url_filter).enabled, true),
-    // time_cutoff & snapshot_cache default OFF unless explicitly requested
+    // time_cutoff defaults OFF unless explicitly requested
     time_cutoff: false,
     time_cutoff_engine: asString(tcMod.engine) === 'llm' ? 'llm' : 'rule',
     content_guard: asBool(cgMod.enabled, true),
     content_guard_engine: asString(cgMod.engine) === 'llm' ? 'llm' : 'rule',
-    snapshot_cache: false,
     reviewer_disable_thinking: true,
   };
 }

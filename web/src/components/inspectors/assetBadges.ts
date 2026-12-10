@@ -119,7 +119,7 @@ export function getAssetBadgesAndStatus(
       const sw = getNetSwitches(asset);
       const activeCount = Object.values(sw).filter(Boolean).length;
       return {
-        statusLabel: mode === 'filtered_egress' ? `${activeCount}/4 GUARD` : mode.toUpperCase(),
+        statusLabel: mode === 'filtered_egress' ? `${activeCount}/3 GUARD` : mode.toUpperCase(),
         statusTone:
           mode === 'offline'
             ? ('neutral' as const)
@@ -128,7 +128,6 @@ export function getAssetBadgesAndStatus(
               : ('warn' as const),
         badges: [
           { label: mode, tone: 'spectral' as const },
-          ...(sw.snapshot_cache ? [{ label: 'VCR', tone: 'good' as const }] : []),
           ...(sw.content_guard ? [{ label: 'SILENT GUARD', tone: 'warn' as const }] : []),
         ],
       };

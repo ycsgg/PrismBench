@@ -13,7 +13,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/store"
 )
 
 const DefaultPrismTrajURL = "http://127.0.0.1:8430"
@@ -262,6 +266,7 @@ func (s *Server) handleOpenJobInPrismTraj(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	live := mode == "local_mount" && isJobLiveForPrismTraj(bundle)
 	deepLink := buildPrismTrajDeepLink(publicURL, ds.ID, openPrismTrajRequest{
 		TrialID: resolvedTrial,
 		TrialA:  resolvedTrialA,
@@ -269,7 +274,7 @@ func (s *Server) handleOpenJobInPrismTraj(w http.ResponseWriter, r *http.Request
 		View:    strings.TrimSpace(reqBody.View),
 		Sub:     strings.TrimSpace(reqBody.Sub),
 		Tab:     strings.TrimSpace(reqBody.Tab),
-	})
+	}, live)
 
 	writeJSON(w, http.StatusOK, openPrismTrajResponse{
 		URL:             deepLink,
@@ -293,7 +298,7 @@ func syncJobMetadataToDisk(jobDir string, b *jobExportBundle) error {
 			return err
 		}
 		data = append(data, '\n')
-		return writeFileAtomic(filepath.Join(jobDir, name), data)
+		return writeFileAtomicIfChanged(filepath.Join(jobDir, name), data)
 	}
 
 	if err := writeAtomicJSON("job.json", b.Job); err != nil {
@@ -306,26 +311,259 @@ func syncJobMetadataToDisk(jobDir string, b *jobExportBundle) error {
 	}
 
 	if data, err := marshalJSONLines(b.Trials); err == nil {
-		if err := writeFileAtomic(filepath.Join(jobDir, "trials.jsonl"), data); err != nil {
+		if err := writeFileAtomicIfChanged(filepath.Join(jobDir, "trials.jsonl"), data); err != nil {
 			return err
 		}
 	}
 	if data, err := marshalJSONLines(b.Observations); err == nil {
-		if err := writeFileAtomic(filepath.Join(jobDir, "observations.jsonl"), data); err != nil {
+		if err := writeFileAtomicIfChanged(filepath.Join(jobDir, "observations.jsonl"), data); err != nil {
 			return err
 		}
 	}
 	if data, err := marshalJSONLines(b.Comparisons); err == nil {
-		if err := writeFileAtomic(filepath.Join(jobDir, "comparisons.jsonl"), data); err != nil {
+		if err := writeFileAtomicIfChanged(filepath.Join(jobDir, "comparisons.jsonl"), data); err != nil {
 			return err
 		}
 	}
 	if data, err := marshalJSONLines(b.Deliverables); err == nil {
-		if err := writeFileAtomic(filepath.Join(jobDir, "deliverables.jsonl"), data); err != nil {
+		if err := writeFileAtomicIfChanged(filepath.Join(jobDir, "deliverables.jsonl"), data); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// syncLiveJobProgressToDisk updates ONLY job.json and trials.jsonl on disk (never touching
+// manifest.lock.json, observations.jsonl, comparisons.jsonl, or deliverables.jsonl) so
+// PrismTraj's live directory watcher always takes its O(changed trials) fast incremental path.
+func syncLiveJobProgressToDisk(jobDir string, job *domain.Job, trials []domain.Trial) error {
+	if job == nil || strings.TrimSpace(jobDir) == "" {
+		return nil
+	}
+	if err := os.MkdirAll(jobDir, 0o755); err != nil {
+		return err
+	}
+	jobBytes, err := json.MarshalIndent(job, "", "  ")
+	if err != nil {
+		return err
+	}
+	jobBytes = append(jobBytes, '\n')
+	if err := writeFileAtomicIfChanged(filepath.Join(jobDir, "job.json"), jobBytes); err != nil {
+		return err
+	}
+	if trialsBytes, err := marshalJSONLines(trials); err == nil {
+		if err := writeFileAtomicIfChanged(filepath.Join(jobDir, "trials.jsonl"), trialsBytes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeFileAtomicIfChanged(path string, data []byte) error {
+	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, data) {
+		return nil
+	}
+	return writeFileAtomic(path, data)
+}
+
+func isActivePrismTrajStatus(st string) bool {
+	return st == domain.StatusPending || st == domain.StatusRunning || st == domain.StatusPaused
+}
+
+func isJobLiveForPrismTraj(b *jobExportBundle) bool {
+	if b == nil {
+		return false
+	}
+	if b.Job != nil && isActivePrismTrajStatus(b.Job.Status) {
+		return true
+	}
+	for i := range b.Trials {
+		if isActivePrismTrajStatus(b.Trials[i].Status) {
+			return true
+		}
+	}
+	return false
+}
+
+// liveMetadataSyncer observes EventBus job.updated and trial.updated events and keeps
+// data/runs/<job_id>/{job.json,trials.jsonl} fresh for PrismTraj's live watcher:
+// status transitions and new grading rewards flush immediately, while high-frequency
+// in-flight turn/token/cost ticks are debounced (~1.5s) per job.
+type liveMetadataSyncer struct {
+	store     *store.Store
+	artifacts *store.ArtifactStore
+	debounce  time.Duration
+
+	mu   sync.Mutex
+	jobs map[string]*liveJobSyncState
+}
+
+type liveJobSyncState struct {
+	timer         *time.Timer
+	lastJobStatus string
+	trialStatuses map[string]string
+	trialGraded   map[string]bool
+	deleted       bool
+}
+
+func newLiveMetadataSyncer(st *store.Store, art *store.ArtifactStore) *liveMetadataSyncer {
+	if st == nil || art == nil {
+		return nil
+	}
+	return &liveMetadataSyncer{
+		store:     st,
+		artifacts: art,
+		debounce:  1500 * time.Millisecond,
+		jobs:      make(map[string]*liveJobSyncState),
+	}
+}
+
+func (l *liveMetadataSyncer) CancelJob(jobID string) {
+	if l == nil || strings.TrimSpace(jobID) == "" {
+		return
+	}
+	l.mu.Lock()
+	if st, ok := l.jobs[jobID]; ok {
+		st.deleted = true
+		if st.timer != nil {
+			st.timer.Stop()
+			st.timer = nil
+		}
+		delete(l.jobs, jobID)
+	}
+	l.mu.Unlock()
+}
+
+func (l *liveMetadataSyncer) HandleEvent(ev SSEEvent) {
+	if l == nil || strings.TrimSpace(ev.JobID) == "" {
+		return
+	}
+	if ev.Type != "job.updated" && ev.Type != "trial.updated" {
+		return
+	}
+
+	immediate := false
+	l.mu.Lock()
+	st := l.jobs[ev.JobID]
+	if st == nil {
+		st = &liveJobSyncState{
+			trialStatuses: make(map[string]string),
+			trialGraded:   make(map[string]bool),
+		}
+		l.jobs[ev.JobID] = st
+	}
+	switch ev.Type {
+	case "job.updated":
+		var jStatus string
+		switch v := ev.Data.(type) {
+		case domain.Job:
+			jStatus = v.Status
+		case *domain.Job:
+			if v != nil {
+				jStatus = v.Status
+			}
+		}
+		if jStatus != "" && (jStatus != st.lastJobStatus || !isActivePrismTrajStatus(jStatus)) {
+			st.lastJobStatus = jStatus
+			immediate = true
+		}
+	case "trial.updated":
+		var tr domain.Trial
+		var ok bool
+		switch v := ev.Data.(type) {
+		case domain.Trial:
+			tr, ok = v, true
+		case *domain.Trial:
+			if v != nil {
+				tr, ok = *v, true
+			}
+		}
+		if ok && tr.ID != "" {
+			prevSt, seen := st.trialStatuses[tr.ID]
+			graded := tr.Reward != nil
+			prevGraded := st.trialGraded[tr.ID]
+			if !seen || prevSt != tr.Status || (graded && !prevGraded) {
+				st.trialStatuses[tr.ID] = tr.Status
+				st.trialGraded[tr.ID] = graded
+				immediate = true
+			}
+		}
+	}
+
+	if immediate {
+		if st.timer != nil {
+			st.timer.Stop()
+			st.timer = nil
+		}
+		l.mu.Unlock()
+		go l.flush(ev.JobID)
+		return
+	}
+
+	if st.timer == nil {
+		jobID := ev.JobID
+		delay := l.debounce
+		if delay <= 0 {
+			delay = 1500 * time.Millisecond
+		}
+		st.timer = time.AfterFunc(delay, func() {
+			l.mu.Lock()
+			if cur, exists := l.jobs[jobID]; exists {
+				cur.timer = nil
+				if cur.deleted {
+					l.mu.Unlock()
+					return
+				}
+			}
+			l.mu.Unlock()
+			l.flush(jobID)
+		})
+	}
+	l.mu.Unlock()
+}
+
+func (l *liveMetadataSyncer) flush(jobID string) {
+	if l == nil || l.store == nil || l.artifacts == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	job, err := l.store.GetJob(ctx, jobID)
+	if err != nil || job == nil {
+		return
+	}
+	trials, err := l.store.ListTrialsByJob(ctx, jobID)
+	if err != nil {
+		return
+	}
+
+	// Re-check deletion state right before touching disk so deleted jobs never recreate dirs.
+	l.mu.Lock()
+	if st, ok := l.jobs[jobID]; ok && st.deleted {
+		l.mu.Unlock()
+		return
+	}
+	l.mu.Unlock()
+
+	_ = syncLiveJobProgressToDisk(l.artifacts.JobDir(jobID), job, trials)
+
+	if !isActivePrismTrajStatus(job.Status) {
+		allTerminal := true
+		for i := range trials {
+			if isActivePrismTrajStatus(trials[i].Status) {
+				allTerminal = false
+				break
+			}
+		}
+		if allTerminal {
+			l.mu.Lock()
+			if st, ok := l.jobs[jobID]; ok && st.timer == nil {
+				delete(l.jobs, jobID)
+			}
+			l.mu.Unlock()
+		}
+	}
 }
 
 func writeFileAtomic(path string, data []byte) error {
@@ -479,9 +717,12 @@ func resolvePrismTrajTrialID(datasetID, trialID string, available []string) stri
 	return trialID
 }
 
-func buildPrismTrajDeepLink(publicURL, datasetID string, req openPrismTrajRequest) string {
+func buildPrismTrajDeepLink(publicURL, datasetID string, req openPrismTrajRequest, live bool) string {
 	q := url.Values{}
 	q.Set("ds", datasetID)
+	if live {
+		q.Set("live", "1")
+	}
 
 	view := strings.ToLower(strings.TrimSpace(req.View))
 	sub := strings.ToLower(strings.TrimSpace(req.Sub))

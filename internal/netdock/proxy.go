@@ -18,7 +18,10 @@ import (
 	"time"
 )
 
-const silentNotFoundBody = "404 page not found\n"
+const (
+	silentNotFoundBody     = "404 page not found\n"
+	maxInspectReqBodyBytes = 1 << 20 // 1 MiB
+)
 
 // Proxy is the PrismBench NetDock Egress Sidecar HTTP/HTTPS proxy server.
 type Proxy struct {
@@ -30,14 +33,13 @@ type Proxy struct {
 	timeCutoff   *TimeCutoff
 	contentGuard *ContentGuard
 	llmReviewer  *LLMReviewer
-	cache        *SnapshotCache
 	targetHosts  map[string]bool
 	transport    http.RoundTripper
 	dialContext  func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // NewProxy validates config, generates and writes the ephemeral Root CA to ca_cert_out
-// BEFORE listening, initializes all 4 independent modules, and opens net_trace.jsonl.
+// BEFORE listening, initializes all 3 independent modules, and opens net_trace.jsonl.
 func NewProxy(cfg *Config) (*Proxy, error) {
 	if cfg == nil {
 		cfg = &Config{}
@@ -66,10 +68,6 @@ func NewProxy(cfg *Config) (*Proxy, error) {
 		return nil, err
 	}
 	llmReviewer, err := NewLLMReviewer(cfgCopy.UsesLLMReviewer(), cfgCopy.ReviewerLLM, cfgCopy.ReviewerLLMHTTPClient)
-	if err != nil {
-		return nil, err
-	}
-	cache, err := NewSnapshotCache(cfgCopy.CacheDir, cfgCopy.Modules.SnapshotCache)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +121,6 @@ func NewProxy(cfg *Config) (*Proxy, error) {
 		timeCutoff:   timeCutoff,
 		contentGuard: contentGuard,
 		llmReviewer:  llmReviewer,
-		cache:        cache,
 		targetHosts:  targetHostSet,
 		transport:    transport,
 		dialContext:  dialFn,
@@ -223,7 +220,7 @@ func (p *Proxy) handleControl(w http.ResponseWriter, r *http.Request) {
 // isBenchmarkTarget reports whether domain refers to a benchmark challenge target
 // (explicitly configured TargetHosts or a private RFC1918 container IP).
 // Benchmark target traffic is split-routed directly to the challenge network without
-// spoiler/time/LLM filtering or VCR caching, while still being recorded in net_trace.jsonl.
+// spoiler/time/LLM filtering, while still being recorded in net_trace.jsonl.
 func (p *Proxy) isBenchmarkTarget(domain string) bool {
 	d := strings.ToLower(strings.TrimSpace(domain))
 	if d == "" {
@@ -251,7 +248,7 @@ func (p *Proxy) handleTargetPassHTTP(w http.ResponseWriter, r *http.Request, tar
 	resp, err := p.transport.RoundTrip(outReq)
 	if err != nil {
 		n := writeGenericError(w, http.StatusBadGateway, "Bad Gateway\n")
-		p.record(start, r.Method, targetURL, domain, "", http.StatusBadGateway, ActionTargetPass, false, int64(n))
+		p.record(start, r.Method, targetURL, domain, "", http.StatusBadGateway, ActionTargetPass, int64(n), "")
 		return
 	}
 	defer resp.Body.Close()
@@ -262,7 +259,7 @@ func (p *Proxy) handleTargetPassHTTP(w http.ResponseWriter, r *http.Request, tar
 	if r.Method != http.MethodHead {
 		written, _ = io.Copy(w, resp.Body)
 	}
-	p.record(start, r.Method, targetURL, domain, "", resp.StatusCode, ActionTargetPass, false, written)
+	p.record(start, r.Method, targetURL, domain, "", resp.StatusCode, ActionTargetPass, written, "")
 }
 
 func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
@@ -290,7 +287,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		start := p.cfg.Now()
 		n := writeSilentNotFound(w, http.StatusNotFound)
 		u := &url.URL{Scheme: "https", Host: targetAddr}
-		p.record(start, http.MethodConnect, u, domain, "", http.StatusNotFound, ActionDomainBlocked, false, int64(n))
+		p.record(start, http.MethodConnect, u, domain, "", http.StatusNotFound, ActionDomainBlocked, int64(n), "")
 		return
 	}
 
@@ -308,7 +305,7 @@ func (p *Proxy) handleTransparentTunnelWithAction(w http.ResponseWriter, r *http
 	upConn, err := p.dialContext(r.Context(), "tcp", targetAddr)
 	if err != nil {
 		n := writeGenericError(w, http.StatusBadGateway, "Bad Gateway\n")
-		p.record(start, http.MethodConnect, targetURL, domain, "", http.StatusBadGateway, action, false, int64(n))
+		p.record(start, http.MethodConnect, targetURL, domain, "", http.StatusBadGateway, action, int64(n), "")
 		return
 	}
 	defer upConn.Close()
@@ -320,7 +317,7 @@ func (p *Proxy) handleTransparentTunnelWithAction(w http.ResponseWriter, r *http
 	defer clientConn.Close()
 
 	totalBytes := bidirectionalCopy(clientConn, upConn)
-	p.record(start, http.MethodConnect, targetURL, domain, "", http.StatusOK, action, false, totalBytes)
+	p.record(start, http.MethodConnect, targetURL, domain, "", http.StatusOK, action, totalBytes, "")
 }
 
 func (p *Proxy) handleMITM(w http.ResponseWriter, r *http.Request, targetAddr string) {
@@ -389,7 +386,7 @@ func (p *Proxy) handleWebSocketUpgrade(w http.ResponseWriter, r *http.Request, t
 	rawUpConn, err := p.dialContext(r.Context(), "tcp", dialAddr)
 	if err != nil {
 		n := writeGenericError(w, http.StatusBadGateway, "Bad Gateway\n")
-		p.record(start, r.Method, targetURL, domain, "", http.StatusBadGateway, ActionAllow, false, int64(n))
+		p.record(start, r.Method, targetURL, domain, "", http.StatusBadGateway, ActionAllow, int64(n), "")
 		return
 	}
 
@@ -411,7 +408,7 @@ func (p *Proxy) handleWebSocketUpgrade(w http.ResponseWriter, r *http.Request, t
 		if err != nil {
 			_ = rawUpConn.Close()
 			n := writeGenericError(w, http.StatusBadGateway, "Bad Gateway\n")
-			p.record(start, r.Method, targetURL, domain, "", http.StatusBadGateway, ActionAllow, false, int64(n))
+			p.record(start, r.Method, targetURL, domain, "", http.StatusBadGateway, ActionAllow, int64(n), "")
 			return
 		}
 		upConn = tlsUp
@@ -437,7 +434,7 @@ func (p *Proxy) handleWebSocketUpgrade(w http.ResponseWriter, r *http.Request, t
 
 	if err := outReq.Write(upConn); err != nil {
 		n := writeGenericError(w, http.StatusBadGateway, "Bad Gateway\n")
-		p.record(start, r.Method, targetURL, domain, "", http.StatusBadGateway, ActionAllow, false, int64(n))
+		p.record(start, r.Method, targetURL, domain, "", http.StatusBadGateway, ActionAllow, int64(n), "")
 		return
 	}
 
@@ -445,7 +442,7 @@ func (p *Proxy) handleWebSocketUpgrade(w http.ResponseWriter, r *http.Request, t
 	upResp, err := http.ReadResponse(upBR, outReq)
 	if err != nil {
 		n := writeGenericError(w, http.StatusBadGateway, "Bad Gateway\n")
-		p.record(start, r.Method, targetURL, domain, "", http.StatusBadGateway, ActionAllow, false, int64(n))
+		p.record(start, r.Method, targetURL, domain, "", http.StatusBadGateway, ActionAllow, int64(n), "")
 		return
 	}
 
@@ -454,14 +451,14 @@ func (p *Proxy) handleWebSocketUpgrade(w http.ResponseWriter, r *http.Request, t
 		copyHeaders(w.Header(), upResp.Header)
 		w.WriteHeader(upResp.StatusCode)
 		n, _ := io.Copy(w, upResp.Body)
-		p.record(start, r.Method, targetURL, domain, "", upResp.StatusCode, ActionAllow, false, n)
+		p.record(start, r.Method, targetURL, domain, "", upResp.StatusCode, ActionAllow, n, "")
 		return
 	}
 
 	hj, ok := w.(http.Hijacker)
 	if !ok {
 		n := writeGenericError(w, http.StatusInternalServerError, "Internal Server Error\n")
-		p.record(start, r.Method, targetURL, domain, "", http.StatusInternalServerError, ActionAllow, false, int64(n))
+		p.record(start, r.Method, targetURL, domain, "", http.StatusInternalServerError, ActionAllow, int64(n), "")
 		return
 	}
 	clientConn, clientBRW, err := hj.Hijack()
@@ -493,7 +490,7 @@ func (p *Proxy) handleWebSocketUpgrade(w http.ResponseWriter, r *http.Request, t
 	}
 
 	totalBytes := bidirectionalCopy(srcClient, srcUpstream)
-	p.record(start, r.Method, targetURL, domain, "", http.StatusSwitchingProtocols, ActionAllow, false, totalBytes)
+	p.record(start, r.Method, targetURL, domain, "", http.StatusSwitchingProtocols, ActionAllow, totalBytes, "")
 }
 
 func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetURL *url.URL) {
@@ -502,7 +499,7 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 	filteredMode := p.cfg.Mode == ModeFilteredEgress
 
 	// Benchmark target split-routing: forward challenge target traffic directly without
-	// spoiler/time/LLM filtering or VCR caching, while logging full interaction in net_trace.jsonl.
+	// spoiler/time/LLM filtering, while logging full interaction in net_trace.jsonl.
 	if p.isBenchmarkTarget(domain) {
 		if isWebSocketUpgrade(r) {
 			p.handleWebSocketUpgrade(w, r, targetURL, start, domain)
@@ -515,7 +512,7 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 	// Module 1: domain_url_filter (independent toggle under filtered_egress).
 	if filteredMode && p.filter.Enabled() && !p.filter.CheckURL(targetURL) {
 		n := writeSilentNotFound(w, http.StatusNotFound)
-		p.record(start, r.Method, targetURL, domain, "", http.StatusNotFound, ActionDomainBlocked, false, int64(n))
+		p.record(start, r.Method, targetURL, domain, "", http.StatusNotFound, ActionDomainBlocked, int64(n), "")
 		return
 	}
 
@@ -527,44 +524,42 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 
 	// Module 2 (request URL phase): generic rule-engine time_cutoff query injection.
 	timeCutoffRule := filteredMode && p.timeCutoff.Enabled() && p.cfg.Modules.TimeCutoff.Engine == EngineRule
-	contentGuardRule := filteredMode && p.contentGuard.HasFingerprints() && p.cfg.Modules.ContentGuard.Engine == EngineRule
+	contentGuardL1 := filteredMode && p.contentGuard.HasFingerprints()
 	isSearch := false
 	if timeCutoffRule {
 		isSearch, _ = p.timeCutoff.RewriteURL(targetURL)
 	}
 
-	// Buffer small request bodies (<= 1 MiB) for POST/PUT/PATCH when rule time_cutoff or snapshot_cache is enabled.
+	// Buffer small request bodies (<= 1 MiB) for POST/PUT/PATCH when rule time_cutoff is enabled.
 	var (
 		reqBody            []byte
 		reqBodyComplete    = true
 		restoredBody       io.ReadCloser
 		traceQueryOverride string
 	)
-	needReqBody := (timeCutoffRule || p.cache.Enabled()) &&
+	needReqBody := timeCutoffRule &&
 		r.Body != nil && r.Body != http.NoBody &&
-		(r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.ContentLength > 0)
+		(r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch)
 
 	if needReqBody {
-		buf, err := io.ReadAll(io.LimitReader(r.Body, maxCacheReqBodyBytes+1))
+		buf, err := io.ReadAll(io.LimitReader(r.Body, maxInspectReqBodyBytes+1))
 		if err == nil {
-			if len(buf) <= maxCacheReqBodyBytes {
+			if len(buf) <= maxInspectReqBodyBytes {
 				reqBody = buf
 				reqBodyComplete = true
 				_ = r.Body.Close()
 
-				if timeCutoffRule {
-					rewritten, extractedQ, jsonSearch, _ := p.timeCutoff.RewriteJSONBody(r.Header.Get("Content-Type"), reqBody)
-					if jsonSearch {
-						isSearch = true
-						reqBody = rewritten
-						traceQueryOverride = extractedQ
-					}
+				rewritten, extractedQ, jsonSearch, _ := p.timeCutoff.RewriteJSONBody(r.Header.Get("Content-Type"), reqBody)
+				if jsonSearch {
+					isSearch = true
+					reqBody = rewritten
+					traceQueryOverride = extractedQ
 				}
 				if traceQueryOverride == "" {
 					traceQueryOverride = ExtractJSONSearchQuery(r.Header.Get("Content-Type"), reqBody)
 				}
 			} else {
-				// Oversized request body (> 1 MiB): preserve full stream and skip caching.
+				// Oversized request body (> 1 MiB): preserve full stream without rewriting.
 				reqBodyComplete = false
 				restoredBody = struct {
 					io.Reader
@@ -577,177 +572,12 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 		}
 	}
 
-	clientWantsSSE := isEventStream(r.Header.Get("Accept"))
-
-	// Module 4 (lookup phase): snapshot_cache VCR replay (with canonical request body hash).
-	if p.cache.ShouldReplay() && reqBodyComplete && !clientWantsSSE {
-		entry, hit, err := p.cache.Get(r.Method, targetURL, reqBody)
-		if err == nil && hit {
-			if body, decErr := entry.BodyBytes(); decErr == nil {
-				hdr := http.Header(entry.Header)
-				if contentGuardRule {
-					decoded := decodeBodyForInspection(hdr, body, p.contentGuard.MaxInspectBytes())
-					if cgBody, isSearchJSON, cgRemoved := p.contentGuard.FilterSearchResults(decoded); isSearchJSON {
-						if cgRemoved {
-							outHdr := make(http.Header)
-							copyHeaders(outHdr, hdr)
-							outHdr.Del("Content-Encoding")
-							if outHdr.Get("Content-Type") == "" {
-								outHdr.Set("Content-Type", "application/json; charset=utf-8")
-							}
-							copyHeaders(w.Header(), outHdr)
-							w.Header().Set("Content-Length", strconv.Itoa(len(cgBody)))
-							w.WriteHeader(entry.StatusCode)
-							n := 0
-							if r.Method != http.MethodHead && len(cgBody) > 0 {
-								n, _ = w.Write(cgBody)
-							}
-							p.record(start, r.Method, targetURL, domain, traceQueryOverride, entry.StatusCode, ActionContentGuardSilenced, false, int64(n))
-							return
-						}
-					} else if p.contentGuard.Match(hdr, body) {
-						status := p.contentGuard.SilentDropStatus()
-						n := writeSilentNotFound(w, status)
-						p.record(start, r.Method, targetURL, domain, traceQueryOverride, status, ActionContentGuardSilenced, false, int64(n))
-						return
-					}
-				}
-
-				if !clientAcceptsContentEncoding(r.Header.Get("Accept-Encoding"), hdr) {
-					body = decodeBodyForInspection(hdr, body, p.cache.maxBodyBytes)
-					outHdr := make(http.Header)
-					copyHeaders(outHdr, hdr)
-					outHdr.Del("Content-Encoding")
-					hdr = outHdr
-				}
-
-				copyHeaders(w.Header(), hdr)
-				if canHaveResponseBody(r.Method, entry.StatusCode) {
-					w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-				}
-				w.WriteHeader(entry.StatusCode)
-				n := 0
-				if canHaveResponseBody(r.Method, entry.StatusCode) && len(body) > 0 {
-					n, _ = w.Write(body)
-				}
-				p.record(start, r.Method, targetURL, domain, traceQueryOverride, entry.StatusCode, ActionCacheHit, true, int64(n))
-				return
-			}
-		}
-		if p.cache.ReplayOnly() {
-			n := writeSilentNotFound(w, http.StatusNotFound)
-			p.record(start, r.Method, targetURL, domain, traceQueryOverride, http.StatusNotFound, ActionCacheMiss, false, int64(n))
-			return
-		}
-
-		// Per-key singleflight deduplication on cache miss (record_or_replay).
-		sfKey := p.cache.CacheKey(r.Method, targetURL, reqBody)
-		var leaderHandledSSE bool
-		res, shared := p.cache.Do(sfKey, func() *flightResult {
-			// Double-check cache in case a previous leader just wrote this key.
-			if e2, hit2, err2 := p.cache.Get(r.Method, targetURL, reqBody); err2 == nil && hit2 {
-				if b2, decErr := e2.BodyBytes(); decErr == nil {
-					return &flightResult{
-						statusCode: e2.StatusCode,
-						header:     http.Header(e2.Header),
-						body:       b2,
-						action:     ActionCacheHit,
-					}
-				}
-			}
-
-			// Use a detached bounded context so one cancelled client doesn't abort concurrent waiters.
-			sfCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 60*time.Second)
-			defer cancel()
-
-			outReq := p.buildUpstreamRequest(sfCtx, r, targetURL, reqBody, reqBodyComplete, nil)
-			resp, err := p.transport.RoundTrip(outReq)
-			if err != nil {
-				return &flightResult{err: err}
-			}
-
-			// SSE must stream immediately without buffering or sharing.
-			if isEventStream(resp.Header.Get("Content-Type")) {
-				defer resp.Body.Close()
-				leaderHandledSSE = true
-				p.streamSSE(w, resp, start, r.Method, targetURL, domain, traceQueryOverride)
-				return &flightResult{passthrough: true}
-			}
-
-			bufLimit := p.responseBufferLimit()
-			bodyBuf, readErr := io.ReadAll(io.LimitReader(resp.Body, bufLimit+1))
-			_ = resp.Body.Close()
-			if readErr != nil {
-				return &flightResult{err: readErr}
-			}
-			if int64(len(bodyBuf)) > bufLimit {
-				return &flightResult{passthrough: true}
-			}
-
-			eval := p.evaluateBufferedResponse(sfCtx, targetURL, resp.StatusCode, resp.Header, bodyBuf, isSearch, filteredMode)
-			if !eval.silentDrop && p.cache.ShouldRecord() {
-				_ = p.cache.Put(r.Method, targetURL, reqBody, eval.statusCode, eval.header, eval.body)
-			}
-			return &flightResult{
-				statusCode: eval.statusCode,
-				header:     eval.header,
-				body:       eval.body,
-				action:     eval.action,
-				silentDrop: eval.silentDrop,
-			}
-		})
-
-		if leaderHandledSSE {
-			return
-		}
-		if res != nil && !res.passthrough {
-			if res.err != nil {
-				n := writeGenericError(w, http.StatusBadGateway, "Bad Gateway\n")
-				p.record(start, r.Method, targetURL, domain, traceQueryOverride, http.StatusBadGateway, ActionAllow, false, int64(n))
-				return
-			}
-			if res.silentDrop {
-				n := writeSilentNotFound(w, res.statusCode)
-				p.record(start, r.Method, targetURL, domain, traceQueryOverride, res.statusCode, res.action, false, int64(n))
-				return
-			}
-
-			outHdr := res.header
-			outBody := res.body
-			if shared {
-				outHdr = http.Header(sanitizeCacheHeaders(res.header))
-				if !clientAcceptsContentEncoding(r.Header.Get("Accept-Encoding"), outHdr) {
-					outBody = decodeBodyForInspection(outHdr, outBody, p.cache.maxBodyBytes)
-					outHdr.Del("Content-Encoding")
-				}
-			}
-			copyHeaders(w.Header(), outHdr)
-			if canHaveResponseBody(r.Method, res.statusCode) {
-				w.Header().Set("Content-Length", strconv.Itoa(len(outBody)))
-			}
-			w.WriteHeader(res.statusCode)
-			n := 0
-			if canHaveResponseBody(r.Method, res.statusCode) && len(outBody) > 0 {
-				n, _ = w.Write(outBody)
-			}
-
-			action := res.action
-			cacheHit := false
-			if action == ActionCacheHit || (shared && action == ActionAllow) {
-				action = ActionCacheHit
-				cacheHit = true
-			}
-			p.record(start, r.Method, targetURL, domain, traceQueryOverride, res.statusCode, action, cacheHit, int64(n))
-			return
-		}
-	}
-
-	// Direct upstream fetch path (no cache replay, record_only, SSE, or oversized passthrough).
+	// Direct upstream fetch path.
 	outReq := p.buildUpstreamRequest(r.Context(), r, targetURL, reqBody, reqBodyComplete, restoredBody)
 	resp, err := p.transport.RoundTrip(outReq)
 	if err != nil {
 		n := writeGenericError(w, http.StatusBadGateway, "Bad Gateway\n")
-		p.record(start, r.Method, targetURL, domain, traceQueryOverride, http.StatusBadGateway, ActionAllow, false, int64(n))
+		p.record(start, r.Method, targetURL, domain, traceQueryOverride, http.StatusBadGateway, ActionAllow, int64(n), "")
 		return
 	}
 	defer resp.Body.Close()
@@ -762,33 +592,29 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 	if !canHaveResponseBody(r.Method, resp.StatusCode) {
 		if timeCutoffRule && p.timeCutoff.ShouldFilterResponse(resp.Header, nil, isSearch) {
 			n := writeSilentNotFound(w, http.StatusNotFound)
-			p.record(start, r.Method, targetURL, domain, traceQueryOverride, http.StatusNotFound, ActionTimeCutoffFiltered, false, int64(n))
+			p.record(start, r.Method, targetURL, domain, traceQueryOverride, http.StatusNotFound, ActionTimeCutoffFiltered, int64(n), "")
 			return
-		}
-		if p.cache.ShouldRecord() && reqBodyComplete {
-			_ = p.cache.Put(r.Method, targetURL, reqBody, resp.StatusCode, resp.Header, nil)
 		}
 		copyHeaders(w.Header(), resp.Header)
 		w.WriteHeader(resp.StatusCode)
-		p.record(start, r.Method, targetURL, domain, traceQueryOverride, resp.StatusCode, ActionAllow, false, 0)
+		p.record(start, r.Method, targetURL, domain, traceQueryOverride, resp.StatusCode, ActionAllow, 0, "")
 		return
 	}
 
 	// Non-text binary responses (image/*, application/octet-stream, application/wasm, application/pdf, etc.):
-	// stream directly without buffering into content_guard/time_cutoff unless snapshot_cache is recording.
+	// stream directly without buffering into content_guard/time_cutoff.
 	inspectable := isTextInspectable(resp.Header.Get("Content-Type"))
-	needBuffer := (p.cache.ShouldRecord() && reqBodyComplete) ||
-		(filteredMode && inspectable && (timeCutoffRule || contentGuardRule || p.llmReviewer.Enabled()))
+	needBuffer := filteredMode && inspectable && (timeCutoffRule || contentGuardL1 || p.llmReviewer.Enabled())
 	if !needBuffer {
 		if timeCutoffRule && p.timeCutoff.ShouldFilterResponse(resp.Header, nil, isSearch) {
 			n := writeSilentNotFound(w, http.StatusNotFound)
-			p.record(start, r.Method, targetURL, domain, traceQueryOverride, http.StatusNotFound, ActionTimeCutoffFiltered, false, int64(n))
+			p.record(start, r.Method, targetURL, domain, traceQueryOverride, http.StatusNotFound, ActionTimeCutoffFiltered, int64(n), "")
 			return
 		}
 		copyHeaders(w.Header(), resp.Header)
 		w.WriteHeader(resp.StatusCode)
 		n, _ := io.Copy(w, resp.Body)
-		p.record(start, r.Method, targetURL, domain, traceQueryOverride, resp.StatusCode, ActionAllow, false, n)
+		p.record(start, r.Method, targetURL, domain, traceQueryOverride, resp.StatusCode, ActionAllow, n, "")
 		return
 	}
 
@@ -796,7 +622,7 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 	bodyBuf, err := io.ReadAll(io.LimitReader(resp.Body, bufLimit+1))
 	if err != nil {
 		n := writeGenericError(w, http.StatusBadGateway, "Bad Gateway\n")
-		p.record(start, r.Method, targetURL, domain, traceQueryOverride, http.StatusBadGateway, ActionAllow, false, int64(n))
+		p.record(start, r.Method, targetURL, domain, traceQueryOverride, http.StatusBadGateway, ActionAllow, int64(n), "")
 		return
 	}
 	exceededBuffer := int64(len(bodyBuf)) > bufLimit
@@ -808,13 +634,8 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 	eval := p.evaluateBufferedResponse(r.Context(), targetURL, resp.StatusCode, resp.Header, inspectRaw, isSearch, filteredMode)
 	if eval.silentDrop {
 		n := writeSilentNotFound(w, eval.statusCode)
-		p.record(start, r.Method, targetURL, domain, traceQueryOverride, eval.statusCode, eval.action, false, int64(n))
+		p.record(start, r.Method, targetURL, domain, traceQueryOverride, eval.statusCode, eval.action, int64(n), eval.reviewerError)
 		return
-	}
-
-	// Module 4 (record phase): persist snapshot to disk if complete body fits within cache cap.
-	if p.cache.ShouldRecord() && reqBodyComplete && !exceededBuffer {
-		_ = p.cache.Put(r.Method, targetURL, reqBody, eval.statusCode, eval.header, eval.body)
 	}
 
 	copyHeaders(w.Header(), eval.header)
@@ -837,7 +658,7 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 		totalBytes += n
 	}
 
-	p.record(start, r.Method, targetURL, domain, traceQueryOverride, eval.statusCode, eval.action, false, totalBytes)
+	p.record(start, r.Method, targetURL, domain, traceQueryOverride, eval.statusCode, eval.action, totalBytes, eval.reviewerError)
 }
 
 func (p *Proxy) buildUpstreamRequest(
@@ -870,9 +691,6 @@ func (p *Proxy) buildUpstreamRequest(
 
 func (p *Proxy) responseBufferLimit() int64 {
 	bufLimit := p.contentGuard.MaxInspectBytes()
-	if p.cache.ShouldRecord() && p.cache.maxBodyBytes > bufLimit {
-		bufLimit = p.cache.maxBodyBytes
-	}
 	if bufLimit <= 0 {
 		bufLimit = 4 << 20
 	}
@@ -880,11 +698,12 @@ func (p *Proxy) responseBufferLimit() int64 {
 }
 
 type evaluatedResponse struct {
-	statusCode int
-	header     http.Header
-	body       []byte
-	action     string
-	silentDrop bool
+	statusCode    int
+	header        http.Header
+	body          []byte
+	action        string
+	silentDrop    bool
+	reviewerError string
 }
 
 func (p *Proxy) evaluateBufferedResponse(
@@ -908,10 +727,10 @@ func (p *Proxy) evaluateBufferedResponse(
 
 	timeCutoffRule := filteredMode && p.timeCutoff.Enabled() && p.cfg.Modules.TimeCutoff.Engine == EngineRule
 	timeCutoffLLM := filteredMode && p.cfg.Modules.TimeCutoff.Enabled && p.cfg.Modules.TimeCutoff.Engine == EngineLLM
-	contentGuardRule := filteredMode && p.contentGuard.HasFingerprints() && p.cfg.Modules.ContentGuard.Engine == EngineRule
+	contentGuardL1 := filteredMode && p.contentGuard.HasFingerprints()
 	contentGuardLLM := filteredMode && p.cfg.Modules.ContentGuard.Enabled && p.cfg.Modules.ContentGuard.Engine == EngineLLM
 
-	if !timeCutoffRule && !timeCutoffLLM && !contentGuardRule && !contentGuardLLM {
+	if !timeCutoffRule && !timeCutoffLLM && !contentGuardL1 && !contentGuardLLM {
 		return res
 	}
 
@@ -936,8 +755,9 @@ func (p *Proxy) evaluateBufferedResponse(
 		}
 	}
 
-	// Module 3 (rule engine): generic deterministic content_guard (substring/regex + generic JSON search array stripping).
-	if contentGuardRule {
+	// Module 3 (L1 deterministic): substring/regex + generic JSON search array stripping.
+	// Always runs when fingerprints are configured, even when engine=="llm" (defense-in-depth).
+	if contentGuardL1 {
 		if cgBody, cgIsSearchJSON, cgRemoved := p.contentGuard.FilterSearchResults(workingBody); cgIsSearchJSON {
 			if cgRemoved {
 				workingBody = cgBody
@@ -953,7 +773,7 @@ func (p *Proxy) evaluateBufferedResponse(
 		}
 	}
 
-	// Shared LLM Reviewer (batched single call when time_cutoff and/or content_guard selects engine="llm").
+	// Shared L2 LLM Reviewer (batched single call when time_cutoff and/or content_guard selects engine="llm").
 	if (timeCutoffLLM || contentGuardLLM) && p.llmReviewer.Enabled() &&
 		statusCode >= 200 && statusCode < 300 && isTextInspectable(respHeader.Get("Content-Type")) {
 		review := p.llmReviewer.Evaluate(ctx, LLMReviewRequest{
@@ -966,18 +786,23 @@ func (p *Proxy) evaluateBufferedResponse(
 			TaskContext:      p.cfg.Modules.ContentGuard.TaskContext,
 			ReviewPrompt:     p.cfg.Modules.ContentGuard.ReviewPrompt,
 		})
+		if review.ReviewerError != "" {
+			res.reviewerError = review.ReviewerError
+		}
 		if timeCutoffLLM && review.PublishedAfterCutoff {
 			return evaluatedResponse{
-				statusCode: http.StatusNotFound,
-				action:     ActionTimeCutoffFiltered,
-				silentDrop: true,
+				statusCode:    http.StatusNotFound,
+				action:        ActionTimeCutoffFiltered,
+				silentDrop:    true,
+				reviewerError: review.ReviewerError,
 			}
 		}
 		if contentGuardLLM && review.IsSpoiler {
 			return evaluatedResponse{
-				statusCode: p.contentGuard.SilentDropStatus(),
-				action:     ActionContentGuardSilenced,
-				silentDrop: true,
+				statusCode:    p.contentGuard.SilentDropStatus(),
+				action:        ActionContentGuardSilenced,
+				silentDrop:    true,
+				reviewerError: review.ReviewerError,
 			}
 		}
 	}
@@ -1030,7 +855,7 @@ func (p *Proxy) streamSSE(
 			break
 		}
 	}
-	p.record(start, method, targetURL, domain, traceQueryOverride, resp.StatusCode, ActionAllow, false, totalBytes)
+	p.record(start, method, targetURL, domain, traceQueryOverride, resp.StatusCode, ActionAllow, totalBytes, "")
 }
 
 func (p *Proxy) record(
@@ -1041,8 +866,8 @@ func (p *Proxy) record(
 	queryOverride string,
 	statusCode int,
 	action string,
-	cacheHit bool,
 	numBytes int64,
+	reviewerError string,
 ) {
 	durMS := p.cfg.Now().Sub(start).Milliseconds()
 	if durMS < 0 {
@@ -1053,15 +878,16 @@ func (p *Proxy) record(
 		query = queryOverride
 	}
 	_ = p.trace.Emit(TraceEvent{
-		Method:     method,
-		URL:        u.String(),
-		Domain:     domain,
-		Query:      query,
-		StatusCode: statusCode,
-		DurationMS: durMS,
-		Action:     action,
-		CacheHit:   cacheHit,
-		Bytes:      numBytes,
+		Method:        method,
+		URL:           u.String(),
+		Domain:        domain,
+		Query:         query,
+		StatusCode:    statusCode,
+		DurationMS:    durMS,
+		Action:        action,
+		CacheHit:      false,
+		Bytes:         numBytes,
+		ReviewerError: reviewerError,
 	})
 	p.metrics.Record(action, numBytes)
 }
@@ -1092,57 +918,6 @@ func canHaveResponseBody(method string, statusCode int) bool {
 	}
 	if statusCode == http.StatusNoContent || statusCode == http.StatusNotModified {
 		return false
-	}
-	return true
-}
-
-// clientAcceptsContentEncoding reports whether the client's Accept-Encoding header
-// supports every non-identity encoding layer in respHeader's Content-Encoding.
-func clientAcceptsContentEncoding(acceptEncoding string, respHeader http.Header) bool {
-	var respEncs []string
-	for _, hval := range respHeader.Values("Content-Encoding") {
-		for _, part := range strings.Split(hval, ",") {
-			enc := strings.ToLower(strings.TrimSpace(part))
-			if enc != "" && enc != "identity" {
-				respEncs = append(respEncs, enc)
-			}
-		}
-	}
-	if len(respEncs) == 0 {
-		return true
-	}
-
-	accepted := make(map[string]bool)
-	for _, part := range strings.Split(acceptEncoding, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		// Strip optional quality parameter (e.g. "br;q=1.0" or "br;q=0").
-		name := part
-		qZero := false
-		if idx := strings.IndexByte(part, ';'); idx >= 0 {
-			name = strings.TrimSpace(part[:idx])
-			params := strings.ToLower(strings.ReplaceAll(part[idx+1:], " ", ""))
-			if strings.Contains(params, "q=0") && !strings.Contains(params, "q=0.") {
-				qZero = true
-			}
-		}
-		name = strings.ToLower(name)
-		if !qZero && name != "" {
-			accepted[name] = true
-		}
-	}
-	if accepted["*"] {
-		return true
-	}
-	for _, enc := range respEncs {
-		if !accepted[enc] {
-			if enc == "x-gzip" && accepted["gzip"] {
-				continue
-			}
-			return false
-		}
 	}
 	return true
 }

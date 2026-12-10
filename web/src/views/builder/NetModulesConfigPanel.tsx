@@ -35,8 +35,8 @@ export const NetModulesConfigPanel: React.FC<NetModulesConfigPanelProps> = ({
       <div className="text-[12.5px] font-bold text-rose-800 dark:text-rose-300">
         {t.builder.netModulesTitle}
       </div>
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-        {(['domain_url_filter', 'time_cutoff', 'content_guard', 'snapshot_cache'] as const).map(
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+        {(['domain_url_filter', 'time_cutoff', 'content_guard'] as const).map(
           (sw) => {
             const on = effectiveNetModules[sw];
             const copy = t.catalog.netSwitches[sw];

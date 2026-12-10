@@ -4,7 +4,8 @@
 *.exe
 *.out
 
-# Local runtime state & experiment runs
+# Local runtime state, benchmarks & experiment runs
+/benchmarks/
 /runs/
 /data/
 *.db

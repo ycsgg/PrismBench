@@ -1,8 +1,8 @@
 id: reverse
 kind: toolset
 name: Reverse Engineering (JADX / Ghidra / r2)
-description: Binary & Android/Java reverse engineering pod (radare2, binutils) with ToolDock JDK 21 diamond DAG sharing rt-jdk21 across JADX, Ghidra Headless, and javac.
-tags: ["tooldock", "reverse", "ghidra", "jadx", "r2"]
+description: Debian glibc binary, eBPF & Android/Java reverse engineering pod (radare2 6.2.6, multi-arch objdump, llvm-objdump, bpftool) with ToolDock glibc JDK 21 diamond DAG sharing rt-jdk21 across JADX, Ghidra Headless, and javac.
+tags: ["tooldock", "reverse", "ghidra", "jadx", "r2", "ebpf"]
 spec:
   exposure_mode: cli
   tooldock_yaml: "deploy/tooldock/tooldock.yaml"
@@ -13,5 +13,7 @@ spec:
     - javac
     - ghidra
     - objdump
+    - llvm-objdump
+    - bpftool
     - readelf
     - strings

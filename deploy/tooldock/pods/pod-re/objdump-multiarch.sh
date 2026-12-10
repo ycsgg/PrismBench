@@ -1,34 +1,34 @@
 #!/bin/sh
-# Multi-architecture objdump dispatcher for pod-re (Alpine).
+# Multi-architecture objdump dispatcher for pod-re (Debian Bookworm).
 # Dispatches to the matching GNU cross-binutils objdump based on explicit -m/--architecture
 # or the target binary's architecture detected via `file`, falling back to native objdump.real.
 
 pick_bin() {
   case "$1" in
     x86_64|x86-64|i386|i386:*|x86|amd64)
-      if [ -x /usr/bin/x86_64-alpine-linux-musl-objdump ]; then
-        echo /usr/bin/x86_64-alpine-linux-musl-objdump
+      if [ -x /usr/bin/x86_64-linux-gnu-objdump ]; then
+        echo /usr/bin/x86_64-linux-gnu-objdump
       else
         echo /usr/bin/objdump.real
       fi
       ;;
     aarch64|aarch64:*|arm64)
-      if [ -x /usr/bin/aarch64-alpine-linux-musl-objdump ]; then
-        echo /usr/bin/aarch64-alpine-linux-musl-objdump
+      if [ -x /usr/bin/aarch64-linux-gnu-objdump ]; then
+        echo /usr/bin/aarch64-linux-gnu-objdump
       else
         echo /usr/bin/objdump.real
       fi
       ;;
     arm|arm:*|armv7*)
-      if [ -x /usr/bin/armv7-alpine-linux-musleabihf-objdump ]; then
-        echo /usr/bin/armv7-alpine-linux-musleabihf-objdump
+      if [ -x /usr/bin/arm-linux-gnueabihf-objdump ]; then
+        echo /usr/bin/arm-linux-gnueabihf-objdump
       else
         echo /usr/bin/objdump.real
       fi
       ;;
     riscv|riscv:*)
-      if [ -x /usr/bin/riscv64-alpine-linux-musl-objdump ]; then
-        echo /usr/bin/riscv64-alpine-linux-musl-objdump
+      if [ -x /usr/bin/riscv64-linux-gnu-objdump ]; then
+        echo /usr/bin/riscv64-linux-gnu-objdump
       else
         echo /usr/bin/objdump.real
       fi

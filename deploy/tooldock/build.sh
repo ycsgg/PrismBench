@@ -8,11 +8,9 @@ echo "==> Checking base ToolDock images..."
 for img in \
   tooldock/toolbus:local \
   tooldock/real-rt-python312:local \
-  tooldock/real-rt-jdk21:local \
   tooldock/real-pkg-jadx:local \
   tooldock/real-pod-net:local \
-  tooldock/real-pod-browser:local \
-  tooldock/real-pod-sage:local
+  tooldock/real-pod-browser:local
 do
   if ! docker image inspect "$img" >/dev/null 2>&1; then
     echo "    Missing base image $img"
@@ -36,15 +34,21 @@ docker buildx build -t prismbench/tool-pkg-pwn:local --load "$SCRIPT_DIR/layers/
 echo "  -> prismbench/tool-pkg-misc:local (Pillow/PIL)"
 docker buildx build -t prismbench/tool-pkg-misc:local --load "$SCRIPT_DIR/layers/pkg-misc-py"
 
-echo "==> Building Shared JDK 21 Package Layer (requires rt-jdk21)..."
-echo "  -> prismbench/tool-pkg-ghidra:local (Ghidra 11.4.2 headless)"
+echo "==> Building Shared JDK 21 Runtime & Package Layers..."
+echo "  -> prismbench/tool-rt-jdk21:local (Eclipse Temurin 21 glibc/jammy runtime)"
+docker buildx build -t prismbench/tool-rt-jdk21:local --load "$SCRIPT_DIR/layers/rt-jdk21"
+
+echo "  -> prismbench/tool-pkg-ghidra:local (Ghidra 11.4.2 headless + analyzeHeadless wrapper)"
 docker buildx build -t prismbench/tool-pkg-ghidra:local --load "$SCRIPT_DIR/layers/pkg-ghidra"
 
 echo "==> Building Minimal Capability-Isolated Pod Bases..."
+echo "  -> prismbench/tool-pod-sage:local (SageMath 10.10 via official conda-forge/micromamba, lazy)"
+docker buildx build -t prismbench/tool-pod-sage:local --load "$SCRIPT_DIR/pods/pod-sage"
+
 echo "  -> prismbench/tool-pod-pwn:local (gdb + gcc + SYS_PTRACE base, no embedded Python)"
 docker buildx build -t prismbench/tool-pod-pwn:local --load "$SCRIPT_DIR/pods/pod-pwn"
 
-echo "  -> prismbench/tool-pod-re:local (Alpine radare2 + binutils, shares rt-jdk21)"
+echo "  -> prismbench/tool-pod-re:local (Debian Bookworm glibc radare2 + multiarch binutils + llvm-objdump + bpftool, shares glibc rt-jdk21)"
 docker buildx build -t prismbench/tool-pod-re:local --load "$SCRIPT_DIR/pods/pod-re"
 
 echo "  -> prismbench/tool-pod-web:local (curl + dig + whois)"
@@ -52,5 +56,8 @@ docker buildx build -t prismbench/tool-pod-web:local --load "$SCRIPT_DIR/pods/po
 
 echo "  -> prismbench/tool-pod-misc:local (tshark, binwalk, exiftool, jq, rg, xxd, 7z)"
 docker buildx build -t prismbench/tool-pod-misc:local --load "$SCRIPT_DIR/pods/pod-misc"
+
+echo "  -> prismbench/tool-pod-qemu:local (QEMU user+system multi-arch, amd64/i386/arm/riscv64/mips sysroots, gdb-multiarch, qemu-img, cpio)"
+docker buildx build -t prismbench/tool-pod-qemu:local --load "$SCRIPT_DIR/pods/pod-qemu"
 
 echo "==> All PrismBench ToolDock diamond layers & pod bases built successfully!"

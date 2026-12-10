@@ -89,7 +89,7 @@ layers:
         PYTHONPATH: /opt/pkgs/misc-py/site-packages
 
   rt-jdk21:
-    image: tooldock/real-rt-jdk21:local
+    image: prismbench/tool-rt-jdk21:local
     mount_target: /opt/rt/jdk21
     env:
       set:
@@ -99,7 +99,7 @@ layers:
     exports:
       - name: javac
         bin: /opt/rt/jdk21/bin/javac
-        summary: "JDK 21 Java compiler (via shared rt-jdk21)"
+        summary: "JDK 21 Java compiler (via shared glibc rt-jdk21)"
 
   pkg-jadx:
     image: tooldock/real-pkg-jadx:local
@@ -124,8 +124,8 @@ layers:
         PATH: /opt/pkgs/ghidra/support
     exports:
       - name: ghidra
-        bin: /opt/pkgs/ghidra/support/analyzeHeadless
-        summary: "Ghidra 11.4 Headless Analyzer & Decompiler (via shared rt-jdk21)"
+        bin: /opt/pkgs/ghidra/support/ghidra-headless
+        summary: "Ghidra 11.4 Headless Analyzer & Decompiler (accepts args with or without leading analyzeHeadless; via shared glibc rt-jdk21)"
 
 pods:
   # Fallback unprivileged Python 3.12 layer host (bare debian:bookworm-slim).
@@ -137,18 +137,18 @@ pods:
     accepts_layers: [rt-python312]
     layer_host_priority: 10
 
-  # 1. SageMath (standalone heavy CAS pod with custom ABI, lazy on-demand start)
+  # 1. SageMath 10.10 (standalone heavy CAS pod via official conda-forge, lazy on-demand start)
   sage:
-    image: tooldock/real-pod-sage:local
+    image: prismbench/tool-pod-sage:local
     autostart: false
     exports:
       - name: sage
         bin: /usr/bin/sage
-        summary: "SageMath CAS with built-in fpylll, numpy, GMP, FLINT, PARI/GP"
+        summary: "SageMath 10.10 CAS with fpylll, numpy, scipy, sympy, maxima, GMP, FLINT, PARI/GP, pycryptodome, z3"
       - name: sage-python
         bin: /usr/bin/sage
         prepend_args: ["-python"]
-        summary: "SageMath internal Python with fpylll and numpy"
+        summary: "SageMath 10.10 internal Python 3.12 with sage.all, fpylll, numpy, pycryptodome, z3"
 
   # 2. Pwn & Binary Debugging (SYS_PTRACE isolated pod; hosts rt-python312 layers when active)
   pwn:
@@ -166,7 +166,7 @@ pods:
         bin: /usr/bin/gcc
         summary: "GCC C compiler inside SYS_PTRACE pwn pod"
 
-  # 3. Reverse Engineering (110MB Alpine pod + JDK 21 diamond: pkg-jadx & pkg-ghidra -> rt-jdk21)
+  # 3. Reverse Engineering (Debian Bookworm glibc pod + JDK 21 diamond: pkg-jadx & pkg-ghidra -> rt-jdk21)
   re:
     image: prismbench/tool-pod-re:local
     requires: [pkg-jadx, pkg-ghidra]
@@ -175,10 +175,16 @@ pods:
     exports:
       - name: r2
         bin: /usr/bin/r2
-        summary: "radare2 binary analysis framework"
+        summary: "radare2 6.2.6 binary analysis framework"
       - name: objdump
         bin: /usr/bin/objdump
-        summary: "GNU objdump disassembler"
+        summary: "Multi-arch GNU objdump disassembler (x86_64, aarch64, arm, riscv64)"
+      - name: llvm-objdump
+        bin: /usr/bin/llvm-objdump
+        summary: "LLVM multi-arch & eBPF object disassembler"
+      - name: bpftool
+        bin: /usr/sbin/bpftool
+        summary: "Linux eBPF ELF/BTF/program inspection utility"
       - name: readelf
         bin: /usr/bin/readelf
         summary: "GNU readelf ELF header/section inspector"
@@ -296,3 +302,51 @@ pods:
       - name: 7z
         bin: /usr/bin/7z
         summary: "7-Zip multi-format archive extractor"
+
+  # 6. Multi-Arch QEMU Emulation & Cross-Arch Remote Debugging (lazy on-demand start, unprivileged)
+  qemu:
+    image: prismbench/tool-pod-qemu:local
+    autostart: false
+    exports:
+      - name: qemu-x86_64
+        bin: /usr/bin/qemu-x86_64
+        summary: "User-mode x86-64 ELF emulator (multiarch amd64 libc preinstalled; use -strace or -g 12345 + gdb-multiarch)"
+      - name: qemu-i386
+        bin: /usr/bin/qemu-i386
+        summary: "User-mode 32-bit x86 (i386) ELF emulator (multiarch i386 libc preinstalled)"
+      - name: qemu-aarch64
+        bin: /usr/bin/qemu-aarch64
+        summary: "User-mode ARM64 (aarch64) ELF emulator"
+      - name: qemu-arm
+        bin: /usr/bin/qemu-arm
+        summary: "User-mode 32-bit ARM (armhf) ELF emulator (auto QEMU_LD_PREFIX=/usr/arm-linux-gnueabihf)"
+      - name: qemu-riscv64
+        bin: /usr/bin/qemu-riscv64
+        summary: "User-mode RISC-V 64-bit ELF emulator (auto QEMU_LD_PREFIX=/usr/riscv64-linux-gnu)"
+      - name: qemu-mips
+        bin: /usr/bin/qemu-mips
+        summary: "User-mode MIPS big-endian ELF emulator (auto QEMU_LD_PREFIX=/usr/mips-linux-gnu)"
+      - name: qemu-mipsel
+        bin: /usr/bin/qemu-mipsel
+        summary: "User-mode MIPS little-endian ELF emulator (auto QEMU_LD_PREFIX=/usr/mipsel-linux-gnu)"
+      - name: qemu-system-x86_64
+        bin: /usr/bin/qemu-system-x86_64
+        summary: "Full-system x86-64 VM/kernel/firmware emulator (-kernel/-initrd/-nographic/-s gdbstub)"
+      - name: qemu-system-aarch64
+        bin: /usr/bin/qemu-system-aarch64
+        summary: "Full-system ARM64 VM/kernel/firmware emulator (-machine virt -kernel/-initrd/-dtb/-s gdbstub)"
+      - name: qemu-system-arm
+        bin: /usr/bin/qemu-system-arm
+        summary: "Full-system 32-bit ARM VM/kernel/firmware emulator"
+      - name: qemu-system-riscv64
+        bin: /usr/bin/qemu-system-riscv64
+        summary: "Full-system RISC-V 64-bit VM/kernel/firmware emulator (with OpenSBI firmware)"
+      - name: qemu-img
+        bin: /usr/bin/qemu-img
+        summary: "QEMU disk image utility (create/info/convert qcow2/raw/vmdk)"
+      - name: gdb-multiarch
+        bin: /usr/bin/gdb-multiarch
+        summary: "Cross-arch GDB debugger (attach to QEMU -g/-s stub via target remote 127.0.0.1:<port> inside pod-qemu)"
+      - name: cpio
+        bin: /usr/bin/cpio
+        summary: "GNU cpio archive utility for unpacking/repacking Linux initramfs (rootfs.cpio.gz)"

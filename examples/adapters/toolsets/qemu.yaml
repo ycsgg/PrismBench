@@ -1,0 +1,24 @@
+id: qemu
+kind: toolset
+name: QEMU Multi-Arch Emulation & Debugging
+description: Unprivileged cross-architecture QEMU user-mode & system-mode emulation pod (x86-64, i386, aarch64, arm, riscv64, mips, mipsel) with multiarch/cross sysroots, gdb-multiarch remote debugging (bypassing Rosetta ptrace), qemu-img, and cpio initramfs tooling (lazy on-demand start).
+tags: ["tooldock", "qemu", "emulation", "cross-arch", "kernel", "gdb-multiarch"]
+spec:
+  exposure_mode: cli
+  tooldock_yaml: "deploy/tooldock/tooldock.yaml"
+  pods: ["qemu"]
+  shared_stateless_tools:
+    - qemu-x86_64
+    - qemu-i386
+    - qemu-aarch64
+    - qemu-arm
+    - qemu-riscv64
+    - qemu-mips
+    - qemu-mipsel
+    - qemu-system-x86_64
+    - qemu-system-aarch64
+    - qemu-system-arm
+    - qemu-system-riscv64
+    - qemu-img
+    - gdb-multiarch
+    - cpio

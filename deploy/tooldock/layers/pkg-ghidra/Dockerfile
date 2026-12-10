@@ -34,3 +34,4 @@ RUN mkdir -p /natives && \
 FROM scratch
 COPY --from=builder /out/ /
 COPY --from=arm64-natives /natives/ /
+COPY --chmod=755 ghidra-headless.sh /support/ghidra-headless

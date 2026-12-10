@@ -81,9 +81,11 @@ Prefer generating a clean skeleton with `prism assets init <kind> <id>` and then
 
 ### 2. Harness (`adapters/harnesses/<id>.yaml`)
 - Provide **`spec.layer_image`** (preferred: mounted read-only at `/opt/prism-harness:ro` onto any BenchPod) **or** **`spec.image`** (fallback monolithic image). Both are not required simultaneously.
-- Writable harness runtime state is always bind-mounted at `/run/prism-harness-home:rw` (`HOME`, `XDG_*`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `LANCER_SESSIONS_ROOT`).
+- Writable harness runtime state is always bind-mounted at `/run/prism-harness-home:rw` (Go injects POSIX `HOME` and `XDG_*`; harness-specific paths like `CODEX_HOME` or `CLAUDE_CONFIG_DIR` should be declared in `spec.env` using `{{isolated_home}}`, e.g. `CODEX_HOME: "{{isolated_home}}/.codex"`).
+- **Pause & Time-Slice Rotation (`resume_cmd` / `layer_resume_cmd`)**: Declare `spec.resume_cmd` (and `spec.layer_resume_cmd` for Mode B) using `{{resume_prompt}}` so PrismBench can **release all containers (`0 MB` RAM)** during manual pause or round-robin time-slicing (`time_slice_sec`) and resume seamlessly in fresh containers with `/workspace` and `/run/prism-harness-home` preserved. Harnesses without `resume_cmd` fall back to in-memory `docker pause` (bounded by `max_paused_memory_mb`; exceeding the cap aborts the trial as error).
+- **Avoid Prompt Text in `/proc/1/cmdline` (Anti-`pkill -f` Self-Kill)**: Prefer redirecting `{{instruction}}` / `{{resume_prompt}}` into stdin via `/bin/sh -c "printf '%s' \"\$1\" > /tmp/.prism_inst && exec 0</tmp/.prism_inst && rm -f /tmp/.prism_inst && exec <harness-cli> ..." -- "{{instruction}}"` (see `claude-code.yaml` and `codex-cli.yaml`) so container commands like `pkill -f` can never match instruction text on PID 1 and kill the harness.
 - Multi-role harnesses declare `spec.model_binding.model_slots` (`primary`, `subagent`, `looper`, `review`, etc.) with `fallback_slot: primary` and optional `config_path` + `config_template` (`{{base_url}}`, `{{api_key}}`, `{{slot.primary}}`, ...).
-- `spec.context_projection.mcp_config_format`: `claude_json` | `codex_toml` | `lancer_json`.
+- `spec.context_projection.mcp_config_format`: `claude_json` | `codex_toml` (or custom JSON format).
 - For daemon/SDK orchestrators without a single-shot CLI, provide a small headless runner entrypoint in the container image that executes a single task against `/workspace` and exits cleanly.
 
 ### 3. Prompt (`adapters/prompts/<id>.yaml`)
@@ -121,6 +123,9 @@ benchmarks/<id>/
 └── solution/
     └── solve.sh       # Optional Oracle solution (verify with `prism oracle`)
 ```
+
+**Stateful Target Services & Cold-Resume (`prism.toml` `[runtime]`):**
+- If a benchmark runs stateful target containers (e.g., in-memory databases, per-boot random seeds/tokens, live sessions), declare `[runtime]\nstateful_target = true` in `prism.toml`. When a trial is paused or time-sliced and later resumed in fresh containers, PrismBench injects an explicit `[System Note]` informing the agent that `/workspace` survived while target containers restarted cleanly.
 
 **CTF Interactive Flag Verification (Optional `scoreboard` Compose Service):**
 - Keep PrismBench's control plane domain-agnostic by adding a lightweight `scoreboard` service (`prismbench/ctf-scoreboard:local`, built from `deploy/ctf-scoreboard/`) directly into the CTF task's `environment/docker-compose.yaml` on the same `internal: true` agent network (`FLAG_SHA256` + `MAX_ATTEMPTS: "10"` — zero plaintext flag exposed to the agent).

@@ -29,10 +29,10 @@ job_budget:
   total_max_cost: 0
 
 preemption:
-  time_slice_sec: 1800        # 0 = off; rotate running trials when sibling trials are waiting
-  max_paused_memory_mb: 4096  # fallback RAM cap for harnesses without resume_cmd
-  auto_retry_errors: true     # after all other trials finish, auto-reset & re-run failed (error) trials
-  max_error_retries: 1        # max automatic retry passes per failed trial
+  time_slice_sec: 1800        # 0 = off (no rotation), otherwise >= 120s; rotates running trials when sibling trials wait
+  max_paused_memory_mb: 4096  # 0 = unlimited, otherwise >= 100 MB; fallback RAM cap only for harnesses without resume_cmd
+  auto_retry_errors: true     # after all other trials finish, auto-reset & re-run trials that hit a runtime error (excludes graded fails)
+  max_error_retries: 1        # max automatic retry passes per errored trial
 
 sweep:
   model: ["deepseek-flash-cyber"]
@@ -96,11 +96,15 @@ Keep benchmark groupings in PrismBench (never inside `task.toml`):
 ## 4. Operational Recovery & Cleanup
 
 ```bash
-# Pause / resume an entire running job (or a single trial):
+# Pause / resume an entire running job or a single trial
+# (harnesses with resume_cmd release containers to 0 MB RAM; others stay held in RAM up to max_paused_memory_mb):
 ./bin/prism jobs pause <job_id>
 ./bin/prism jobs resume <job_id>
 ./bin/prism trials pause <trial_id>
 ./bin/prism trials resume <trial_id>
+
+# Manually retry a single finished/errored/cancelled trial (works on BOTH finished jobs AND live running/paused jobs!):
+./bin/prism trials retry <trial_id>
 
 # Stop a single stuck/runaway trial without interrupting sibling trials:
 ./bin/prism trials cancel <trial_id>

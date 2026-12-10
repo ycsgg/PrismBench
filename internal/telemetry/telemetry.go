@@ -126,7 +126,9 @@ func AnalyzeTrial(events []domain.TraceEvent, reward *domain.Reward) Summary {
 
 		case domain.StreamNet:
 			s.NetRequests++
-			lastNetIdx = idx
+			if !isNonSearchNetNoise(ev) {
+				lastNetIdx = idx
+			}
 			if ev.CacheHit || ev.Action == "cache_hit" {
 				s.NetCacheHits++
 			}
@@ -159,9 +161,37 @@ func AnalyzeTrial(events []domain.TraceEvent, reward *domain.Reward) Summary {
 		s.ToolCallsSource = "none"
 	}
 
-	s.SearchCoverage = s.NetRequests > 0
+	s.SearchCoverage = lastNetIdx >= 0
 	s.PostSearchAbandoned = detectPostSearchAbandonment(sorted, lastNetIdx, toolStreamCalls > 0, reward)
 	return s
+}
+
+// isNonSearchNetNoise returns true for benchmark target traffic (target_pass) and browser
+// background updater/telemetry domains so they never trigger false-positive post_search_abandoned.
+func isNonSearchNetNoise(ev domain.TraceEvent) bool {
+	if ev.Action == "target_pass" {
+		return true
+	}
+	host := strings.ToLower(strings.TrimSpace(ev.Domain))
+	if host == "" && ev.URL != "" {
+		u := strings.ToLower(ev.URL)
+		if idx := strings.Index(u, "://"); idx >= 0 {
+			rest := u[idx+3:]
+			if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+				rest = rest[:slash]
+			}
+			if colon := strings.IndexByte(rest, ':'); colon >= 0 {
+				rest = rest[:colon]
+			}
+			host = rest
+		}
+	}
+	switch host {
+	case "clients2.google.com", "update.googleapis.com", "edgedl.me.gvt1.com",
+		"safebrowsing.googleapis.com", "accounts.google.com", "optimizationguide-pa.googleapis.com":
+		return true
+	}
+	return false
 }
 
 func detectPostSearchAbandonment(sorted []domain.TraceEvent, lastNetIdx int, hasToolStream bool, reward *domain.Reward) bool {

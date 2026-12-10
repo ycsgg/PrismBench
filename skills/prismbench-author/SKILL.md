@@ -98,6 +98,7 @@ Prefer generating a clean skeleton with `prism assets init <kind> <id>` and then
 - Toolsets bind to a `tooldock_yaml` stack (e.g. `deploy/tooldock/tooldock.yaml`) and declare ToolDock `pods:` (capability/state/ABI isolation boundaries such as `pwn`, `re`, `web`, `net`, `browser`, `misc`, `sage`) and/or `layers:` (reusable read-only OCI package layers such as `pkg-crypto-py`, `pkg-web-py`, `pkg-pwn-py`, `pkg-misc-py`).
 - When multiple toolsets are stacked in one trial (`compose.toolset.mount`), PrismBench forwards merged `--pods` and `--layers` natively to `tooldock render`, letting ToolDock deduplicate shared diamond runtimes (e.g. `rt-python312`, `rt-jdk21`), merge compatible layers into a single host pod, and inherit layer-owned `exports:` with strict ablation isolation.
 - See `examples/adapters/toolsets/` (`sage`, `pwntools`, `crypto-libs`, `reverse`, `web-pentest`, `chromium-misc`) and `deploy/tooldock/` for complete diamond-DAG examples.
+- **Mandatory Real-Workload Verification (No Fake-Available Tools)**: After building or changing any ToolDock Pod/Layer image or `tooldock.yaml` export, you MUST spin up a live ToolDock session with all sibling layers mounted together and run **every exported tool on genuine inputs** (e.g. `gdb` breakpoint+run under `SYS_PTRACE`, `ghidra` real C decompilation, `objdump`/`pwn asm` on `x86_64` & `arm64`, `binwalk -e` extraction, `sqlmap`/`nmap`/`browser-dump` JS rendering, real crypto/pwn/web library calls). **Never** accept `which`, `--help`, `--version`, or bare `import` as passing — they miss `PYTHONHOME` collisions, missing `linux_arm_64` native binaries, cross-arch binutils gaps, and root-execution errors.
 - MCP assets support `transport: tooldock_mcp` (mounts ToolDock's standalone `toolbus-mcp`), `stdio` (`command`, `args`, `env`), or `streamable_http` (`url`, `headers`).
 
 ### 6. Network Profile (`adapters/net-profiles/<id>.yaml`)
@@ -134,3 +135,18 @@ benchmarks/<id>/
 **Converting external benchmarks** (kept strictly outside `prismd` core):
 - Use [scripts/converters/jsonl_to_prism.py](../../scripts/converters/jsonl_to_prism.py) for subjective UI / writing prompt lists.
 - Use [scripts/converters/swebench_to_prism.py](../../scripts/converters/swebench_to_prism.py) for SWE-bench JSONL datasets.
+
+---
+
+## Mandatory End-to-End Functional Verification (Anti-False-Positive Rule)
+
+Passing `prism assets validate`, `docker build`, `which`, `--help`, `--version`, or bare `import` is **NOT** sufficient proof that an authored asset works ("假可用"). Before declaring any new or modified asset ready, run real functional verification:
+
+| Asset Kind | Mandatory Real Verification (Must Pass) |
+|---|---|
+| **Benchmark** | Run `./bin/prism oracle benchmarks/<id> --server http://127.0.0.1:8420`: unsolved workspace **must score `0.0`** and `solution/solve.sh` **must score `1.0`** inside the real Docker/Compose topology (including multi-container targets/scoreboard on `internal: true` network). |
+| **Toolset (ToolDock)** | Start a live ToolDock session with all target pods and shared layers mounted together and execute **every exported CLI & library on genuine inputs** via ToolBus shims (e.g. `gdb` breakpoint+`run`, `ghidra` real C decompilation, `objdump`/`pwn asm` on `x86_64` & `arm64`, `binwalk -e` extraction, `sqlmap`/`nmap`/`browser-dump` JS rendering). Never accept `--help`/`--version`/`which`. |
+| **Harness** | Run a real 1-trial Docker execution against a trivial benchmark: confirm LLM calls route through `model-gateway` (`llm_trace.jsonl` populated), tools execute via `/opt/tool-shims/bin`, runtime state writes to `/run/prism-harness-home`, and if `resume_cmd` / `layer_resume_cmd` is declared, verify a real pause → cold-resume continues the session cleanly. |
+| **Model** | Run `./bin/prism models probe` and verify a live streaming response + tool-call roundtrip through `model-gateway` with non-zero usage tokens and expected protocol translation. |
+| **MCP** | Connect to the MCP server inside a real trial/session, list tools, and invoke at least one real tool call verifying non-error payload output. |
+| **NetProfile** | Execute real requests through `netdock-proxy` verifying both an allowed request succeeds (`200`) and a blocked domain/URL/spoiler rule is actively intercepted (`403`/`filtered`) and logged in `net_trace.jsonl`. |

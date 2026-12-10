@@ -20,6 +20,10 @@ import type {
 import {
   cancelJob,
   cancelTrial,
+  pauseJob,
+  pauseTrial,
+  resumeJob,
+  resumeTrial,
   createAsset,
   createBenchmarkGroup,
   createJob,
@@ -325,7 +329,10 @@ export const App: React.FC = () => {
       return;
     }
     const isActive =
-      !monitorJob || monitorJob.status === 'running' || monitorJob.status === 'pending';
+      !monitorJob ||
+      monitorJob.status === 'running' ||
+      monitorJob.status === 'pending' ||
+      monitorJob.status === 'paused';
     if (!isActive) {
       setSseConnected(false);
       return;
@@ -412,9 +419,43 @@ export const App: React.FC = () => {
     [loadJobDetail]
   );
 
+  const handlePauseJob = useCallback(
+    async (jobId: string) => {
+      const updated = await pauseJob(jobId);
+      setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+      void loadJobDetail(jobId);
+    },
+    [loadJobDetail]
+  );
+
+  const handleResumeJob = useCallback(
+    async (jobId: string) => {
+      const updated = await resumeJob(jobId);
+      setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+      void loadJobDetail(jobId);
+    },
+    [loadJobDetail]
+  );
+
   const handleCancelTrial = useCallback(
     async (jobId: string, trialId: string) => {
       await cancelTrial(trialId);
+      await loadJobDetail(jobId);
+    },
+    [loadJobDetail]
+  );
+
+  const handlePauseTrial = useCallback(
+    async (jobId: string, trialId: string) => {
+      await pauseTrial(trialId);
+      await loadJobDetail(jobId);
+    },
+    [loadJobDetail]
+  );
+
+  const handleResumeTrial = useCallback(
+    async (jobId: string, trialId: string) => {
+      await resumeTrial(trialId);
       await loadJobDetail(jobId);
     },
     [loadJobDetail]
@@ -770,7 +811,11 @@ export const App: React.FC = () => {
                 if (activeMonitorJobId) void loadJobDetail(activeMonitorJobId);
               }}
               onCancelJob={handleCancelJob}
+              onPauseJob={handlePauseJob}
+              onResumeJob={handleResumeJob}
               onCancelTrial={handleCancelTrial}
+              onPauseTrial={handlePauseTrial}
+              onResumeTrial={handleResumeTrial}
               onRetryFailed={handleRetryFailedTrials}
               onDeleteJob={handleDeleteJob}
               liveTraceEvents={liveTraceEvents}

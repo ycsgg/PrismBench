@@ -600,6 +600,31 @@ func (s *Store) ResetTrialForRetry(ctx context.Context, trialID string) (*domain
 		return nil, fmt.Errorf("clear observations for trial %q: %w", trialID, err)
 	}
 
+	// Read existing extra_json so we clear runtime preemption keys while preserving static user keys.
+	var rawExtra sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT extra_json FROM trials WHERE id = ?`, trialID).Scan(&rawExtra); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read extra_json for trial %q: %w", trialID, err)
+	}
+	cleanedExtraJSON := "{}"
+	if rawExtra.Valid && strings.TrimSpace(rawExtra.String) != "" {
+		extraMap := map[string]any{}
+		if json.Unmarshal([]byte(rawExtra.String), &extraMap) == nil {
+			for _, k := range []string{
+				"pause_count", "cold_swap_count", "paused_reason",
+				"swap_mode", "frozen_memory_mb", "slice_started_at", "mode_b_checkpoint_image",
+				"auto_retry_count",
+			} {
+				delete(extraMap, k)
+			}
+			if b, mErr := json.Marshal(extraMap); mErr == nil {
+				cleanedExtraJSON = string(b)
+			}
+		}
+	}
+
 	res, err := tx.ExecContext(ctx, `
 UPDATE trials SET
 	status                = ?,
@@ -621,9 +646,10 @@ UPDATE trials SET
 	post_search_abandoned = 0,
 	started_at            = NULL,
 	finished_at           = NULL,
-	error                 = ''
+	error                 = '',
+	extra_json            = ?
 WHERE id = ?
-`, domain.StatusPending, trialID)
+`, domain.StatusPending, cleanedExtraJSON, trialID)
 	if err != nil {
 		return nil, fmt.Errorf("reset trial %q: %w", trialID, err)
 	}
@@ -638,6 +664,30 @@ WHERE id = ?
 		return nil, err
 	}
 	return s.GetTrial(ctx, trialID)
+}
+
+// SetJobStatusIfIn atomically transitions a job's status only when its current status is in allowedCurrent,
+// preventing stale read-modify-write clobbering of concurrently updated counters or terminal states.
+func (s *Store) SetJobStatusIfIn(ctx context.Context, jobID, newStatus string, allowedCurrent ...string) (*domain.Job, bool, error) {
+	if len(allowedCurrent) == 0 {
+		job, err := s.GetJob(ctx, jobID)
+		return job, false, err
+	}
+	placeholders := make([]string, len(allowedCurrent))
+	args := make([]any, 0, len(allowedCurrent)+2)
+	args = append(args, newStatus, jobID)
+	for i, st := range allowedCurrent {
+		placeholders[i] = "?"
+		args = append(args, st)
+	}
+	query := fmt.Sprintf(`UPDATE jobs SET status = ? WHERE id = ? AND status IN (%s)`, strings.Join(placeholders, ", "))
+	res, err := s.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return nil, false, fmt.Errorf("conditional update job %q status: %w", jobID, err)
+	}
+	n, _ := res.RowsAffected()
+	job, err := s.GetJob(ctx, jobID)
+	return job, n > 0, err
 }
 
 func (s *Store) ListTrialsByJob(ctx context.Context, jobID string) ([]domain.Trial, error) {
@@ -1083,8 +1133,8 @@ func (s *Store) RecoverInterruptedRuns(ctx context.Context) (*RecoverySummary, e
 	summary := &RecoverySummary{RecoveredJobs: []string{}}
 	affected := map[string]bool{}
 
-	// 1. Find all jobs stuck in running/pending
-	jRows, err := s.db.QueryContext(ctx, `SELECT id FROM jobs WHERE status IN (?, ?)`, domain.StatusRunning, domain.StatusPending)
+	// 1. Find all jobs stuck in running/pending/paused
+	jRows, err := s.db.QueryContext(ctx, `SELECT id FROM jobs WHERE status IN (?, ?, ?)`, domain.StatusRunning, domain.StatusPending, domain.StatusPaused)
 	if err != nil {
 		return nil, fmt.Errorf("query interrupted jobs: %w", err)
 	}
@@ -1096,8 +1146,8 @@ func (s *Store) RecoverInterruptedRuns(ctx context.Context) (*RecoverySummary, e
 	}
 	_ = jRows.Close()
 
-	// 2. Also find any job owning trials stuck in running/grading
-	tRows, err := s.db.QueryContext(ctx, `SELECT DISTINCT job_id FROM trials WHERE status IN (?, ?)`, domain.StatusRunning, domain.StatusGrading)
+	// 2. Also find any job owning trials stuck in running/grading/paused
+	tRows, err := s.db.QueryContext(ctx, `SELECT DISTINCT job_id FROM trials WHERE status IN (?, ?, ?)`, domain.StatusRunning, domain.StatusGrading, domain.StatusPaused)
 	if err != nil {
 		return nil, fmt.Errorf("query interrupted trials: %w", err)
 	}
@@ -1127,7 +1177,7 @@ func (s *Store) RecoverInterruptedRuns(ctx context.Context) (*RecoverySummary, e
 		}
 		for i := range trials {
 			tr := trials[i]
-			if tr.Status == domain.StatusRunning || tr.Status == domain.StatusGrading || tr.Status == domain.StatusPending {
+			if tr.Status == domain.StatusRunning || tr.Status == domain.StatusGrading || tr.Status == domain.StatusPending || tr.Status == domain.StatusPaused {
 				tr.Status = domain.StatusFailed
 				tr.FinishedAt = &now
 				if tr.Error == "" {

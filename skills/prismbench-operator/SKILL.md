@@ -28,6 +28,12 @@ job_budget:
   total_max_tokens: 0    # 0 = unlimited; >0 cancels remaining trials on breach
   total_max_cost: 0
 
+preemption:
+  time_slice_sec: 1800        # 0 = off; rotate running trials when sibling trials are waiting
+  max_paused_memory_mb: 4096  # fallback RAM cap for harnesses without resume_cmd
+  auto_retry_errors: true     # after all other trials finish, auto-reset & re-run failed (error) trials
+  max_error_retries: 1        # max automatic retry passes per failed trial
+
 sweep:
   model: ["deepseek-flash-cyber"]
   harness: ["codex-cli", "claude-code"]
@@ -75,6 +81,10 @@ Keep benchmark groupings in PrismBench (never inside `task.toml`):
 # Always dry-compile first to inspect exact trial count, formula, digests, and compatibility warnings:
 ./bin/prism compile experiment.yaml --workspace .
 
+# Pre-flight rule: before launching a large batch with newly built benchmarks, harnesses, models, or toolsets,
+# run a 1-trial live Docker smoke check (and `prism oracle` for objective benchmarks) and inspect traces to confirm
+# real end-to-end tool/model/grader execution — never rely solely on YAML validation or `--help` checks.
+
 # Launch real Docker execution and stream live progress until completion:
 ./bin/prism run experiment.yaml --mode docker --server http://127.0.0.1:8420 --watch
 
@@ -86,6 +96,12 @@ Keep benchmark groupings in PrismBench (never inside `task.toml`):
 ## 4. Operational Recovery & Cleanup
 
 ```bash
+# Pause / resume an entire running job (or a single trial):
+./bin/prism jobs pause <job_id>
+./bin/prism jobs resume <job_id>
+./bin/prism trials pause <trial_id>
+./bin/prism trials resume <trial_id>
+
 # Stop a single stuck/runaway trial without interrupting sibling trials:
 ./bin/prism trials cancel <trial_id>
 

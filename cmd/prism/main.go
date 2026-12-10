@@ -109,6 +109,8 @@ Usage:
 
   prism jobs list [--server ...] [--json]
   prism jobs status <job_id> [--watch] [--interval 3s] [--server ...] [--json]
+  prism jobs pause <job_id> [--server ...] [--json]
+  prism jobs resume <job_id> [--server ...] [--json]
   prism jobs cancel <job_id> [--server ...] [--json]
   prism jobs retry-failed <job_id> [--include-timeout] [--trials id1,id2] [--server ...] [--json]
   prism jobs delete <job_id> [--force] [--server ...] [--json]
@@ -116,6 +118,8 @@ Usage:
   prism jobs export <job_id> [--format zip|csv|json] [-o path] [--server ...]
   prism jobs judge <job_id> --mode rubric|pairwise --model <judge_model_id> [--task ...] [--rubric ...] [--max-pairs 10] [--position-swap=true] [--sync] [--server ...] [--json]
 
+  prism trials pause <trial_id> [--server ...] [--json]
+  prism trials resume <trial_id> [--server ...] [--json]
   prism trials cancel <trial_id> [--server ...] [--json]
   prism trials traces <trial_id> [--stream llm|tool|net] [--include-raw] [--server ...] [--json]
 

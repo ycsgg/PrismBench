@@ -33,15 +33,35 @@ type liveTraceTailer struct {
 }
 
 func newLiveTraceTailer(logsDir, trialID string, emit func(domain.TraceEvent)) *liveTraceTailer {
+	return newLiveTraceTailerWithOptions(logsDir, trialID, emit, false)
+}
+
+func newLiveTraceTailerWithOptions(logsDir, trialID string, emit func(domain.TraceEvent), skipExisting bool) *liveTraceTailer {
+	files := []*tailStreamState{
+		{path: filepath.Join(logsDir, "llm_trace.jsonl"), stream: domain.StreamLLM},
+		{path: filepath.Join(logsDir, "net_trace.jsonl"), stream: domain.StreamNet},
+		{path: filepath.Join(logsDir, "tool_trace.jsonl"), stream: domain.StreamTool},
+	}
+	if skipExisting {
+		for _, fs := range files {
+			if data, err := os.ReadFile(fs.path); err == nil && len(data) > 0 {
+				fs.offset = int64(len(data))
+				fs.seq = bytes.Count(data, []byte{'\n'})
+			}
+		}
+	}
 	return &liveTraceTailer{
 		trialID: trialID,
 		emit:    emit,
-		files: []*tailStreamState{
-			{path: filepath.Join(logsDir, "llm_trace.jsonl"), stream: domain.StreamLLM},
-			{path: filepath.Join(logsDir, "net_trace.jsonl"), stream: domain.StreamNet},
-			{path: filepath.Join(logsDir, "tool_trace.jsonl"), stream: domain.StreamTool},
-		},
+		files:   files,
 	}
+}
+
+// readAllTraceEventsFromLogs parses every completed JSONL event across all three streams
+// in logsDir (covering all cold-swap slices of a trial) without re-emitting live events.
+func readAllTraceEventsFromLogs(logsDir, trialID string) []domain.TraceEvent {
+	t := newLiveTraceTailerWithOptions(logsDir, trialID, nil, false)
+	return t.FlushFinal()
 }
 
 // Start launches a background polling goroutine at the given interval and returns a stop
@@ -143,9 +163,11 @@ func (t *liveTraceTailer) pollFileLocked(fs *tailStreamState, includePartial boo
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
 			continue
 		}
-		fs.seq++
-		if ev.Seq == 0 {
+		if ev.Seq <= fs.seq {
+			fs.seq++
 			ev.Seq = fs.seq
+		} else {
+			fs.seq = ev.Seq
 		}
 		if ev.TrialID == "" {
 			ev.TrialID = t.trialID

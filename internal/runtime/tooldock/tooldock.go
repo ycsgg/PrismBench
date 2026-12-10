@@ -105,6 +105,9 @@ type PrepareOptions struct {
 	// PodMounts lists extra bind mounts injected into every ToolDock pod
 	// (e.g. NetDock CA cert :ro, trial logs dir :/logs).
 	PodMounts []docker.Mount
+	// Labels lists Docker labels attached to every ToolDock pod service
+	// (e.g. prismbench.managed=true, prismbench.trial=<trialID>).
+	Labels map[string]string
 }
 
 // Prepare inspects stacked toolset assets and prepares ToolDock mounts + env for the trial.
@@ -516,6 +519,34 @@ func patchGeneratedCompose(composePath, subnet string, opts PrepareOptions) erro
 				}
 				svcNets = mergeUnique(append([]string{"default"}, svcNets...), extNets)
 				svc["networks"] = svcNets
+			}
+
+			if len(opts.Labels) > 0 {
+				lblMap := map[string]string{}
+				switch existing := svc["labels"].(type) {
+				case map[string]any:
+					for k, v := range existing {
+						lblMap[k] = fmt.Sprint(v)
+					}
+				case []any:
+					for _, item := range existing {
+						if s, ok := item.(string); ok {
+							if k, v, found := strings.Cut(s, "="); found {
+								lblMap[k] = v
+							}
+						}
+					}
+				case []string:
+					for _, s := range existing {
+						if k, v, found := strings.Cut(s, "="); found {
+							lblMap[k] = v
+						}
+					}
+				}
+				for k, v := range opts.Labels {
+					lblMap[k] = v
+				}
+				svc["labels"] = lblMap
 			}
 
 			if len(opts.PodEnv) > 0 {

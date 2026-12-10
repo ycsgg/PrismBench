@@ -107,6 +107,14 @@ export interface ContainerResourceLimits {
   pids_limit?: number;
 }
 
+export interface PreemptionConfig {
+  time_slice_sec?: number;
+  max_paused_memory_mb?: number;
+  resume_grace_sec?: number;
+  auto_retry_errors?: boolean;
+  max_error_retries?: number;
+}
+
 export type ExcludeRule = Partial<Record<DockKind, string>>;
 
 export interface ComposableVariant {
@@ -131,6 +139,7 @@ export interface ExperimentConfig {
   budget: BudgetConfig;
   job_budget: JobBudgetConfig;
   resources?: ContainerResourceLimits;
+  preemption?: PreemptionConfig;
   model_mode?: 'uniform' | 'by_slot';
   model_slots?: Record<string, string[]>;
   net_modules?: NetModulesConfig;
@@ -199,6 +208,7 @@ export interface Reward {
 export type DisplayTrialStatus =
   | 'pending'
   | 'running'
+  | 'paused'
   | 'grading'
   | 'pending_evaluation'
   | 'passed'
@@ -236,6 +246,7 @@ export interface Trial {
   started_at?: string | null;
   finished_at?: string | null;
   error?: string;
+  extra?: Record<string, unknown>;
 }
 
 export interface Job {

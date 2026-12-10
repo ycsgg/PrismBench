@@ -370,10 +370,12 @@ func buildToolDiscoverySection(catalogPath string) string {
 			}
 			b.WriteString(line + "\n")
 		}
-		b.WriteString("\nRun `toolrun --list` anytime to inspect live pods/tools, or `toolrun <pod> <cmd> [args...]` to target a specific pod.")
+		b.WriteString("\nRun `toolrun --list` anytime to inspect live pods/tools, or `toolrun <pod> <cmd> [args...]` to target a specific pod.\n")
+		b.WriteString("Note: ToolDock pods share `/workspace` only (each pod has an isolated `/tmp`), so store intermediate/temporary files under `/workspace` when passing files across tools.")
 	} else {
 		b.WriteString("External CLI tools are mounted via ToolDock shims in `/opt/tool-shims/bin` (on `PATH`).\n")
-		b.WriteString("Run `toolrun --list` to discover available tools and pods, or `toolrun <pod> <cmd> [args...]` to run a command inside a specific pod.")
+		b.WriteString("Run `toolrun --list` to discover available tools and pods, or `toolrun <pod> <cmd> [args...]` to run a command inside a specific pod.\n")
+		b.WriteString("Note: ToolDock pods share `/workspace` only (each pod has an isolated `/tmp`), so store intermediate/temporary files under `/workspace` when passing files across tools.")
 	}
 	return b.String()
 }

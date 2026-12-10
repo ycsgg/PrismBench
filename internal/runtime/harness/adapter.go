@@ -91,6 +91,8 @@ type AdapterSpec struct {
 	LayerMount        string            `yaml:"layer_mount,omitempty" json:"layer_mount,omitempty"`
 	LayerBinDir       string            `yaml:"layer_bin_dir,omitempty" json:"layer_bin_dir,omitempty"`
 	LayerInvokeCmd    []string          `yaml:"layer_invoke_cmd,omitempty" json:"layer_invoke_cmd,omitempty"`
+	ResumeCmd         []string          `yaml:"resume_cmd,omitempty" json:"resume_cmd,omitempty"`
+	LayerResumeCmd    []string          `yaml:"layer_resume_cmd,omitempty" json:"layer_resume_cmd,omitempty"`
 	ModelBinding      ModelBinding      `yaml:"model_binding" json:"model_binding"`
 	ContextProjection ContextProjection `yaml:"context_projection,omitempty" json:"context_projection,omitempty"`
 	ToolbusAttach     ToolbusAttach     `yaml:"toolbus_attach,omitempty" json:"toolbus_attach,omitempty"`
@@ -115,6 +117,19 @@ func (a *Adapter) SupportsLayerInjection() bool {
 // HasMonolithicImage reports whether this harness declares a standalone container `spec.image`.
 func (a *Adapter) HasMonolithicImage() bool {
 	return a != nil && strings.TrimSpace(a.Spec.Image) != ""
+}
+
+// SupportsColdResume reports whether this harness declares a cold-resume command
+// (`spec.resume_cmd` or `spec.layer_resume_cmd` in Mode B) so trials can be cold-swapped
+// cleanly across container restarts while preserving /workspace and harness-state.
+func (a *Adapter) SupportsColdResume(injectLayer bool) bool {
+	if a == nil {
+		return false
+	}
+	if injectLayer && len(a.Spec.LayerResumeCmd) > 0 {
+		return true
+	}
+	return len(a.Spec.ResumeCmd) > 0
 }
 
 // LoadFile loads a Harness Adapter directly from a YAML file.
@@ -189,7 +204,12 @@ type RenderContext struct {
 	InjectLayer     bool
 	NativePath      string // BenchPod's native PATH (kept FIRST!)
 	ToolDockEnabled bool   // Appends /opt/tool-shims/bin LAST when true in Mode B
-	IsolatedHomeDir string // Default "/tmp/prism-harness-home"
+	IsolatedHomeDir string // Default "/run/prism-harness-home"
+
+	// Cold-swap resume fields: when Resume is true, Render uses `resume_cmd` / `layer_resume_cmd`
+	// and expands `{{resume_prompt}}` (falling back to `{{instruction}}`).
+	Resume       bool
+	ResumePrompt string
 }
 
 // RenderedConfigFile represents an optional rendered multi-model config file to bind-mount into the Harness.
@@ -378,16 +398,32 @@ func (a *Adapter) Render(rctx RenderContext) (*RenderedInvocation, error) {
 		envMap["PATH"] = BuildModeBSuffixPATH(rctx.NativePath, layerBinDir, rctx.ToolDockEnabled)
 	}
 
-	// Render invoke_cmd (or layer_invoke_cmd in Mode B) placeholders
+	// Render invoke_cmd / resume_cmd (or layer_* variants in Mode B) placeholders
+	resumePrompt := rctx.ResumePrompt
+	if strings.TrimSpace(resumePrompt) == "" {
+		resumePrompt = rctx.Instruction
+	}
 	replacer := strings.NewReplacer(
 		"{{instruction}}", rctx.Instruction,
+		"{{resume_prompt}}", resumePrompt,
 		"{{model}}", primaryModelValue,
 		"{{trial_id}}", rctx.TrialID,
 		"{{workspace}}", wsDir,
 	)
-	rawCmd := a.Spec.InvokeCmd
-	if rctx.InjectLayer && len(a.Spec.LayerInvokeCmd) > 0 {
-		rawCmd = a.Spec.LayerInvokeCmd
+	var rawCmd []string
+	if rctx.Resume {
+		if rctx.InjectLayer && len(a.Spec.LayerResumeCmd) > 0 {
+			rawCmd = a.Spec.LayerResumeCmd
+		} else if len(a.Spec.ResumeCmd) > 0 {
+			rawCmd = a.Spec.ResumeCmd
+		} else {
+			return nil, fmt.Errorf("harness %q does not declare spec.resume_cmd for cold resume", a.ID)
+		}
+	} else {
+		rawCmd = a.Spec.InvokeCmd
+		if rctx.InjectLayer && len(a.Spec.LayerInvokeCmd) > 0 {
+			rawCmd = a.Spec.LayerInvokeCmd
+		}
 	}
 	cmd := make([]string, 0, len(rawCmd))
 	for _, arg := range rawCmd {

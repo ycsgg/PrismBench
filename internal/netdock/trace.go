@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -118,12 +119,40 @@ func NewTraceLogger(path, trialID, mode string) (*TraceLogger, error) {
 			return nil, fmt.Errorf("mkdir for trace_path %q: %w", dir, err)
 		}
 	}
+	if existingMax := scanNetTraceMaxSeq(path); existingMax > 0 {
+		tl.seq = existingMax
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("open trace_path %q: %w", path, err)
 	}
 	tl.file = f
 	return tl, nil
+}
+
+func scanNetTraceMaxSeq(path string) int64 {
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) == 0 {
+		return 0
+	}
+	var maxSeq, lines int64
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		lines++
+		var env struct {
+			Seq int64 `json:"seq"`
+		}
+		if json.Unmarshal([]byte(trimmed), &env) == nil && env.Seq > maxSeq {
+			maxSeq = env.Seq
+		}
+	}
+	if lines > maxSeq {
+		return lines
+	}
+	return maxSeq
 }
 
 // Emit fills standard envelope fields (seq, ts, trial_id, stream, mode) and writes a JSONL line.

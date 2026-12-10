@@ -80,7 +80,7 @@ func ParseExperimentJSON(raw []byte) (*domain.ExperimentSpec, error) {
 		known := map[string]bool{
 			"version": true, "name": true, "description": true,
 			"repeats": true, "concurrency": true, "budget": true,
-			"trial_budget": true, "job_budget": true,
+			"trial_budget": true, "job_budget": true, "resources": true, "preemption": true,
 			"matrix": true, "sweep": true, "compose": true, "model_slots": true,
 			"exclude": true, "extra": true,
 		}
@@ -607,6 +607,7 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 		Budget:              expTrialBudget,
 		JobBudget:           spec.JobBudget,
 		Resources:           spec.Resources,
+		Preemption:          spec.Preemption,
 		AxesOrder:           axesOrder,
 		Matrix:              manifestMatrix,
 		Sweep:               manifestSweep,

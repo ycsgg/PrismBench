@@ -21,6 +21,101 @@ type retryFailedRequest struct {
 	IncludeTimeout bool     `json:"include_timeout,omitempty"`
 }
 
+// handlePauseJob handles POST /api/v1/jobs/{id}/pause.
+// Cooperatively pauses all running trials (cold-swap if supported, else hot-freeze)
+// and halts dispatch of pending trials until resumed.
+func (s *Server) handlePauseJob(w http.ResponseWriter, r *http.Request) {
+	jobID := strings.TrimSpace(r.PathValue("id"))
+	if jobID == "" {
+		writeError(w, http.StatusBadRequest, "job id is required")
+		return
+	}
+	job, err := s.scheduler.PauseJob(r.Context(), jobID)
+	if err != nil {
+		if strings.Contains(err.Error(), "not active") {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if job == nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("job %q not found", jobID))
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+// handleResumeJob handles POST /api/v1/jobs/{id}/resume.
+// Resumes a paused job, re-queueing cold-swapped trials with resume hints and unpausing hot-frozen trials.
+func (s *Server) handleResumeJob(w http.ResponseWriter, r *http.Request) {
+	jobID := strings.TrimSpace(r.PathValue("id"))
+	if jobID == "" {
+		writeError(w, http.StatusBadRequest, "job id is required")
+		return
+	}
+	job, err := s.scheduler.ResumeJob(r.Context(), jobID)
+	if err != nil {
+		if strings.Contains(err.Error(), "not active") {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if job == nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("job %q not found", jobID))
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+// handlePauseTrial handles POST /api/v1/trials/{id}/pause.
+func (s *Server) handlePauseTrial(w http.ResponseWriter, r *http.Request) {
+	trialID := strings.TrimSpace(r.PathValue("id"))
+	if trialID == "" {
+		writeError(w, http.StatusBadRequest, "trial id is required")
+		return
+	}
+	trial, err := s.scheduler.PauseTrial(r.Context(), trialID)
+	if err != nil {
+		if strings.Contains(err.Error(), "not active") || strings.Contains(err.Error(), "terminal state") {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if trial == nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", trialID))
+		return
+	}
+	writeJSON(w, http.StatusOK, trial)
+}
+
+// handleResumeTrial handles POST /api/v1/trials/{id}/resume.
+func (s *Server) handleResumeTrial(w http.ResponseWriter, r *http.Request) {
+	trialID := strings.TrimSpace(r.PathValue("id"))
+	if trialID == "" {
+		writeError(w, http.StatusBadRequest, "trial id is required")
+		return
+	}
+	trial, err := s.scheduler.ResumeTrial(r.Context(), trialID)
+	if err != nil {
+		if strings.Contains(err.Error(), "not active") || strings.Contains(err.Error(), "job ") {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if trial == nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", trialID))
+		return
+	}
+	writeJSON(w, http.StatusOK, trial)
+}
+
 // handleCancelTrial handles POST /api/v1/trials/{id}/cancel.
 // Cancels only the target trial's context, marks it cancelled, recalculates job
 // summary, and leaves all sibling trials running untouched.
@@ -80,8 +175,8 @@ func (s *Server) handleRetryFailedTrials(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusNotFound, fmt.Sprintf("job %q not found", jobID))
 		return
 	}
-	if job.Status == domain.StatusRunning || job.Status == domain.StatusPending || s.scheduler.IsJobActive(jobID) {
-		writeError(w, http.StatusConflict, fmt.Sprintf("job %q is already running", jobID))
+	if job.Status == domain.StatusRunning || job.Status == domain.StatusPending || job.Status == domain.StatusPaused || s.scheduler.IsJobActive(jobID) {
+		writeError(w, http.StatusConflict, fmt.Sprintf("job %q is already running or paused", jobID))
 		return
 	}
 
@@ -199,7 +294,7 @@ func (s *Server) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
 
 	forceVal := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("force")))
 	force := forceVal == "true" || forceVal == "1"
-	isRunning := job.Status == domain.StatusRunning || job.Status == domain.StatusPending || s.scheduler.IsJobActive(jobID)
+	isRunning := job.Status == domain.StatusRunning || job.Status == domain.StatusPending || job.Status == domain.StatusPaused || s.scheduler.IsJobActive(jobID)
 
 	if isRunning && !force {
 		writeError(w, http.StatusConflict, "job is still running; cancel first or pass ?force=true")

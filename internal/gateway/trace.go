@@ -118,6 +118,11 @@ func (w *TraceWriter) Write(rec TraceRecord) error {
 		trialID = "default"
 		rec.TrialID = trialID
 	}
+	path := w.resolvePath(trialID)
+	f, err := w.openLocked(path, trialID)
+	if err != nil {
+		return err
+	}
 	w.seqs[trialID]++
 	rec.Seq = w.seqs[trialID]
 	if rec.TS == "" {
@@ -149,11 +154,6 @@ func (w *TraceWriter) Write(rec TraceRecord) error {
 		rec.Request = deduplicateRequestLocked(st, rec.Seq, rec.Request)
 	}
 
-	path := w.resolvePath(trialID)
-	f, err := w.openLocked(path)
-	if err != nil {
-		return err
-	}
 	line, err := json.Marshal(rec)
 	if err != nil {
 		return fmt.Errorf("marshal trace record: %w", err)
@@ -417,7 +417,7 @@ func sanitizePathSegment(s string) string {
 	return out
 }
 
-func (w *TraceWriter) openLocked(path string) (*os.File, error) {
+func (w *TraceWriter) openLocked(path, trialID string) (*os.File, error) {
 	if f, ok := w.files[path]; ok {
 		return f, nil
 	}
@@ -426,12 +426,43 @@ func (w *TraceWriter) openLocked(path string) (*os.File, error) {
 			return nil, fmt.Errorf("create trace dir %q: %w", dir, err)
 		}
 	}
+	// Seed seq from any existing JSONL lines (e.g. appended across cold-swap resume slices)
+	// so seq numbers stay strictly monotonic and dedupe *_ref_seq never collide across slices.
+	if existingMax := scanMaxSeqFromJSONL(path); existingMax > w.seqs[trialID] {
+		w.seqs[trialID] = existingMax
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("open trace file %q: %w", path, err)
 	}
 	w.files[path] = f
 	return f, nil
+}
+
+func scanMaxSeqFromJSONL(path string) int64 {
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) == 0 {
+		return 0
+	}
+	var maxSeq int64
+	var lineCount int64
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		lineCount++
+		var env struct {
+			Seq int64 `json:"seq"`
+		}
+		if json.Unmarshal([]byte(trimmed), &env) == nil && env.Seq > maxSeq {
+			maxSeq = env.Seq
+		}
+	}
+	if lineCount > maxSeq {
+		return lineCount
+	}
+	return maxSeq
 }
 
 // Close closes all open trace file handles.

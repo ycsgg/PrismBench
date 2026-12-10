@@ -460,6 +460,114 @@ func (c *Client) StopContainer(ctx context.Context, name string, timeoutSec int)
 	return nil
 }
 
+// PauseContainer freezes all processes inside a running container via cgroup freezer (`docker pause`).
+func (c *Client) PauseContainer(ctx context.Context, name string) error {
+	_, stderr, _, err := c.exec.Run(ctx, "pause", name)
+	if err != nil {
+		lower := strings.ToLower(stderr)
+		if strings.Contains(lower, "already paused") || strings.Contains(lower, "is not running") || strings.Contains(lower, "no such container") {
+			return nil
+		}
+		return fmt.Errorf("docker pause %q: %w (%s)", name, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// UnpauseContainer resumes all processes inside a paused container (`docker unpause`).
+func (c *Client) UnpauseContainer(ctx context.Context, name string) error {
+	_, stderr, _, err := c.exec.Run(ctx, "unpause", name)
+	if err != nil {
+		lower := strings.ToLower(stderr)
+		if strings.Contains(lower, "is not paused") || strings.Contains(lower, "is not running") || strings.Contains(lower, "no such container") {
+			return nil
+		}
+		return fmt.Errorf("docker unpause %q: %w (%s)", name, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// ListContainersByLabel returns names of running/paused containers matching all given label filters.
+func (c *Client) ListContainersByLabel(ctx context.Context, labels map[string]string) ([]string, error) {
+	args := []string{"ps", "--format", "{{.Names}}"}
+	for _, k := range sortedKeys(labels) {
+		args = append(args, "--filter", fmt.Sprintf("label=%s=%s", k, labels[k]))
+	}
+	stdout, stderr, _, err := c.exec.Run(ctx, args...)
+	if err != nil {
+		return nil, fmt.Errorf("docker ps by label: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	return nonEmptyLines(stdout), nil
+}
+
+// ContainersMemoryMB measures the total current RAM usage (in MiB, rounded up) of the specified containers
+// via a single `docker stats --no-stream` call. Missing or stopped containers are ignored cleanly.
+func (c *Client) ContainersMemoryMB(ctx context.Context, names []string) (int, error) {
+	seen := make(map[string]bool, len(names))
+	clean := make([]string, 0, len(names))
+	for _, n := range names {
+		n = strings.TrimSpace(n)
+		if n == "" || seen[n] {
+			continue
+		}
+		seen[n] = true
+		clean = append(clean, n)
+	}
+	if len(clean) == 0 {
+		return 0, nil
+	}
+	args := append([]string{"stats", "--no-stream", "--format", "{{.MemUsage}}"}, clean...)
+	stdout, stderr, _, err := c.exec.Run(ctx, args...)
+	if err != nil {
+		return 0, fmt.Errorf("docker stats: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	var totalMiB float64
+	for _, line := range nonEmptyLines(stdout) {
+		// Format: "102.4MiB / 7.775GiB"
+		usagePart := strings.TrimSpace(line)
+		if idx := strings.IndexByte(usagePart, '/'); idx >= 0 {
+			usagePart = strings.TrimSpace(usagePart[:idx])
+		}
+		totalMiB += parseDockerMemUsageMiB(usagePart)
+	}
+	if totalMiB <= 0 {
+		return 0, nil
+	}
+	return int(totalMiB + 0.5), nil
+}
+
+func parseDockerMemUsageMiB(s string) float64 {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "--" {
+		return 0
+	}
+	i := 0
+	for i < len(s) && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.') {
+		i++
+	}
+	if i == 0 {
+		return 0
+	}
+	val, err := strconv.ParseFloat(s[:i], 64)
+	if err != nil {
+		return 0
+	}
+	unit := strings.ToLower(strings.TrimSpace(s[i:]))
+	switch unit {
+	case "b":
+		return val / (1024 * 1024)
+	case "kib", "kb", "k":
+		return val / 1024
+	case "mib", "mb", "m":
+		return val
+	case "gib", "gb", "g":
+		return val * 1024
+	case "tib", "tb", "t":
+		return val * 1024 * 1024
+	default:
+		return val
+	}
+}
+
 // RemoveContainer removes a container (optionally forcing removal). Ignores not-found errors.
 func (c *Client) RemoveContainer(ctx context.Context, name string, force bool) error {
 	args := []string{"rm"}

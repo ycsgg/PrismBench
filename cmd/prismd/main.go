@@ -34,6 +34,7 @@ func main() {
 	toolDockStack := flag.String("tooldock-stack", envOr("PRISM_TOOLDOCK_STACK", ""), "Optional default tooldock.yaml stack path")
 	prismTrajURL := flag.String("prismtraj-url", envOr("PRISM_TRAJ_URL", api.DefaultPrismTrajURL), "PrismTraj server URL for one-click trajectory audit handoff (set 'off' to disable)")
 	prismTrajPublicURL := flag.String("prismtraj-public-url", envOr("PRISM_TRAJ_PUBLIC_URL", ""), "Optional browser-facing PrismTraj URL (defaults to --prismtraj-url)")
+	prismTrajBin := flag.String("prismtraj-bin", envOr("PRISM_PRISMTRAJ_BIN", ""), "Optional path to PrismTraj binary to auto-start when --prismtraj-url is local")
 	flag.Parse()
 
 	dbPath := filepath.Join(*dataDir, "prismbench.db")
@@ -109,13 +110,13 @@ func main() {
 	}
 
 	srv := api.NewServer(api.ServerConfig{
-		Version:      version,
-		WebDistDir:   *webDist,
-		WorkspaceDir: *workspace,
-		Store:        st,
-		Artifacts:    art,
-		Scheduler:    scheduler,
-		Bus:          bus,
+		Version:            version,
+		WebDistDir:         *webDist,
+		WorkspaceDir:       *workspace,
+		Store:              st,
+		Artifacts:          art,
+		Scheduler:          scheduler,
+		Bus:                bus,
 		LeaseManager:       leaseMgr,
 		PrismTrajURL:       *prismTrajURL,
 		PrismTrajPublicURL: *prismTrajPublicURL,
@@ -123,6 +124,8 @@ func main() {
 			return dockerRunner.BenchDock().RunOracle(ctx, taskDir)
 		},
 	})
+
+	managedTraj := maybeStartPrismTraj(*prismTrajURL, *prismTrajBin, *workspace)
 
 	httpServer := &http.Server{
 		Addr:              *addr,
@@ -147,6 +150,7 @@ func main() {
 	defer cancel()
 	_ = httpServer.Shutdown(ctx)
 	scheduler.Wait()
+	managedTraj.Stop()
 	log.Printf("prismd stopped cleanly")
 }
 

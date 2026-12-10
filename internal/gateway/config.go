@@ -50,16 +50,17 @@ type Config struct {
 
 // UpstreamConfig defines an outbound LLM provider endpoint.
 type UpstreamConfig struct {
-	Protocol         Protocol          `yaml:"protocol" json:"protocol"`
-	BaseURL          string            `yaml:"base_url" json:"base_url"`
-	APIKey           string            `yaml:"api_key" json:"api_key"`
-	APIKeyEnv        string            `yaml:"api_key_env" json:"api_key_env"`
-	Model            string            `yaml:"model" json:"model"`
-	AnthropicVersion string            `yaml:"anthropic_version" json:"anthropic_version"`
-	Headers          map[string]string `yaml:"headers" json:"headers"`
-	TimeoutSec       int               `yaml:"timeout_sec" json:"timeout_sec"`
-	MaxConcurrency   int               `yaml:"max_concurrency,omitempty" json:"max_concurrency,omitempty"`
-	MaxOutputTokens  int               `yaml:"max_output_tokens,omitempty" json:"max_output_tokens,omitempty"`
+	Protocol             Protocol          `yaml:"protocol" json:"protocol"`
+	BaseURL              string            `yaml:"base_url" json:"base_url"`
+	APIKey               string            `yaml:"api_key" json:"api_key"`
+	APIKeyEnv            string            `yaml:"api_key_env" json:"api_key_env"`
+	Model                string            `yaml:"model" json:"model"`
+	AnthropicVersion     string            `yaml:"anthropic_version" json:"anthropic_version"`
+	Headers              map[string]string `yaml:"headers" json:"headers"`
+	TimeoutSec           int               `yaml:"timeout_sec" json:"timeout_sec"`
+	StreamIdleTimeoutSec int               `yaml:"stream_idle_timeout_sec,omitempty" json:"stream_idle_timeout_sec,omitempty"`
+	MaxConcurrency       int               `yaml:"max_concurrency,omitempty" json:"max_concurrency,omitempty"`
+	MaxOutputTokens      int               `yaml:"max_output_tokens,omitempty" json:"max_output_tokens,omitempty"`
 }
 
 // ResolvedAPIKey returns the effective API key, expanding environment variables if needed.
@@ -192,6 +193,16 @@ type BudgetConfig struct {
 	MaxCostUSD          float64 `yaml:"max_cost_usd,omitempty" json:"max_cost_usd,omitempty"`
 	WallTimeoutSec      int     `yaml:"wall_timeout_sec" json:"wall_timeout_sec"`
 	CountAuxiliaryTurns bool    `yaml:"count_auxiliary_turns" json:"count_auxiliary_turns"`
+
+	// Optional cumulative usage carried over from prior cold-swap slices so turn numbers
+	// and hard budget caps stay continuous and exact across container restarts.
+	InitialTurns        int     `yaml:"initial_turns,omitempty" json:"initial_turns,omitempty"`
+	InitialInputTokens  int     `yaml:"initial_input_tokens,omitempty" json:"initial_input_tokens,omitempty"`
+	InitialOutputTokens int     `yaml:"initial_output_tokens,omitempty" json:"initial_output_tokens,omitempty"`
+	InitialCachedTokens int     `yaml:"initial_cached_tokens,omitempty" json:"initial_cached_tokens,omitempty"`
+	InitialCostNative   float64 `yaml:"initial_cost_native,omitempty" json:"initial_cost_native,omitempty"`
+	InitialCostUSD      float64 `yaml:"initial_cost_usd,omitempty" json:"initial_cost_usd,omitempty"`
+	InitialCurrency     string  `yaml:"initial_currency,omitempty" json:"initial_currency,omitempty"`
 }
 
 // EffectiveMaxCost returns MaxCost when set, falling back to legacy MaxCostUSD.
@@ -273,6 +284,9 @@ func (u *UpstreamConfig) applyDefaults() {
 	}
 	if u.TimeoutSec <= 0 {
 		u.TimeoutSec = 300
+	}
+	if u.StreamIdleTimeoutSec <= 0 {
+		u.StreamIdleTimeoutSec = 300
 	}
 	u.BaseURL = strings.TrimRight(os.ExpandEnv(u.BaseURL), "/")
 }

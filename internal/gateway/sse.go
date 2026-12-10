@@ -3,10 +3,15 @@ package gateway
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
 // SSE reader & writer distilled from yetone/magpie/internal/gateway/sse.go.
@@ -170,4 +175,126 @@ type StreamDecoder interface {
 type StreamEncoder interface {
 	Emit(ev Event)
 	Finish()
+}
+
+// streamIdleTimeoutError indicates no bytes arrived from an upstream SSE stream
+// within the configured stream_idle_timeout_sec window.
+type streamIdleTimeoutError struct {
+	timeout time.Duration
+}
+
+func (e streamIdleTimeoutError) Error() string {
+	return fmt.Sprintf("upstream stream idle timeout after %s without data", e.timeout)
+}
+
+// idleTimeoutReader wraps an io.Reader and cancels the upstream request context
+// if no bytes arrive within timeout. Every non-empty Read resets the idle timer,
+// allowing arbitrarily long active streams (e.g. long reasoning turns) while
+// still aborting genuinely stalled connections.
+type idleTimeoutReader struct {
+	r        io.Reader
+	timeout  time.Duration
+	cancel   context.CancelFunc
+	mu       sync.Mutex
+	timer    *time.Timer
+	closed   bool
+	timedOut atomic.Bool
+}
+
+func newIdleTimeoutReader(r io.Reader, timeout time.Duration, cancel context.CancelFunc) *idleTimeoutReader {
+	ir := &idleTimeoutReader{
+		r:       r,
+		timeout: timeout,
+		cancel:  cancel,
+	}
+	if timeout > 0 {
+		ir.timer = time.AfterFunc(timeout, func() {
+			ir.timedOut.Store(true)
+			if ir.cancel != nil {
+				ir.cancel()
+			}
+		})
+	}
+	return ir
+}
+
+func (ir *idleTimeoutReader) reset() {
+	if ir.timeout <= 0 {
+		return
+	}
+	ir.mu.Lock()
+	if !ir.closed && ir.timer != nil && !ir.timedOut.Load() {
+		ir.timer.Reset(ir.timeout)
+	}
+	ir.mu.Unlock()
+}
+
+func (ir *idleTimeoutReader) Read(p []byte) (int, error) {
+	if ir.timedOut.Load() {
+		return 0, streamIdleTimeoutError{timeout: ir.timeout}
+	}
+	n, err := ir.r.Read(p)
+	if n > 0 {
+		ir.reset()
+	}
+	if err != nil && ir.timedOut.Load() {
+		return n, streamIdleTimeoutError{timeout: ir.timeout}
+	}
+	return n, err
+}
+
+func (ir *idleTimeoutReader) Close() error {
+	ir.mu.Lock()
+	ir.closed = true
+	if ir.timer != nil {
+		ir.timer.Stop()
+	}
+	ir.mu.Unlock()
+	return nil
+}
+
+// writeSSEStreamError emits a protocol-appropriate terminal error SSE event
+// when an upstream pass-through stream fails mid-flight, ensuring clients never
+// mistake an aborted stream for a clean completion.
+func writeSSEStreamError(sse *sseWriter, proto Protocol, model, resID, msg string) {
+	if msg == "" {
+		msg = "upstream stream failed"
+	}
+	switch proto {
+	case ProtocolOpenAIResponses:
+		if resID == "" {
+			resID = "resp_" + shortID()
+		} else if !strings.HasPrefix(resID, "resp_") {
+			resID = "resp_" + resID
+		}
+		sse.WriteEvent("response.failed", map[string]any{
+			"type": "response.failed",
+			"response": map[string]any{
+				"id":     resID,
+				"object": "response",
+				"status": "failed",
+				"model":  model,
+				"error": map[string]any{
+					"code":    "server_error",
+					"message": msg,
+				},
+			},
+		})
+	case ProtocolAnthropicMessages:
+		sse.WriteEvent("error", map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    "api_error",
+				"message": msg,
+			},
+		})
+	default:
+		sse.WriteEvent("", map[string]any{
+			"error": map[string]any{
+				"message": msg,
+				"type":    "server_error",
+				"code":    "stream_error",
+			},
+		})
+	}
 }

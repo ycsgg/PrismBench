@@ -18,17 +18,19 @@ import (
 
 // Server is the PrismBench Model Gateway Sidecar HTTP server.
 type Server struct {
-	cfg         *Config
-	client      *http.Client
-	coordClient *http.Client
-	rewriter    *PromptRewriter
-	stripper    *ToolStripper
-	budget      *BudgetTracker
-	lanes       *ConcurrencyLanes
-	tracer      *TraceWriter
-	faults      *FaultInjector
-	startedAt   time.Time
-	mux         *http.ServeMux
+	cfg           *Config
+	client        *http.Client
+	streamClients map[time.Duration]*http.Client
+	clientMu      sync.Mutex
+	coordClient   *http.Client
+	rewriter      *PromptRewriter
+	stripper      *ToolStripper
+	budget        *BudgetTracker
+	lanes         *ConcurrencyLanes
+	tracer        *TraceWriter
+	faults        *FaultInjector
+	startedAt     time.Time
+	mux           *http.ServeMux
 }
 
 // NewServer constructs a ready-to-serve Model Gateway Sidecar from cfg.
@@ -44,23 +46,49 @@ func NewServer(cfg *Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	baseTransport := cloneDefaultTransport()
 	s := &Server{
 		cfg: cfg,
+		// No Client.Timeout on the shared client: non-streaming requests enforce
+		// TimeoutSec via request context, and streaming requests use streamClientFor
+		// (ResponseHeaderTimeout) + idleTimeoutReader so active long-reasoning
+		// streams are never killed at a fixed wall-clock cap.
 		client: &http.Client{
-			Timeout: time.Duration(cfg.Upstream.TimeoutSec) * time.Second,
+			Transport: baseTransport,
 		},
-		coordClient: &http.Client{}, // no hard timeout; relies on caller ctx for FIFO wait
-		rewriter:    rewriter,
-		stripper:    NewToolStripper(cfg.ToolStrip),
-		budget:      NewBudgetTracker(cfg.Budget),
-		lanes:       NewConcurrencyLanes(),
-		tracer:      NewTraceWriter(cfg.TracePath, cfg.TraceDir),
-		faults:      NewFaultInjector(cfg.FaultInjection),
-		startedAt:   time.Now(),
-		mux:         http.NewServeMux(),
+		streamClients: map[time.Duration]*http.Client{},
+		coordClient:   &http.Client{}, // no hard timeout; relies on caller ctx for FIFO wait
+		rewriter:      rewriter,
+		stripper:      NewToolStripper(cfg.ToolStrip),
+		budget:        NewBudgetTracker(cfg.Budget),
+		lanes:         NewConcurrencyLanes(),
+		tracer:        NewTraceWriter(cfg.TracePath, cfg.TraceDir),
+		faults:        NewFaultInjector(cfg.FaultInjection),
+		startedAt:     time.Now(),
+		mux:           http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s, nil
+}
+
+func cloneDefaultTransport() *http.Transport {
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		return dt.Clone()
+	}
+	return &http.Transport{}
+}
+
+func (s *Server) streamClientFor(headerTimeout time.Duration) *http.Client {
+	s.clientMu.Lock()
+	defer s.clientMu.Unlock()
+	if c, ok := s.streamClients[headerTimeout]; ok {
+		return c
+	}
+	tr := cloneDefaultTransport()
+	tr.ResponseHeaderTimeout = headerTimeout
+	c := &http.Client{Transport: tr}
+	s.streamClients[headerTimeout] = c
+	return c
 }
 
 // ServeHTTP implements http.Handler.
@@ -70,6 +98,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // Close flushes and closes underlying resources such as trace files.
 func (s *Server) Close() error {
+	if s.client != nil {
+		s.client.CloseIdleConnections()
+	}
+	s.clientMu.Lock()
+	for _, c := range s.streamClients {
+		c.CloseIdleConnections()
+	}
+	s.clientMu.Unlock()
 	if s.tracer != nil {
 		return s.tracer.Close()
 	}
@@ -329,8 +365,37 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 		upstreamStart := time.Now()
 
 		// Send HTTP request to upstream provider.
+		// Non-streaming requests enforce TimeoutSec on the full request lifecycle;
+		// streaming requests enforce TimeoutSec only as ResponseHeaderTimeout and
+		// use StreamIdleTimeoutSec on the SSE body so active long-reasoning streams
+		// can run past TimeoutSec without being aborted.
+		headerTimeoutSec := upstream.TimeoutSec
+		if headerTimeoutSec <= 0 {
+			headerTimeoutSec = 300
+		}
+		headerTimeout := time.Duration(headerTimeoutSec) * time.Second
+		streamIdleTimeoutSec := upstream.StreamIdleTimeoutSec
+		if streamIdleTimeoutSec <= 0 {
+			streamIdleTimeoutSec = 300
+		}
+		streamIdleTimeout := time.Duration(streamIdleTimeoutSec) * time.Second
+
+		var (
+			upCtx      context.Context
+			upCancel   context.CancelFunc
+			httpClient *http.Client
+		)
+		if reqIR.Stream {
+			upCtx, upCancel = context.WithCancel(r.Context())
+			httpClient = s.streamClientFor(headerTimeout)
+		} else {
+			upCtx, upCancel = context.WithTimeout(r.Context(), headerTimeout)
+			httpClient = s.client
+		}
+		defer upCancel()
+
 		upURL := upstreamEndpointURL(upstream.BaseURL, upstreamProto)
-		upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upURL, bytes.NewReader(outboundBody))
+		upReq, err := http.NewRequestWithContext(upCtx, http.MethodPost, upURL, bytes.NewReader(outboundBody))
 		if err != nil {
 			writeProtocolError(w, clientProto, http.StatusBadGateway, "server_error", "upstream_request_error", err.Error(), 0)
 			return
@@ -340,11 +405,6 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 			upReq.Header.Set("Accept", "text/event-stream")
 		}
 		applyUpstreamAuthHeaders(upReq, r.Header, upstream, passThrough)
-
-		httpClient := s.client
-		if upstream.TimeoutSec > 0 && time.Duration(upstream.TimeoutSec)*time.Second != s.client.Timeout {
-			httpClient = &http.Client{Timeout: time.Duration(upstream.TimeoutSec) * time.Second}
-		}
 
 		upResp, err := httpClient.Do(upReq)
 		if err != nil {
@@ -375,7 +435,13 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 
 		// Non-2xx upstream error handling.
 		if upResp.StatusCode < 200 || upResp.StatusCode >= 300 {
-			errBody, _ := io.ReadAll(io.LimitReader(upResp.Body, 1<<20))
+			var errBodyReader io.Reader = upResp.Body
+			if reqIR.Stream {
+				ir := newIdleTimeoutReader(upResp.Body, headerTimeout, upCancel)
+				defer ir.Close()
+				errBodyReader = ir
+			}
+			errBody, _ := io.ReadAll(io.LimitReader(errBodyReader, 1<<20))
 			errMsg := extractUpstreamErrorMessage(errBody, upResp.StatusCode)
 			if passThrough && json.Valid(errBody) {
 				w.Header().Set("Content-Type", "application/json")
@@ -409,7 +475,9 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 		// Handle streaming vs non-streaming 2xx responses.
 		isStreamResp := reqIR.Stream && strings.Contains(strings.ToLower(upResp.Header.Get("Content-Type")), "text/event-stream")
 		if isStreamResp {
-			s.handleStreamingResponse(w, upResp.Body, streamContext{
+			streamReader := newIdleTimeoutReader(upResp.Body, streamIdleTimeout, upCancel)
+			defer streamReader.Close()
+			s.handleStreamingResponse(w, streamReader, streamContext{
 				start:           upstreamStart,
 				queuedMs:        queuedMs,
 				trialID:         trialID,
@@ -431,7 +499,13 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 		}
 
 		// Non-streaming response path.
-		respBody, err := io.ReadAll(io.LimitReader(upResp.Body, 64<<20))
+		var respBodyReader io.Reader = upResp.Body
+		if reqIR.Stream {
+			ir := newIdleTimeoutReader(upResp.Body, headerTimeout, upCancel)
+			defer ir.Close()
+			respBodyReader = ir
+		}
+		respBody, err := io.ReadAll(io.LimitReader(respBodyReader, 64<<20))
 		if err != nil {
 			errMsg := fmt.Sprintf("read upstream response: %v", err)
 			writeProtocolError(w, clientProto, http.StatusBadGateway, "server_error", "upstream_read_error", errMsg, 0)
@@ -540,11 +614,25 @@ func (s *Server) handleStreamingResponse(w http.ResponseWriter, body io.Reader, 
 	var ttftMs int64
 	eventCount := 0
 	truncated := false
+	sawStop := false
+	sawError := false
+	sawDoneMarker := false
+	resID := ""
 	errTruncated := errors.New("stream_truncated_fault")
 
 	emit := func(ev Event) {
 		if ttftMs == 0 && isContentEvent(ev.Kind) {
 			ttftMs = max(time.Since(sc.start).Milliseconds(), 1)
+		}
+		switch ev.Kind {
+		case EvStart:
+			if ev.MsgID != "" && resID == "" {
+				resID = ev.MsgID
+			}
+		case EvStop:
+			sawStop = true
+		case EvError:
+			sawError = true
 		}
 		col.Add(ev)
 		if enc != nil {
@@ -554,6 +642,13 @@ func (s *Server) handleStreamingResponse(w http.ResponseWriter, body io.Reader, 
 
 	readErr := readSSE(body, func(evName, data string) error {
 		eventCount++
+		trimmed := strings.TrimSpace(data)
+		if trimmed == "[DONE]" {
+			sawDoneMarker = true
+		} else if sc.upstreamProto == ProtocolAnthropicMessages &&
+			(evName == "message_stop" || strings.Contains(trimmed, `"message_stop"`)) {
+			sawDoneMarker = true
+		}
 		if sc.passThrough {
 			sse.WriteRaw(evName, data)
 		}
@@ -567,7 +662,33 @@ func (s *Server) handleStreamingResponse(w http.ResponseWriter, body io.Reader, 
 		return nil
 	})
 
+	var streamErrMsg string
 	if !truncated {
+		if readErr != nil && !errors.Is(readErr, errTruncated) {
+			streamErrMsg = readErr.Error()
+		} else if !sawError && !sawStop && !sawDoneMarker {
+			streamErrMsg = "upstream SSE stream ended unexpectedly before completion"
+		}
+	}
+
+	switch {
+	case truncated:
+		// Intentional fault injection: abort stream without emitting completion or error.
+	case streamErrMsg != "":
+		// Mid-stream read error, idle timeout, or unexpected EOF before completion:
+		// never synthesize a clean completion (response.completed / message_stop / [DONE]).
+		col.Add(Event{Kind: EvError, Text: streamErrMsg})
+		if !sawError {
+			if enc != nil {
+				enc.Emit(Event{Kind: EvError, Text: streamErrMsg})
+			} else {
+				writeSSEStreamError(sse, sc.clientProto, sc.model, resID, streamErrMsg)
+			}
+		}
+	case sawError:
+		// Upstream already sent a terminal error event (already forwarded/encoded);
+		// do not follow it with a fake clean completion.
+	default:
 		dec.Flush(emit)
 		if enc != nil {
 			enc.Finish()
@@ -589,8 +710,13 @@ func (s *Server) handleStreamingResponse(w http.ResponseWriter, body io.Reader, 
 	errStr := res.Error
 	if truncated {
 		errStr = "injected fault: stream truncated"
-	} else if readErr != nil && !errors.Is(readErr, errTruncated) {
-		errStr = readErr.Error()
+	} else if streamErrMsg != "" {
+		errStr = streamErrMsg
+	}
+
+	stopReason := traceStopReason(res.Stop)
+	if errStr != "" && !sawStop {
+		stopReason = "error"
 	}
 
 	_ = s.tracer.Write(TraceRecord{
@@ -618,7 +744,7 @@ func (s *Server) handleStreamingResponse(w http.ResponseWriter, body io.Reader, 
 		CostNative:         costNative,
 		Currency:           currency,
 		CostUSD:            costUSD,
-		StopReason:         traceStopReason(res.Stop),
+		StopReason:         stopReason,
 		StatusCode:         http.StatusOK,
 		RequestPreview:     sc.reqPreview,
 		ResponsePreview:    respPreview,

@@ -179,6 +179,19 @@ func NewBudgetTracker(cfg BudgetConfig) *BudgetTracker {
 	}
 }
 
+func (b *BudgetTracker) newTrialState(now time.Time) *trialBudgetState {
+	return &trialBudgetState{
+		startedAt:    now,
+		turns:        b.cfg.InitialTurns,
+		inputTokens:  b.cfg.InitialInputTokens,
+		outputTokens: b.cfg.InitialOutputTokens,
+		cachedTokens: b.cfg.InitialCachedTokens,
+		costNative:   b.cfg.InitialCostNative,
+		currency:     b.cfg.InitialCurrency,
+		costUSD:      b.cfg.InitialCostUSD,
+	}
+}
+
 // CheckAndBegin evaluates all hard limits before forwarding a request upstream.
 // If a limit is exceeded, it returns a non-empty trippedReason and message without incrementing turn count.
 func (b *BudgetTracker) CheckAndBegin(trialID string, isAuxiliary bool) (turn int, trippedReason string, msg string) {
@@ -188,7 +201,7 @@ func (b *BudgetTracker) CheckAndBegin(trialID string, isAuxiliary bool) (turn in
 	now := b.nowFn()
 	st := b.trials[trialID]
 	if st == nil {
-		st = &trialBudgetState{startedAt: now}
+		st = b.newTrialState(now)
 		b.trials[trialID] = st
 	}
 
@@ -256,7 +269,7 @@ func (b *BudgetTracker) RecordUsageNative(trialID string, u Usage, costNative fl
 
 	st := b.trials[trialID]
 	if st == nil {
-		st = &trialBudgetState{startedAt: b.nowFn()}
+		st = b.newTrialState(b.nowFn())
 		b.trials[trialID] = st
 	}
 	st.inputTokens += u.TotalInput()

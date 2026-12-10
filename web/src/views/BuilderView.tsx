@@ -1696,8 +1696,8 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
             )}
           </div>
 
-          {/* Exclude Rules & Hard Budget */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {/* Exclude Rules & Hard Budget (stacked vertically for comfortable input width) */}
+          <div className="space-y-4">
             <div className="surface-card rounded-xl p-4 space-y-3">
               <div className="flex items-center gap-2 text-[13px] font-bold">
                 <Shield className="w-4 h-4 text-blue-600 dark:text-blue-400" />
@@ -1969,7 +1969,7 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                 <div className="text-[12px] font-semibold text-slate-700 dark:text-slate-300">
                   {t.builder.resourcesTitle}
                 </div>
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-2 gap-2.5">
                   <div>
                     <label className="block text-[11px] text-[var(--pb-text-muted)] mb-1">
                       {t.builder.resourceMemoryLabel}
@@ -2031,6 +2031,105 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                       }
                     />
                   </div>
+                </div>
+              </div>
+
+              {/* Tier 4: Time-Slicing & Pause Preemption */}
+              <div className="pt-3 border-t border-[var(--pb-border)] space-y-2.5">
+                <div className="text-[12px] font-semibold text-slate-700 dark:text-slate-300">
+                  {t.builder.preemptionTitle}
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
+                      {t.builder.timeSliceLabel}
+                    </label>
+                    <NumericInput
+                      min={0}
+                      value={config.preemption?.time_slice_sec ?? 0}
+                      zeroMeansUnlimited
+                      unlimitedLabel={t.builder.unlimitedBadge}
+                      onChange={(v) =>
+                        onChangeConfig({
+                          ...config,
+                          preemption: {
+                            ...(config.preemption ?? {}),
+                            time_slice_sec: v,
+                          },
+                        })
+                      }
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
+                      {t.builder.maxPausedMemoryLabel}
+                    </label>
+                    <NumericInput
+                      min={0}
+                      value={config.preemption?.max_paused_memory_mb ?? 0}
+                      zeroMeansUnlimited
+                      unlimitedLabel={t.builder.unlimitedBadge}
+                      onChange={(v) =>
+                        onChangeConfig({
+                          ...config,
+                          preemption: {
+                            ...(config.preemption ?? {}),
+                            max_paused_memory_mb: v,
+                          },
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-3 pt-1.5">
+                  <label className="flex items-start gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                      checked={Boolean(config.preemption?.auto_retry_errors)}
+                      onChange={(e) =>
+                        onChangeConfig({
+                          ...config,
+                          preemption: {
+                            ...(config.preemption ?? {}),
+                            auto_retry_errors: e.target.checked,
+                            max_error_retries: e.target.checked
+                              ? (config.preemption?.max_error_retries || 1)
+                              : config.preemption?.max_error_retries,
+                          },
+                        })
+                      }
+                    />
+                    <span className="text-[12px] leading-snug">
+                      <span className="font-medium text-slate-700 dark:text-slate-200 block">
+                        {t.builder.autoRetryErrorsLabel}
+                      </span>
+                      <span className="text-[11px] text-[var(--pb-text-muted)]">
+                        {t.builder.autoRetryErrorsDesc}
+                      </span>
+                    </span>
+                  </label>
+                  {config.preemption?.auto_retry_errors && (
+                    <div className="w-28 shrink-0">
+                      <label className="block text-[10.5px] text-[var(--pb-text-muted)] mb-0.5">
+                        {t.builder.maxErrorRetriesLabel}
+                      </label>
+                      <NumericInput
+                        min={1}
+                        max={5}
+                        value={config.preemption?.max_error_retries ?? 1}
+                        onChange={(v) =>
+                          onChangeConfig({
+                            ...config,
+                            preemption: {
+                              ...(config.preemption ?? {}),
+                              max_error_retries: Math.max(1, v),
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                  )}
                 </div>
               </div>
             </div>

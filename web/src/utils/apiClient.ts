@@ -139,6 +139,18 @@ export async function cancelJob(jobId: string): Promise<Job> {
   });
 }
 
+export async function pauseJob(jobId: string): Promise<Job> {
+  return apiJson<Job>(`/api/v1/jobs/${encodeURIComponent(jobId)}/pause`, {
+    method: 'POST',
+  });
+}
+
+export async function resumeJob(jobId: string): Promise<Job> {
+  return apiJson<Job>(`/api/v1/jobs/${encodeURIComponent(jobId)}/resume`, {
+    method: 'POST',
+  });
+}
+
 export async function fetchTrialTraces(
   trialId: string,
   opts?: { includeRaw?: boolean; expandRefs?: boolean }
@@ -468,6 +480,18 @@ export async function getModelLeaseStatus(): Promise<ModelLeaseStatus[]> {
 
 export async function cancelTrial(trialId: string): Promise<Trial> {
   return apiJson<Trial>(`/api/v1/trials/${encodeURIComponent(trialId)}/cancel`, {
+    method: 'POST',
+  });
+}
+
+export async function pauseTrial(trialId: string): Promise<Trial> {
+  return apiJson<Trial>(`/api/v1/trials/${encodeURIComponent(trialId)}/pause`, {
+    method: 'POST',
+  });
+}
+
+export async function resumeTrial(trialId: string): Promise<Trial> {
+  return apiJson<Trial>(`/api/v1/trials/${encodeURIComponent(trialId)}/resume`, {
     method: 'POST',
   });
 }
@@ -877,6 +901,7 @@ export function getTrialDisplayStatus(trial: Trial): DisplayTrialStatus {
   if (trial.post_search_abandoned) return 'abandoned';
   if (trial.status === 'pending') return 'pending';
   if (trial.status === 'running') return 'running';
+  if (trial.status === 'paused') return 'paused';
   if (trial.status === 'grading') return 'grading';
   if (trial.status === 'cancelled' || trial.status === 'canceled') return 'cancelled';
   if (trial.status === 'failed') return 'failed';

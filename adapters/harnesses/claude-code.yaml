@@ -40,3 +40,11 @@ spec:
     - "--output-format"
     - "json"
     - "{{instruction}}"
+  resume_cmd:
+    - "claude"
+    - "--print"
+    - "--continue"
+    - "--dangerously-skip-permissions"
+    - "--output-format"
+    - "json"
+    - "{{resume_prompt}}"

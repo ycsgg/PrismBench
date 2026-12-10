@@ -15,5 +15,22 @@ RUN apt-get update && \
     rm -rf /tmp/ghidra.zip /tmp/ghidra-unpack /out/docs && \
     chmod +x /out/support/analyzeHeadless
 
+FROM alpine:3.21 AS arm64-natives
+ARG TARGETARCH
+COPY --from=builder /out/Ghidra/Features/Decompiler/src/decompile/cpp /src/cpp
+RUN mkdir -p /natives && \
+    if [ "${TARGETARCH}" = "arm64" ] || [ "$(uname -m)" = "aarch64" ]; then \
+      apk add --no-cache build-base bison flex zlib-dev zlib-static && \
+      cd /src/cpp && \
+      mkdir -p ghi_opt sla_opt && \
+      make -j"$(nproc)" ARCH_TYPE= MAKE_STATIC=-static ghidra_opt sleigh_opt && \
+      strip ghidra_opt sleigh_opt && \
+      mkdir -p /natives/Ghidra/Features/Decompiler/os/linux_arm_64 && \
+      cp ghidra_opt /natives/Ghidra/Features/Decompiler/os/linux_arm_64/decompile && \
+      cp sleigh_opt /natives/Ghidra/Features/Decompiler/os/linux_arm_64/sleigh && \
+      chmod 755 /natives/Ghidra/Features/Decompiler/os/linux_arm_64/decompile /natives/Ghidra/Features/Decompiler/os/linux_arm_64/sleigh; \
+    fi
+
 FROM scratch
 COPY --from=builder /out/ /
+COPY --from=arm64-natives /natives/ /

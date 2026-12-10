@@ -43,6 +43,7 @@ type TaskHandle struct {
 	ComposeFile     string
 	AgentNetworks   []string
 	ReadyTimeoutSec int
+	StatefulTarget  bool
 	Resources       domain.ResourceLimits
 }
 
@@ -150,11 +151,15 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 	var composeFileRel string
 	var agentNetworks []string
 	readyTimeoutSec := 0
+	statefulTarget := false
 	var taskRes domain.ResourceLimits
 	if ht.PrismConfig != nil {
 		if rt, ok := ht.PrismConfig["runtime"].(map[string]any); ok {
 			if nr, ok := rt["needs_rootfs"].(bool); ok && nr {
 				benchPodMode = BenchPodModeInjectHarness
+			}
+			if st, ok := rt["stateful_target"].(bool); ok && st {
+				statefulTarget = true
 			}
 			if modeStr, ok := rt["mode"].(string); ok && strings.EqualFold(strings.TrimSpace(modeStr), BenchPodModeInjectHarness) {
 				benchPodMode = BenchPodModeInjectHarness
@@ -220,6 +225,7 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 		ComposeFile:     composeFile,
 		AgentNetworks:   agentNetworks,
 		ReadyTimeoutSec: readyTimeoutSec,
+		StatefulTarget:  statefulTarget,
 		Resources:       taskRes,
 	}, nil
 }

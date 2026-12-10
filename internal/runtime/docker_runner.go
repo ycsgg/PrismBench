@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/prismbench/prismbench/internal/api"
 	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/gateway"
 	"github.com/prismbench/prismbench/internal/runtime/benchdock"
 	"github.com/prismbench/prismbench/internal/runtime/contextdock"
 	"github.com/prismbench/prismbench/internal/runtime/docker"
@@ -146,6 +148,12 @@ func (r *DockerTrialRunner) RunTrial(
 	emit func(domain.TraceEvent),
 ) (*api.TrialRunResult, error) {
 	startTime := time.Now()
+	ctrl := api.TrialControlFromContext(ctx)
+	isColdResume := ctrl != nil && ctrl.IsColdResume()
+	resumeCount := 0
+	if ctrl != nil {
+		resumeCount = ctrl.ResumeCount()
+	}
 
 	// 1. Resolve declarative assets (including multi-model slots, stacked toolsets, contexts & MCP servers) from Store.
 	slotModels, slotModelIDs, harnessAsset, promptAssets, contextAssets, toolsetAssets, mcpAssets, netAsset, benchAsset, err := r.resolveAssets(ctx, trial)
@@ -206,17 +214,13 @@ func (r *DockerTrialRunner) RunTrial(
 	if err != nil {
 		return nil, fmt.Errorf("build gateway config: %w", err)
 	}
+	trialWallTimeout := time.Duration(gwCfg.Budget.WallTimeoutSec) * time.Second
+	if isColdResume && trial != nil {
+		adjustRemainingGatewayBudget(&gwCfg.Budget, trial)
+		trialWallTimeout = time.Duration(gwCfg.Budget.WallTimeoutSec) * time.Second
+	}
 	if r.coordinatorURL != "" && gatewayHasConcurrencyLimit(gwCfg) {
 		gwCfg.CoordinatorURL = r.coordinatorURL
-	}
-
-	gwConfigPath := filepath.Join(configsDir, "gateway.yaml")
-	gwYAML, err := yaml.Marshal(gwCfg)
-	if err != nil {
-		return nil, fmt.Errorf("marshal gateway.yaml: %w", err)
-	}
-	if err := os.WriteFile(gwConfigPath, gwYAML, 0o644); err != nil {
-		return nil, fmt.Errorf("write gateway.yaml: %w", err)
 	}
 
 	// 4. Deterministic resource names & management labels.
@@ -237,6 +241,11 @@ func (r *DockerTrialRunner) RunTrial(
 	var networkCreated bool
 	var tdCleanup func(context.Context) error
 	var composeStack *benchdock.ComposeStack
+	prevCheckpointImg := ""
+	if isColdResume && trial != nil && trial.Extra != nil {
+		prevCheckpointImg, _ = trial.Extra["mode_b_checkpoint_image"].(string)
+	}
+	keepCheckpointImg := ""
 
 	defer func() {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
@@ -255,6 +264,10 @@ func (r *DockerTrialRunner) RunTrial(
 		if networkCreated {
 			_ = r.docker.RemoveNetwork(cleanCtx, netName)
 		}
+		// Clean up superseded or terminal Mode B rootfs checkpoint image.
+		if prevCheckpointImg != "" && prevCheckpointImg != keepCheckpointImg {
+			_ = r.docker.RemoveImage(cleanCtx, prevCheckpointImg, true)
+		}
 		if r.onTrialCleanup != nil {
 			r.onTrialCleanup(trial.ID)
 		}
@@ -269,8 +282,10 @@ func (r *DockerTrialRunner) RunTrial(
 			if _, err := r.benchdock.EnsureImage(ctx, taskHandle); err != nil {
 				return nil, fmt.Errorf("benchdock ensure image: %w", err)
 			}
-			if err := r.benchdock.SeedWorkspace(ctx, taskHandle.ImageTag, workspaceDir); err != nil {
-				return nil, fmt.Errorf("benchdock seed workspace: %w", err)
+			if !isColdResume {
+				if err := r.benchdock.SeedWorkspace(ctx, taskHandle.ImageTag, workspaceDir); err != nil {
+					return nil, fmt.Errorf("benchdock seed workspace: %w", err)
+				}
 			}
 		}
 	}
@@ -284,6 +299,29 @@ func (r *DockerTrialRunner) RunTrial(
 	baseModeBImage := harness.DefaultBaseImage
 	if taskHandle != nil && taskHandle.ImageTag != "" {
 		baseModeBImage = taskHandle.ImageTag
+	}
+	if isColdResume && useModeB && prevCheckpointImg != "" {
+		baseModeBImage = prevCheckpointImg
+	}
+
+	// For non-resumable Harnesses (Path B Hot-Freeze), enforce wall_timeout_sec via docker_runner's
+	// pause-aware timer rather than model-gateway's unpaused clock so frozen idle time never trips wall timeout.
+	if !adapter.SupportsColdResume(useModeB) {
+		gwCfg.Budget.WallTimeoutSec = 0
+	}
+
+	gwConfigPath := filepath.Join(configsDir, "gateway.yaml")
+	gwYAML, err := yaml.Marshal(gwCfg)
+	if err != nil {
+		return nil, fmt.Errorf("marshal gateway.yaml: %w", err)
+	}
+	if err := os.WriteFile(gwConfigPath, gwYAML, 0o644); err != nil {
+		return nil, fmt.Errorf("write gateway.yaml: %w", err)
+	}
+
+	if ctrl != nil && ctrl.PauseRequested() {
+		keepCheckpointImg = prevCheckpointImg
+		return nil, api.ErrTrialPreemptedPreLaunch
 	}
 
 	// 5. Create internal:true trial network (kernel-level zero external route).
@@ -509,6 +547,7 @@ func (r *DockerTrialRunner) RunTrial(
 			ExternalNetworks:   tdExtNets,
 			PodEnv:             tdPodEnv,
 			PodMounts:          tdPodMounts,
+			Labels:             labels,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("tooldock prepare: %w", err)
@@ -578,6 +617,13 @@ func (r *DockerTrialRunner) RunTrial(
 		}
 	}
 
+	hasTargetService := composeStack != nil || (taskHandle != nil && len(taskHandle.TargetCmd) > 0)
+	statefulTarget := taskHandle != nil && taskHandle.StatefulTarget
+	resumePrompt := ""
+	if isColdResume {
+		resumePrompt = buildColdResumePrompt(statefulTarget, hasTargetService, resumeCount)
+	}
+
 	inv, err := adapter.Render(harness.RenderContext{
 		JobID:               job.ID,
 		TrialID:             trial.ID,
@@ -593,6 +639,8 @@ func (r *DockerTrialRunner) RunTrial(
 		NativePath:          nativePath,
 		ToolDockEnabled:     toolDockActive,
 		IsolatedHomeDir:     harness.DefaultIsolatedHomeDir,
+		Resume:              isColdResume,
+		ResumePrompt:        resumePrompt,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("render harness invocation: %w", err)
@@ -680,17 +728,7 @@ func (r *DockerTrialRunner) RunTrial(
 		})
 	}
 
-	var wallTimeout time.Duration
-	var runCtx context.Context
-	var runCancel context.CancelFunc
-	if gwCfg.Budget.WallTimeoutSec > 0 {
-		wallTimeout = time.Duration(gwCfg.Budget.WallTimeoutSec) * time.Second
-		runCtx, runCancel = context.WithTimeout(ctx, wallTimeout)
-	} else {
-		// WallTimeoutSec <= 0 means unlimited wall-clock time (cancelled only when parent context cancels).
-		runCtx, runCancel = context.WithCancel(ctx)
-	}
-	defer runCancel()
+	wallTimeout := trialWallTimeout
 
 	hLabels := cloneLabels(labels, "prismbench.role", "harness")
 	runImage := inv.Image
@@ -721,7 +759,12 @@ func (r *DockerTrialRunner) RunTrial(
 		harnessEnv = append(append([]string(nil), composeStack.MainEnv...), harnessEnv...)
 	}
 
-	if _, err := r.docker.RunDetached(runCtx, docker.RunOptions{
+	if ctrl != nil && ctrl.PauseRequested() {
+		keepCheckpointImg = prevCheckpointImg
+		return nil, api.ErrTrialPreemptedPreLaunch
+	}
+
+	if _, err := r.docker.RunDetached(ctx, docker.RunOptions{
 		Name:          harnessName,
 		Image:         runImage,
 		Network:       netName, // ONLY the internal:true network!
@@ -740,20 +783,270 @@ func (r *DockerTrialRunner) RunTrial(
 		return nil, fmt.Errorf("start harness container: %w", err)
 	}
 	createdContainers = append(createdContainers, harnessName)
+	if ctrl != nil {
+		ctrl.NotifyHarnessStarted()
+	}
 
-	tailer := newLiveTraceTailer(logsDir, trial.ID, emit)
-	stopTailer := tailer.Start(runCtx, 400*time.Millisecond)
+	tailer := newLiveTraceTailerWithOptions(logsDir, trial.ID, emit, isColdResume)
+	stopTailer := tailer.Start(ctx, 400*time.Millisecond)
 	defer stopTailer()
 
-	exitCode, waitErr := r.docker.WaitContainer(runCtx, harnessName)
-	timedOut := runCtx.Err() == context.DeadlineExceeded
+	type waitOutcome struct {
+		code int
+		err  error
+	}
+	startWait := func(rem time.Duration) (context.CancelFunc, <-chan waitOutcome) {
+		var wCtx context.Context
+		var wCancel context.CancelFunc
+		if rem > 0 {
+			wCtx, wCancel = context.WithTimeout(ctx, rem)
+		} else {
+			wCtx, wCancel = context.WithCancel(ctx)
+		}
+		ch := make(chan waitOutcome, 1)
+		go func() {
+			c, e := r.docker.WaitContainer(wCtx, harnessName)
+			ch <- waitOutcome{code: c, err: e}
+		}()
+		return wCancel, ch
+	}
 
-	// Capture Harness logs. In Mode A, remove Harness immediately BEFORE grading;
+	var (
+		exitCode          int
+		waitErr           error
+		timedOut          bool
+		preemptedColdSwap bool
+		hotFreezeErr      error
+		wallRemaining     = wallTimeout
+		activeDuration    time.Duration
+		segmentStart      = time.Now()
+	)
+
+	waitCancel, waitDone := startWait(wallRemaining)
+	defer func() {
+		if waitCancel != nil {
+			waitCancel()
+		}
+	}()
+
+	for {
+		var wallTimer *time.Timer
+		var wallCh <-chan time.Time
+		if wallRemaining > 0 {
+			wallTimer = time.NewTimer(wallRemaining)
+			wallCh = wallTimer.C
+		}
+		var pauseCh <-chan struct{}
+		if ctrl != nil {
+			pauseCh = ctrl.PauseCh()
+		}
+
+		select {
+		case out := <-waitDone:
+			if wallTimer != nil {
+				wallTimer.Stop()
+			}
+			activeDuration += time.Since(segmentStart)
+			if wallRemaining > 0 && errors.Is(out.err, context.DeadlineExceeded) && ctx.Err() == nil {
+				timedOut = true
+				stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = r.docker.StopContainer(stopCtx, harnessName, 2)
+				stopCancel()
+			}
+			exitCode, waitErr = out.code, out.err
+			goto doneWaiting
+
+		case <-wallCh:
+			activeDuration += time.Since(segmentStart)
+			timedOut = true
+			if waitCancel != nil {
+				waitCancel()
+			}
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = r.docker.StopContainer(stopCtx, harnessName, 2)
+			stopCancel()
+			select {
+			case out := <-waitDone:
+				exitCode, waitErr = out.code, out.err
+			case <-time.After(3 * time.Second):
+				exitCode = -1
+			}
+			goto doneWaiting
+
+		case <-ctx.Done():
+			if wallTimer != nil {
+				wallTimer.Stop()
+			}
+			if waitCancel != nil {
+				waitCancel()
+			}
+			activeDuration += time.Since(segmentStart)
+			exitCode, waitErr = -1, ctx.Err()
+			goto doneWaiting
+
+		case <-pauseCh:
+			if wallTimer != nil {
+				wallTimer.Stop()
+			}
+			// Non-blocking check: if the harness exited simultaneously with pauseCh, treat as natural completion!
+			select {
+			case out := <-waitDone:
+				activeDuration += time.Since(segmentStart)
+				exitCode, waitErr = out.code, out.err
+				goto doneWaiting
+			default:
+			}
+
+			segElapsed := time.Since(segmentStart)
+			activeDuration += segElapsed
+			if wallRemaining > 0 {
+				wallRemaining -= segElapsed
+				if wallRemaining < time.Second {
+					wallRemaining = time.Second
+				}
+			}
+
+			// Path A: Declarative Cold-Swap when Harness supports `resume_cmd` / `layer_resume_cmd`.
+			if adapter.SupportsColdResume(useModeB) {
+				graceSec := 10
+				if ctrl != nil && ctrl.GraceSec() > 0 {
+					graceSec = ctrl.GraceSec()
+				}
+				stopCtx, stopCancel := context.WithTimeout(context.Background(), time.Duration(graceSec+5)*time.Second)
+				_ = r.docker.StopContainer(stopCtx, harnessName, graceSec)
+				stopCancel()
+				if waitCancel != nil {
+					waitCancel()
+				}
+				select {
+				case out := <-waitDone:
+					exitCode, waitErr = out.code, out.err
+				case <-time.After(3 * time.Second):
+				}
+				// In Mode B (inject_harness), commit the stopped container's writable rootfs into a
+				// per-trial checkpoint image so edits outside /workspace survive across cold-swap slices!
+				if useModeB {
+					ckptTag := fmt.Sprintf("prismbench/trial-ckpt-%s:slice-%d", slug, resumeCount+1)
+					cCtx, cCancel := context.WithTimeout(context.Background(), 30*time.Second)
+					if cErr := r.docker.CommitContainer(cCtx, harnessName, ckptTag); cErr == nil {
+						keepCheckpointImg = ckptTag
+						if trial != nil {
+							if trial.Extra == nil {
+								trial.Extra = map[string]any{}
+							}
+							trial.Extra["mode_b_checkpoint_image"] = ckptTag
+						}
+					}
+					cCancel()
+				}
+				preemptedColdSwap = true
+				goto doneWaiting
+			}
+
+			// Path B: Hot-Freeze Fallback (`docker pause`) when Harness does not support cold resume.
+			if waitCancel != nil {
+				waitCancel()
+				waitCancel = nil
+			}
+			freezeTargets := r.collectTrialFreezeContainers(ctx, trial.ID, createdContainers, gwName, ndName)
+			memCtx, memCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			memMB, memErr := r.docker.ContainersMemoryMB(memCtx, freezeTargets)
+			memCancel()
+			if memErr != nil {
+				// Fail closed when max_paused_memory_mb is active so docker stats errors never bypass the cap.
+				maxPausedCap := 0
+				if job != nil && job.Manifest != nil {
+					maxPausedCap = job.Manifest.Preemption.MaxPausedMemoryMB
+				}
+				if maxPausedCap > 0 {
+					if effectiveResources.MemoryMB > 0 {
+						memMB = effectiveResources.MemoryMB
+					} else {
+						hotFreezeErr = fmt.Errorf("%w: failed to measure container memory for hot-freeze: %v", api.ErrHotFreezeMemoryExceeded, memErr)
+						stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+						_ = r.docker.StopContainer(stopCtx, harnessName, 2)
+						stopCancel()
+						goto doneWaiting
+					}
+				}
+			}
+
+			if reserveErr := ctrl.TryReserveHotFreeze(memMB); reserveErr != nil {
+				// Exceeded `max_paused_memory_mb`: drop & fail trial cleanly so user can retry later.
+				hotFreezeErr = reserveErr
+				stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = r.docker.StopContainer(stopCtx, harnessName, 2)
+				stopCancel()
+				goto doneWaiting
+			}
+
+			var pausedContainers []string
+			var pauseErr error
+			pCtx, pCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			for _, cname := range freezeTargets {
+				if err := r.docker.PauseContainer(pCtx, cname); err != nil {
+					pauseErr = err
+					break
+				}
+				pausedContainers = append(pausedContainers, cname)
+			}
+			pCancel()
+			if pauseErr != nil {
+				uCtx, uCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				for _, cname := range pausedContainers {
+					_ = r.docker.UnpauseContainer(uCtx, cname)
+				}
+				uCancel()
+				ctrl.ReleaseHotFreeze()
+				hotFreezeErr = fmt.Errorf("hot-freeze docker pause failed: %w", pauseErr)
+				goto doneWaiting
+			}
+
+			// Notify scheduler (releasing the concurrency slot) ONLY AFTER containers are paused!
+			ctrl.MarkHotFrozen()
+
+			// Wait until Scheduler grants a slot to unpause (or trial/job cancels).
+			select {
+			case <-ctx.Done():
+				// Unpause before teardown so docker compose down / stop never stall on frozen processes.
+				uCtx, uCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				for _, cname := range pausedContainers {
+					_ = r.docker.UnpauseContainer(uCtx, cname)
+				}
+				uCancel()
+				ctrl.ReleaseHotFreeze()
+				exitCode, waitErr = -1, ctx.Err()
+				goto doneWaiting
+			case <-ctrl.UnpauseCh():
+				var unpauseErr error
+				uCtx, uCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				for _, cname := range pausedContainers {
+					if err := r.docker.UnpauseContainer(uCtx, cname); err != nil && unpauseErr == nil {
+						unpauseErr = err
+					}
+				}
+				uCancel()
+				ctrl.CompleteHotUnfreeze()
+				if unpauseErr != nil {
+					hotFreezeErr = fmt.Errorf("hot-freeze docker unpause failed: %w", unpauseErr)
+					goto doneWaiting
+				}
+				segmentStart = time.Now()
+				waitCancel, waitDone = startWait(wallRemaining)
+			}
+		}
+	}
+
+doneWaiting:
+	if !preemptedColdSwap && trial != nil && trial.Extra != nil && prevCheckpointImg != "" {
+		trial.Extra["mode_b_checkpoint_image"] = ""
+	}
+	// Capture Harness logs (appending slice divider on cold-resume). In Mode A, remove Harness immediately BEFORE grading;
 	// in Mode B, CommitAndGrade commits the stopped container first, then removes it BEFORE grading!
 	logCtx, logCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	harnessLogs, _ := r.docker.Logs(logCtx, harnessName)
-	_ = os.WriteFile(filepath.Join(logsDir, "harness.log"), []byte(harnessLogs), 0o644)
-	if !useModeB {
+	appendOrWriteHarnessLog(filepath.Join(logsDir, "harness.log"), harnessLogs, isColdResume, resumeCount)
+	if !useModeB || preemptedColdSwap || hotFreezeErr != nil {
 		_ = r.docker.RemoveContainer(logCtx, harnessName, true)
 	}
 
@@ -766,9 +1059,26 @@ func (r *DockerTrialRunner) RunTrial(
 
 	// 9. Halt background live trace tailer cleanly and flush any remaining unread JSONL lines (zero duplicates).
 	stopTailer()
-	allEvents := tailer.FlushFinal()
+	_ = tailer.FlushFinal()
+	allEvents := readAllTraceEventsFromLogs(logsDir, trial.ID)
+	// Return ONLY this slice's active duration; runSingleTrial accumulates priorDurationMS + res.DurationMS once.
+	sliceDurationMS := activeDuration.Milliseconds()
+	if sliceDurationMS <= 0 {
+		sliceDurationMS = time.Since(startTime).Milliseconds()
+	}
 	res := &api.TrialRunResult{
-		DurationMS: time.Since(startTime).Milliseconds(),
+		DurationMS: sliceDurationMS,
+	}
+
+	if preemptedColdSwap {
+		summary := telemetry.AnalyzeTrial(allEvents, nil)
+		applyTelemetrySummary(res, summary)
+		return res, api.ErrTrialPreempted
+	}
+	if hotFreezeErr != nil {
+		summary := telemetry.AnalyzeTrial(allEvents, nil)
+		applyTelemetrySummary(res, summary)
+		return res, hotFreezeErr
 	}
 
 	// 9b. Collect declared or fallback deliverables into <trialDir>/deliverables/ BEFORE teardown!
@@ -1139,4 +1449,109 @@ func sanitizeDockerName(s string) string {
 		out = out[:40]
 	}
 	return out
+}
+
+// adjustRemainingGatewayBudget seeds prior slices' cumulative usage into BudgetConfig
+// so turn numbers stay strictly monotonic and hard budget caps enforce exact totals across
+// cold-swap slices without granting extra free turns/tokens/cost.
+func adjustRemainingGatewayBudget(b *gateway.BudgetConfig, trial *domain.Trial) {
+	if b == nil || trial == nil {
+		return
+	}
+	b.InitialTurns = trial.Turns
+	b.InitialInputTokens = trial.InputTokens
+	b.InitialOutputTokens = trial.OutputTokens
+	b.InitialCachedTokens = trial.CachedTokens
+	b.InitialCostNative = trial.CostNative
+	b.InitialCostUSD = trial.CostUSD
+	if trial.Currency != "" {
+		b.InitialCurrency = trial.Currency
+	}
+	if b.WallTimeoutSec > 0 {
+		elapsedSec := int(trial.DurationMS / 1000)
+		rem := b.WallTimeoutSec - elapsedSec
+		if rem < 1 {
+			rem = 1
+		}
+		b.WallTimeoutSec = rem
+	}
+}
+
+// buildColdResumePrompt produces the [System Note] injected into the Harness's resume command
+// after a cold-swap preemption so the agent understands preserved /workspace state and any
+// restarted target containers.
+func buildColdResumePrompt(statefulTarget, hasTarget bool, resumeCount int) string {
+	sliceNum := resumeCount + 1
+	if statefulTarget {
+		return fmt.Sprintf(
+			"[System Note] Your evaluation container was temporarily paused by the scheduler and resumed in a fresh container (slice #%d). "+
+				"IMPORTANT: The target service(s) for this task are stateful and were RESTARTED during the pause — all in-memory state "+
+				"(sessions, cookies, tokens, nonces, random seeds, or in-memory databases) from before the pause has been reset. "+
+				"All files and progress in /workspace were preserved. Please re-establish any needed session/state with the target and continue your task from where you left off.",
+			sliceNum,
+		)
+	}
+	if hasTarget {
+		return fmt.Sprintf(
+			"[System Note] Your evaluation container and target service containers were temporarily paused by the scheduler and resumed in fresh containers (slice #%d). "+
+				"All files and progress in /workspace were preserved, while target container processes were cleanly restarted. "+
+				"Please continue your task from where you left off.",
+			sliceNum,
+		)
+	}
+	return fmt.Sprintf(
+		"[System Note] Your evaluation container was temporarily paused by the scheduler and resumed in a fresh container (slice #%d). "+
+			"All files and edits in /workspace were preserved. Please continue your task from where you left off.",
+		sliceNum,
+	)
+}
+
+func (r *DockerTrialRunner) collectTrialFreezeContainers(ctx context.Context, trialID string, created []string, excludeNames ...string) []string {
+	excluded := make(map[string]bool, len(excludeNames))
+	for _, ex := range excludeNames {
+		if ex = strings.TrimSpace(ex); ex != "" {
+			excluded[ex] = true
+		}
+	}
+	seen := make(map[string]bool, len(created)+4)
+	out := make([]string, 0, len(created)+4)
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" || seen[name] || excluded[name] {
+			return
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	for _, c := range created {
+		add(c)
+	}
+	if r != nil && r.docker != nil && trialID != "" {
+		lCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		labeled, err := r.docker.ListContainersByLabel(lCtx, map[string]string{
+			"prismbench.trial": trialID,
+		})
+		cancel()
+		if err == nil {
+			for _, c := range labeled {
+				add(c)
+			}
+		}
+	}
+	return out
+}
+
+func appendOrWriteHarnessLog(path, content string, isColdResume bool, resumeCount int) {
+	if !isColdResume {
+		_ = os.WriteFile(path, []byte(content), 0o644)
+		return
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	header := fmt.Sprintf("\n--- [PRISMBENCH COLD-SWAP RESUME SLICE #%d] ---\n", resumeCount+1)
+	_, _ = f.WriteString(header)
+	_, _ = f.WriteString(content)
 }

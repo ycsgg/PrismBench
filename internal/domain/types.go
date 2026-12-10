@@ -164,6 +164,31 @@ type ResourceLimits struct {
 	PidsLimit int     `json:"pids_limit,omitempty" yaml:"pids_limit,omitempty"`
 }
 
+// PreemptionPolicy configures round-robin time-slicing and pause/swap behavior for a Job.
+type PreemptionPolicy struct {
+	// TimeSliceSec rotates a running trial out after N seconds whenever sibling trials
+	// are waiting for a worker slot (0 = disabled).
+	TimeSliceSec int `json:"time_slice_sec,omitempty" yaml:"time_slice_sec,omitempty"`
+	// MaxPausedMemoryMB caps total RAM (MiB) held by hot-frozen (`docker pause`) trials
+	// when a Harness does not declare `resume_cmd`. If freezing a trial would exceed this cap,
+	// that trial is aborted and marked `failed` so the user can retry it later (0 = unlimited).
+	MaxPausedMemoryMB int `json:"max_paused_memory_mb,omitempty" yaml:"max_paused_memory_mb,omitempty"`
+	// ResumeGraceSec is the SIGTERM grace window (seconds) before force-stopping a container
+	// during cold-swap preemption (defaults to 10s when <= 0).
+	ResumeGraceSec int `json:"resume_grace_sec,omitempty" yaml:"resume_grace_sec,omitempty"`
+	// AutoRetryErrors, when true, waits until all other non-error trials in the job finish,
+	// then automatically resets and re-runs failed (error) trials up to MaxErrorRetries times.
+	AutoRetryErrors bool `json:"auto_retry_errors,omitempty" yaml:"auto_retry_errors,omitempty"`
+	// MaxErrorRetries caps how many automatic retry passes each failed trial gets when
+	// AutoRetryErrors is enabled (defaults to 1 when <= 0).
+	MaxErrorRetries int `json:"max_error_retries,omitempty" yaml:"max_error_retries,omitempty"`
+}
+
+// IsZero reports whether preemption / time-slicing / auto-retry is disabled.
+func (p PreemptionPolicy) IsZero() bool {
+	return p.TimeSliceSec <= 0 && p.MaxPausedMemoryMB <= 0 && p.ResumeGraceSec <= 0 && !p.AutoRetryErrors && p.MaxErrorRetries <= 0
+}
+
 // IsZero reports whether all resource limits are unset/unlimited.
 func (r ResourceLimits) IsZero() bool {
 	return r.MemoryMB <= 0 && r.CPUs <= 0 && r.PidsLimit <= 0
@@ -182,6 +207,7 @@ type ExperimentSpec struct {
 	TrialBudget *BudgetPolicy          `json:"trial_budget,omitempty" yaml:"trial_budget,omitempty"`
 	JobBudget   JobBudgetPolicy        `json:"job_budget,omitempty" yaml:"job_budget,omitempty"`
 	Resources   ResourceLimits         `json:"resources,omitempty" yaml:"resources,omitempty"`
+	Preemption  PreemptionPolicy       `json:"preemption,omitempty" yaml:"preemption,omitempty"`
 	Matrix      map[string][]string    `json:"matrix,omitempty" yaml:"matrix,omitempty"`
 	Sweep       map[string][]string    `json:"sweep,omitempty" yaml:"sweep,omitempty"`
 	Compose     map[string]ComposeAxis `json:"compose,omitempty" yaml:"compose,omitempty"`
@@ -235,6 +261,7 @@ type ManifestLock struct {
 	Budget              BudgetPolicy                      `json:"budget"`
 	JobBudget           JobBudgetPolicy                   `json:"job_budget,omitempty"`
 	Resources           ResourceLimits                    `json:"resources,omitempty"`
+	Preemption          PreemptionPolicy                  `json:"preemption,omitempty"`
 	AxesOrder           []string                          `json:"axes_order"`
 	Matrix              map[string][]string               `json:"matrix,omitempty"`
 	Sweep               map[string][]string               `json:"sweep,omitempty"`
@@ -253,6 +280,7 @@ type ManifestLock struct {
 const (
 	StatusPending   = "pending"
 	StatusRunning   = "running"
+	StatusPaused    = "paused"
 	StatusGrading   = "grading"
 	StatusCompleted = "completed"
 	StatusFailed    = "failed"

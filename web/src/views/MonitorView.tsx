@@ -13,6 +13,8 @@ import {
   Globe,
   List,
   Package,
+  Pause,
+  Play,
   Radio,
   RefreshCw,
   RotateCcw,
@@ -64,7 +66,11 @@ interface MonitorViewProps {
   onSelectJob: (jobId: string) => void;
   onRefreshJob: () => void;
   onCancelJob: (jobId: string) => Promise<void>;
+  onPauseJob?: (jobId: string) => Promise<void>;
+  onResumeJob?: (jobId: string) => Promise<void>;
   onCancelTrial: (jobId: string, trialId: string) => Promise<void>;
+  onPauseTrial?: (jobId: string, trialId: string) => Promise<void>;
+  onResumeTrial?: (jobId: string, trialId: string) => Promise<void>;
   onRetryFailed: (jobId: string) => Promise<void>;
   onDeleteJob: (jobId: string, force?: boolean) => Promise<void>;
   liveTraceEvents: TraceEvent[];
@@ -83,6 +89,11 @@ const STATUS_STYLE: Record<DisplayTrialStatus, { badge: string; bar: string }> =
     badge:
       'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800',
     bar: 'bg-blue-600',
+  },
+  paused: {
+    badge:
+      'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 border-violet-200 dark:border-violet-800',
+    bar: 'bg-violet-500',
   },
   grading: {
     badge:
@@ -125,7 +136,11 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   onSelectJob,
   onRefreshJob,
   onCancelJob,
+  onPauseJob,
+  onResumeJob,
   onCancelTrial,
+  onPauseTrial,
+  onResumeTrial,
   onRetryFailed,
   onDeleteJob,
   liveTraceEvents,
@@ -138,10 +153,12 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   const [searchText, setSearchText] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [cancelling, setCancelling] = useState(false);
+  const [pausingJob, setPausingJob] = useState(false);
   const [retryingFailed, setRetryingFailed] = useState(false);
   const [confirmDeleteJob, setConfirmDeleteJob] = useState(false);
   const [deletingJob, setDeletingJob] = useState(false);
   const [stoppingTrialId, setStoppingTrialId] = useState<string | null>(null);
+  const [pausingTrialId, setPausingTrialId] = useState<string | null>(null);
 
   // Tab 1 Deliverables drawer selection
   const [drawerTrialId, setDrawerTrialId] = useState<string | null>(null);
@@ -178,7 +195,10 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
 
   const job = jobs.find((j) => j.id === selectedJobId) ?? jobs[0] ?? null;
   const anyJobRunning = useMemo(
-    () => jobs.some((j) => j.status === 'running' || j.status === 'pending'),
+    () =>
+      jobs.some(
+        (j) => j.status === 'running' || j.status === 'pending' || j.status === 'paused'
+      ),
     [jobs]
   );
 
@@ -275,10 +295,20 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
 
   const getLiveDurationMs = useCallback(
     (tr: Trial): number => {
-      if ((tr.status === 'running' || tr.status === 'grading') && tr.started_at) {
-        const started = Date.parse(tr.started_at);
-        if (!Number.isNaN(started) && started > 0) {
-          return Math.max(tr.duration_ms || 0, Math.max(0, nowMs - started));
+      if (tr.status === 'running' || tr.status === 'grading') {
+        const sliceStartRaw =
+          typeof tr.extra?.slice_started_at === 'string' ? tr.extra.slice_started_at : null;
+        if (sliceStartRaw) {
+          const sliceStart = Date.parse(sliceStartRaw);
+          if (!Number.isNaN(sliceStart) && sliceStart > 0) {
+            return Math.max(tr.duration_ms || 0, Math.max(0, nowMs - sliceStart));
+          }
+        }
+        if (tr.started_at) {
+          const started = Date.parse(tr.started_at);
+          if (!Number.isNaN(started) && started > 0) {
+            return Math.max(tr.duration_ms || 0, Math.max(0, nowMs - started));
+          }
         }
       }
       return tr.duration_ms || 0;
@@ -389,6 +419,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
       passed: 0,
       pending_evaluation: 0,
       running: 0,
+      paused: 0,
       grading: 0,
       pending: 0,
       abandoned: 0,
@@ -458,7 +489,34 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     );
   }
 
-  const isJobActive = job.status === 'running' || job.status === 'pending';
+  const isJobPaused = job.status === 'paused';
+  const isJobActive = job.status === 'running' || job.status === 'pending' || isJobPaused;
+
+  const handlePauseOrResumeJob = async () => {
+    setPausingJob(true);
+    try {
+      if (isJobPaused && onResumeJob) {
+        await onResumeJob(job.id);
+      } else if (!isJobPaused && onPauseJob) {
+        await onPauseJob(job.id);
+      }
+    } finally {
+      setPausingJob(false);
+    }
+  };
+
+  const handlePauseOrResumeTrial = async (trialId: string, currentlyPaused: boolean) => {
+    setPausingTrialId(trialId);
+    try {
+      if (currentlyPaused && onResumeTrial) {
+        await onResumeTrial(job.id, trialId);
+      } else if (!currentlyPaused && onPauseTrial) {
+        await onPauseTrial(job.id, trialId);
+      }
+    } finally {
+      setPausingTrialId(null);
+    }
+  };
 
   const handleCancel = async () => {
     setCancelling(true);
@@ -619,6 +677,26 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
               </button>
             )}
 
+            {isJobActive && (onPauseJob || onResumeJob) && (
+              <button
+                type="button"
+                disabled={pausingJob}
+                onClick={() => void handlePauseOrResumeJob()}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border text-[12.5px] font-semibold transition cursor-pointer disabled:opacity-40 ${
+                  isJobPaused
+                    ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 text-emerald-700 dark:text-emerald-300'
+                    : 'border-violet-200 dark:border-violet-800 bg-violet-50 dark:bg-violet-950/40 hover:bg-violet-100 text-violet-700 dark:text-violet-300'
+                }`}
+              >
+                {isJobPaused ? (
+                  <Play className="w-3.5 h-3.5" />
+                ) : (
+                  <Pause className="w-3.5 h-3.5" />
+                )}
+                {isJobPaused ? t.monitor.resumeJob : t.monitor.pauseJob}
+              </button>
+            )}
+
             {isJobActive && (
               <button
                 disabled={cancelling}
@@ -674,6 +752,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                   'passed',
                   'pending_evaluation',
                   'running',
+                  'paused',
                   'grading',
                   'pending',
                   'abandoned',
@@ -723,6 +802,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                 'passed',
                 'pending_evaluation',
                 'running',
+                'paused',
                 'grading',
                 'abandoned',
                 'failed',
@@ -820,6 +900,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                   [
                     'all',
                     'running',
+                    'paused',
                     'passed',
                     'pending_evaluation',
                     'failed',
@@ -938,6 +1019,8 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                           >
                             {isPulsing ? (
                               <span className="w-2 h-2 rounded-full bg-current animate-pulse" />
+                            ) : disp === 'paused' ? (
+                              <Pause className="w-3.5 h-3.5" />
                             ) : disp === 'passed' ? (
                               <CheckCircle2 className="w-3.5 h-3.5" />
                             ) : disp === 'pending_evaluation' ? (
@@ -951,6 +1034,36 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                             )}
                             {t.monitor.statuses[disp]}
                           </span>
+                          {disp === 'paused' && typeof tr.extra?.swap_mode === 'string' && (
+                            <div className="mt-1 text-[10.5px] font-mono text-violet-600 dark:text-violet-400">
+                              {tr.extra.swap_mode === 'hot_freeze'
+                                ? `${t.monitor.swapHotTag}${
+                                    typeof tr.extra.frozen_memory_mb === 'number' &&
+                                    tr.extra.frozen_memory_mb > 0
+                                      ? ` · ${tr.extra.frozen_memory_mb}MB`
+                                      : ''
+                                  }`
+                                : `${t.monitor.swapColdTag}${
+                                    typeof tr.extra.pause_count === 'number' &&
+                                    tr.extra.pause_count > 0
+                                      ? ` #${tr.extra.pause_count}`
+                                      : ''
+                                  }`}
+                            </div>
+                          )}
+                          {disp !== 'paused' &&
+                            typeof tr.extra?.pause_count === 'number' &&
+                            tr.extra.pause_count > 0 && (
+                              <div className="mt-1 text-[10.5px] font-mono text-slate-500 dark:text-slate-400">
+                                {t.monitor.rotatedTag} ×{tr.extra.pause_count}
+                              </div>
+                            )}
+                          {typeof tr.extra?.auto_retry_count === 'number' &&
+                            tr.extra.auto_retry_count > 0 && (
+                              <div className="mt-0.5 text-[10.5px] font-mono text-amber-600 dark:text-amber-400">
+                                {t.monitor.autoRetryTag} #{tr.extra.auto_retry_count}
+                              </div>
+                            )}
                         </td>
                         <td className="py-3 px-3.5 text-right font-mono tabular-nums text-[12.5px] whitespace-nowrap">
                           {maxTurns && maxTurns > 0 ? `${tr.turns}/${maxTurns}` : tr.turns}
@@ -972,7 +1085,35 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                         </td>
                         <td className="py-3 px-3.5 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
-                            {(disp === 'running' || disp === 'pending' || disp === 'grading') && (
+                            {((disp === 'running' || disp === 'pending') && onPauseTrial) && (
+                              <button
+                                type="button"
+                                disabled={pausingTrialId === tr.id}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handlePauseOrResumeTrial(tr.id, false);
+                                }}
+                                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md border border-violet-300 dark:border-violet-800 bg-violet-50/70 dark:bg-violet-950/40 hover:bg-violet-100 disabled:opacity-50 text-violet-700 dark:text-violet-300 text-[11.5px] font-semibold cursor-pointer"
+                              >
+                                <Pause className="w-3 h-3" />
+                                {t.monitor.btnPauseTrial}
+                              </button>
+                            )}
+                            {disp === 'paused' && !isJobPaused && onResumeTrial && (
+                              <button
+                                type="button"
+                                disabled={pausingTrialId === tr.id}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handlePauseOrResumeTrial(tr.id, true);
+                                }}
+                                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/40 hover:bg-emerald-100 disabled:opacity-50 text-emerald-700 dark:text-emerald-300 text-[11.5px] font-semibold cursor-pointer"
+                              >
+                                <Play className="w-3 h-3" />
+                                {t.monitor.btnResumeTrial}
+                              </button>
+                            )}
+                            {(disp === 'running' || disp === 'pending' || disp === 'paused' || disp === 'grading') && (
                               <button
                                 type="button"
                                 disabled={stoppingTrialId === tr.id}

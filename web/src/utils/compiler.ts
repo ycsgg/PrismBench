@@ -213,6 +213,22 @@ export function serializeExperimentYaml(
   if (resCpus > 0) resourcesBlock.cpus = resCpus;
   if (resPids > 0) resourcesBlock.pids_limit = resPids;
 
+  const timeSliceSec = config.preemption?.time_slice_sec ?? 0;
+  const maxPausedMem = config.preemption?.max_paused_memory_mb ?? 0;
+  const resumeGraceSec = config.preemption?.resume_grace_sec ?? 0;
+  const autoRetryErrors = Boolean(config.preemption?.auto_retry_errors);
+  const maxErrorRetries = config.preemption?.max_error_retries ?? 0;
+  const hasPreemption =
+    timeSliceSec > 0 || maxPausedMem > 0 || resumeGraceSec > 0 || autoRetryErrors;
+  const preemptionBlock: Record<string, unknown> = {};
+  if (timeSliceSec > 0) preemptionBlock.time_slice_sec = timeSliceSec;
+  if (maxPausedMem > 0) preemptionBlock.max_paused_memory_mb = maxPausedMem;
+  if (resumeGraceSec > 0) preemptionBlock.resume_grace_sec = resumeGraceSec;
+  if (autoRetryErrors) {
+    preemptionBlock.auto_retry_errors = true;
+    if (maxErrorRetries > 0) preemptionBlock.max_error_retries = maxErrorRetries;
+  }
+
   const payload: Record<string, unknown> = {
     version: config.version,
     name: config.name,
@@ -223,6 +239,7 @@ export function serializeExperimentYaml(
     trial_budget: trialBudgetBlock,
     ...(hasJobBudget ? { job_budget: jobBudgetBlock } : {}),
     ...(hasResources ? { resources: resourcesBlock } : {}),
+    ...(hasPreemption ? { preemption: preemptionBlock } : {}),
     ...(useBySlot ? { model_slots: modelSlotsBlock } : {}),
     sweep: sweepBlock,
     ...(Object.keys(composeYaml).length > 0 ? { compose: composeYaml } : {}),

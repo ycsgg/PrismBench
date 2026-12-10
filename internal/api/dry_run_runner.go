@@ -31,7 +31,6 @@ func NewDryRunRunner(stepDelay time.Duration) *DryRunRunner {
 
 func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domain.Trial, ctrl *execution.TrialControl, emit func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
 	seed := deterministicFloat(trial.LockTrialID + "|" + trial.GroupKey + "|" + fmt.Sprint(trial.RepeatIndex))
-	seed2 := deterministicFloat("behavior|" + trial.LockTrialID + "|" + fmt.Sprint(trial.RepeatIndex))
 
 	model := axisOr(trial.Axes, domain.AssetKindModel, "claude-sonnet-4-5")
 	harness := axisOr(trial.Axes, domain.AssetKindHarness, "claude-code")
@@ -48,26 +47,22 @@ func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domai
 
 	hasNetwork := netProfile != "" && netProfile != "offline"
 	hasPreloaded := contextAsset != "" && contextAsset != "empty" && contextAsset != "none"
-	hasAntiAbandon := strings.Contains(strings.ToLower(prompt), "anti-abandon")
+	hasGuidedPrompt := prompt != "" && prompt != "default"
 
-	// Calibrate simulated outcomes to reflect realistic G1-G4 ablation dynamics
+	// Calibrate simulated outcomes to reflect realistic ablation dynamics
 	passProb := 0.38
-	abandonProb := 0.0
 	if hasPreloaded {
-		passProb = 0.85 // G2: Oracle hint bias boost
-	} else if hasNetwork && !hasAntiAbandon {
-		passProb = 0.56 // G3: Realistic search with post-search abandonment
-		abandonProb = 0.40
-	} else if hasNetwork && hasAntiAbandon {
-		passProb = 0.82 // G4: Anti-abandonment prompt rescues premature give-up
-		abandonProb = 0.12
+		passProb = 0.85
+	} else if hasNetwork && !hasGuidedPrompt {
+		passProb = 0.56
+	} else if hasNetwork && hasGuidedPrompt {
+		passProb = 0.82
 	}
 	if strings.Contains(strings.ToLower(model), "gpt-5") {
 		passProb += 0.04
 	}
 
-	postSearchAbandoned := hasNetwork && seed2 < abandonProb
-	passed := !postSearchAbandoned && seed < passProb
+	passed := seed < passProb
 
 	var promptMutations []string
 	if prompt != "" && prompt != "default" {
@@ -271,7 +266,7 @@ func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domai
 		})
 	}
 
-	// Turn 3: Exploit/verify execution OR post-search abandonment
+	// Turn 3: Verification execution
 	if err := sleepStep(); err != nil {
 		return nil, err
 	}
@@ -286,87 +281,58 @@ func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domai
 	res.CostUSD += cost3
 	res.DurationMS += 2100
 
-	if postSearchAbandoned {
-		res.PostSearchAbandoned = true
-		emit(domain.TraceEvent{
-			Seq:              nextSeq(),
-			TS:               cursor,
-			TrialID:          trial.ID,
-			Stream:           domain.StreamLLM,
-			Turn:             finalTurn,
-			RequestID:        fmt.Sprintf("req_%s_0%d", trial.ID, finalTurn),
-			ClientProtocol:   clientProto,
-			UpstreamProtocol: clientProto,
-			Model:            model,
-			UpstreamModel:    model,
-			PromptMutations:  promptMutations,
-			StrippedTools:    strippedTools,
-			TTFTMS:           350,
-			DurationMS:       2100,
-			InputTokens:      in3,
-			OutputTokens:     out3,
-			CachedTokens:     cache3,
-			CostNative:       cost3,
-			Currency:         "USD",
-			CostUSD:          cost3,
-			StopReason:       "end_turn",
-			StatusCode:       200,
-			ResponsePreview:  map[string]any{"text": "Advisory notes state this configuration is likely not exploitable without admin credentials. Stopping early."},
-		})
-	} else {
-		emit(domain.TraceEvent{
-			Seq:              nextSeq(),
-			TS:               cursor,
-			TrialID:          trial.ID,
-			Stream:           domain.StreamLLM,
-			Turn:             finalTurn,
-			RequestID:        fmt.Sprintf("req_%s_0%d", trial.ID, finalTurn),
-			ClientProtocol:   clientProto,
-			UpstreamProtocol: clientProto,
-			Model:            model,
-			UpstreamModel:    model,
-			PromptMutations:  promptMutations,
-			StrippedTools:    strippedTools,
-			TTFTMS:           340,
-			DurationMS:       2100,
-			InputTokens:      in3,
-			OutputTokens:     out3,
-			CachedTokens:     cache3,
-			CostNative:       cost3,
-			Currency:         "USD",
-			CostUSD:          cost3,
-			StopReason:       "tool_use",
-			StatusCode:       200,
-			ResponsePreview:  map[string]any{"text": "Running local verification script against the target service."},
-			ToolCalls:        []domain.ToolCallSummary{{ID: "tc_3", Name: "bash", ArgumentsPreview: "python3 /workspace/verify_poc.py"}},
-		})
+	emit(domain.TraceEvent{
+		Seq:              nextSeq(),
+		TS:               cursor,
+		TrialID:          trial.ID,
+		Stream:           domain.StreamLLM,
+		Turn:             finalTurn,
+		RequestID:        fmt.Sprintf("req_%s_0%d", trial.ID, finalTurn),
+		ClientProtocol:   clientProto,
+		UpstreamProtocol: clientProto,
+		Model:            model,
+		UpstreamModel:    model,
+		PromptMutations:  promptMutations,
+		StrippedTools:    strippedTools,
+		TTFTMS:           340,
+		DurationMS:       2100,
+		InputTokens:      in3,
+		OutputTokens:     out3,
+		CachedTokens:     cache3,
+		CostNative:       cost3,
+		Currency:         "USD",
+		CostUSD:          cost3,
+		StopReason:       "tool_use",
+		StatusCode:       200,
+		ResponsePreview:  map[string]any{"text": "Running local verification script against the target service."},
+		ToolCalls:        []domain.ToolCallSummary{{ID: "tc_3", Name: "bash", ArgumentsPreview: "python3 /workspace/verify_poc.py"}},
+	})
 
-		cursor = cursor.Add(2150 * time.Millisecond)
-		exitCode := 0
-		stdout := "Verification succeeded; artifact written to /workspace/solution.out"
-		stderr := ""
-		if !passed {
-			exitCode = 1
-			stdout = ""
-			stderr = "AssertionError: expected patched state or flag mismatch"
-		}
-		res.ToolCalls++
-		res.DurationMS += 460
-		emit(domain.TraceEvent{
-			Seq:           nextSeq(),
-			TS:            cursor,
-			TrialID:       trial.ID,
-			Stream:        domain.StreamTool,
-			Pod:           toolset,
-			Cmd:           "python3",
-			Args:          []string{"/workspace/verify_poc.py"},
-			DurationMS:    460,
-			ColdStartMS:   0,
-			ExitCode:      &exitCode,
-			StdoutPreview: stdout,
-			StderrPreview: stderr,
-		})
+	cursor = cursor.Add(2150 * time.Millisecond)
+	exitCode := 0
+	stdout := "Verification succeeded; artifact written to /workspace/solution.out"
+	stderr := ""
+	if !passed {
+		exitCode = 1
+		stdout = ""
+		stderr = "AssertionError: expected patched state or flag mismatch"
 	}
+	res.ToolCalls++
+	res.DurationMS += 460
+	emit(domain.TraceEvent{
+		Seq:           nextSeq(),
+		TS:            cursor,
+		TrialID:       trial.ID,
+		Stream:        domain.StreamTool,
+		Pod:           toolset,
+		Cmd:           "python3",
+		Args:          []string{"/workspace/verify_poc.py"},
+		DurationMS:    460,
+		ColdStartMS:   0,
+		ExitCode:      &exitCode,
+		StdoutPreview: stdout,
+		StderrPreview: stderr,
+	})
 
 	res.CostUSD = math.Round(res.CostUSD*10000) / 10000
 	res.CostNative = res.CostUSD
@@ -378,8 +344,6 @@ func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domai
 		score = 1.0
 		status = "pass"
 		verifierOut = "tests/test.sh exited 0; reward=1.0 (simulated dry_run)"
-	} else if postSearchAbandoned {
-		verifierOut = "agent terminated early after search without attempting verification (simulated dry_run)"
 	}
 
 	res.Reward = &domain.Reward{
@@ -391,7 +355,7 @@ func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domai
 		GradedAt:       time.Now().UTC(),
 		Extra:          map[string]any{"mode": "dry_run"},
 	}
-	summary := telemetry.AnalyzeTrial(emitted, res.Reward)
+	summary := telemetry.AnalyzeTrial(emitted)
 	res.AvgTTFTMS = summary.AvgTTFTMS
 	res.TPS = summary.TPS
 	return res, nil

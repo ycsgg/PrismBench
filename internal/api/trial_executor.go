@@ -83,7 +83,7 @@ func (s *Scheduler) runSingleTrial(
 		liveMu.Lock()
 		isLLMTurn := ev.Stream == domain.StreamLLM && !ev.IsAuxiliary
 		acc.Add(ev)
-		sum := acc.Summary(nil)
+		sum := acc.Summary()
 		if usePriorBaseOffset {
 			trial.Turns = priorSnap.Turns + sum.Turns
 			trial.InputTokens = priorSnap.InputTokens + sum.InputTokens
@@ -291,7 +291,6 @@ func (s *Scheduler) runSingleTrial(
 			if res.NetRequests > 0 || trial.NetRequests == 0 {
 				trial.NetRequests = res.NetRequests
 			}
-			trial.PostSearchAbandoned = res.PostSearchAbandoned
 		}
 	}
 	finalSnap := cloneTrialSnapshot(trial)

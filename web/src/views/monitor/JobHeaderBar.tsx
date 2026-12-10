@@ -66,7 +66,6 @@ const LEGEND_ORDER: DisplayTrialStatus[] = [
   'paused',
   'grading',
   'pending',
-  'abandoned',
   'failed',
   'cancelled',
 ];
@@ -77,7 +76,6 @@ const BAR_ORDER: DisplayTrialStatus[] = [
   'running',
   'paused',
   'grading',
-  'abandoned',
   'failed',
   'cancelled',
   'pending',

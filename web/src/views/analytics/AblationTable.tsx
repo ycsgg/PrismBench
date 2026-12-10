@@ -41,11 +41,6 @@ export const AblationTable: React.FC<AblationTableProps> = ({
     setBaselineKey('');
   }, [jobId, defaultRowAxis]);
 
-  const hasNetworkMetrics = useMemo(
-    () => trials.some((tr) => (tr.net_requests || 0) > 0 || tr.post_search_abandoned),
-    [trials]
-  );
-
   const hasModelSpeedMetrics = useMemo(
     () => trials.some((tr) => (tr.avg_ttft_ms || 0) > 0 || (tr.tps || 0) > 0),
     [trials]
@@ -206,12 +201,6 @@ export const AblationTable: React.FC<AblationTableProps> = ({
                     <th className="py-3 px-3.5 text-right">{t.analytics.thTps}</th>
                   </>
                 )}
-                {hasNetworkMetrics && (
-                  <>
-                    <th className="py-3 px-3.5 text-right">{t.analytics.thSearchCov}</th>
-                    <th className="py-3 px-3.5 text-right">{t.analytics.thAbandon}</th>
-                  </>
-                )}
                 {hasArenaScores && (
                   <>
                     <th className="py-3 px-3.5 text-right">{t.analytics.thElo}</th>
@@ -228,7 +217,6 @@ export const AblationTable: React.FC<AblationTableProps> = ({
                 const isBase = rk === effectiveBaseline;
                 const passDelta = m.passRate - (base?.passRate ?? 0);
                 const costDelta = m.avgCost - (base?.avgCost ?? 0);
-                const abandonDelta = m.abandonRate - (base?.abandonRate ?? 0);
 
                 return (
                   <tr
@@ -236,9 +224,7 @@ export const AblationTable: React.FC<AblationTableProps> = ({
                     className={
                       isBase
                         ? 'bg-blue-50/50 dark:bg-blue-950/25'
-                        : m.abandonRate > 0
-                          ? 'bg-rose-50/40 dark:bg-rose-950/20'
-                          : 'hover:bg-[var(--pb-surface-2)]'
+                        : 'hover:bg-[var(--pb-surface-2)]'
                     }
                   >
                     <td className="py-3.5 px-3.5 font-bold">
@@ -312,27 +298,6 @@ export const AblationTable: React.FC<AblationTableProps> = ({
                         <td className="py-3.5 px-3.5 text-right">{formatTtft(m.avgTtftMs)}</td>
                         <td className="py-3.5 px-3.5 text-right">
                           {m.avgTps != null && m.avgTps > 0 ? `${m.avgTps.toFixed(1)} tok/s` : '—'}
-                        </td>
-                      </>
-                    )}
-                    {hasNetworkMetrics && (
-                      <>
-                        <td className="py-3.5 px-3.5 text-right">
-                          {m.searchCoverage.toFixed(0)}%
-                        </td>
-                        <td className="py-3.5 px-3.5 text-right">
-                          <span
-                            className={`font-bold ${
-                              m.abandonRate > 0
-                                ? 'text-rose-700 dark:text-rose-400'
-                                : 'text-emerald-700 dark:text-emerald-400'
-                            }`}
-                          >
-                            {m.abandonRate.toFixed(1)}%
-                          </span>
-                          {!isBase && abandonDelta !== 0 && (
-                            <DeltaPill value={abandonDelta} suffix="%" higherIsBetter={false} />
-                          )}
                         </td>
                       </>
                     )}

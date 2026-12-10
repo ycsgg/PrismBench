@@ -394,10 +394,9 @@ type Trial struct {
 	DurationMS          int64               `json:"duration_ms"`
 	AvgTTFTMS           float64             `json:"avg_ttft_ms,omitempty"`
 	TPS                 float64             `json:"tps,omitempty"`
-	ToolCalls           int                 `json:"tool_calls"`
-	NetRequests         int                 `json:"net_requests"`
-	PostSearchAbandoned bool                `json:"post_search_abandoned"`
-	ArtifactDir         string              `json:"artifact_dir,omitempty"`
+	ToolCalls       int                `json:"tool_calls"`
+	NetRequests     int                `json:"net_requests"`
+	ArtifactDir     string             `json:"artifact_dir,omitempty"`
 	StartedAt           *time.Time          `json:"started_at,omitempty"`
 	FinishedAt          *time.Time          `json:"finished_at,omitempty"`
 	Error               string              `json:"error,omitempty"`
@@ -524,10 +523,9 @@ type AblationGroup struct {
 	DurationStdDevMS          float64           `json:"duration_std_dev_ms,omitempty"`
 	AvgTTFTMS                 float64           `json:"avg_ttft_ms,omitempty"`
 	AvgTPS                    float64           `json:"avg_tps,omitempty"`
-	AvgToolCalls              float64           `json:"avg_tool_calls"`
-	AvgNetRequests            float64           `json:"avg_net_requests"`
-	PostSearchAbandonmentRate float64           `json:"post_search_abandonment_rate"`
-	Elo                       *float64          `json:"elo,omitempty"`
+	AvgToolCalls     float64           `json:"avg_tool_calls"`
+	AvgNetRequests   float64           `json:"avg_net_requests"`
+	Elo              *float64          `json:"elo,omitempty"`
 	WinRate                   *float64          `json:"win_rate,omitempty"`
 	ArenaMatches              int               `json:"arena_matches,omitempty"`
 	Extra                     map[string]any    `json:"extra,omitempty"`
@@ -555,9 +553,8 @@ type AblationSummary struct {
 	TotalCostNative           float64  `json:"total_cost_native"`
 	Currency                  string  `json:"currency,omitempty"`
 	TotalCostUSD              float64 `json:"total_cost_usd,omitempty"`
-	TotalTokens               int     `json:"total_tokens"`
-	AvgTurns                  float64 `json:"avg_turns"`
-	PostSearchAbandonmentRate float64 `json:"post_search_abandonment_rate"`
+	TotalTokens     int     `json:"total_tokens"`
+	AvgTurns        float64 `json:"avg_turns"`
 }
 
 // ATIFTrajectory represents a Harbor-compatible Agent Trajectory Interchange Format export.

@@ -45,18 +45,16 @@ func ComputeAblation(job *domain.Job, trials []domain.Trial, comparisons []domai
 		ttftCount       int
 		tpsSum          float64
 		tpsCount        int
-		toolSum         int
-		netSum          int
-		searchTrials    int
-		abandonedTrials int
-		taskCells       map[string]*cellStat
+		toolSum       int
+		netSum        int
+		taskCells     map[string]*cellStat
 		byRepeat        map[int]*cellStat
 		maxRepeat       int
 	}
 
 	buckets := map[string]*acc{}
 	var overall domain.AblationSummary
-	var overallTurns, overallSearch, overallAbandoned int
+	var overallTurns int
 	overallTaskCells := map[string]*cellStat{}
 	overallByRepeat := map[int]*cellStat{}
 	configuredRepeats := 1
@@ -171,14 +169,6 @@ func ComputeAblation(job *domain.Job, trials []domain.Trial, comparisons []domai
 		}
 		b.toolSum += tr.ToolCalls
 		b.netSum += tr.NetRequests
-		if tr.NetRequests > 0 {
-			b.searchTrials++
-			overallSearch++
-		}
-		if tr.PostSearchAbandoned {
-			b.abandonedTrials++
-			overallAbandoned++
-		}
 
 		overall.TotalCostNative += cn
 		overall.Currency = mergeCurrency(overall.Currency, cur)
@@ -244,10 +234,6 @@ func ComputeAblation(job *domain.Job, trials []domain.Trial, comparisons []domai
 		if b.completed > 0 {
 			passRate = float64(b.passed) / float64(b.completed)
 		}
-		abandonRate := 0.0
-		if b.searchTrials > 0 {
-			abandonRate = float64(b.abandonedTrials) / float64(b.searchTrials)
-		}
 		avgTTFT := 0.0
 		if b.ttftCount > 0 {
 			avgTTFT = round2(b.ttftSum / float64(b.ttftCount))
@@ -295,9 +281,8 @@ func ComputeAblation(job *domain.Job, trials []domain.Trial, comparisons []domai
 			DurationStdDevMS:          durStd,
 			AvgTTFTMS:                 avgTTFT,
 			AvgTPS:                    avgTPS,
-			AvgToolCalls:              round2(float64(b.toolSum) / denom),
-			AvgNetRequests:            round2(float64(b.netSum) / denom),
-			PostSearchAbandonmentRate: round4(abandonRate),
+			AvgToolCalls:     round2(float64(b.toolSum) / denom),
+			AvgNetRequests:   round2(float64(b.netSum) / denom),
 		})
 	}
 
@@ -313,9 +298,6 @@ func ComputeAblation(job *domain.Job, trials []domain.Trial, comparisons []domai
 	overall.Repeats = overallMaxRepeat
 	overall.PassAtK = computePassAtK(overallTaskCells, overallMaxRepeat)
 	overall.PassRateStdDev = computeRepeatPassStdDev(overallByRepeat)
-	if overallSearch > 0 {
-		overall.PostSearchAbandonmentRate = round4(float64(overallAbandoned) / float64(overallSearch))
-	}
 	overall.TotalCostNative = round4(overall.TotalCostNative)
 	overall.TotalCostUSD = round4(overall.TotalCostUSD)
 

@@ -474,24 +474,19 @@ func insertTrialTx(ctx context.Context, tx *sql.Tx, tr *domain.Trial) error {
 		}
 		score = tr.Reward.Score
 	}
-	abandoned := 0
-	if tr.PostSearchAbandoned {
-		abandoned = 1
-	}
-
 	_, err := tx.ExecContext(ctx, `
 INSERT INTO trials (
 	id, job_id, lock_trial_id, group_key, repeat_index, status,
 	axes_json, mounted_json, model_slots_json, digests_json, budget_json, reward_json,
 	passed, score, turns, input_tokens, output_tokens, cached_tokens,
-	cost_native, currency, cost_usd, duration_ms, avg_ttft_ms, tps, tool_calls, net_requests, post_search_abandoned,
+	cost_native, currency, cost_usd, duration_ms, avg_ttft_ms, tps, tool_calls, net_requests,
 	artifact_dir, started_at, finished_at, error, runtime_json, extra_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
 		tr.ID, tr.JobID, tr.LockTrialID, tr.GroupKey, tr.RepeatIndex, tr.Status,
 		mustJSON(tr.Axes, "{}"), mustJSON(tr.Mounted, "{}"), mustJSON(tr.ModelSlots, "{}"), mustJSON(tr.ResolvedDigests, "{}"), mustJSON(tr.Budget, "{}"), rewardJSON,
 		passed, score, tr.Turns, tr.InputTokens, tr.OutputTokens, tr.CachedTokens,
-		tr.CostNative, tr.Currency, tr.CostUSD, tr.DurationMS, tr.AvgTTFTMS, tr.TPS, tr.ToolCalls, tr.NetRequests, abandoned,
+		tr.CostNative, tr.Currency, tr.CostUSD, tr.DurationMS, tr.AvgTTFTMS, tr.TPS, tr.ToolCalls, tr.NetRequests,
 		tr.ArtifactDir, formatNullableTime(tr.StartedAt), formatNullableTime(tr.FinishedAt),
 		tr.Error, marshalRuntimeJSON(tr.Runtime), mustJSON(tr.Extra, "{}"),
 	)
@@ -614,11 +609,6 @@ func (s *Store) UpdateTrial(ctx context.Context, tr *domain.Trial) error {
 		}
 		score = tr.Reward.Score
 	}
-	abandoned := 0
-	if tr.PostSearchAbandoned {
-		abandoned = 1
-	}
-
 	_, err := s.db.ExecContext(ctx, `
 UPDATE trials SET
 	status                = ?,
@@ -637,7 +627,6 @@ UPDATE trials SET
 	tps                   = ?,
 	tool_calls            = ?,
 	net_requests          = ?,
-	post_search_abandoned = ?,
 	artifact_dir          = ?,
 	started_at            = ?,
 	finished_at           = ?,
@@ -648,7 +637,7 @@ WHERE id = ?
 `,
 		tr.Status, rewardJSON, passed, score,
 		tr.Turns, tr.InputTokens, tr.OutputTokens, tr.CachedTokens,
-		tr.CostNative, tr.Currency, tr.CostUSD, tr.DurationMS, tr.AvgTTFTMS, tr.TPS, tr.ToolCalls, tr.NetRequests, abandoned,
+		tr.CostNative, tr.Currency, tr.CostUSD, tr.DurationMS, tr.AvgTTFTMS, tr.TPS, tr.ToolCalls, tr.NetRequests,
 		tr.ArtifactDir, formatNullableTime(tr.StartedAt), formatNullableTime(tr.FinishedAt),
 		tr.Error, marshalRuntimeJSON(tr.Runtime), mustJSON(tr.Extra, "{}"), tr.ID,
 	)
@@ -660,7 +649,7 @@ func (s *Store) GetTrial(ctx context.Context, id string) (*domain.Trial, error) 
 SELECT id, job_id, lock_trial_id, group_key, repeat_index, status,
 	axes_json, mounted_json, model_slots_json, digests_json, budget_json, reward_json,
 	turns, input_tokens, output_tokens, cached_tokens,
-	cost_native, currency, cost_usd, duration_ms, avg_ttft_ms, tps, tool_calls, net_requests, post_search_abandoned,
+	cost_native, currency, cost_usd, duration_ms, avg_ttft_ms, tps, tool_calls, net_requests,
 	artifact_dir, started_at, finished_at, error, runtime_json, extra_json
 FROM trials WHERE id = ?
 `, id)
@@ -731,7 +720,6 @@ UPDATE trials SET
 	tps                   = 0,
 	tool_calls            = 0,
 	net_requests          = 0,
-	post_search_abandoned = 0,
 	started_at            = NULL,
 	finished_at           = NULL,
 	error                 = '',
@@ -784,7 +772,7 @@ func (s *Store) ListTrialsByJob(ctx context.Context, jobID string) ([]domain.Tri
 SELECT id, job_id, lock_trial_id, group_key, repeat_index, status,
 	axes_json, mounted_json, model_slots_json, digests_json, budget_json, reward_json,
 	turns, input_tokens, output_tokens, cached_tokens,
-	cost_native, currency, cost_usd, duration_ms, avg_ttft_ms, tps, tool_calls, net_requests, post_search_abandoned,
+	cost_native, currency, cost_usd, duration_ms, avg_ttft_ms, tps, tool_calls, net_requests,
 	artifact_dir, started_at, finished_at, error, runtime_json, extra_json
 FROM trials WHERE job_id = ? ORDER BY group_key ASC, repeat_index ASC, id ASC
 `, jobID)
@@ -1005,12 +993,11 @@ func scanTrial(r rowScanner) (*domain.Trial, error) {
 	var tr domain.Trial
 	var axesJSON, mountedJSON, modelSlotsJSON, digestsJSON, budgetJSON, runtimeJSON, extraJSON string
 	var rewardJSON, startedAt, finishedAt sql.NullString
-	var abandoned int
 	if err := r.Scan(
 		&tr.ID, &tr.JobID, &tr.LockTrialID, &tr.GroupKey, &tr.RepeatIndex, &tr.Status,
 		&axesJSON, &mountedJSON, &modelSlotsJSON, &digestsJSON, &budgetJSON, &rewardJSON,
 		&tr.Turns, &tr.InputTokens, &tr.OutputTokens, &tr.CachedTokens,
-		&tr.CostNative, &tr.Currency, &tr.CostUSD, &tr.DurationMS, &tr.AvgTTFTMS, &tr.TPS, &tr.ToolCalls, &tr.NetRequests, &abandoned,
+		&tr.CostNative, &tr.Currency, &tr.CostUSD, &tr.DurationMS, &tr.AvgTTFTMS, &tr.TPS, &tr.ToolCalls, &tr.NetRequests,
 		&tr.ArtifactDir, &startedAt, &finishedAt, &tr.Error, &runtimeJSON, &extraJSON,
 	); err != nil {
 		return nil, err
@@ -1032,7 +1019,6 @@ func scanTrial(r rowScanner) (*domain.Trial, error) {
 			tr.Reward = &rw
 		}
 	}
-	tr.PostSearchAbandoned = abandoned != 0
 	tr.StartedAt = parseNullableTime(startedAt)
 	tr.FinishedAt = parseNullableTime(finishedAt)
 	_ = json.Unmarshal([]byte(extraJSON), &tr.Extra)

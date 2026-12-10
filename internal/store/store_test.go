@@ -69,9 +69,8 @@ func TestSQLiteAssetsJobsTrialsAndAblation(t *testing.T) {
 			OutputTokens:        1200,
 			CostUSD:             0.05,
 			DurationMS:          4000,
-			ToolCalls:           4,
-			NetRequests:         0,
-			PostSearchAbandoned: false,
+			ToolCalls:    4,
+			NetRequests:  0,
 		},
 		{
 			ID:                  "tr_02",
@@ -86,9 +85,8 @@ func TestSQLiteAssetsJobsTrialsAndAblation(t *testing.T) {
 			OutputTokens:        2400,
 			CostUSD:             0.11,
 			DurationMS:          6500,
-			ToolCalls:           7,
-			NetRequests:         3,
-			PostSearchAbandoned: true,
+			ToolCalls:    7,
+			NetRequests:  3,
 		},
 	}
 	if err := st.CreateJob(ctx, job, trials); err != nil {
@@ -125,7 +123,7 @@ func TestSQLiteAssetsJobsTrialsAndAblation(t *testing.T) {
 	if len(report.Groups) != 2 {
 		t.Fatalf("expected 2 ablation groups, got %d", len(report.Groups))
 	}
-	if report.Overall.PassRate != 0.5 || report.Overall.PostSearchAbandonmentRate != 1.0 {
+	if report.Overall.PassRate != 0.5 {
 		t.Fatalf("unexpected overall ablation metrics: %+v", report.Overall)
 	}
 

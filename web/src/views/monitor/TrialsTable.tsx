@@ -1,6 +1,5 @@
 import React from 'react';
 import {
-  AlertTriangle,
   ArrowUpRight,
   CheckCircle2,
   ClipboardCheck,
@@ -32,7 +31,6 @@ const STATUS_FILTER_OPTIONS = [
   'passed',
   'pending_evaluation',
   'failed',
-  'abandoned',
   'pending',
 ] as const;
 
@@ -214,8 +212,6 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
                         <CheckCircle2 className="w-3.5 h-3.5" />
                       ) : disp === 'pending_evaluation' ? (
                         <ClipboardCheck className="w-3.5 h-3.5" />
-                      ) : disp === 'abandoned' ? (
-                        <AlertTriangle className="w-3.5 h-3.5" />
                       ) : disp === 'failed' ? (
                         <XCircle className="w-3.5 h-3.5" />
                       ) : (

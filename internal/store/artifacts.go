@@ -347,9 +347,8 @@ func ExportATIF(trial *domain.Trial, traces []domain.TraceEvent) *domain.ATIFTra
 		"total_cached_tokens":   trial.CachedTokens,
 		"total_cost_usd":        trial.CostUSD,
 		"duration_ms":           trial.DurationMS,
-		"tool_calls":            trial.ToolCalls,
-		"net_requests":          trial.NetRequests,
-		"post_search_abandoned": trial.PostSearchAbandoned,
+		"tool_calls":          trial.ToolCalls,
+		"net_requests":        trial.NetRequests,
 	}
 	if trial.Reward != nil {
 		finalMetrics["passed"] = trial.Reward.Passed

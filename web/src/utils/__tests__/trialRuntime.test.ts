@@ -18,7 +18,6 @@ function makeBaseTrial(overrides: Partial<Trial> = {}): Trial {
     duration_ms: 12000,
     tool_calls: 2,
     net_requests: 0,
-    post_search_abandoned: false,
     ...overrides,
   };
 }

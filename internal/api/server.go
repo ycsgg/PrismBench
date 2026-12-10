@@ -720,7 +720,7 @@ func (s *Server) backfillTrialLatencyMetrics(ctx context.Context, jobID string, 
 		if err != nil || len(events) == 0 {
 			continue
 		}
-		summary := telemetry.AnalyzeTrial(events, tr.Reward)
+		summary := telemetry.AnalyzeTrial(events)
 		if summary.AvgTTFTMS <= 0 && summary.TPS <= 0 {
 			continue
 		}

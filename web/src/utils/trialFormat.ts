@@ -69,7 +69,7 @@ export function formatTrialOptionLabel(
         ? locale === 'zh'
           ? '◔ 待测评'
           : '◔ Pending Eval'
-        : disp === 'failed' || disp === 'abandoned' || disp === 'cancelled'
+        : disp === 'failed' || disp === 'cancelled'
           ? '✗'
           : '⋯';
 

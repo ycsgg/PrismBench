@@ -991,7 +991,6 @@ export function getDefaultNetModulesConfig(asset?: AssetEnvelope): NetModulesCon
 }
 
 export function getTrialDisplayStatus(trial: Trial): DisplayTrialStatus {
-  if (trial.post_search_abandoned) return 'abandoned';
   if (trial.status === 'pending') return 'pending';
   if (trial.status === 'running') return 'running';
   if (trial.status === 'paused') return 'paused';

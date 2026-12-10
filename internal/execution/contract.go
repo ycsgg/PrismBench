@@ -21,7 +21,6 @@ type TrialRunResult struct {
 	TPS                  float64
 	ToolCalls            int
 	NetRequests          int
-	PostSearchAbandoned  bool
 	Deliverables         []domain.Deliverable
 	ModeBCheckpointImage string
 }

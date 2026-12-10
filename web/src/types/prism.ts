@@ -213,7 +213,6 @@ export type DisplayTrialStatus =
   | 'pending_evaluation'
   | 'passed'
   | 'failed'
-  | 'abandoned'
   | 'cancelled';
 
 export interface TrialRuntimeState {
@@ -252,7 +251,6 @@ export interface Trial {
   tps?: number;
   tool_calls: number;
   net_requests: number;
-  post_search_abandoned: boolean;
   artifact_dir?: string;
   started_at?: string | null;
   finished_at?: string | null;

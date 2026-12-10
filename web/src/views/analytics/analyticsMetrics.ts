@@ -18,8 +18,6 @@ export interface CellMetrics {
   durationStdDevMs: number | null;
   avgTtftMs: number | null;
   avgTps: number | null;
-  searchCoverage: number;
-  abandonRate: number;
 }
 
 export function trialCellIdentity(tr: Trial): string {
@@ -76,9 +74,7 @@ export function computeRepeatK(trials: Trial[]): number {
 export function aggregateTrials(trials: Trial[], repeatK = 1): CellMetrics {
   const n = Math.max(1, trials.length);
   const statuses = trials.map((tr) => getTrialDisplayStatus(tr));
-  const gradedCount = statuses.filter(
-    (s) => s === 'passed' || s === 'failed' || s === 'abandoned'
-  ).length;
+  const gradedCount = statuses.filter((s) => s === 'passed' || s === 'failed').length;
   const pendingEvalCount = statuses.filter((s) => s === 'pending_evaluation').length;
   const passed = statuses.filter((s) => s === 'passed').length;
   const avgCost = trials.reduce((s, tr) => s + (tr.cost_native ?? tr.cost_usd ?? 0), 0) / n;
@@ -99,8 +95,6 @@ export function aggregateTrials(trials: Trial[], repeatK = 1): CellMetrics {
     ttftList.length > 0 ? ttftList.reduce((s, v) => s + v, 0) / ttftList.length : null;
   const avgTps =
     tpsList.length > 0 ? tpsList.reduce((s, v) => s + v, 0) / tpsList.length : null;
-  const withSearch = trials.filter((tr) => (tr.net_requests || 0) > 0).length;
-  const abandoned = trials.filter((tr) => tr.post_search_abandoned).length;
 
   // Repeat stability metrics (Pass@k & ± σ across repeat indices)
   let passAtK: number | null = null;
@@ -120,7 +114,7 @@ export function aggregateTrials(trials: Trial[], repeatK = 1): CellMetrics {
         list.push(tr.duration_ms);
         byRepeatDur.set(rep, list);
       }
-      if (st === 'passed' || st === 'failed' || st === 'abandoned') {
+      if (st === 'passed' || st === 'failed') {
         const ck = trialCellIdentity(tr);
         const cur = byCell.get(ck) ?? { total: 0, passed: 0 };
         cur.total += 1;
@@ -170,7 +164,5 @@ export function aggregateTrials(trials: Trial[], repeatK = 1): CellMetrics {
     durationStdDevMs,
     avgTtftMs,
     avgTps,
-    searchCoverage: (withSearch / n) * 100,
-    abandonRate: (abandoned / n) * 100,
   };
 }

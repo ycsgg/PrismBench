@@ -51,11 +51,11 @@ func (s *trialSession) collectGradeAndFinalize(ctx context.Context, outcome sess
 	}
 
 	if outcome.preemptedColdSwap {
-		applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents, nil))
+		applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents))
 		return res, execution.ErrTrialPreempted
 	}
 	if outcome.hotFreezeErr != nil {
-		applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents, nil))
+		applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents))
 		return res, outcome.hotFreezeErr
 	}
 
@@ -64,15 +64,15 @@ func (s *trialSession) collectGradeAndFinalize(ctx context.Context, outcome sess
 	res.Deliverables = deliverables
 
 	if ctx.Err() != nil {
-		applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents, nil))
+		applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents))
 		return res, ctx.Err()
 	}
 
 	// Post-trial Isolated Grader (Harbor tests/test.sh), subjective pending_evaluation, or Stage 1 exit-code check.
 	res.Reward = s.gradeObjective(ctx, outcome)
 
-	// Align three-stream telemetry & compute behavioral ablation metrics (incl. PostSearchAbandoned).
-	applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents, res.Reward))
+	// Align three-stream telemetry into TrialRunResult metrics.
+	applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents))
 
 	if outcome.waitErr != nil && !outcome.timedOut {
 		return res, outcome.waitErr
@@ -192,7 +192,6 @@ func applyTelemetrySummary(res *execution.TrialRunResult, s telemetry.Summary) {
 	res.TPS = s.TPS
 	res.ToolCalls = s.ToolCalls
 	res.NetRequests = s.NetRequests
-	res.PostSearchAbandoned = s.PostSearchAbandoned
 }
 
 func appendOrWriteHarnessLog(path, content string, isColdResume bool, resumeCount int) {

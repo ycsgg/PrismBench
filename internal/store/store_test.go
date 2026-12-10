@@ -2,11 +2,13 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/prismbench/prismbench/internal/analytics"
 	"github.com/prismbench/prismbench/internal/domain"
 )
 
@@ -60,6 +62,7 @@ func TestSQLiteAssetsJobsTrialsAndAblation(t *testing.T) {
 			RepeatIndex:         0,
 			Status:              domain.StatusCompleted,
 			Axes:                map[string]string{"net_profile": "offline", "benchmark": "task-1"},
+			Mounted:             map[string][]string{"toolset": {"web-tools", "reverse-tools"}, "context": {"skill-web-triage"}},
 			Reward:              &domain.Reward{Passed: false, Score: 0.0, GradedAt: now},
 			Turns:               8,
 			InputTokens:         10000,
@@ -100,9 +103,24 @@ func TestSQLiteAssetsJobsTrialsAndAblation(t *testing.T) {
 		t.Fatalf("unexpected job summary: %+v", refreshed)
 	}
 
-	report, err := st.ComputeAblation(ctx, job.ID, nil)
-	if err != nil {
-		t.Fatalf("ComputeAblation: %v", err)
+	persistedTrials, err := st.ListTrialsByJob(ctx, job.ID)
+	if err != nil || len(persistedTrials) != 2 {
+		t.Fatalf("ListTrialsByJob: len=%d err=%v", len(persistedTrials), err)
+	}
+	// Verify Trial.Mounted JSON roundtrip persistence (moved from pruned api_test.go compose test).
+	var tr1 domain.Trial
+	for _, tr := range persistedTrials {
+		if tr.ID == "tr_01" {
+			tr1 = tr
+		}
+	}
+	if len(tr1.Mounted["toolset"]) != 2 || tr1.Mounted["toolset"][0] != "web-tools" || tr1.Mounted["toolset"][1] != "reverse-tools" {
+		t.Fatalf("expected Mounted[toolset] persisted through SQLite, got %+v", tr1.Mounted)
+	}
+
+	report := analytics.ComputeAblation(refreshed, persistedTrials, nil, nil)
+	if report == nil {
+		t.Fatalf("ComputeAblation returned nil")
 	}
 	if len(report.Groups) != 2 {
 		t.Fatalf("expected 2 ablation groups, got %d", len(report.Groups))
@@ -191,5 +209,131 @@ func TestSyncWorkspaceAssets(t *testing.T) {
 	}
 	if sum.AssetsLoaded != 1 || sum.TasksLoaded != 1 {
 		t.Fatalf("expected 1 asset + 1 task loaded, got %+v", sum)
+	}
+}
+
+func TestTrialRuntimeStateRoundtripLegacyHydrationAndReset(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "runtime_state.db")
+
+	// 1. Seed a legacy v0 database WITHOUT runtime_json column to verify PRAGMA user_version migration.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	legacyDDL := `
+CREATE TABLE jobs (
+	id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'dry_run', manifest_digest TEXT NOT NULL DEFAULT '',
+	experiment_yaml TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '{}',
+	total_trials INTEGER NOT NULL DEFAULT 0, completed_trials INTEGER NOT NULL DEFAULT 0,
+	passed_trials INTEGER NOT NULL DEFAULT 0, failed_trials INTEGER NOT NULL DEFAULT 0,
+	total_cost_usd REAL NOT NULL DEFAULT 0, total_input_tokens INTEGER NOT NULL DEFAULT 0,
+	total_output_tokens INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
+	started_at TEXT, finished_at TEXT, error TEXT NOT NULL DEFAULT '', extra_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE trials (
+	id TEXT PRIMARY KEY, job_id TEXT NOT NULL, lock_trial_id TEXT NOT NULL DEFAULT '',
+	group_key TEXT NOT NULL DEFAULT '', repeat_index INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL,
+	axes_json TEXT NOT NULL DEFAULT '{}', digests_json TEXT NOT NULL DEFAULT '{}',
+	budget_json TEXT NOT NULL DEFAULT '{}', reward_json TEXT, passed INTEGER NOT NULL DEFAULT 0,
+	score REAL NOT NULL DEFAULT 0, turns INTEGER NOT NULL DEFAULT 0,
+	input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+	cached_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0,
+	duration_ms INTEGER NOT NULL DEFAULT 0, tool_calls INTEGER NOT NULL DEFAULT 0,
+	net_requests INTEGER NOT NULL DEFAULT 0, post_search_abandoned INTEGER NOT NULL DEFAULT 0,
+	artifact_dir TEXT NOT NULL DEFAULT '', started_at TEXT, finished_at TEXT,
+	error TEXT NOT NULL DEFAULT '', extra_json TEXT NOT NULL DEFAULT '{}'
+);
+INSERT INTO jobs (id, name, status, created_at) VALUES ('job_legacy', 'legacy', 'failed', '2026-12-09T00:00:00Z');
+INSERT INTO trials (id, job_id, status, extra_json) VALUES (
+	'tr_legacy', 'job_legacy', 'failed',
+	'{"pause_count":2,"cold_swap_count":1,"swap_mode":"cold_swap","paused_reason":"time_slice","frozen_memory_mb":256,"slice_started_at":"2026-12-09T00:01:00Z","mode_b_checkpoint_image":"ckpt:1","auto_retry_count":1,"harness_env":{"FOO":"bar"}}'
+);`
+	if _, err := rawDB.Exec(legacyDDL); err != nil {
+		t.Fatalf("seed legacy schema: %v", err)
+	}
+	_ = rawDB.Close()
+
+	st, err := OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite upgrade: %v", err)
+	}
+	defer st.Close()
+
+	ver, err := st.SchemaVersion(ctx)
+	if err != nil || ver < 2 {
+		t.Fatalf("expected PRAGMA user_version >= 2 after migration, got %d (err=%v)", ver, err)
+	}
+
+	// 2. Legacy row hydrates Trial.Runtime transparently from legacy extra_json keys.
+	legacyTr, err := st.GetTrial(ctx, "tr_legacy")
+	if err != nil || legacyTr == nil || legacyTr.Runtime == nil {
+		t.Fatalf("expected hydrated Runtime on legacy row, got tr=%+v err=%v", legacyTr, err)
+	}
+	if legacyTr.Runtime.PauseCount != 2 || legacyTr.Runtime.ColdSwapCount != 1 ||
+		legacyTr.Runtime.SwapMode != "cold_swap" || legacyTr.Runtime.PausedReason != "time_slice" ||
+		legacyTr.Runtime.FrozenMemoryMB != 256 || legacyTr.Runtime.SliceStartedAt != "2026-12-09T00:01:00Z" ||
+		legacyTr.Runtime.ModeBCheckpointImage != "ckpt:1" || legacyTr.Runtime.AutoRetryCount != 1 {
+		t.Fatalf("legacy Runtime hydration mismatch: %+v", legacyTr.Runtime)
+	}
+
+	// 3. ResetTrialForRetry zeroes runtime_json AND scrubs legacy keys while preserving static harness_env.
+	resetLegacy, err := st.ResetTrialForRetry(ctx, "tr_legacy")
+	if err != nil || resetLegacy == nil {
+		t.Fatalf("ResetTrialForRetry legacy: %v", err)
+	}
+	if resetLegacy.Runtime != nil {
+		t.Fatalf("expected Runtime nil after reset, got %+v", resetLegacy.Runtime)
+	}
+	if _, exists := resetLegacy.Extra["swap_mode"]; exists {
+		t.Fatalf("expected legacy swap_mode scrubbed, got extra=%v", resetLegacy.Extra)
+	}
+	if _, ok := resetLegacy.Extra["harness_env"]; !ok {
+		t.Fatalf("expected static harness_env preserved after reset, got extra=%v", resetLegacy.Extra)
+	}
+
+	// 4. Typed Trial.Runtime roundtrip on a fresh job/trial without polluting Extra.
+	now := time.Now().UTC()
+	job := &domain.Job{ID: "job_typed", Name: "typed-rt", Status: domain.StatusRunning, Mode: "docker", TotalTrials: 1, CreatedAt: now}
+	typedTrial := domain.Trial{
+		ID:       "tr_typed",
+		JobID:    job.ID,
+		GroupKey: "g1",
+		Status:   domain.StatusPaused,
+		Axes:     map[string]string{"benchmark": "t1"},
+		Runtime: &domain.TrialRuntimeState{
+			PauseCount:           3,
+			ColdSwapCount:        2,
+			SwapMode:             "cold_swap",
+			PausedReason:         "user_pause_trial",
+			ModeBCheckpointImage: "prismbench/ckpt-tr_typed:slice-2",
+			AutoRetryCount:       1,
+		},
+		Extra: map[string]any{"harness_env": map[string]any{"KEEP": "yes"}},
+	}
+	if err := st.CreateJob(ctx, job, []domain.Trial{typedTrial}); err != nil {
+		t.Fatalf("CreateJob typed: %v", err)
+	}
+	gotTyped, err := st.GetTrial(ctx, "tr_typed")
+	if err != nil || gotTyped == nil || gotTyped.Runtime == nil {
+		t.Fatalf("GetTrial typed: tr=%+v err=%v", gotTyped, err)
+	}
+	if *gotTyped.Runtime != *typedTrial.Runtime {
+		t.Fatalf("typed Runtime roundtrip mismatch:\ngot:  %+v\nwant: %+v", *gotTyped.Runtime, *typedTrial.Runtime)
+	}
+	if _, polluted := gotTyped.Extra["pause_count"]; polluted {
+		t.Fatalf("typed write must not pollute Extra: %v", gotTyped.Extra)
+	}
+
+	resetTyped, err := st.ResetTrialForRetry(ctx, "tr_typed")
+	if err != nil || resetTyped == nil {
+		t.Fatalf("ResetTrialForRetry typed: %v", err)
+	}
+	if resetTyped.Runtime != nil {
+		t.Fatalf("expected typed Runtime cleared after reset, got %+v", resetTyped.Runtime)
+	}
+	if _, ok := resetTyped.Extra["harness_env"]; !ok {
+		t.Fatalf("expected static harness_env preserved after typed reset, got extra=%v", resetTyped.Extra)
 	}
 }

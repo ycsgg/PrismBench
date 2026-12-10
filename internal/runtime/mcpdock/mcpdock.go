@@ -433,7 +433,9 @@ func renderLancerJSON(servers []ServerSpec, existingContent string) (string, err
 	return string(out) + "\n", nil
 }
 
-// ResolveFormat determines the MCP config format for a Harness adapter.
+// ResolveFormat determines the MCP config format for a Harness adapter, preferring
+// declarative `spec.context_projection.mcp_config_format`, then falling back to
+// config file extension or structural inspection of an existing rendered JSON config.
 func ResolveFormat(adapter *harness.Adapter, existing *harness.RenderedConfigFile) string {
 	if adapter != nil {
 		if f := strings.ToLower(strings.TrimSpace(adapter.Spec.ContextProjection.MCPConfigFormat)); f != "" {
@@ -446,12 +448,8 @@ func ResolveFormat(adapter *harness.Adapter, existing *harness.RenderedConfigFil
 	} else if existing != nil {
 		checkPath = existing.ContainerPath
 	}
-	lowerPath := strings.ToLower(checkPath)
-	if strings.HasSuffix(lowerPath, ".toml") {
+	if strings.HasSuffix(strings.ToLower(checkPath), ".toml") {
 		return FormatCodexTOML
-	}
-	if (adapter != nil && strings.Contains(strings.ToLower(adapter.ID), "lancer")) || strings.Contains(lowerPath, "lancer") {
-		return FormatLancerJSON
 	}
 	if existing != nil && strings.TrimSpace(existing.Content) != "" {
 		var probe map[string]any

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,7 +33,7 @@ func (s *Server) handlePauseJob(w http.ResponseWriter, r *http.Request) {
 	}
 	job, err := s.scheduler.PauseJob(r.Context(), jobID)
 	if err != nil {
-		if strings.Contains(err.Error(), "not active") {
+		if errors.Is(err, ErrJobNotActive) {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
@@ -56,7 +57,7 @@ func (s *Server) handleResumeJob(w http.ResponseWriter, r *http.Request) {
 	}
 	job, err := s.scheduler.ResumeJob(r.Context(), jobID)
 	if err != nil {
-		if strings.Contains(err.Error(), "not active") {
+		if errors.Is(err, ErrJobNotActive) {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
@@ -79,7 +80,7 @@ func (s *Server) handlePauseTrial(w http.ResponseWriter, r *http.Request) {
 	}
 	trial, err := s.scheduler.PauseTrial(r.Context(), trialID)
 	if err != nil {
-		if strings.Contains(err.Error(), "not active") || strings.Contains(err.Error(), "terminal state") {
+		if errors.Is(err, ErrJobNotActive) || errors.Is(err, ErrTrialTerminal) {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
@@ -102,7 +103,7 @@ func (s *Server) handleResumeTrial(w http.ResponseWriter, r *http.Request) {
 	}
 	trial, err := s.scheduler.ResumeTrial(r.Context(), trialID)
 	if err != nil {
-		if strings.Contains(err.Error(), "not active") || strings.Contains(err.Error(), "job ") {
+		if errors.Is(err, ErrJobNotActive) || errors.Is(err, ErrJobPaused) || errors.Is(err, ErrTrialTerminal) {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}

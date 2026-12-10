@@ -578,14 +578,7 @@ func resolveModelConfig(asset *domain.Asset) (*resolvedModelConfig, error) {
 	case "anthropic":
 		protoStr = string(gateway.ProtocolAnthropicMessages)
 	case "":
-		switch {
-		case provider == "anthropic" || strings.Contains(strings.ToLower(asset.ID), "claude"):
-			protoStr = string(gateway.ProtocolAnthropicMessages)
-		case strings.Contains(strings.ToLower(asset.ID), "codex"):
-			protoStr = string(gateway.ProtocolOpenAIResponses)
-		default:
-			protoStr = string(gateway.ProtocolOpenAIChat)
-		}
+		protoStr = domain.InferClientProtocol(provider + " " + asset.ID)
 	}
 
 	proto := gateway.Protocol(protoStr)

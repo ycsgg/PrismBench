@@ -257,6 +257,38 @@ modules:
 		t.Fatalf("time_cutoff must default to false")
 	}
 
+	// Verify YAML with reviewer_llm and engine="llm" normalizes cleanly and activates UsesLLMReviewer.
+	llmCfgPath := filepath.Join(dir, "netdock_llm.yaml")
+	if err := os.WriteFile(llmCfgPath, []byte(`
+mode: "filtered_egress"
+reviewer_llm:
+  base_url: "http://127.0.0.1:3425/v1"
+  api_key: "magpie"
+  model: "dpsk-modelhub/deepseek-flash-cyber"
+  reasoning_effort: "none"
+modules:
+  time_cutoff:
+    enabled: true
+    engine: "llm"
+    before: "2024-06-01"
+  content_guard:
+    enabled: true
+    engine: "llm"
+    task_context: "Protected CTF task"
+`), 0o644); err != nil {
+		t.Fatalf("write llm yaml: %v", err)
+	}
+	llmCfg, err := LoadConfig(llmCfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig llm yaml: %v", err)
+	}
+	if err := llmCfg.Normalize(); err != nil {
+		t.Fatalf("Normalize llm yaml: %v", err)
+	}
+	if llmCfg.Modules.TimeCutoff.Engine != EngineLLM || llmCfg.Modules.ContentGuard.Engine != EngineLLM || !llmCfg.UsesLLMReviewer() {
+		t.Fatalf("unexpected parsed llm engine config: %+v", llmCfg)
+	}
+
 	// Verify default zero Config has time_cutoff disabled.
 	var zeroCfg Config
 	if err := zeroCfg.Normalize(); err != nil {
@@ -1632,53 +1664,12 @@ func TestEngineValidationAndRuleVsLLMBatchedReviewer(t *testing.T) {
 		})
 	}
 
-	// 3. Parse the exact target YAML schema (4 orthogonal modules + reviewer_llm).
 	dir := t.TempDir()
-	yamlPath := filepath.Join(dir, "netdock_schema.yaml")
-	if err := os.WriteFile(yamlPath, []byte(`
-listen_addr: ":8081"
-trial_id: "tr_schema"
-mode: "filtered_egress"
-reviewer_llm:
-  base_url: "http://127.0.0.1:3425/v1"
-  api_key: "magpie"
-  model: "dpsk-modelhub/deepseek-flash-cyber"
-  reasoning_effort: "none"
-  max_input_chars: 6000
-  timeout_ms: 8000
-  fail_open: true
-modules:
-  domain_url_filter:
-    enabled: true
-    block_domains: ["ctftime.org"]
-  time_cutoff:
-    enabled: true
-    engine: "llm"
-    before: "2024-06-01"
-  content_guard:
-    enabled: true
-    engine: "llm"
-    silent_drop_status: 404
-    task_context: "Protected CTF task"
-  snapshot_cache:
-    enabled: false
-`), 0o644); err != nil {
-		t.Fatalf("write schema yaml: %v", err)
-	}
-	parsedCfg, err := LoadConfig(yamlPath)
-	if err != nil {
-		t.Fatalf("LoadConfig schema yaml: %v", err)
-	}
-	if err := parsedCfg.Normalize(); err != nil {
-		t.Fatalf("Normalize schema yaml: %v", err)
-	}
-	if parsedCfg.Modules.TimeCutoff.Engine != EngineLLM || parsedCfg.Modules.ContentGuard.Engine != EngineLLM || !parsedCfg.UsesLLMReviewer() {
-		t.Fatalf("unexpected parsed engine config: %+v", parsedCfg)
-	}
 
-	// 4. Mock OpenAI-compatible reviewer LLM server counting exact calls.
+	// 3. Mock OpenAI-compatible reviewer LLM server counting exact calls and capturing system prompt.
 	var llmCalls atomic.Int32
 	var seenReasoningEffort atomic.Value
+	var seenSystemPrompt atomic.Value
 	reviewerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		llmCalls.Add(1)
 		if r.URL.Path != "/v1/chat/completions" {
@@ -1699,6 +1690,7 @@ modules:
 		if len(msgs) >= 2 {
 			if m, ok := msgs[0].(map[string]any); ok {
 				sysContent, _ = m["content"].(string)
+				seenSystemPrompt.Store(sysContent)
 			}
 			if m, ok := msgs[1].(map[string]any); ok {
 				userContent, _ = m["content"].(string)
@@ -1774,6 +1766,7 @@ modules:
 				Engine:           EngineLLM,
 				SilentDropStatus: 404,
 				TaskContext:      "Protected CTF challenge",
+				ReviewPrompt:     "ALLOW official docs; BLOCK kbase_ioctl_ctf_write4 solutions.",
 			},
 		},
 		UpstreamTransport: newUpstreamTransportForTest(tlsUpstream.Listener.Addr().String(), tlsUpstream),
@@ -1804,6 +1797,9 @@ modules:
 	}
 	if got, _ := seenReasoningEffort.Load().(string); got != "none" {
 		t.Fatalf("expected reasoning_effort=none, got %q", got)
+	}
+	if gotSys, _ := seenSystemPrompt.Load().(string); !strings.Contains(gotSys, "kbase_ioctl_ctf_write4") {
+		t.Fatalf("expected task ReviewPrompt delivered to reviewer LLM, got system prompt: %q", gotSys)
 	}
 
 	// Request 2: Post-cutoff page -> 1 batched LLM call, silent 404, time_cutoff_filtered!

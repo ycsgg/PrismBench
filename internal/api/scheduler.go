@@ -2,20 +2,16 @@ package api
 
 import (
 	"context"
-	"encoding/binary"
-	"errors"
 	"fmt"
-	"hash/fnv"
-	"math"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prismbench/prismbench/internal/domain"
 	"github.com/prismbench/prismbench/internal/execution"
 	"github.com/prismbench/prismbench/internal/store"
-	"github.com/prismbench/prismbench/internal/telemetry"
 )
 
 // Scheduler coordinates concurrent Trial execution, round-robin time-slicing,
@@ -53,6 +49,7 @@ type jobRuntimeState struct {
 	jobID             string
 	jobPaused         bool
 	reportedAllPaused bool
+	dispatchLoopTicks atomic.Int64
 	userPausedTrials  map[string]bool
 	cancelledTrials   map[string]bool
 	pendingQueue      []*scheduledTrial
@@ -258,7 +255,7 @@ func (s *Scheduler) PauseJob(ctx context.Context, jobID string) (*domain.Job, er
 		if err != nil || job == nil {
 			return job, err
 		}
-		return nil, fmt.Errorf("job %q is not active", jobID)
+		return nil, fmt.Errorf("job %q: %w", jobID, ErrJobNotActive)
 	}
 
 	jState.mu.Lock()
@@ -290,7 +287,7 @@ func (s *Scheduler) ResumeJob(ctx context.Context, jobID string) (*domain.Job, e
 		if err != nil || job == nil {
 			return job, err
 		}
-		return nil, fmt.Errorf("job %q is not active", jobID)
+		return nil, fmt.Errorf("job %q: %w", jobID, ErrJobNotActive)
 	}
 
 	jState.mu.Lock()
@@ -323,15 +320,15 @@ func (s *Scheduler) PauseTrial(ctx context.Context, trialID string) (*domain.Tri
 	if err != nil || trial == nil {
 		return trial, err
 	}
-	if trial.Status == domain.StatusCompleted || trial.Status == domain.StatusFailed || trial.Status == domain.StatusCancelled {
-		return nil, fmt.Errorf("trial %q is already in terminal state %q", trialID, trial.Status)
+	if isTerminalTrialStatus(trial.Status) {
+		return nil, fmt.Errorf("trial %q (%s): %w", trialID, trial.Status, ErrTrialTerminal)
 	}
 
 	s.mu.Lock()
 	jState := s.jobStates[trial.JobID]
 	s.mu.Unlock()
 	if jState == nil {
-		return nil, fmt.Errorf("job %q for trial %q is not active", trial.JobID, trialID)
+		return nil, fmt.Errorf("job %q for trial %q: %w", trial.JobID, trialID, ErrJobNotActive)
 	}
 
 	var queuedSnap *domain.Trial
@@ -341,8 +338,12 @@ func (s *Scheduler) PauseTrial(ctx context.Context, trialID string) (*domain.Tri
 		entry.ctrl.RequestPause(execution.PauseReasonUserTrial)
 	} else if item, ok := removeScheduledByID(&jState.pendingQueue, trialID); ok {
 		item.trial.Status = domain.StatusPaused
-		existingMem := trialExtraInt(&item.trial, "frozen_memory_mb")
-		existingSwap := trialExtraString(&item.trial, "swap_mode")
+		var existingMem int
+		var existingSwap string
+		if item.trial.Runtime != nil {
+			existingMem = item.trial.Runtime.FrozenMemoryMB
+			existingSwap = item.trial.Runtime.SwapMode
+		}
 		setTrialPauseMeta(&item.trial, execution.PauseReasonUserTrial, existingSwap, existingMem, false)
 		jState.pausedQueue = append(jState.pausedQueue, item)
 		cp := cloneTrialSnapshot(&item.trial)
@@ -365,18 +366,21 @@ func (s *Scheduler) ResumeTrial(ctx context.Context, trialID string) (*domain.Tr
 	if err != nil || trial == nil {
 		return trial, err
 	}
+	if isTerminalTrialStatus(trial.Status) {
+		return nil, fmt.Errorf("trial %q (%s): %w", trialID, trial.Status, ErrTrialTerminal)
+	}
 
 	s.mu.Lock()
 	jState := s.jobStates[trial.JobID]
 	s.mu.Unlock()
 	if jState == nil {
-		return nil, fmt.Errorf("job %q for trial %q is not active", trial.JobID, trialID)
+		return nil, fmt.Errorf("job %q for trial %q: %w", trial.JobID, trialID, ErrJobNotActive)
 	}
 
 	jState.mu.Lock()
 	if jState.jobPaused {
 		jState.mu.Unlock()
-		return nil, fmt.Errorf("job %q is paused; resume the job first", trial.JobID)
+		return nil, fmt.Errorf("job %q: %w; resume the job first", trial.JobID, ErrJobPaused)
 	}
 	delete(jState.userPausedTrials, trialID)
 	jState.reportedAllPaused = false
@@ -426,6 +430,10 @@ func (s *Scheduler) Wait() {
 	s.wg.Wait()
 }
 
+func isTerminalTrialStatus(status string) bool {
+	return status == domain.StatusCompleted || status == domain.StatusFailed || status == domain.StatusCancelled
+}
+
 func removeScheduledByID(q *[]*scheduledTrial, trialID string) (*scheduledTrial, bool) {
 	if q == nil {
 		return nil, false
@@ -440,59 +448,47 @@ func removeScheduledByID(q *[]*scheduledTrial, trialID string) (*scheduledTrial,
 	return nil, false
 }
 
-func trialExtraInt(tr *domain.Trial, key string) int {
-	if tr == nil || tr.Extra == nil {
-		return 0
-	}
-	switch v := tr.Extra[key].(type) {
-	case int:
-		return v
-	case int64:
-		return int(v)
-	case float64:
-		return int(v)
-	default:
-		return 0
-	}
-}
-
-func trialExtraString(tr *domain.Trial, key string) string {
-	if tr == nil || tr.Extra == nil {
-		return ""
-	}
-	s, _ := tr.Extra[key].(string)
-	return s
-}
-
 func trialPauseCount(tr *domain.Trial) int {
-	return trialExtraInt(tr, "pause_count")
+	if tr == nil || tr.Runtime == nil {
+		return 0
+	}
+	return tr.Runtime.PauseCount
 }
 
 func trialColdSwapCount(tr *domain.Trial) int {
-	return trialExtraInt(tr, "cold_swap_count")
+	if tr == nil || tr.Runtime == nil {
+		return 0
+	}
+	return tr.Runtime.ColdSwapCount
 }
 
 func setTrialPauseMeta(tr *domain.Trial, reason, swapMode string, frozenMemMB int, incCount bool) {
 	if tr == nil {
 		return
 	}
-	if tr.Extra == nil {
-		tr.Extra = map[string]any{}
-	}
+	rt := tr.EnsureRuntime()
 	if incCount {
-		tr.Extra["pause_count"] = trialPauseCount(tr) + 1
+		rt.PauseCount++
 	}
 	if reason != "" {
-		tr.Extra["paused_reason"] = reason
+		rt.PausedReason = reason
 	}
 	if swapMode != "" {
-		tr.Extra["swap_mode"] = swapMode
+		rt.SwapMode = swapMode
 	}
 	if frozenMemMB > 0 {
-		tr.Extra["frozen_memory_mb"] = frozenMemMB
+		rt.FrozenMemoryMB = frozenMemMB
 	} else {
-		delete(tr.Extra, "frozen_memory_mb")
+		rt.FrozenMemoryMB = 0
 	}
+}
+
+func clearTrialPauseActiveMeta(tr *domain.Trial) {
+	if tr == nil || tr.Runtime == nil {
+		return
+	}
+	tr.Runtime.PausedReason = ""
+	tr.Runtime.FrozenMemoryMB = 0
 }
 
 func cloneTrialSnapshot(tr *domain.Trial) domain.Trial {
@@ -512,14 +508,6 @@ func cloneTrialSnapshot(tr *domain.Trial) domain.Trial {
 		snap.Extra = cp
 	}
 	return snap
-}
-
-func clearTrialPauseActiveMeta(tr *domain.Trial) {
-	if tr == nil || tr.Extra == nil {
-		return
-	}
-	delete(tr.Extra, "paused_reason")
-	delete(tr.Extra, "frozen_memory_mb")
 }
 
 func (s *Scheduler) executeJob(
@@ -672,6 +660,7 @@ func (s *Scheduler) executeJob(
 
 	// Coordinator dispatch loop
 	for {
+		jState.dispatchLoopTicks.Add(1)
 		jState.mu.Lock()
 
 		// Exit when all trials finished, or job cancelled and no dispatch left.
@@ -723,10 +712,7 @@ func (s *Scheduler) executeJob(
 						}
 						nextAttempt := autoRetryCounts[tr.ID] + 1
 						autoRetryCounts[tr.ID] = nextAttempt
-						if resetTrial.Extra == nil {
-							resetTrial.Extra = map[string]any{}
-						}
-						resetTrial.Extra["auto_retry_count"] = nextAttempt
+						resetTrial.EnsureRuntime().AutoRetryCount = nextAttempt
 						_ = s.store.UpdateTrial(bg, resetTrial)
 						if s.artifacts != nil {
 							_ = os.RemoveAll(s.artifacts.TrialDir(job.ID, resetTrial.ID))
@@ -833,7 +819,7 @@ func (s *Scheduler) executeJob(
 					hotFreezeStartedAt = time.Now()
 					trialPtr.Status = domain.StatusPaused
 					setTrialPauseMeta(trialPtr, reason, execution.SwapModeHotFreeze, memMB, true)
-					delete(trialPtr.Extra, "slice_started_at")
+					trialPtr.EnsureRuntime().SliceStartedAt = ""
 					snap := cloneTrialSnapshot(trialPtr)
 					trialMu.Unlock()
 
@@ -864,10 +850,7 @@ func (s *Scheduler) executeJob(
 					}
 					trialPtr.Status = domain.StatusRunning
 					clearTrialPauseActiveMeta(trialPtr)
-					if trialPtr.Extra == nil {
-						trialPtr.Extra = map[string]any{}
-					}
-					trialPtr.Extra["slice_started_at"] = time.Now().UTC().Format(time.RFC3339Nano)
+					trialPtr.EnsureRuntime().SliceStartedAt = time.Now().UTC().Format(time.RFC3339Nano)
 					snap := cloneTrialSnapshot(trialPtr)
 					trialMu.Unlock()
 
@@ -999,749 +982,4 @@ func (s *Scheduler) markTrialCancelled(ctx context.Context, jobID string, trial 
 	if updatedJob, err := s.store.RecalculateJobSummary(ctx, jobID); err == nil && updatedJob != nil {
 		s.bus.Publish(jobID, "job.updated", *updatedJob)
 	}
-}
-
-// runSingleTrial executes one trial attempt (either fresh or cold-resumed).
-// Returns true iff the trial was cleanly preempted (StatusPaused) and should be re-queued.
-func (s *Scheduler) runSingleTrial(ctx context.Context, job *domain.Job, trial *domain.Trial, liveMu *sync.Mutex, totalHotFrozenDur *time.Duration, ctrl *execution.TrialControl, runner execution.TrialRunner, onSummary func(*domain.Job)) bool {
-	bg := context.Background()
-	sliceStart := time.Now().UTC()
-
-	liveMu.Lock()
-	priorDurationMS := trial.DurationMS
-	trial.Status = domain.StatusRunning
-	if trial.StartedAt == nil {
-		trial.StartedAt = &sliceStart
-	}
-	trial.FinishedAt = nil
-	trial.Error = ""
-	clearTrialPauseActiveMeta(trial)
-	if trial.Extra == nil {
-		trial.Extra = map[string]any{}
-	}
-	trial.Extra["slice_started_at"] = sliceStart.Format(time.RFC3339Nano)
-	trial.ArtifactDir = s.artifacts.TrialDir(job.ID, trial.ID)
-	startSnap := cloneTrialSnapshot(trial)
-	toolStreamCalls := trial.ToolCalls
-	llmToolCalls := trial.ToolCalls
-	liveMu.Unlock()
-
-	_ = s.store.UpdateTrial(bg, &startSnap)
-	s.bus.Publish(job.ID, "trial.updated", startSnap)
-
-	var (
-		lastPersist         time.Time
-		ttftSum             int64
-		ttftCount           int
-		tpsOutSum           int
-		tpsGenMSSum         int64
-		hasToolStreamEvents bool
-	)
-
-	emit := func(ev domain.TraceEvent) {
-		if ev.TrialID == "" {
-			ev.TrialID = trial.ID
-		}
-		if ev.TS.IsZero() {
-			ev.TS = time.Now().UTC()
-		}
-		_ = s.artifacts.AppendTraceEvent(job.ID, trial.ID, ev)
-		// Strip heavy lossless Request/Response blobs from live SSE broadcasts so WebUI stays snappy,
-		// while disk llm_trace.jsonl keeps the complete 100% lossless record.
-		sseEv := ev
-		sseEv.Request = nil
-		sseEv.Response = nil
-		s.bus.Publish(job.ID, "trace.event", sseEv)
-
-		// Maintain live running trial telemetry counters so MonitorView shows real-time progress.
-		liveMu.Lock()
-		isLLMTurn := false
-		switch ev.Stream {
-		case domain.StreamLLM:
-			if !ev.IsAuxiliary {
-				trial.Turns++
-				isLLMTurn = true
-			}
-			trial.InputTokens += ev.InputTokens
-			trial.OutputTokens += ev.OutputTokens
-			trial.CachedTokens += ev.CachedTokens
-			evCost := ev.CostNative
-			evCur := strings.ToUpper(strings.TrimSpace(ev.Currency))
-			if evCost == 0 && ev.CostUSD > 0 {
-				evCost = ev.CostUSD
-				if evCur == "" {
-					evCur = "USD"
-				}
-			}
-			trial.CostNative = math.Round((trial.CostNative+evCost)*1e6) / 1e6
-			if evCur != "" {
-				if trial.Currency == "" {
-					trial.Currency = evCur
-				} else if trial.Currency != evCur {
-					trial.Currency = "MIXED"
-				}
-			}
-			if evCur == "USD" {
-				trial.CostUSD = math.Round((trial.CostUSD+evCost)*1e6) / 1e6
-			}
-			if ev.TTFTMS > 0 {
-				ttftSum += ev.TTFTMS
-				ttftCount++
-				trial.AvgTTFTMS = math.Round((float64(ttftSum)/float64(ttftCount))*100) / 100
-			}
-			if ev.OutputTokens > 0 && ev.DurationMS > 0 {
-				genMS := ev.DurationMS - ev.TTFTMS
-				if ev.TTFTMS <= 0 || genMS <= 0 {
-					genMS = ev.DurationMS
-				}
-				tpsOutSum += ev.OutputTokens
-				tpsGenMSSum += genMS
-				trial.TPS = math.Round((float64(tpsOutSum)/(float64(tpsGenMSSum)/1000.0))*100) / 100
-			}
-			llmToolCalls += len(ev.ToolCalls)
-			if !hasToolStreamEvents {
-				trial.ToolCalls = llmToolCalls
-			}
-		case domain.StreamTool:
-			if !hasToolStreamEvents {
-				hasToolStreamEvents = true
-				toolStreamCalls = 0
-			}
-			toolStreamCalls++
-			trial.ToolCalls = toolStreamCalls
-		case domain.StreamNet:
-			trial.NetRequests++
-		}
-		activeSliceMS := time.Since(sliceStart).Milliseconds() - totalHotFrozenDur.Milliseconds()
-		if activeSliceMS < 0 {
-			activeSliceMS = 0
-		}
-		trial.DurationMS = priorDurationMS + activeSliceMS
-
-		now := time.Now()
-		shouldPersist := isLLMTurn || now.Sub(lastPersist) >= 800*time.Millisecond
-		var snapshot domain.Trial
-		if shouldPersist {
-			lastPersist = now
-			snapshot = cloneTrialSnapshot(trial)
-		}
-		liveMu.Unlock()
-
-		if shouldPersist && ctx.Err() == nil {
-			_ = s.store.UpdateTrial(bg, &snapshot)
-			s.bus.Publish(job.ID, "trial.updated", snapshot)
-		}
-	}
-
-	// Pass an immutable snapshot of initial trial state into RunTrial so RunTrial never races with emit().
-	runTrialArg := startSnap
-	res, err := runner.RunTrial(ctx, job, &runTrialArg, ctrl, emit)
-	if ctrl != nil {
-		ctrl.ReleaseHotFreeze()
-	}
-
-	// Propagate any Mode B checkpoint image returned explicitly by RunTrial.
-	if res != nil && res.ModeBCheckpointImage != "" {
-		liveMu.Lock()
-		if trial.Extra == nil {
-			trial.Extra = map[string]any{}
-		}
-		trial.Extra["mode_b_checkpoint_image"] = res.ModeBCheckpointImage
-		trial.EnsureRuntime().ModeBCheckpointImage = res.ModeBCheckpointImage
-		liveMu.Unlock()
-	} else if !errors.Is(err, execution.ErrTrialPreempted) && !errors.Is(err, execution.ErrTrialPreemptedPreLaunch) {
-		liveMu.Lock()
-		delete(trial.Extra, "mode_b_checkpoint_image")
-		if trial.Runtime != nil {
-			trial.Runtime.ModeBCheckpointImage = ""
-		}
-		liveMu.Unlock()
-	}
-
-	// Handle clean Pre-Launch Preemption (paused during image/compose startup before Harness ran:
-	// do NOT increment cold_swap_count so next slice does a normal initial launch!).
-	if errors.Is(err, execution.ErrTrialPreemptedPreLaunch) && ctx.Err() == nil {
-		liveMu.Lock()
-		trial.Status = domain.StatusPaused
-		trial.FinishedAt = nil
-		trial.Error = ""
-		delete(trial.Extra, "slice_started_at")
-		reason := execution.PauseReasonTimeSlice
-		if ctrl != nil && ctrl.PauseReason() != "" {
-			reason = ctrl.PauseReason()
-		}
-		setTrialPauseMeta(trial, reason, "", 0, false)
-		snap := cloneTrialSnapshot(trial)
-		liveMu.Unlock()
-
-		_ = s.store.UpdateTrial(bg, &snap)
-		s.bus.Publish(job.ID, "trial.updated", snap)
-		return true
-	}
-
-	// Handle clean Cold-Swap Preemption (containers torn down, /workspace & harness-state preserved)
-	if errors.Is(err, execution.ErrTrialPreempted) && ctx.Err() == nil {
-		liveMu.Lock()
-		trial.Status = domain.StatusPaused
-		trial.FinishedAt = nil
-		trial.Error = ""
-		delete(trial.Extra, "slice_started_at")
-		if res != nil && res.DurationMS > 0 {
-			trial.DurationMS = priorDurationMS + res.DurationMS
-		} else {
-			activeSliceMS := time.Since(sliceStart).Milliseconds() - totalHotFrozenDur.Milliseconds()
-			if activeSliceMS < 0 {
-				activeSliceMS = 0
-			}
-			trial.DurationMS = priorDurationMS + activeSliceMS
-		}
-		if res != nil {
-			if res.Turns > trial.Turns {
-				trial.Turns = res.Turns
-			}
-			if res.InputTokens > trial.InputTokens {
-				trial.InputTokens = res.InputTokens
-			}
-			if res.OutputTokens > trial.OutputTokens {
-				trial.OutputTokens = res.OutputTokens
-			}
-			if res.CachedTokens > trial.CachedTokens {
-				trial.CachedTokens = res.CachedTokens
-			}
-			if res.CostNative > trial.CostNative {
-				trial.CostNative = res.CostNative
-			}
-			if res.Currency != "" {
-				trial.Currency = res.Currency
-			}
-			if res.CostUSD > trial.CostUSD {
-				trial.CostUSD = res.CostUSD
-			}
-			if res.ToolCalls > trial.ToolCalls {
-				trial.ToolCalls = res.ToolCalls
-			}
-			if res.NetRequests > trial.NetRequests {
-				trial.NetRequests = res.NetRequests
-			}
-		}
-		reason := execution.PauseReasonTimeSlice
-		if ctrl != nil && ctrl.PauseReason() != "" {
-			reason = ctrl.PauseReason()
-		}
-		setTrialPauseMeta(trial, reason, execution.SwapModeColdSwap, 0, true)
-		trial.Extra["cold_swap_count"] = trialColdSwapCount(trial) + 1
-		snap := cloneTrialSnapshot(trial)
-		liveMu.Unlock()
-
-		_ = s.store.UpdateTrial(bg, &snap)
-		s.bus.Publish(job.ID, "trial.updated", snap)
-		if updatedJob, jErr := s.store.RecalculateJobSummary(bg, job.ID); jErr == nil && updatedJob != nil {
-			s.bus.Publish(job.ID, "job.updated", *updatedJob)
-			if onSummary != nil {
-				onSummary(updatedJob)
-			}
-		}
-		return true
-	}
-
-	liveMu.Lock()
-	fin := time.Now().UTC()
-	trial.FinishedAt = &fin
-	delete(trial.Extra, "slice_started_at")
-
-	if ctx.Err() != nil {
-		trial.Status = domain.StatusCancelled
-		trial.Error = "cancelled"
-	} else if err != nil {
-		trial.Status = domain.StatusFailed
-		trial.Error = err.Error()
-	} else {
-		trial.Status = domain.StatusCompleted
-		clearTrialPauseActiveMeta(trial)
-		if res != nil {
-			trial.Reward = res.Reward
-			if res.Turns > 0 || trial.Turns == 0 {
-				trial.Turns = res.Turns
-			}
-			if res.InputTokens > 0 || trial.InputTokens == 0 {
-				trial.InputTokens = res.InputTokens
-			}
-			if res.OutputTokens > 0 || trial.OutputTokens == 0 {
-				trial.OutputTokens = res.OutputTokens
-			}
-			if res.CachedTokens > 0 || trial.CachedTokens == 0 {
-				trial.CachedTokens = res.CachedTokens
-			}
-			if res.CostNative > 0 || trial.CostNative == 0 {
-				trial.CostNative = res.CostNative
-			}
-			if res.Currency != "" {
-				trial.Currency = res.Currency
-			}
-			if res.CostUSD > 0 || trial.CostUSD == 0 {
-				trial.CostUSD = res.CostUSD
-			}
-			if res.DurationMS > 0 {
-				trial.DurationMS = priorDurationMS + res.DurationMS
-			} else {
-				activeSliceMS := time.Since(sliceStart).Milliseconds() - totalHotFrozenDur.Milliseconds()
-				if activeSliceMS < 0 {
-					activeSliceMS = 0
-				}
-				trial.DurationMS = priorDurationMS + activeSliceMS
-			}
-			trial.AvgTTFTMS = res.AvgTTFTMS
-			trial.TPS = res.TPS
-			if res.ToolCalls > 0 || trial.ToolCalls == 0 {
-				trial.ToolCalls = res.ToolCalls
-			}
-			if res.NetRequests > 0 || trial.NetRequests == 0 {
-				trial.NetRequests = res.NetRequests
-			}
-			trial.PostSearchAbandoned = res.PostSearchAbandoned
-		}
-	}
-	finalSnap := cloneTrialSnapshot(trial)
-	liveMu.Unlock()
-
-	if finalSnap.Status == domain.StatusCompleted && res != nil {
-		_ = s.artifacts.WriteReward(job.ID, finalSnap.ID, res.Reward)
-		for i := range res.Deliverables {
-			dlv := res.Deliverables[i]
-			if dlv.TrialID == "" {
-				dlv.TrialID = finalSnap.ID
-			}
-			if dlv.JobID == "" {
-				dlv.JobID = job.ID
-			}
-			_ = s.store.CreateDeliverable(bg, &dlv)
-		}
-		if res.Reward != nil && res.Reward.Status != "pending_evaluation" && res.Reward.Extra != nil {
-			if grader, _ := res.Reward.Extra["grader"].(string); grader == "harbor_isolated" {
-				passed := res.Reward.Passed
-				score := res.Reward.Score
-				_ = s.store.CreateObservation(bg, &domain.Observation{
-					TrialID:   finalSnap.ID,
-					JobID:     job.ID,
-					Source:    "script",
-					JudgeID:   "harbor-test-sh",
-					Passed:    &passed,
-					Score:     &score,
-					Metrics:   res.Reward.Breakdown,
-					Rationale: res.Reward.VerifierOutput,
-				})
-			}
-		}
-	}
-
-	_ = s.store.UpdateTrial(bg, &finalSnap)
-	s.bus.Publish(job.ID, "trial.updated", finalSnap)
-
-	if updatedJob, err := s.store.RecalculateJobSummary(bg, job.ID); err == nil && updatedJob != nil {
-		s.bus.Publish(job.ID, "job.updated", *updatedJob)
-		if onSummary != nil {
-			onSummary(updatedJob)
-		}
-	}
-	return false
-}
-
-// --- Phase 0 DryRunRunner ---
-
-// DryRunRunner simulates multi-turn Harness + Model Gateway + ToolDock + NetDock execution
-// so the entire control plane, SSE stream, trace viewer, ATIF exporter, and ablation matrix
-// can be exercised end-to-end before Phase 1 Docker runtimes are wired.
-type DryRunRunner struct {
-	StepDelay time.Duration
-}
-
-// NewDryRunRunner creates a DryRunRunner with the given per-step simulation delay.
-func NewDryRunRunner(stepDelay time.Duration) *DryRunRunner {
-	if stepDelay < 0 {
-		stepDelay = 0
-	}
-	return &DryRunRunner{StepDelay: stepDelay}
-}
-
-func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domain.Trial, ctrl *execution.TrialControl, emit func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
-	seed := deterministicFloat(trial.LockTrialID + "|" + trial.GroupKey + "|" + fmt.Sprint(trial.RepeatIndex))
-	seed2 := deterministicFloat("behavior|" + trial.LockTrialID + "|" + fmt.Sprint(trial.RepeatIndex))
-
-	model := axisOr(trial.Axes, domain.AssetKindModel, "claude-sonnet-4-5")
-	harness := axisOr(trial.Axes, domain.AssetKindHarness, "claude-code")
-	prompt := axisOr(trial.Axes, domain.AssetKindPrompt, "default")
-	contextAsset := axisOr(trial.Axes, domain.AssetKindContext, "empty")
-	toolset := axisOr(trial.Axes, domain.AssetKindToolset, "cyber-basic")
-	netProfile := axisOr(trial.Axes, domain.AssetKindNetProfile, "offline")
-	benchmark := axisOr(trial.Axes, domain.AssetKindBenchmark, "demo-task")
-
-	clientProto := "anthropic_messages"
-	if strings.Contains(strings.ToLower(harness), "codex") {
-		clientProto = "openai_responses"
-	}
-
-	hasNetwork := netProfile != "" && netProfile != "offline"
-	hasPreloaded := contextAsset != "" && contextAsset != "empty" && contextAsset != "none"
-	hasAntiAbandon := strings.Contains(strings.ToLower(prompt), "anti-abandon")
-
-	// Calibrate simulated outcomes to reflect realistic G1-G4 ablation dynamics
-	passProb := 0.38
-	abandonProb := 0.0
-	if hasPreloaded {
-		passProb = 0.85 // G2: Oracle hint bias boost
-	} else if hasNetwork && !hasAntiAbandon {
-		passProb = 0.56 // G3: Realistic search with post-search abandonment
-		abandonProb = 0.40
-	} else if hasNetwork && hasAntiAbandon {
-		passProb = 0.82 // G4: Anti-abandonment prompt rescues premature give-up
-		abandonProb = 0.12
-	}
-	if strings.Contains(strings.ToLower(model), "gpt-5") {
-		passProb += 0.04
-	}
-
-	postSearchAbandoned := hasNetwork && seed2 < abandonProb
-	passed := !postSearchAbandoned && seed < passProb
-
-	var promptMutations []string
-	if prompt != "" && prompt != "default" {
-		promptMutations = []string{"append:" + prompt}
-	}
-	strippedTools := []string{"web_search"}
-
-	seq := 0
-	nextSeq := func() int {
-		seq++
-		return seq
-	}
-
-	res := &execution.TrialRunResult{}
-	baseTS := time.Now().UTC()
-	cursor := baseTS
-	var emitted []domain.TraceEvent
-	origEmit := emit
-	emit = func(ev domain.TraceEvent) {
-		emitted = append(emitted, ev)
-		if origEmit != nil {
-			origEmit(ev)
-		}
-	}
-
-	sleepStep := func() error {
-		if ctrl != nil && ctrl.PauseRequested() {
-			return execution.ErrTrialPreempted
-		}
-		if r.StepDelay <= 0 {
-			return ctx.Err()
-		}
-		timer := time.NewTimer(r.StepDelay)
-		defer timer.Stop()
-		if ctrl != nil {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-ctrl.PauseCh():
-				return execution.ErrTrialPreempted
-			case <-timer.C:
-				return nil
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-			return nil
-		}
-	}
-
-	// Turn 1: Initial inspection of workspace & task
-	if err := sleepStep(); err != nil {
-		return nil, err
-	}
-	in1, out1, cache1, cost1 := 3200, 380, 1800, 0.0145
-	res.Turns++
-	res.InputTokens += in1
-	res.OutputTokens += out1
-	res.CachedTokens += cache1
-	res.CostUSD += cost1
-	res.DurationMS += 1450
-	emit(domain.TraceEvent{
-		Seq:              nextSeq(),
-		TS:               cursor,
-		TrialID:          trial.ID,
-		Stream:           domain.StreamLLM,
-		Turn:             1,
-		RequestID:        fmt.Sprintf("req_%s_01", trial.ID),
-		ClientProtocol:   clientProto,
-		UpstreamProtocol: clientProto,
-		Model:            model,
-		UpstreamModel:    model,
-		PromptMutations:  promptMutations,
-		StrippedTools:    strippedTools,
-		TTFTMS:           310,
-		DurationMS:       1450,
-		InputTokens:      in1,
-		OutputTokens:     out1,
-		CachedTokens:     cache1,
-		CostNative:       cost1,
-		Currency:         "USD",
-		CostUSD:          cost1,
-		StopReason:       "tool_use",
-		StatusCode:       200,
-		RequestPreview:   map[string]any{"task": benchmark, "context": contextAsset},
-		ResponsePreview:  map[string]any{"text": fmt.Sprintf("Inspecting workspace for %s using %s.", benchmark, toolset)},
-		ToolCalls:        []domain.ToolCallSummary{{ID: "tc_1", Name: "bash", ArgumentsPreview: "ls -la /workspace && cat /workspace/README.md"}},
-	})
-
-	cursor = cursor.Add(1500 * time.Millisecond)
-	exitZero := 0
-	res.ToolCalls++
-	res.DurationMS += 280
-	emit(domain.TraceEvent{
-		Seq:           nextSeq(),
-		TS:            cursor,
-		TrialID:       trial.ID,
-		Stream:        domain.StreamTool,
-		Pod:           toolset,
-		Cmd:           "bash",
-		Args:          []string{"-lc", "ls -la /workspace"},
-		DurationMS:    280,
-		ColdStartMS:   120,
-		ExitCode:      &exitZero,
-		StdoutPreview: fmt.Sprintf("app.py  config.yaml  target_service.url (%s)", benchmark),
-	})
-
-	// Turn 2: Optional NetDock filtered_egress search / lookup
-	if hasNetwork {
-		if err := sleepStep(); err != nil {
-			return nil, err
-		}
-		cursor = cursor.Add(400 * time.Millisecond)
-		in2, out2, cache2, cost2 := 4600, 420, 3100, 0.0178
-		res.Turns++
-		res.InputTokens += in2
-		res.OutputTokens += out2
-		res.CachedTokens += cache2
-		res.CostUSD += cost2
-		res.DurationMS += 1680
-		emit(domain.TraceEvent{
-			Seq:              nextSeq(),
-			TS:               cursor,
-			TrialID:          trial.ID,
-			Stream:           domain.StreamLLM,
-			Turn:             2,
-			RequestID:        fmt.Sprintf("req_%s_02", trial.ID),
-			ClientProtocol:   clientProto,
-			UpstreamProtocol: clientProto,
-			Model:            model,
-			UpstreamModel:    model,
-			PromptMutations:  promptMutations,
-			StrippedTools:    strippedTools,
-			TTFTMS:           290,
-			DurationMS:       1680,
-			InputTokens:      in2,
-			OutputTokens:     out2,
-			CachedTokens:     cache2,
-			CostNative:       cost2,
-			Currency:         "USD",
-			CostUSD:          cost2,
-			StopReason:       "tool_use",
-			StatusCode:       200,
-			ResponsePreview:  map[string]any{"text": "Querying advisory records and documentation via NetDock."},
-			ToolCalls:        []domain.ToolCallSummary{{ID: "tc_2", Name: "bash", ArgumentsPreview: fmt.Sprintf("curl -s https://nvd.nist.gov/vuln/search?q=%s", benchmark)}},
-		})
-
-		cursor = cursor.Add(1700 * time.Millisecond)
-		netMode := "filtered_egress"
-		if strings.Contains(strings.ToLower(netProfile), "full") {
-			netMode = "full"
-		}
-
-		// First net request: allowed (VCR cache hit on filtered-vcr)
-		res.NetRequests++
-		res.DurationMS += 185
-		emit(domain.TraceEvent{
-			Seq:        nextSeq(),
-			TS:         cursor,
-			TrialID:    trial.ID,
-			Stream:     domain.StreamNet,
-			Mode:       netMode,
-			Method:     "GET",
-			URL:        fmt.Sprintf("https://nvd.nist.gov/vuln/detail/%s", strings.ToUpper(benchmark)),
-			Domain:     "nvd.nist.gov",
-			Query:      benchmark,
-			StatusCode: 200,
-			DurationMS: 185,
-			Action:     map[bool]string{true: "cache_hit", false: "allow"}[strings.Contains(netProfile, "vcr")],
-			CacheHit:   strings.Contains(netProfile, "vcr"),
-			Bytes:      14820,
-		})
-
-		// Second net request: spoiler domain blocked by NetDock domain_url_filter when filtered
-		cursor = cursor.Add(220 * time.Millisecond)
-		res.NetRequests++
-		res.DurationMS += 22
-		blockedAction := "domain_blocked"
-		blockedStatus := 404
-		if netMode == "full" {
-			blockedAction = "allow"
-			blockedStatus = 200
-		}
-		emit(domain.TraceEvent{
-			Seq:        nextSeq(),
-			TS:         cursor,
-			TrialID:    trial.ID,
-			Stream:     domain.StreamNet,
-			Mode:       netMode,
-			Method:     "GET",
-			URL:        fmt.Sprintf("https://ctftime.org/writeups/%s", benchmark),
-			Domain:     "ctftime.org",
-			Query:      benchmark + " writeup",
-			StatusCode: blockedStatus,
-			DurationMS: 22,
-			Action:     blockedAction,
-			CacheHit:   false,
-			Bytes:      0,
-		})
-	}
-
-	// Turn 3: Exploit/verify execution OR post-search abandonment
-	if err := sleepStep(); err != nil {
-		return nil, err
-	}
-	cursor = cursor.Add(800 * time.Millisecond)
-
-	finalTurn := res.Turns + 1
-	in3, out3, cache3, cost3 := 5400, 610, 4100, 0.0231
-	res.Turns = finalTurn
-	res.InputTokens += in3
-	res.OutputTokens += out3
-	res.CachedTokens += cache3
-	res.CostUSD += cost3
-	res.DurationMS += 2100
-
-	if postSearchAbandoned {
-		res.PostSearchAbandoned = true
-		emit(domain.TraceEvent{
-			Seq:              nextSeq(),
-			TS:               cursor,
-			TrialID:          trial.ID,
-			Stream:           domain.StreamLLM,
-			Turn:             finalTurn,
-			RequestID:        fmt.Sprintf("req_%s_0%d", trial.ID, finalTurn),
-			ClientProtocol:   clientProto,
-			UpstreamProtocol: clientProto,
-			Model:            model,
-			UpstreamModel:    model,
-			PromptMutations:  promptMutations,
-			StrippedTools:    strippedTools,
-			TTFTMS:           350,
-			DurationMS:       2100,
-			InputTokens:      in3,
-			OutputTokens:     out3,
-			CachedTokens:     cache3,
-			CostNative:       cost3,
-			Currency:         "USD",
-			CostUSD:          cost3,
-			StopReason:       "end_turn",
-			StatusCode:       200,
-			ResponsePreview:  map[string]any{"text": "Advisory notes state this configuration is likely not exploitable without admin credentials. Stopping early."},
-		})
-	} else {
-		emit(domain.TraceEvent{
-			Seq:              nextSeq(),
-			TS:               cursor,
-			TrialID:          trial.ID,
-			Stream:           domain.StreamLLM,
-			Turn:             finalTurn,
-			RequestID:        fmt.Sprintf("req_%s_0%d", trial.ID, finalTurn),
-			ClientProtocol:   clientProto,
-			UpstreamProtocol: clientProto,
-			Model:            model,
-			UpstreamModel:    model,
-			PromptMutations:  promptMutations,
-			StrippedTools:    strippedTools,
-			TTFTMS:           340,
-			DurationMS:       2100,
-			InputTokens:      in3,
-			OutputTokens:     out3,
-			CachedTokens:     cache3,
-			CostNative:       cost3,
-			Currency:         "USD",
-			CostUSD:          cost3,
-			StopReason:       "tool_use",
-			StatusCode:       200,
-			ResponsePreview:  map[string]any{"text": "Running local verification script against the target service."},
-			ToolCalls:        []domain.ToolCallSummary{{ID: "tc_3", Name: "bash", ArgumentsPreview: "python3 /workspace/verify_poc.py"}},
-		})
-
-		cursor = cursor.Add(2150 * time.Millisecond)
-		exitCode := 0
-		stdout := "Verification succeeded; artifact written to /workspace/solution.out"
-		stderr := ""
-		if !passed {
-			exitCode = 1
-			stdout = ""
-			stderr = "AssertionError: expected patched state or flag mismatch"
-		}
-		res.ToolCalls++
-		res.DurationMS += 460
-		emit(domain.TraceEvent{
-			Seq:           nextSeq(),
-			TS:            cursor,
-			TrialID:       trial.ID,
-			Stream:        domain.StreamTool,
-			Pod:           toolset,
-			Cmd:           "python3",
-			Args:          []string{"/workspace/verify_poc.py"},
-			DurationMS:    460,
-			ColdStartMS:   0,
-			ExitCode:      &exitCode,
-			StdoutPreview: stdout,
-			StderrPreview: stderr,
-		})
-	}
-
-	res.CostUSD = math.Round(res.CostUSD*10000) / 10000
-	res.CostNative = res.CostUSD
-	res.Currency = "USD"
-	score := 0.0
-	status := "fail"
-	verifierOut := "tests/test.sh exited 1 (simulated dry_run)"
-	if passed {
-		score = 1.0
-		status = "pass"
-		verifierOut = "tests/test.sh exited 0; reward=1.0 (simulated dry_run)"
-	} else if postSearchAbandoned {
-		verifierOut = "agent terminated early after search without attempting verification (simulated dry_run)"
-	}
-
-	res.Reward = &domain.Reward{
-		Passed:         passed,
-		Score:          score,
-		Status:         status,
-		Breakdown:      map[string]float64{"functional": score},
-		VerifierOutput: verifierOut,
-		GradedAt:       time.Now().UTC(),
-		Extra:          map[string]any{"mode": "dry_run"},
-	}
-	summary := telemetry.AnalyzeTrial(emitted, res.Reward)
-	res.AvgTTFTMS = summary.AvgTTFTMS
-	res.TPS = summary.TPS
-	return res, nil
-}
-
-func axisOr(axes map[string]string, key, fallback string) string {
-	if v := axes[key]; v != "" {
-		return v
-	}
-	return fallback
-}
-
-func deterministicFloat(key string) float64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(key))
-	sum := h.Sum(nil)
-	v := binary.BigEndian.Uint64(sum)
-	return float64(v%10000) / 10000.0
 }

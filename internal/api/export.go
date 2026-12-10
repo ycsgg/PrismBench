@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prismbench/prismbench/internal/analytics"
 	"github.com/prismbench/prismbench/internal/domain"
 )
 
@@ -55,14 +56,6 @@ func (s *Server) collectJobExportBundle(ctx context.Context, jobID string) (*job
 			manifest = m
 		}
 	}
-	ablation, err := s.store.ComputeAblation(ctx, jobID, nil)
-	if err != nil {
-		return nil, http.StatusInternalServerError, fmt.Errorf("compute ablation: %w", err)
-	}
-	leaderboard, err := s.store.ComputeArenaLeaderboard(ctx, jobID)
-	if err != nil {
-		return nil, http.StatusInternalServerError, fmt.Errorf("compute arena leaderboard: %w", err)
-	}
 	observations, err := s.store.ListObservationsByJob(ctx, jobID)
 	if err != nil {
 		return nil, http.StatusInternalServerError, fmt.Errorf("list observations: %w", err)
@@ -75,6 +68,8 @@ func (s *Server) collectJobExportBundle(ctx context.Context, jobID string) (*job
 	if err != nil {
 		return nil, http.StatusInternalServerError, fmt.Errorf("list deliverables: %w", err)
 	}
+	ablation := analytics.ComputeAblation(job, trials, comparisons, nil)
+	leaderboard := analytics.ComputeArenaLeaderboard(jobID, trials, comparisons)
 
 	return &jobExportBundle{
 		Job:          job,

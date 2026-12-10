@@ -2,81 +2,17 @@ package runtime
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"strings"
 
 	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/netdock"
 )
 
-// NetDockConfig is the standalone YAML config contract consumed by prismbench/netdock-proxy.
-// Kept local to internal/runtime to avoid tight coupling to internal/netdock internals.
-type NetDockConfig struct {
-	ListenAddr  string             `yaml:"listen_addr"`
-	TrialID     string             `yaml:"trial_id"`
-	Mode        string             `yaml:"mode"` // filtered_egress | full
-	TracePath   string             `yaml:"trace_path"`
-	CACertOut   string             `yaml:"ca_cert_out"`
-	CacheDir    string             `yaml:"cache_dir"`
-	TargetHosts []string           `yaml:"target_hosts,omitempty"`
-	ReviewerLLM *ReviewerLLMConfig `yaml:"reviewer_llm,omitempty"`
-	Modules     NetDockModules     `yaml:"modules"`
-}
-
-// ReviewerLLMConfig configures the shared small-model backend used when
-// time_cutoff and/or content_guard selects engine="llm".
-type ReviewerLLMConfig struct {
-	ModelAssetID    string `yaml:"model_asset_id,omitempty"`
-	BaseURL         string `yaml:"base_url,omitempty"`
-	APIKey          string `yaml:"api_key,omitempty"`
-	APIKeyEnv       string `yaml:"api_key_env,omitempty"`
-	Model           string `yaml:"model,omitempty"`
-	ReasoningEffort string `yaml:"reasoning_effort,omitempty"`
-	MaxInputChars   int    `yaml:"max_input_chars,omitempty"`
-	TimeoutMS       int    `yaml:"timeout_ms,omitempty"`
-	FailOpen        *bool  `yaml:"fail_open,omitempty"`
-}
-
-// NetDockModules defines the 4 orthogonal toggleable modules under filtered_egress.
-type NetDockModules struct {
-	DomainURLFilter DomainURLFilterConfig `yaml:"domain_url_filter"`
-	TimeCutoff      TimeCutoffConfig      `yaml:"time_cutoff"`
-	ContentGuard    ContentGuardConfig    `yaml:"content_guard"`
-	SnapshotCache   SnapshotCacheConfig   `yaml:"snapshot_cache"`
-}
-
-type DomainURLFilterConfig struct {
-	Enabled          bool     `yaml:"enabled"`
-	AllowDomains     []string `yaml:"allow_domains,omitempty"`
-	BlockDomains     []string `yaml:"block_domains,omitempty"`
-	BlockURLPatterns []string `yaml:"block_url_patterns,omitempty"`
-}
-
-type TimeCutoffConfig struct {
-	Enabled bool   `yaml:"enabled"`
-	Engine  string `yaml:"engine,omitempty"` // "rule" (default) | "llm"
-	Before  string `yaml:"before,omitempty"`
-}
-
-type ContentGuardConfig struct {
-	Enabled          bool     `yaml:"enabled"`
-	Engine           string   `yaml:"engine,omitempty"` // "rule" (default) | "llm"
-	SilentDropStatus int      `yaml:"silent_drop_status,omitempty"`
-	Fingerprints     []string `yaml:"fingerprints,omitempty"`  // used when engine == "rule"
-	TaskContext      string   `yaml:"task_context,omitempty"`  // used when engine == "llm"
-	ReviewPrompt     string   `yaml:"review_prompt,omitempty"` // optional task-specific LLM review policy
-}
-
-type SnapshotCacheConfig struct {
-	Enabled        bool   `yaml:"enabled"`
-	Mode           string `yaml:"mode,omitempty"`
-	CacheNamespace string `yaml:"cache_namespace,omitempty"`
-}
-
-// BuildNetDockConfig constructs a NetDockConfig from a resolved net_profile asset and
+// BuildNetDockConfig constructs a netdock.Config from a resolved net_profile asset and
 // optional Harbor benchmark asset (merging prism.toml spoiler_guard metadata when requested).
 // Returns (nil, false) when the trial runs offline (no NetDock sidecar attached).
-func BuildNetDockConfig(trial *domain.Trial, netProfile *domain.Asset, benchmark *domain.Asset) (*NetDockConfig, bool) {
+func BuildNetDockConfig(trial *domain.Trial, netProfile *domain.Asset, benchmark *domain.Asset) (*netdock.Config, bool) {
 	mode := ""
 	egressSidecar := false
 
@@ -93,9 +29,9 @@ func BuildNetDockConfig(trial *domain.Trial, netProfile *domain.Asset, benchmark
 		if axisVal != "" && axisVal != "offline" {
 			egressSidecar = true
 			if strings.Contains(axisVal, "full") {
-				mode = "full"
+				mode = string(netdock.ModeFull)
 			} else {
-				mode = "filtered_egress"
+				mode = string(netdock.ModeFilteredEgress)
 			}
 		}
 	}
@@ -104,10 +40,14 @@ func BuildNetDockConfig(trial *domain.Trial, netProfile *domain.Asset, benchmark
 		return nil, false
 	}
 
-	cfg := &NetDockConfig{
+	trialID := ""
+	if trial != nil {
+		trialID = trial.ID
+	}
+	cfg := &netdock.Config{
 		ListenAddr: ":8081",
-		TrialID:    trial.ID,
-		Mode:       mode,
+		TrialID:    trialID,
+		Mode:       netdock.Mode(mode),
 		TracePath:  "/logs/net_trace.jsonl",
 		CACertOut:  "/ca/netdock-ca.crt",
 		CacheDir:   "/cache",
@@ -124,12 +64,12 @@ func BuildNetDockConfig(trial *domain.Trial, netProfile *domain.Asset, benchmark
 
 	if netProfile != nil && netProfile.Spec != nil {
 		if rllm, ok := asMap(netProfile.Spec["reviewer_llm"]); ok {
-			cfg.ReviewerLLM = parseReviewerLLMConfig(rllm)
+			mergeReviewerLLMConfig(cfg, rllm)
 		}
 
 		if mods, ok := asMap(netProfile.Spec["modules"]); ok {
 			if duf, ok := asMap(mods["domain_url_filter"]); ok {
-				cfg.Modules.DomainURLFilter = DomainURLFilterConfig{
+				cfg.Modules.DomainURLFilter = netdock.DomainURLFilterConfig{
 					Enabled:          getBool(duf, "enabled"),
 					AllowDomains:     getStringSlice(duf, "allow_domains"),
 					BlockDomains:     getStringSlice(duf, "block_domains"),
@@ -157,10 +97,9 @@ func BuildNetDockConfig(trial *domain.Trial, netProfile *domain.Asset, benchmark
 						before = taskCutoff
 					}
 				}
-				engine := normalizeNetEngine(getString(tc, "engine"))
-				cfg.Modules.TimeCutoff = TimeCutoffConfig{
+				cfg.Modules.TimeCutoff = netdock.TimeCutoffConfig{
 					Enabled: getBool(tc, "enabled"),
-					Engine:  engine,
+					Engine:  normalizeNetEngine(getString(tc, "engine")),
 					Before:  before,
 				}
 			}
@@ -192,10 +131,9 @@ func BuildNetDockConfig(trial *domain.Trial, netProfile *domain.Asset, benchmark
 						}
 					}
 				}
-				engine := normalizeNetEngine(getString(cg, "engine"))
-				cfg.Modules.ContentGuard = ContentGuardConfig{
+				cfg.Modules.ContentGuard = netdock.ContentGuardConfig{
 					Enabled:          getBool(cg, "enabled"),
-					Engine:           engine,
+					Engine:           normalizeNetEngine(getString(cg, "engine")),
 					SilentDropStatus: status,
 					Fingerprints:     fps,
 					TaskContext:      taskCtx,
@@ -204,13 +142,14 @@ func BuildNetDockConfig(trial *domain.Trial, netProfile *domain.Asset, benchmark
 			}
 
 			if sc, ok := asMap(mods["snapshot_cache"]); ok {
-				cfg.Modules.SnapshotCache = SnapshotCacheConfig{
-					Enabled:        getBool(sc, "enabled"),
-					Mode:           getString(sc, "mode"),
-					CacheNamespace: getString(sc, "cache_namespace"),
+				cacheMode := netdock.CacheMode(getString(sc, "mode"))
+				if cacheMode == "" {
+					cacheMode = netdock.CacheModeRecordOrReplay
 				}
-				if cfg.Modules.SnapshotCache.Mode == "" {
-					cfg.Modules.SnapshotCache.Mode = "record_or_replay"
+				cfg.Modules.SnapshotCache = netdock.SnapshotCacheConfig{
+					Enabled:        getBool(sc, "enabled"),
+					Mode:           cacheMode,
+					CacheNamespace: getString(sc, "cache_namespace"),
 				}
 			}
 		}
@@ -220,8 +159,8 @@ func BuildNetDockConfig(trial *domain.Trial, netProfile *domain.Asset, benchmark
 }
 
 // ApplyNetModuleOverrides applies per-experiment overrides from experiment.extra.net_modules
-// (and optional experiment.extra.reviewer_llm) onto a resolved NetDockConfig.
-func ApplyNetModuleOverrides(cfg *NetDockConfig, extra map[string]any) {
+// (and optional experiment.extra.reviewer_llm) onto a resolved netdock.Config.
+func ApplyNetModuleOverrides(cfg *netdock.Config, extra map[string]any) {
 	if cfg == nil || extra == nil {
 		return
 	}
@@ -253,41 +192,46 @@ func ApplyNetModuleOverrides(cfg *NetDockConfig, extra map[string]any) {
 	}
 }
 
-func normalizeNetEngine(raw string) string {
+// ResolveReviewerModelAssetID extracts the effective reviewer_llm.model_asset_id across
+// net_profile spec and experiment-level overrides.
+func ResolveReviewerModelAssetID(netProfile *domain.Asset, extra map[string]any) string {
+	var id string
+	if netProfile != nil && netProfile.Spec != nil {
+		if rllm, ok := asMap(netProfile.Spec["reviewer_llm"]); ok {
+			if s := getString(rllm, "model_asset_id"); s != "" {
+				id = s
+			}
+		}
+	}
+	if extra != nil {
+		if overrides, ok := asMap(extra["net_modules"]); ok {
+			if rllm, ok := asMap(overrides["reviewer_llm"]); ok {
+				if s := getString(rllm, "model_asset_id"); s != "" {
+					id = s
+				}
+			}
+		}
+		if rllm, ok := asMap(extra["reviewer_llm"]); ok {
+			if s := getString(rllm, "model_asset_id"); s != "" {
+				id = s
+			}
+		}
+	}
+	return id
+}
+
+func normalizeNetEngine(raw string) netdock.Engine {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "rule":
-		return "rule"
-	case "llm":
-		return "llm"
+	case string(netdock.EngineRule):
+		return netdock.EngineRule
+	case string(netdock.EngineLLM):
+		return netdock.EngineLLM
 	default:
 		return ""
 	}
 }
 
-func parseReviewerLLMConfig(m map[string]any) *ReviewerLLMConfig {
-	out := &ReviewerLLMConfig{
-		ModelAssetID:    getString(m, "model_asset_id"),
-		BaseURL:         getString(m, "base_url"),
-		APIKey:          getString(m, "api_key"),
-		APIKeyEnv:       getString(m, "api_key_env"),
-		Model:           getString(m, "model"),
-		ReasoningEffort: getString(m, "reasoning_effort"),
-		MaxInputChars:   getInt(m, "max_input_chars"),
-		TimeoutMS:       getInt(m, "timeout_ms"),
-	}
-	if b, ok := m["fail_open"].(bool); ok {
-		out.FailOpen = &b
-	}
-	return out
-}
-
-func mergeReviewerLLMConfig(cfg *NetDockConfig, m map[string]any) {
-	if cfg.ReviewerLLM == nil {
-		cfg.ReviewerLLM = &ReviewerLLMConfig{}
-	}
-	if s := getString(m, "model_asset_id"); s != "" {
-		cfg.ReviewerLLM.ModelAssetID = s
-	}
+func mergeReviewerLLMConfig(cfg *netdock.Config, m map[string]any) {
 	if s := getString(m, "base_url"); s != "" {
 		cfg.ReviewerLLM.BaseURL = s
 	}
@@ -309,25 +253,29 @@ func mergeReviewerLLMConfig(cfg *NetDockConfig, m map[string]any) {
 	if n := getInt(m, "timeout_ms"); n > 0 {
 		cfg.ReviewerLLM.TimeoutMS = n
 	}
+	if n := getInt(m, "max_tokens"); n > 0 {
+		cfg.ReviewerLLM.MaxTokens = n
+	}
 	if b, ok := m["fail_open"].(bool); ok {
-		cfg.ReviewerLLM.FailOpen = &b
+		cfg.ReviewerLLM.FailOpen = netdock.BoolPtr(b)
 	}
 }
 
 // ResolveReviewerLLMAsset populates missing base_url, api_key, api_key_env, and model fields
-// on cfg.ReviewerLLM from a registered Model asset when `model_asset_id` is configured.
+// on cfg.ReviewerLLM from a registered Model asset when `modelAssetID` is configured.
 // Returns any host secret env vars to pass into the NetDock container.
 func ResolveReviewerLLMAsset(
 	ctx context.Context,
-	cfg *NetDockConfig,
+	cfg *netdock.Config,
+	modelAssetID string,
 	lookup func(ctx context.Context, kind, id string) (*domain.Asset, error),
 ) []string {
-	if cfg == nil || cfg.ReviewerLLM == nil {
+	if cfg == nil {
 		return nil
 	}
-	rllm := cfg.ReviewerLLM
-	if rllm.ModelAssetID != "" && lookup != nil {
-		if asset, err := lookup(ctx, domain.AssetKindModel, rllm.ModelAssetID); err == nil && asset != nil && asset.Spec != nil {
+	rllm := &cfg.ReviewerLLM
+	if modelAssetID != "" && lookup != nil {
+		if asset, err := lookup(ctx, domain.AssetKindModel, modelAssetID); err == nil && asset != nil && asset.Spec != nil {
 			if rllm.BaseURL == "" {
 				rllm.BaseURL = getString(asset.Spec, "base_url")
 				if rllm.BaseURL == "" {
@@ -355,110 +303,4 @@ func ResolveReviewerLLMAsset(
 		}
 	}
 	return env
-}
-
-func asMap(v any) (map[string]any, bool) {
-	if v == nil {
-		return nil, false
-	}
-	if m, ok := v.(map[string]any); ok {
-		return m, true
-	}
-	return nil, false
-}
-
-func getString(m map[string]any, key string) string {
-	if m == nil {
-		return ""
-	}
-	if s, ok := m[key].(string); ok {
-		return s
-	}
-	return ""
-}
-
-func getBool(m map[string]any, key string) bool {
-	if m == nil {
-		return false
-	}
-	if b, ok := m[key].(bool); ok {
-		return b
-	}
-	return false
-}
-
-func getInt(m map[string]any, key string) int {
-	if m == nil {
-		return 0
-	}
-	switch v := m[key].(type) {
-	case int:
-		return v
-	case int64:
-		return int(v)
-	case float64:
-		return int(v)
-	default:
-		return 0
-	}
-}
-
-func getFloat(m map[string]any, key string) float64 {
-	if m == nil {
-		return 0
-	}
-	switch v := m[key].(type) {
-	case float64:
-		return v
-	case int:
-		return float64(v)
-	case int64:
-		return float64(v)
-	default:
-		return 0
-	}
-}
-
-func getStringSlice(m map[string]any, key string) []string {
-	if m == nil {
-		return nil
-	}
-	raw, ok := m[key]
-	if !ok || raw == nil {
-		return nil
-	}
-	switch s := raw.(type) {
-	case []string:
-		out := make([]string, len(s))
-		copy(out, s)
-		return out
-	case []any:
-		out := make([]string, 0, len(s))
-		for _, item := range s {
-			if str, ok := item.(string); ok {
-				out = append(out, str)
-			} else if item != nil {
-				out = append(out, fmt.Sprint(item))
-			}
-		}
-		return out
-	default:
-		return nil
-	}
-}
-
-func mergeUniqueStrings(a, b []string) []string {
-	seen := make(map[string]bool, len(a)+len(b))
-	out := make([]string, 0, len(a)+len(b))
-	for _, list := range [][]string{a, b} {
-		for _, item := range list {
-			t := strings.TrimSpace(item)
-			if t == "" || seen[t] {
-				continue
-			}
-			seen[t] = true
-			out = append(out, t)
-		}
-	}
-	return out
 }

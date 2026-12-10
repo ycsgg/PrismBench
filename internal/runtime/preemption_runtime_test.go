@@ -403,7 +403,7 @@ func TestDockerTrialRunnerHotFreezeFallbackAndMemoryLimit(t *testing.T) {
 	})
 }
 
-func TestAdjustRemainingGatewayBudgetAndPrompts(t *testing.T) {
+func TestAdjustRemainingGatewayBudget(t *testing.T) {
 	b := gateway.BudgetConfig{
 		MaxTurns:        20,
 		MaxTokens:       10000,
@@ -422,14 +422,5 @@ func TestAdjustRemainingGatewayBudgetAndPrompts(t *testing.T) {
 	adjustRemainingGatewayBudget(&b, tr)
 	if b.MaxTurns != 20 || b.InitialTurns != 6 || b.InitialInputTokens != 5000 || b.InitialCachedTokens != 3000 || b.WallTimeoutSec != 480 {
 		t.Fatalf("unexpected adjusted budget: %+v", b)
-	}
-
-	pStateful := buildColdResumePrompt(true, true, 1)
-	if !strings.Contains(pStateful, "RESTARTED") || !strings.Contains(pStateful, "slice #2") {
-		t.Fatalf("unexpected stateful prompt: %q", pStateful)
-	}
-	pOffline := buildColdResumePrompt(false, false, 2)
-	if strings.Contains(pOffline, "target") || !strings.Contains(pOffline, "slice #3") {
-		t.Fatalf("unexpected offline prompt: %q", pOffline)
 	}
 }

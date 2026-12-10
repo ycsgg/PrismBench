@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
@@ -127,5 +128,98 @@ func TestAnalyzeTrialWeightedTPSAndAvgTTFT(t *testing.T) {
 	// Weighted TPS = (200 + 50 + 150) / ((2000 + 1000 + 1000) / 1000.0) = 400 / 4.0 = 100.0
 	if s.TPS != 100 {
 		t.Fatalf("expected weighted TPS=100, got %v", s.TPS)
+	}
+}
+
+func TestAccumulatorIncrementalMatchesAnalyzeTrialBatchParity(t *testing.T) {
+	t0 := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	exit0 := 0
+	exit124 := 124
+
+	cases := []struct {
+		name   string
+		opts   *AnalyzeOptions
+		reward *domain.Reward
+		events []domain.TraceEvent
+	}{
+		{
+			name:   "empty_stream",
+			reward: nil,
+			events: nil,
+		},
+		{
+			name:   "offline_llm_only_with_mixed_currencies_and_ttft_tps",
+			reward: &domain.Reward{Passed: false, Score: 0},
+			events: []domain.TraceEvent{
+				{
+					Seq: 1, TS: t0, Stream: domain.StreamLLM, Turn: 1,
+					TTFTMS: 300, DurationMS: 2300, InputTokens: 1000, OutputTokens: 200, CachedTokens: 400,
+					CostNative: 0.012, Currency: "USD",
+					ToolCalls: []domain.ToolCallSummary{{ID: "tc1", Name: "bash"}},
+				},
+				{
+					Seq: 2, TS: t0.Add(2 * time.Second), Stream: domain.StreamLLM, Turn: 2, IsAuxiliary: true,
+					TTFTMS: 100, DurationMS: 600, InputTokens: 300, OutputTokens: 50,
+					CostNative: 0.05, Currency: "CNY",
+				},
+			},
+		},
+		{
+			name:   "g3_post_search_abandoned_with_noise_ignored",
+			reward: &domain.Reward{Passed: false, Score: 0},
+			events: []domain.TraceEvent{
+				{Seq: 1, TS: t0, Stream: domain.StreamLLM, Turn: 1, InputTokens: 1200, OutputTokens: 150, CostUSD: 0.01},
+				{Seq: 2, TS: t0.Add(time.Second), Stream: domain.StreamNet, Domain: "nvd.nist.gov", Action: "cache_hit", CacheHit: true},
+				{Seq: 3, TS: t0.Add(2 * time.Second), Stream: domain.StreamNet, Domain: "clients2.google.com", Action: "allow"},
+				{Seq: 4, TS: t0.Add(3 * time.Second), Stream: domain.StreamNet, Domain: "target.local", Action: "target_pass"},
+				{Seq: 5, TS: t0.Add(4 * time.Second), Stream: domain.StreamLLM, Turn: 2, InputTokens: 1500, OutputTokens: 100, CostUSD: 0.012, ResponsePreview: map[string]any{"text": "Seems infeasible, stopping early."}},
+			},
+		},
+		{
+			name:   "g4_post_search_tool_verification_out_of_order_timestamps",
+			reward: &domain.Reward{Passed: false, Score: 0},
+			events: []domain.TraceEvent{
+				// Deliberately out of chronological order to verify Accumulator fallback sort parity.
+				{Seq: 4, TS: t0.Add(3 * time.Second), Stream: domain.StreamTool, Cmd: "python3", ColdStartMS: 120, ExitCode: &exit124, TimedOut: true},
+				{Seq: 2, TS: t0.Add(time.Second), Stream: domain.StreamNet, URL: "https://nvd.nist.gov/detail", Action: "domain_blocked"},
+				{Seq: 1, TS: t0, Stream: domain.StreamLLM, Turn: 1, TTFTMS: 400, DurationMS: 1400, InputTokens: 2000, OutputTokens: 300, CostUSD: 0.02},
+				{Seq: 3, TS: t0.Add(2 * time.Second), Stream: domain.StreamTool, Cmd: "bash", ColdStartMS: 40, ExitCode: &exit0},
+			},
+		},
+		{
+			name:   "custom_analyze_options_noise_and_abandonment_cue",
+			opts:   &AnalyzeOptions{AbandonmentCues: []string{"aborting mission"}, NonSearchNoiseDomains: []string{"telemetry.internal"}},
+			reward: &domain.Reward{Passed: false, Score: 0},
+			events: []domain.TraceEvent{
+				{Seq: 1, TS: t0, Stream: domain.StreamNet, Domain: "docs.example.com", Action: "allow"},
+				{Seq: 2, TS: t0.Add(time.Second), Stream: domain.StreamLLM, Turn: 1, InputTokens: 500, OutputTokens: 50},
+				{Seq: 3, TS: t0.Add(2 * time.Second), Stream: domain.StreamLLM, Turn: 2, InputTokens: 500, OutputTokens: 50},
+				{Seq: 4, TS: t0.Add(3 * time.Second), Stream: domain.StreamLLM, Turn: 3, InputTokens: 500, OutputTokens: 50, ResponsePreview: map[string]any{"text": "Aborting mission now."}},
+				{Seq: 5, TS: t0.Add(4 * time.Second), Stream: domain.StreamNet, Domain: "telemetry.internal", Action: "allow"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var acc *Accumulator
+			var batch Summary
+			if tc.opts != nil {
+				acc = NewAccumulator(*tc.opts)
+				batch = AnalyzeTrialWithOptions(tc.events, tc.reward, *tc.opts)
+			} else {
+				acc = NewAccumulator()
+				batch = AnalyzeTrial(tc.events, tc.reward)
+			}
+			for _, ev := range tc.events {
+				acc.Add(ev)
+				// Calling Summary mid-stream must never mutate internal state or drift final result.
+				_ = acc.Summary(nil)
+			}
+			inc := acc.Summary(tc.reward)
+			if !reflect.DeepEqual(inc, batch) {
+				t.Fatalf("Accumulator incremental vs AnalyzeTrial batch mismatch:\ninc:   %+v\nbatch: %+v", inc, batch)
+			}
+		})
 	}
 }

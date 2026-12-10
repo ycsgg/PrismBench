@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prismbench/prismbench/internal/analytics"
 	"github.com/prismbench/prismbench/internal/compiler"
 	"github.com/prismbench/prismbench/internal/domain"
 	"github.com/prismbench/prismbench/internal/gateway"
@@ -622,18 +623,28 @@ func (s *Server) handleJobAblation(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if trials, listErr := s.store.ListTrialsByJob(r.Context(), jobID); listErr == nil && len(trials) > 0 {
-		s.backfillTrialLatencyMetrics(r.Context(), jobID, trials)
-	}
-	report, err := s.store.ComputeAblation(r.Context(), jobID, groupBy)
+	job, err := s.store.GetJob(r.Context(), jobID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if report == nil {
+	if job == nil {
 		writeError(w, http.StatusNotFound, fmt.Sprintf("job %q not found", jobID))
 		return
 	}
+	trials, err := s.store.ListTrialsByJob(r.Context(), jobID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if len(trials) > 0 {
+		s.backfillTrialLatencyMetrics(r.Context(), jobID, trials)
+	}
+	var comparisons []domain.Comparison
+	if len(groupBy) == 0 {
+		comparisons, _ = s.store.ListComparisonsByJob(r.Context(), jobID)
+	}
+	report := analytics.ComputeAblation(job, trials, comparisons, groupBy)
 	writeJSON(w, http.StatusOK, report)
 }
 

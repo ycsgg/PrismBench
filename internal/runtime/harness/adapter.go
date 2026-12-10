@@ -264,8 +264,19 @@ func (a *Adapter) Render(rctx RenderContext) (*RenderedInvocation, error) {
 		"PRISM_JOB_ID":   rctx.JobID,
 	}
 
-	// Static adapter env defaults
+	homeDir := strings.TrimRight(strings.TrimSpace(rctx.IsolatedHomeDir), "/")
+	if homeDir == "" && rctx.InjectLayer {
+		homeDir = DefaultIsolatedHomeDir
+	}
+
+	// Static adapter env defaults (supporting declarative {{isolated_home}} template expansion)
 	for k, v := range a.Spec.Env {
+		if strings.Contains(v, "{{isolated_home}}") {
+			if homeDir == "" {
+				continue
+			}
+			v = strings.ReplaceAll(v, "{{isolated_home}}", homeDir)
+		}
 		envMap[k] = v
 	}
 
@@ -313,20 +324,13 @@ func (a *Adapter) Render(rctx RenderContext) (*RenderedInvocation, error) {
 		envMap[mb.ModelEnv] = primaryModelValue
 	}
 
-	// Standard isolated runtime home env vars whenever IsolatedHomeDir is provided or Mode B is active.
-	homeDir := strings.TrimRight(strings.TrimSpace(rctx.IsolatedHomeDir), "/")
-	if homeDir == "" && rctx.InjectLayer {
-		homeDir = DefaultIsolatedHomeDir
-	}
+	// Standard POSIX isolated runtime home env vars whenever IsolatedHomeDir is provided or Mode B is active.
 	if homeDir != "" {
 		envMap["HOME"] = homeDir
 		envMap["XDG_CONFIG_HOME"] = homeDir + "/.config"
 		envMap["XDG_CACHE_HOME"] = homeDir + "/.cache"
 		envMap["XDG_DATA_HOME"] = homeDir + "/.local/share"
 		envMap["XDG_STATE_HOME"] = homeDir + "/.local/state"
-		envMap["CODEX_HOME"] = homeDir + "/.codex"
-		envMap["CLAUDE_CONFIG_DIR"] = homeDir + "/.claude"
-		envMap["LANCER_SESSIONS_ROOT"] = homeDir + "/lancer-sessions"
 	}
 
 	// Optional config_template rendering for harnesses configured via JSON/YAML/TOML file
@@ -358,22 +362,11 @@ func (a *Adapter) Render(rctx RenderContext) (*RenderedInvocation, error) {
 	}
 
 	// NetDock proxy & CA wiring (only when NetDock sidecar is active)
-	if rctx.ProxyURL != "" {
-		envMap["HTTP_PROXY"] = rctx.ProxyURL
-		envMap["HTTPS_PROXY"] = rctx.ProxyURL
-		envMap["http_proxy"] = rctx.ProxyURL
-		envMap["https_proxy"] = rctx.ProxyURL
-		noProxy := BuildNoProxyCSV(rctx.NoProxyHosts)
-		envMap["NO_PROXY"] = noProxy
-		envMap["no_proxy"] = noProxy
+	for k, v := range ProxyEnv(rctx.ProxyURL, rctx.NoProxyHosts) {
+		envMap[k] = v
 	}
-	if rctx.CACertContainerPath != "" {
-		envMap["SSL_CERT_FILE"] = rctx.CACertContainerPath
-		envMap["NODE_EXTRA_CA_CERTS"] = rctx.CACertContainerPath
-		envMap["REQUESTS_CA_BUNDLE"] = rctx.CACertContainerPath
-		envMap["CURL_CA_BUNDLE"] = rctx.CACertContainerPath
-		envMap["PIP_CERT"] = rctx.CACertContainerPath
-		envMap["GIT_SSL_CAINFO"] = rctx.CACertContainerPath
+	for k, v := range CACertEnv(rctx.CACertContainerPath) {
+		envMap[k] = v
 	}
 
 	// Caller-supplied extra env (e.g. smoke harness test URLs, ToolDock env)

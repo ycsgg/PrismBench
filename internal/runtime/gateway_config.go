@@ -240,13 +240,9 @@ func resolveSlotUpstream(
 		protoStr = envProto
 	}
 	if protoStr == "" {
-		switch {
-		case provider == "anthropic" || strings.Contains(strings.ToLower(modelID), "claude"):
-			protoStr = string(gateway.ProtocolAnthropicMessages)
-		case strings.Contains(strings.ToLower(modelID), "codex"):
-			protoStr = string(gateway.ProtocolOpenAIResponses)
-		default:
-			protoStr = string(gateway.ProtocolOpenAIChat)
+		protoStr = domain.InferClientProtocol(provider)
+		if protoStr == string(gateway.ProtocolOpenAIChat) {
+			protoStr = domain.InferClientProtocol(modelID)
 		}
 	}
 	proto := gateway.Protocol(protoStr)

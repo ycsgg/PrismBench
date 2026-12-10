@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useReducer } from 'react';
 import { Code2, FileText, Plus, Trash2, X } from 'lucide-react';
 import type {
   AssetEnvelope,
@@ -27,6 +27,71 @@ interface InlineFileEntry {
   filename: string;
   content: string;
 }
+
+interface PromptFormState {
+  strategy: string;
+  text: string;
+  search: string;
+  replace: string;
+  skipAux: boolean;
+}
+
+interface ContextFormState {
+  discovery: string;
+  includeTooldock: boolean;
+  instructions: string;
+  mountPath: string;
+  announceCorpus: boolean;
+  files: InlineFileEntry[];
+}
+
+interface McpFormState {
+  transport: string;
+  serverName: string;
+  toolPrefix: string;
+  command: string;
+  argsText: string;
+  url: string;
+  headersJson: string;
+  toolsetsText: string;
+  mode: string;
+}
+
+interface NetProfileFormState {
+  mode: string;
+  domFilter: boolean;
+  timeCutoff: boolean;
+  contentGuard: boolean;
+  snapshotCache: boolean;
+  blockedText: string;
+}
+
+interface AssetEditorState {
+  editTab: 'form' | 'json';
+  assetId: string;
+  name: string;
+  description: string;
+  tagsText: string;
+  baseSpec: Record<string, unknown>;
+  rawJson: string;
+  prompt: PromptFormState;
+  context: ContextFormState;
+  mcp: McpFormState;
+  netProfile: NetProfileFormState;
+  saving: boolean;
+  deleting: boolean;
+  confirmDelete: boolean;
+  error: string | null;
+}
+
+type AssetEditorAction =
+  | { type: 'RESET'; kind: DeclarativeAssetKind; editingAsset?: AssetEnvelope | null }
+  | { type: 'HYDRATE_SPEC'; kind: DeclarativeAssetKind; spec: Record<string, unknown>; editTab?: 'form' | 'json' }
+  | { type: 'SET_FIELD'; patch: Partial<Pick<AssetEditorState, 'editTab' | 'assetId' | 'name' | 'description' | 'tagsText' | 'rawJson' | 'saving' | 'deleting' | 'confirmDelete' | 'error'>> }
+  | { type: 'PATCH_PROMPT'; patch: Partial<PromptFormState> }
+  | { type: 'PATCH_CONTEXT'; patch: Partial<ContextFormState> }
+  | { type: 'PATCH_MCP'; patch: Partial<McpFormState> }
+  | { type: 'PATCH_NET'; patch: Partial<NetProfileFormState> };
 
 const DEFAULT_SPEC_TEMPLATES: Record<DeclarativeAssetKind, Record<string, unknown>> = {
   prompt: {
@@ -70,6 +135,10 @@ const DEFAULT_SPEC_TEMPLATES: Record<DeclarativeAssetKind, Record<string, unknow
   },
 };
 
+function hasDedicatedFormKind(kind: DeclarativeAssetKind): boolean {
+  return kind === 'prompt' || kind === 'context' || kind === 'mcp' || kind === 'net_profile';
+}
+
 function parseInlineFilesFromSpec(spec: Record<string, unknown>): InlineFileEntry[] {
   const rawFiles = asRecord(spec.files ?? spec.inline_files);
   const out: InlineFileEntry[] = [];
@@ -79,6 +148,261 @@ function parseInlineFilesFromSpec(spec: Record<string, unknown>): InlineFileEntr
     }
   }
   return out;
+}
+
+function hydrateSpecSlice(
+  prev: AssetEditorState,
+  spec: Record<string, unknown>,
+  targetKind: DeclarativeAssetKind
+): Pick<AssetEditorState, 'baseSpec' | 'rawJson' | 'prompt' | 'context' | 'mcp' | 'netProfile'> {
+  const nextBase = {
+    baseSpec: spec,
+    rawJson: JSON.stringify(spec, null, 2),
+    prompt: prev.prompt,
+    context: prev.context,
+    mcp: prev.mcp,
+    netProfile: prev.netProfile,
+  };
+
+  if (targetKind === 'prompt') {
+    const skip =
+      spec.skip_auxiliary !== undefined
+        ? asBool(spec.skip_auxiliary, true)
+        : asBool(spec.exclude_auxiliary, true);
+    nextBase.prompt = {
+      strategy: asString(spec.strategy, 'append'),
+      text: asString(spec.text) || asString(spec.content),
+      search: asString(spec.search),
+      replace: asString(spec.replace),
+      skipAux: skip,
+    };
+  } else if (targetKind === 'context') {
+    nextBase.context = {
+      discovery: asString(spec.discovery, 'skill'),
+      includeTooldock: asBool(spec.include_tooldock_skill, false),
+      instructions: asString(spec.instructions),
+      mountPath: asString(spec.mount_path, '/workspace/docs'),
+      announceCorpus: asBool(spec.announce_corpus, true),
+      files: parseInlineFilesFromSpec(spec),
+    };
+  } else if (targetKind === 'mcp') {
+    const headers = asRecord(spec.headers);
+    nextBase.mcp = {
+      transport: asString(spec.transport, 'stdio'),
+      serverName: asString(spec.server_name),
+      toolPrefix: asString(spec.tool_prefix),
+      command: asString(spec.command),
+      argsText: asStringArray(spec.args).join(' '),
+      url: asString(spec.url),
+      headersJson: Object.keys(headers).length > 0 ? JSON.stringify(headers, null, 2) : '',
+      toolsetsText: asStringArray(spec.toolsets).join(', '),
+      mode: asString(spec.mode, 'mcp'),
+    };
+  } else if (targetKind === 'net_profile') {
+    const mods = asRecord(spec.modules);
+    nextBase.netProfile = {
+      mode: asString(spec.mode, 'offline'),
+      domFilter: asBool(asRecord(mods.domain_url_filter).enabled, true),
+      timeCutoff: asBool(asRecord(mods.time_cutoff).enabled, false),
+      contentGuard: asBool(asRecord(mods.content_guard).enabled, true),
+      snapshotCache: asBool(asRecord(mods.snapshot_cache).enabled, false),
+      blockedText: asStringArray(spec.blocked_patterns).join('\n'),
+    };
+  }
+
+  return nextBase;
+}
+
+function createInitialState(
+  kind: DeclarativeAssetKind,
+  editingAsset?: AssetEnvelope | null
+): AssetEditorState {
+  const base: AssetEditorState = {
+    editTab: hasDedicatedFormKind(kind) ? 'form' : 'json',
+    assetId: editingAsset?.id ?? '',
+    name: editingAsset?.name ?? '',
+    description: editingAsset?.description ?? '',
+    tagsText: (editingAsset?.tags ?? []).join(', '),
+    baseSpec: {},
+    rawJson: '{}',
+    prompt: { strategy: 'append', text: '', search: '', replace: '', skipAux: true },
+    context: {
+      discovery: 'skill',
+      includeTooldock: false,
+      instructions: '',
+      mountPath: '/workspace/docs',
+      announceCorpus: true,
+      files: [],
+    },
+    mcp: {
+      transport: 'stdio',
+      serverName: '',
+      toolPrefix: '',
+      command: '',
+      argsText: '',
+      url: '',
+      headersJson: '',
+      toolsetsText: '',
+      mode: 'mcp',
+    },
+    netProfile: {
+      mode: 'offline',
+      domFilter: true,
+      timeCutoff: false,
+      contentGuard: true,
+      snapshotCache: false,
+      blockedText: '',
+    },
+    saving: false,
+    deleting: false,
+    confirmDelete: false,
+    error: null,
+  };
+  const spec = editingAsset ? asRecord(editingAsset.spec) : DEFAULT_SPEC_TEMPLATES[kind];
+  return { ...base, ...hydrateSpecSlice(base, spec, kind) };
+}
+
+function assetEditorReducer(state: AssetEditorState, action: AssetEditorAction): AssetEditorState {
+  switch (action.type) {
+    case 'RESET':
+      return createInitialState(action.kind, action.editingAsset);
+    case 'HYDRATE_SPEC':
+      return {
+        ...state,
+        ...hydrateSpecSlice(state, action.spec, action.kind),
+        ...(action.editTab ? { editTab: action.editTab } : {}),
+      };
+    case 'SET_FIELD':
+      return { ...state, ...action.patch };
+    case 'PATCH_PROMPT':
+      return { ...state, prompt: { ...state.prompt, ...action.patch } };
+    case 'PATCH_CONTEXT':
+      return { ...state, context: { ...state.context, ...action.patch } };
+    case 'PATCH_MCP':
+      return { ...state, mcp: { ...state.mcp, ...action.patch } };
+    case 'PATCH_NET':
+      return { ...state, netProfile: { ...state.netProfile, ...action.patch } };
+  }
+}
+
+function buildSpecFromState(
+  state: AssetEditorState,
+  kind: DeclarativeAssetKind,
+  invalidJsonMsg: string
+): { spec?: Record<string, unknown>; err?: string } {
+  const next: Record<string, unknown> = { ...state.baseSpec };
+
+  if (kind === 'prompt') {
+    const p = state.prompt;
+    next.strategy = p.strategy;
+    next.skip_auxiliary = p.skipAux;
+    next.exclude_auxiliary = p.skipAux;
+    if (p.strategy === 'patch') {
+      next.search = p.search;
+      next.replace = p.replace;
+      delete next.text;
+      delete next.content;
+    } else if (p.strategy === 'passthrough') {
+      delete next.text;
+      delete next.content;
+      delete next.search;
+      delete next.replace;
+    } else {
+      next.text = p.text;
+      next.content = p.text;
+      delete next.search;
+      delete next.replace;
+    }
+    return { spec: next };
+  }
+
+  if (kind === 'context') {
+    const c = state.context;
+    next.discovery = c.discovery;
+    next.include_tooldock_skill = c.includeTooldock;
+    if (c.instructions.trim()) next.instructions = c.instructions;
+    else delete next.instructions;
+    next.mount_path = c.mountPath.trim() || '/workspace/docs';
+    next.announce_corpus = c.announceCorpus;
+    const filesMap: Record<string, string> = {};
+    for (const f of c.files) {
+      const fn = f.filename.trim();
+      if (fn) filesMap[fn] = f.content;
+    }
+    if (Object.keys(filesMap).length > 0) next.files = filesMap;
+    else delete next.files;
+    return { spec: next };
+  }
+
+  if (kind === 'mcp') {
+    const m = state.mcp;
+    next.transport = m.transport;
+    if (m.serverName.trim()) next.server_name = m.serverName.trim();
+    else delete next.server_name;
+    if (m.toolPrefix.trim()) next.tool_prefix = m.toolPrefix.trim();
+    else delete next.tool_prefix;
+
+    if (m.transport === 'stdio') {
+      next.command = m.command.trim();
+      next.args = m.argsText.trim().split(/\s+/).filter(Boolean);
+      delete next.url;
+      delete next.headers;
+      delete next.toolsets;
+    } else if (m.transport === 'streamable_http') {
+      next.url = m.url.trim();
+      if (m.headersJson.trim()) {
+        try {
+          const parsed = JSON.parse(m.headersJson) as unknown;
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return { err: invalidJsonMsg };
+          }
+          next.headers = parsed;
+        } catch {
+          return { err: invalidJsonMsg };
+        }
+      } else {
+        delete next.headers;
+      }
+      delete next.command;
+      delete next.args;
+    } else {
+      next.mode = m.mode.trim() || 'mcp';
+      const ts = m.toolsetsText
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (ts.length > 0) next.toolsets = ts;
+      else delete next.toolsets;
+      delete next.command;
+      delete next.args;
+      delete next.url;
+    }
+    return { spec: next };
+  }
+
+  if (kind === 'net_profile') {
+    const n = state.netProfile;
+    next.mode = n.mode;
+    if (n.mode === 'filtered_egress') {
+      const existingMods = asRecord(next.modules);
+      next.modules = {
+        ...existingMods,
+        domain_url_filter: { ...asRecord(existingMods.domain_url_filter), enabled: n.domFilter },
+        time_cutoff: { ...asRecord(existingMods.time_cutoff), enabled: n.timeCutoff },
+        content_guard: { ...asRecord(existingMods.content_guard), enabled: n.contentGuard },
+        snapshot_cache: { ...asRecord(existingMods.snapshot_cache), enabled: n.snapshotCache },
+      };
+      const patterns = n.blockedText
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (patterns.length > 0) next.blocked_patterns = patterns;
+      else delete next.blocked_patterns;
+    }
+    return { spec: next };
+  }
+
+  return { spec: next };
 }
 
 export const AssetEditorModal: React.FC<AssetEditorModalProps> = ({
@@ -91,280 +415,45 @@ export const AssetEditorModal: React.FC<AssetEditorModalProps> = ({
 }) => {
   const { t, dockShort } = useI18n();
   const meta = DOCK_META[kind];
-  const hasDedicatedForm =
-    kind === 'prompt' || kind === 'context' || kind === 'mcp' || kind === 'net_profile';
+  const hasDedicatedForm = hasDedicatedFormKind(kind);
 
-  const [editTab, setEditTab] = useState<'form' | 'json'>(hasDedicatedForm ? 'form' : 'json');
-
-  // Common metadata
-  const [assetId, setAssetId] = useState('');
-  const [name, setName] = useState('');
-  const [description, setDescription] = useState('');
-  const [tagsText, setTagsText] = useState('');
-
-  // Base spec preserved across edits so unknown fields are not lost
-  const [baseSpec, setBaseSpec] = useState<Record<string, unknown>>({});
-  const [rawJson, setRawJson] = useState('{}');
-
-  // Prompt fields
-  const [promptStrategy, setPromptStrategy] = useState<string>('append');
-  const [promptText, setPromptText] = useState<string>('');
-  const [promptSearch, setPromptSearch] = useState<string>('');
-  const [promptReplace, setPromptReplace] = useState<string>('');
-  const [promptSkipAux, setPromptSkipAux] = useState<boolean>(true);
-
-  // Context fields
-  const [ctxDiscovery, setCtxDiscovery] = useState<string>('skill');
-  const [ctxIncludeTooldock, setCtxIncludeTooldock] = useState<boolean>(false);
-  const [ctxInstructions, setCtxInstructions] = useState<string>('');
-  const [ctxMountPath, setCtxMountPath] = useState<string>('/workspace/docs');
-  const [ctxAnnounceCorpus, setCtxAnnounceCorpus] = useState<boolean>(true);
-  const [ctxFiles, setCtxFiles] = useState<InlineFileEntry[]>([]);
-
-  // MCP fields
-  const [mcpTransport, setMcpTransport] = useState<string>('stdio');
-  const [mcpServerName, setMcpServerName] = useState<string>('');
-  const [mcpToolPrefix, setMcpToolPrefix] = useState<string>('');
-  const [mcpCommand, setMcpCommand] = useState<string>('');
-  const [mcpArgsText, setMcpArgsText] = useState<string>('');
-  const [mcpUrl, setMcpUrl] = useState<string>('');
-  const [mcpHeadersJson, setMcpHeadersJson] = useState<string>('');
-  const [mcpToolsetsText, setMcpToolsetsText] = useState<string>('');
-  const [mcpMode, setMcpMode] = useState<string>('mcp');
-
-  // Net Profile fields
-  const [netMode, setNetMode] = useState<string>('offline');
-  const [netDomFilter, setNetDomFilter] = useState<boolean>(true);
-  const [netTimeCutoff, setNetTimeCutoff] = useState<boolean>(false);
-  const [netContentGuard, setNetContentGuard] = useState<boolean>(true);
-  const [netSnapshotCache, setNetSnapshotCache] = useState<boolean>(false);
-  const [netBlockedText, setNetBlockedText] = useState<string>('');
-
-  // Submit / delete states
-  const [saving, setSaving] = useState(false);
-  const [deleting, setDeleting] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const hydrateFormFromSpec = (spec: Record<string, unknown>, targetKind: DeclarativeAssetKind) => {
-    setBaseSpec(spec);
-    setRawJson(JSON.stringify(spec, null, 2));
-
-    if (targetKind === 'prompt') {
-      setPromptStrategy(asString(spec.strategy, 'append'));
-      setPromptText(asString(spec.text) || asString(spec.content));
-      setPromptSearch(asString(spec.search));
-      setPromptReplace(asString(spec.replace));
-      const skip =
-        spec.skip_auxiliary !== undefined
-          ? asBool(spec.skip_auxiliary, true)
-          : asBool(spec.exclude_auxiliary, true);
-      setPromptSkipAux(skip);
-    } else if (targetKind === 'context') {
-      setCtxDiscovery(asString(spec.discovery, 'skill'));
-      setCtxIncludeTooldock(asBool(spec.include_tooldock_skill, false));
-      setCtxInstructions(asString(spec.instructions));
-      setCtxMountPath(asString(spec.mount_path, '/workspace/docs'));
-      setCtxAnnounceCorpus(asBool(spec.announce_corpus, true));
-      setCtxFiles(parseInlineFilesFromSpec(spec));
-    } else if (targetKind === 'mcp') {
-      setMcpTransport(asString(spec.transport, 'stdio'));
-      setMcpServerName(asString(spec.server_name));
-      setMcpToolPrefix(asString(spec.tool_prefix));
-      setMcpCommand(asString(spec.command));
-      setMcpArgsText(asStringArray(spec.args).join(' '));
-      setMcpUrl(asString(spec.url));
-      const headers = asRecord(spec.headers);
-      setMcpHeadersJson(Object.keys(headers).length > 0 ? JSON.stringify(headers, null, 2) : '');
-      setMcpToolsetsText(asStringArray(spec.toolsets).join(', '));
-      setMcpMode(asString(spec.mode, 'mcp'));
-    } else if (targetKind === 'net_profile') {
-      setNetMode(asString(spec.mode, 'offline'));
-      const mods = asRecord(spec.modules);
-      setNetDomFilter(asBool(asRecord(mods.domain_url_filter).enabled, true));
-      setNetTimeCutoff(asBool(asRecord(mods.time_cutoff).enabled, false));
-      setNetContentGuard(asBool(asRecord(mods.content_guard).enabled, true));
-      setNetSnapshotCache(asBool(asRecord(mods.snapshot_cache).enabled, false));
-      setNetBlockedText(asStringArray(spec.blocked_patterns).join('\n'));
-    }
-  };
+  const [state, dispatch] = useReducer(assetEditorReducer, undefined, () =>
+    createInitialState(kind, editingAsset)
+  );
 
   useEffect(() => {
     if (!open) return;
-    setError(null);
-    setConfirmDelete(false);
-    setEditTab(hasDedicatedForm ? 'form' : 'json');
-
-    if (editingAsset) {
-      setAssetId(editingAsset.id);
-      setName(editingAsset.name);
-      setDescription(editingAsset.description ?? '');
-      setTagsText((editingAsset.tags ?? []).join(', '));
-      hydrateFormFromSpec(asRecord(editingAsset.spec), kind);
-    } else {
-      setAssetId('');
-      setName('');
-      setDescription('');
-      setTagsText('');
-      hydrateFormFromSpec(DEFAULT_SPEC_TEMPLATES[kind], kind);
-    }
-  }, [open, editingAsset, kind, hasDedicatedForm]);
-
-  const buildSpecFromForm = (): { spec?: Record<string, unknown>; err?: string } => {
-    const next: Record<string, unknown> = { ...baseSpec };
-
-    if (kind === 'prompt') {
-      next.strategy = promptStrategy;
-      next.skip_auxiliary = promptSkipAux;
-      next.exclude_auxiliary = promptSkipAux;
-      if (promptStrategy === 'patch') {
-        next.search = promptSearch;
-        next.replace = promptReplace;
-        delete next.text;
-        delete next.content;
-      } else if (promptStrategy === 'passthrough') {
-        delete next.text;
-        delete next.content;
-        delete next.search;
-        delete next.replace;
-      } else {
-        next.text = promptText;
-        next.content = promptText;
-        delete next.search;
-        delete next.replace;
-      }
-      return { spec: next };
-    }
-
-    if (kind === 'context') {
-      next.discovery = ctxDiscovery;
-      next.include_tooldock_skill = ctxIncludeTooldock;
-      if (ctxInstructions.trim()) {
-        next.instructions = ctxInstructions;
-      } else {
-        delete next.instructions;
-      }
-      next.mount_path = ctxMountPath.trim() || '/workspace/docs';
-      next.announce_corpus = ctxAnnounceCorpus;
-      const filesMap: Record<string, string> = {};
-      for (const f of ctxFiles) {
-        const fn = f.filename.trim();
-        if (fn) filesMap[fn] = f.content;
-      }
-      if (Object.keys(filesMap).length > 0) {
-        next.files = filesMap;
-      } else {
-        delete next.files;
-      }
-      return { spec: next };
-    }
-
-    if (kind === 'mcp') {
-      next.transport = mcpTransport;
-      if (mcpServerName.trim()) next.server_name = mcpServerName.trim();
-      else delete next.server_name;
-      if (mcpToolPrefix.trim()) next.tool_prefix = mcpToolPrefix.trim();
-      else delete next.tool_prefix;
-
-      if (mcpTransport === 'stdio') {
-        next.command = mcpCommand.trim();
-        next.args = mcpArgsText
-          .trim()
-          .split(/\s+/)
-          .filter(Boolean);
-        delete next.url;
-        delete next.headers;
-        delete next.toolsets;
-      } else if (mcpTransport === 'streamable_http') {
-        next.url = mcpUrl.trim();
-        if (mcpHeadersJson.trim()) {
-          try {
-            const parsed = JSON.parse(mcpHeadersJson) as unknown;
-            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-              return { err: t.assetEditor.invalidJson };
-            }
-            next.headers = parsed;
-          } catch {
-            return { err: t.assetEditor.invalidJson };
-          }
-        } else {
-          delete next.headers;
-        }
-        delete next.command;
-        delete next.args;
-      } else {
-        next.mode = mcpMode.trim() || 'mcp';
-        const ts = mcpToolsetsText
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean);
-        if (ts.length > 0) next.toolsets = ts;
-        else delete next.toolsets;
-        delete next.command;
-        delete next.args;
-        delete next.url;
-      }
-      return { spec: next };
-    }
-
-    if (kind === 'net_profile') {
-      next.mode = netMode;
-      if (netMode === 'filtered_egress') {
-        const existingMods = asRecord(next.modules);
-        next.modules = {
-          ...existingMods,
-          domain_url_filter: {
-            ...asRecord(existingMods.domain_url_filter),
-            enabled: netDomFilter,
-          },
-          time_cutoff: {
-            ...asRecord(existingMods.time_cutoff),
-            enabled: netTimeCutoff,
-          },
-          content_guard: {
-            ...asRecord(existingMods.content_guard),
-            enabled: netContentGuard,
-          },
-          snapshot_cache: {
-            ...asRecord(existingMods.snapshot_cache),
-            enabled: netSnapshotCache,
-          },
-        };
-        const patterns = netBlockedText
-          .split('\n')
-          .map((s) => s.trim())
-          .filter(Boolean);
-        if (patterns.length > 0) next.blocked_patterns = patterns;
-        else delete next.blocked_patterns;
-      }
-      return { spec: next };
-    }
-
-    return { spec: next };
-  };
+    dispatch({ type: 'RESET', kind, editingAsset });
+  }, [open, editingAsset, kind]);
 
   const switchTab = (target: 'form' | 'json') => {
-    if (target === editTab) return;
-    setError(null);
+    if (target === state.editTab) return;
+    dispatch({ type: 'SET_FIELD', patch: { error: null } });
     if (target === 'json') {
-      const built = buildSpecFromForm();
+      const built = buildSpecFromState(state, kind, t.assetEditor.invalidJson);
       if (built.err) {
-        setError(built.err);
+        dispatch({ type: 'SET_FIELD', patch: { error: built.err } });
         return;
       }
-      setRawJson(JSON.stringify(built.spec ?? {}, null, 2));
-      setEditTab('json');
+      dispatch({
+        type: 'SET_FIELD',
+        patch: { rawJson: JSON.stringify(built.spec ?? {}, null, 2), editTab: 'json' },
+      });
     } else {
       try {
-        const parsed = JSON.parse(rawJson) as unknown;
+        const parsed = JSON.parse(state.rawJson) as unknown;
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          setError(t.assetEditor.invalidJson);
+          dispatch({ type: 'SET_FIELD', patch: { error: t.assetEditor.invalidJson } });
           return;
         }
-        hydrateFormFromSpec(parsed as Record<string, unknown>, kind);
-        setEditTab('form');
+        dispatch({
+          type: 'HYDRATE_SPEC',
+          kind,
+          spec: parsed as Record<string, unknown>,
+          editTab: 'form',
+        });
       } catch {
-        setError(t.assetEditor.invalidJson);
+        dispatch({ type: 'SET_FIELD', patch: { error: t.assetEditor.invalidJson } });
       }
     }
   };
@@ -373,52 +462,55 @@ export const AssetEditorModal: React.FC<AssetEditorModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
+    dispatch({ type: 'SET_FIELD', patch: { error: null } });
 
-    const trimmedId = assetId.trim();
-    const trimmedName = name.trim();
+    const trimmedId = state.assetId.trim();
+    const trimmedName = state.name.trim();
     if (!editingAsset && (!trimmedId || !/^[a-zA-Z0-9._-]+$/.test(trimmedId))) {
-      setError(t.assetEditor.idRequired);
+      dispatch({ type: 'SET_FIELD', patch: { error: t.assetEditor.idRequired } });
       return;
     }
     if (!trimmedName) {
-      setError(t.assetEditor.nameRequired);
+      dispatch({ type: 'SET_FIELD', patch: { error: t.assetEditor.nameRequired } });
       return;
     }
 
     let finalSpec: Record<string, unknown>;
-    if (editTab === 'json' || !hasDedicatedForm) {
+    if (state.editTab === 'json' || !hasDedicatedForm) {
       try {
-        const parsed = JSON.parse(rawJson) as unknown;
+        const parsed = JSON.parse(state.rawJson) as unknown;
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          setError(t.assetEditor.invalidJson);
+          dispatch({ type: 'SET_FIELD', patch: { error: t.assetEditor.invalidJson } });
           return;
         }
         finalSpec = parsed as Record<string, unknown>;
       } catch {
-        setError(t.assetEditor.invalidJson);
+        dispatch({ type: 'SET_FIELD', patch: { error: t.assetEditor.invalidJson } });
         return;
       }
     } else {
-      const built = buildSpecFromForm();
+      const built = buildSpecFromState(state, kind, t.assetEditor.invalidJson);
       if (built.err || !built.spec) {
-        setError(built.err ?? t.assetEditor.invalidJson);
+        dispatch({
+          type: 'SET_FIELD',
+          patch: { error: built.err ?? t.assetEditor.invalidJson },
+        });
         return;
       }
       finalSpec = built.spec;
     }
 
-    const tags = tagsText
+    const tags = state.tagsText
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
 
-    setSaving(true);
+    dispatch({ type: 'SET_FIELD', patch: { saving: true } });
     try {
       if (editingAsset) {
         const payload: DeclarativeAssetUpdatePayload = {
           name: trimmedName,
-          description: description.trim() || undefined,
+          description: state.description.trim() || undefined,
           tags,
           spec: finalSpec,
         };
@@ -428,7 +520,7 @@ export const AssetEditorModal: React.FC<AssetEditorModalProps> = ({
           id: trimmedId,
           kind,
           name: trimmedName,
-          description: description.trim() || undefined,
+          description: state.description.trim() || undefined,
           tags,
           spec: finalSpec,
         };
@@ -436,23 +528,28 @@ export const AssetEditorModal: React.FC<AssetEditorModalProps> = ({
       }
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : t.common.loadError);
+      dispatch({
+        type: 'SET_FIELD',
+        patch: { error: err instanceof Error ? err.message : t.common.loadError },
+      });
     } finally {
-      setSaving(false);
+      dispatch({ type: 'SET_FIELD', patch: { saving: false } });
     }
   };
 
   const handleDelete = async () => {
     if (!editingAsset || !onDelete) return;
-    setDeleting(true);
-    setError(null);
+    dispatch({ type: 'SET_FIELD', patch: { deleting: true, error: null } });
     try {
       await onDelete(kind, editingAsset.id);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : t.common.loadError);
+      dispatch({
+        type: 'SET_FIELD',
+        patch: { error: err instanceof Error ? err.message : t.common.loadError },
+      });
     } finally {
-      setDeleting(false);
+      dispatch({ type: 'SET_FIELD', patch: { deleting: false } });
     }
   };
 
@@ -486,7 +583,7 @@ export const AssetEditorModal: React.FC<AssetEditorModalProps> = ({
                   type="button"
                   onClick={() => switchTab('form')}
                   className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11.5px] font-semibold transition cursor-pointer ${
-                    editTab === 'form'
+                    state.editTab === 'form'
                       ? 'bg-blue-600 text-white'
                       : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
                   }`}
@@ -498,7 +595,7 @@ export const AssetEditorModal: React.FC<AssetEditorModalProps> = ({
                   type="button"
                   onClick={() => switchTab('json')}
                   className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11.5px] font-semibold transition cursor-pointer ${
-                    editTab === 'json'
+                    state.editTab === 'json'
                       ? 'bg-blue-600 text-white'
                       : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
                   }`}
@@ -521,9 +618,9 @@ export const AssetEditorModal: React.FC<AssetEditorModalProps> = ({
 
         {/* Modal Body */}
         <div className="p-5 space-y-4 overflow-y-auto flex-1">
-          {error && (
+          {state.error && (
             <div className="rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 px-3 py-2 text-[12.5px] text-rose-700 dark:text-rose-300">
-              {error}
+              {state.error}
             </div>
           )}
 
@@ -536,8 +633,8 @@ export const AssetEditorModal: React.FC<AssetEditorModalProps> = ({
               <input
                 type="text"
                 readOnly={Boolean(editingAsset)}
-                value={assetId}
-                onChange={(e) => setAssetId(e.target.value)}
+                value={state.assetId}
+                onChange={(e) => dispatch({ type: 'SET_FIELD', patch: { assetId: e.target.value } })}
                 placeholder={t.assetEditor.idPlaceholder}
                 className={`w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] font-mono text-[12.5px] focus:outline-none focus:border-blue-600 ${
                   editingAsset
@@ -553,8 +650,8 @@ export const AssetEditorModal: React.FC<AssetEditorModalProps> = ({
               </label>
               <input
                 type="text"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
+                value={state.name}
+                onChange={(e) => dispatch({ type: 'SET_FIELD', patch: { name: e.target.value } })}
                 placeholder={t.assetEditor.namePlaceholder}
                 className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] text-[13px] text-[var(--pb-text)] focus:outline-none focus:border-blue-600"
               />
@@ -566,8 +663,10 @@ export const AssetEditorModal: React.FC<AssetEditorModalProps> = ({
               </label>
               <input
                 type="text"
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
+                value={state.description}
+                onChange={(e) =>
+                  dispatch({ type: 'SET_FIELD', patch: { description: e.target.value } })
+                }
                 placeholder={t.assetEditor.descPlaceholder}
                 className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-blue-600"
               />
@@ -579,8 +678,8 @@ export const AssetEditorModal: React.FC<AssetEditorModalProps> = ({
               </label>
               <input
                 type="text"
-                value={tagsText}
-                onChange={(e) => setTagsText(e.target.value)}
+                value={state.tagsText}
+                onChange={(e) => dispatch({ type: 'SET_FIELD', patch: { tagsText: e.target.value } })}
                 placeholder={t.assetEditor.tagsPlaceholder}
                 className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-blue-600"
               />
@@ -589,442 +688,39 @@ export const AssetEditorModal: React.FC<AssetEditorModalProps> = ({
 
           {/* Spec Section: Form View OR Raw JSON */}
           <div className="pt-3 border-t border-[var(--pb-border)] space-y-3.5">
-            {editTab === 'json' || !hasDedicatedForm ? (
+            {state.editTab === 'json' || !hasDedicatedForm ? (
               <div className="space-y-1.5">
                 <div className="text-[12px] text-[var(--pb-text-muted)]">
                   {t.assetEditor.jsonSpecHint}
                 </div>
                 <textarea
                   rows={12}
-                  value={rawJson}
-                  onChange={(e) => setRawJson(e.target.value)}
+                  value={state.rawJson}
+                  onChange={(e) => dispatch({ type: 'SET_FIELD', patch: { rawJson: e.target.value } })}
                   spellCheck={false}
                   className="w-full p-3 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-code-bg)] text-[var(--pb-code-text)] font-mono text-[12px] leading-relaxed focus:outline-none focus:border-blue-500"
                 />
               </div>
             ) : kind === 'prompt' ? (
-              <div className="space-y-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="space-y-1">
-                    <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)]">
-                      {t.assetEditor.promptStrategyLabel}
-                    </label>
-                    <div className="inline-flex flex-wrap items-center rounded-lg p-0.5 border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)]">
-                      {(['append', 'prepend', 'replace', 'patch', 'passthrough'] as const).map(
-                        (st) => (
-                          <button
-                            key={st}
-                            type="button"
-                            onClick={() => setPromptStrategy(st)}
-                            className={`px-2.5 py-1 rounded-md font-mono text-[11.5px] font-semibold transition cursor-pointer ${
-                              promptStrategy === st
-                                ? 'bg-amber-600 text-white'
-                                : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
-                            }`}
-                          >
-                            {st}
-                          </button>
-                        )
-                      )}
-                    </div>
-                  </div>
-
-                  <label className="inline-flex items-center gap-2 text-[12.5px] font-medium text-[var(--pb-text-secondary)] cursor-pointer select-none pt-4">
-                    <input
-                      type="checkbox"
-                      checked={promptSkipAux}
-                      onChange={(e) => setPromptSkipAux(e.target.checked)}
-                      className="rounded border-amber-500 text-amber-600 focus:ring-amber-500"
-                    />
-                    <span>{t.assetEditor.promptSkipAuxLabel}</span>
-                  </label>
-                </div>
-
-                {promptStrategy === 'passthrough' ? (
-                  <div className="rounded-lg border border-dashed border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] p-4 text-[12.5px] text-[var(--pb-text-muted)]">
-                    {t.assetEditor.promptPassthroughHint}
-                  </div>
-                ) : promptStrategy === 'patch' ? (
-                  <div className="grid grid-cols-1 gap-3">
-                    <div>
-                      <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                        {t.assetEditor.promptSearchLabel}
-                      </label>
-                      <textarea
-                        rows={4}
-                        value={promptSearch}
-                        onChange={(e) => setPromptSearch(e.target.value)}
-                        className="w-full p-3 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-blue-600"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                        {t.assetEditor.promptReplaceLabel}
-                      </label>
-                      <textarea
-                        rows={4}
-                        value={promptReplace}
-                        onChange={(e) => setPromptReplace(e.target.value)}
-                        className="w-full p-3 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-blue-600"
-                      />
-                    </div>
-                  </div>
-                ) : (
-                  <div>
-                    <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                      {t.assetEditor.promptTextLabel}
-                    </label>
-                    <textarea
-                      rows={10}
-                      value={promptText}
-                      onChange={(e) => setPromptText(e.target.value)}
-                      placeholder={t.assetEditor.promptTextPlaceholder}
-                      className="w-full p-3 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] leading-relaxed text-[var(--pb-text)] focus:outline-none focus:border-blue-600"
-                    />
-                  </div>
-                )}
-              </div>
+              <PromptSpecForm
+                form={state.prompt}
+                onPatch={(patch) => dispatch({ type: 'PATCH_PROMPT', patch })}
+              />
             ) : kind === 'context' ? (
-              <div className="space-y-3.5">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                      {t.assetEditor.contextDiscoveryLabel}
-                    </label>
-                    <select
-                      value={ctxDiscovery}
-                      onChange={(e) => setCtxDiscovery(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px]"
-                    >
-                      <option value="none">none</option>
-                      <option value="catalog_hint">catalog_hint</option>
-                      <option value="skill">skill</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                      {t.assetEditor.contextMountPathLabel}
-                    </label>
-                    <input
-                      type="text"
-                      value={ctxMountPath}
-                      onChange={(e) => setCtxMountPath(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-blue-600"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap gap-4 text-[12.5px]">
-                  <label className="inline-flex items-center gap-2 text-[var(--pb-text-secondary)] cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={ctxIncludeTooldock}
-                      onChange={(e) => setCtxIncludeTooldock(e.target.checked)}
-                      className="rounded border-emerald-500 text-emerald-600 focus:ring-emerald-500"
-                    />
-                    <span>{t.assetEditor.contextIncludeTooldock}</span>
-                  </label>
-                  <label className="inline-flex items-center gap-2 text-[var(--pb-text-secondary)] cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={ctxAnnounceCorpus}
-                      onChange={(e) => setCtxAnnounceCorpus(e.target.checked)}
-                      className="rounded border-emerald-500 text-emerald-600 focus:ring-emerald-500"
-                    />
-                    <span>{t.assetEditor.contextAnnounceCorpus}</span>
-                  </label>
-                </div>
-
-                <div>
-                  <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                    {t.assetEditor.contextInstructionsLabel}
-                  </label>
-                  <textarea
-                    rows={5}
-                    value={ctxInstructions}
-                    onChange={(e) => setCtxInstructions(e.target.value)}
-                    placeholder={t.assetEditor.contextInstructionsPlaceholder}
-                    className="w-full p-3 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] leading-relaxed text-[var(--pb-text)] focus:outline-none focus:border-blue-600"
-                  />
-                </div>
-
-                {/* Inline Reference Files */}
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[12px] font-semibold text-[var(--pb-text-secondary)]">
-                      {t.assetEditor.contextFilesLabel} ({ctxFiles.length})
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setCtxFiles((prev) => [...prev, { filename: '', content: '' }])
-                      }
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-dashed border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] hover:border-emerald-500 text-[11.5px] font-semibold text-emerald-700 dark:text-emerald-400 cursor-pointer"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      {t.assetEditor.contextAddFile}
-                    </button>
-                  </div>
-
-                  {ctxFiles.map((f, idx) => (
-                    <div
-                      key={idx}
-                      className="rounded-lg border border-[var(--pb-border)] bg-[var(--pb-surface-2)] p-2.5 space-y-2"
-                    >
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="text"
-                          value={f.filename}
-                          onChange={(e) =>
-                            setCtxFiles((prev) =>
-                              prev.map((item, i) =>
-                                i === idx ? { ...item, filename: e.target.value } : item
-                              )
-                            )
-                          }
-                          placeholder={t.assetEditor.contextFileNamePlaceholder}
-                          className="flex-1 px-2.5 py-1 rounded border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] font-mono text-[12px]"
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setCtxFiles((prev) => prev.filter((_, i) => i !== idx))
-                          }
-                          className="p-1 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                      <textarea
-                        rows={3}
-                        value={f.content}
-                        onChange={(e) =>
-                          setCtxFiles((prev) =>
-                            prev.map((item, i) =>
-                              i === idx ? { ...item, content: e.target.value } : item
-                            )
-                          )
-                        }
-                        placeholder={t.assetEditor.contextFileContentPlaceholder}
-                        className="w-full p-2 rounded border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] font-mono text-[12px]"
-                      />
-                    </div>
-                  ))}
-                </div>
-              </div>
+              <ContextSpecForm
+                form={state.context}
+                onPatch={(patch) => dispatch({ type: 'PATCH_CONTEXT', patch })}
+              />
             ) : kind === 'mcp' ? (
-              <div className="space-y-3.5">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                      {t.assetEditor.mcpTransportLabel}
-                    </label>
-                    <select
-                      value={mcpTransport}
-                      onChange={(e) => setMcpTransport(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px]"
-                    >
-                      <option value="stdio">stdio</option>
-                      <option value="streamable_http">streamable_http</option>
-                      <option value="tooldock_mcp">tooldock_mcp</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                      {t.assetEditor.mcpServerNameLabel}
-                    </label>
-                    <input
-                      type="text"
-                      value={mcpServerName}
-                      onChange={(e) => setMcpServerName(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                      {t.assetEditor.mcpToolPrefixLabel}
-                    </label>
-                    <input
-                      type="text"
-                      value={mcpToolPrefix}
-                      onChange={(e) => setMcpToolPrefix(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px]"
-                    />
-                  </div>
-                </div>
-
-                {mcpTransport === 'stdio' && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                        {t.assetEditor.mcpCommandLabel}
-                      </label>
-                      <input
-                        type="text"
-                        value={mcpCommand}
-                        onChange={(e) => setMcpCommand(e.target.value)}
-                        placeholder="npx / python3 / uvx"
-                        className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px]"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                        {t.assetEditor.mcpArgsLabel}
-                      </label>
-                      <input
-                        type="text"
-                        value={mcpArgsText}
-                        onChange={(e) => setMcpArgsText(e.target.value)}
-                        placeholder="-y @modelcontextprotocol/server-filesystem /workspace"
-                        className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px]"
-                      />
-                    </div>
-                  </div>
-                )}
-
-                {mcpTransport === 'streamable_http' && (
-                  <div className="space-y-3">
-                    <div>
-                      <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                        {t.assetEditor.mcpUrlLabel}
-                      </label>
-                      <input
-                        type="text"
-                        value={mcpUrl}
-                        onChange={(e) => setMcpUrl(e.target.value)}
-                        placeholder="http://127.0.0.1:8787/mcp"
-                        className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px]"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                        {t.assetEditor.mcpHeadersLabel}
-                      </label>
-                      <textarea
-                        rows={3}
-                        value={mcpHeadersJson}
-                        onChange={(e) => setMcpHeadersJson(e.target.value)}
-                        placeholder='{"Authorization": "Bearer ..."}'
-                        className="w-full p-2.5 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px]"
-                      />
-                    </div>
-                  </div>
-                )}
-
-                {mcpTransport === 'tooldock_mcp' && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                        {t.assetEditor.mcpModeLabel}
-                      </label>
-                      <select
-                        value={mcpMode}
-                        onChange={(e) => setMcpMode(e.target.value)}
-                        className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px]"
-                      >
-                        <option value="mcp">mcp</option>
-                        <option value="cli">cli</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                        {t.assetEditor.mcpToolsetsLabel}
-                      </label>
-                      <input
-                        type="text"
-                        value={mcpToolsetsText}
-                        onChange={(e) => setMcpToolsetsText(e.target.value)}
-                        placeholder="reverse-tools, web-tools"
-                        className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px]"
-                      />
-                    </div>
-                  </div>
-                )}
-              </div>
+              <McpSpecForm
+                form={state.mcp}
+                onPatch={(patch) => dispatch({ type: 'PATCH_MCP', patch })}
+              />
             ) : (
-              /* net_profile form */
-              <div className="space-y-3.5">
-                <div>
-                  <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                    {t.assetEditor.netModeLabel}
-                  </label>
-                  <div className="inline-flex items-center rounded-lg p-0.5 border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)]">
-                    {(['offline', 'filtered_egress', 'full'] as const).map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        onClick={() => setNetMode(m)}
-                        className={`px-3 py-1 rounded-md font-mono text-[12px] font-semibold transition cursor-pointer ${
-                          netMode === m
-                            ? 'bg-rose-600 text-white'
-                            : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
-                        }`}
-                      >
-                        {m}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {netMode === 'filtered_egress' && (
-                  <>
-                    <div className="grid grid-cols-2 gap-2.5 text-[12.5px]">
-                      {(
-                        [
-                          {
-                            key: 'domain_url_filter' as const,
-                            checked: netDomFilter,
-                            set: setNetDomFilter,
-                          },
-                          {
-                            key: 'time_cutoff' as const,
-                            checked: netTimeCutoff,
-                            set: setNetTimeCutoff,
-                          },
-                          {
-                            key: 'content_guard' as const,
-                            checked: netContentGuard,
-                            set: setNetContentGuard,
-                          },
-                          {
-                            key: 'snapshot_cache' as const,
-                            checked: netSnapshotCache,
-                            set: setNetSnapshotCache,
-                          },
-                        ]
-                      ).map((sw) => (
-                        <label
-                          key={sw.key}
-                          className="flex items-center gap-2 p-2.5 rounded-lg border border-[var(--pb-border)] bg-[var(--pb-surface-2)] cursor-pointer select-none"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={sw.checked}
-                            onChange={(e) => sw.set(e.target.checked)}
-                            className="rounded border-rose-400 text-rose-600 focus:ring-rose-500"
-                          />
-                          <span className="font-medium text-[var(--pb-text)]">
-                            {t.catalog.netSwitches[sw.key].label}
-                          </span>
-                        </label>
-                      ))}
-                    </div>
-
-                    <div>
-                      <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                        {t.assetEditor.netBlockedPatternsLabel}
-                      </label>
-                      <textarea
-                        rows={4}
-                        value={netBlockedText}
-                        onChange={(e) => setNetBlockedText(e.target.value)}
-                        placeholder="github.com/*/solutions*"
-                        className="w-full p-2.5 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px]"
-                      />
-                    </div>
-                  </>
-                )}
-              </div>
+              <NetProfileSpecForm
+                form={state.netProfile}
+                onPatch={(patch) => dispatch({ type: 'PATCH_NET', patch })}
+              />
             )}
           </div>
         </div>
@@ -1032,24 +728,25 @@ export const AssetEditorModal: React.FC<AssetEditorModalProps> = ({
         {/* Footer */}
         <div className="px-5 py-3 border-t border-[var(--pb-border)] bg-[var(--pb-surface-2)] flex items-center justify-between gap-3">
           <div>
-            {editingAsset && onDelete && (
-              confirmDelete ? (
+            {editingAsset &&
+              onDelete &&
+              (state.confirmDelete ? (
                 <div className="inline-flex items-center gap-1.5 text-[12px]">
                   <span className="font-semibold text-rose-700 dark:text-rose-300">
                     {t.assetEditor.confirmDelete}
                   </span>
                   <button
                     type="button"
-                    disabled={deleting || saving}
+                    disabled={state.deleting || state.saving}
                     onClick={() => void handleDelete()}
                     className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-semibold cursor-pointer"
                   >
-                    {deleting ? t.assetEditor.deleting : t.monitor.confirmYes}
+                    {state.deleting ? t.assetEditor.deleting : t.monitor.confirmYes}
                   </button>
                   <button
                     type="button"
-                    disabled={deleting}
-                    onClick={() => setConfirmDelete(false)}
+                    disabled={state.deleting}
+                    onClick={() => dispatch({ type: 'SET_FIELD', patch: { confirmDelete: false } })}
                     className="px-2 py-1 rounded border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] text-[var(--pb-text-secondary)] font-semibold cursor-pointer"
                   >
                     {t.monitor.confirmCancel}
@@ -1058,14 +755,13 @@ export const AssetEditorModal: React.FC<AssetEditorModalProps> = ({
               ) : (
                 <button
                   type="button"
-                  onClick={() => setConfirmDelete(true)}
+                  onClick={() => dispatch({ type: 'SET_FIELD', patch: { confirmDelete: true } })}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-700 dark:text-rose-300 text-[12.5px] font-semibold cursor-pointer"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   {t.assetEditor.btnDeleteAsset}
                 </button>
-              )
-            )}
+              ))}
           </div>
 
           <div className="flex items-center gap-2">
@@ -1078,14 +774,448 @@ export const AssetEditorModal: React.FC<AssetEditorModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={saving || deleting}
+              disabled={state.saving || state.deleting}
               className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-[12.5px] font-semibold cursor-pointer"
             >
-              {saving ? t.assetEditor.btnSaving : t.assetEditor.btnSave}
+              {state.saving ? t.assetEditor.btnSaving : t.assetEditor.btnSave}
             </button>
           </div>
         </div>
       </form>
+    </div>
+  );
+};
+
+const PromptSpecForm: React.FC<{
+  form: PromptFormState;
+  onPatch: (patch: Partial<PromptFormState>) => void;
+}> = ({ form, onPatch }) => {
+  const { t } = useI18n();
+  return (
+    <div className="space-y-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-1">
+          <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)]">
+            {t.assetEditor.promptStrategyLabel}
+          </label>
+          <div className="inline-flex flex-wrap items-center rounded-lg p-0.5 border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)]">
+            {(['append', 'prepend', 'replace', 'patch', 'passthrough'] as const).map((st) => (
+              <button
+                key={st}
+                type="button"
+                onClick={() => onPatch({ strategy: st })}
+                className={`px-2.5 py-1 rounded-md font-mono text-[11.5px] font-semibold transition cursor-pointer ${
+                  form.strategy === st
+                    ? 'bg-amber-600 text-white'
+                    : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+                }`}
+              >
+                {st}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <label className="inline-flex items-center gap-2 text-[12.5px] font-medium text-[var(--pb-text-secondary)] cursor-pointer select-none pt-4">
+          <input
+            type="checkbox"
+            checked={form.skipAux}
+            onChange={(e) => onPatch({ skipAux: e.target.checked })}
+            className="rounded border-amber-500 text-amber-600 focus:ring-amber-500"
+          />
+          <span>{t.assetEditor.promptSkipAuxLabel}</span>
+        </label>
+      </div>
+
+      {form.strategy === 'passthrough' ? (
+        <div className="rounded-lg border border-dashed border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] p-4 text-[12.5px] text-[var(--pb-text-muted)]">
+          {t.assetEditor.promptPassthroughHint}
+        </div>
+      ) : form.strategy === 'patch' ? (
+        <div className="grid grid-cols-1 gap-3">
+          <div>
+            <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+              {t.assetEditor.promptSearchLabel}
+            </label>
+            <textarea
+              rows={4}
+              value={form.search}
+              onChange={(e) => onPatch({ search: e.target.value })}
+              className="w-full p-3 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-blue-600"
+            />
+          </div>
+          <div>
+            <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+              {t.assetEditor.promptReplaceLabel}
+            </label>
+            <textarea
+              rows={4}
+              value={form.replace}
+              onChange={(e) => onPatch({ replace: e.target.value })}
+              className="w-full p-3 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-blue-600"
+            />
+          </div>
+        </div>
+      ) : (
+        <div>
+          <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+            {t.assetEditor.promptTextLabel}
+          </label>
+          <textarea
+            rows={10}
+            value={form.text}
+            onChange={(e) => onPatch({ text: e.target.value })}
+            placeholder={t.assetEditor.promptTextPlaceholder}
+            className="w-full p-3 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] leading-relaxed text-[var(--pb-text)] focus:outline-none focus:border-blue-600"
+          />
+        </div>
+      )}
+    </div>
+  );
+};
+
+const ContextSpecForm: React.FC<{
+  form: ContextFormState;
+  onPatch: (patch: Partial<ContextFormState>) => void;
+}> = ({ form, onPatch }) => {
+  const { t } = useI18n();
+  return (
+    <div className="space-y-3.5">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+            {t.assetEditor.contextDiscoveryLabel}
+          </label>
+          <select
+            value={form.discovery}
+            onChange={(e) => onPatch({ discovery: e.target.value })}
+            className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px]"
+          >
+            <option value="none">none</option>
+            <option value="catalog_hint">catalog_hint</option>
+            <option value="skill">skill</option>
+          </select>
+        </div>
+        <div>
+          <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+            {t.assetEditor.contextMountPathLabel}
+          </label>
+          <input
+            type="text"
+            value={form.mountPath}
+            onChange={(e) => onPatch({ mountPath: e.target.value })}
+            className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-blue-600"
+          />
+        </div>
+      </div>
+
+      <div className="flex flex-wrap gap-4 text-[12.5px]">
+        <label className="inline-flex items-center gap-2 text-[var(--pb-text-secondary)] cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={form.includeTooldock}
+            onChange={(e) => onPatch({ includeTooldock: e.target.checked })}
+            className="rounded border-emerald-500 text-emerald-600 focus:ring-emerald-500"
+          />
+          <span>{t.assetEditor.contextIncludeTooldock}</span>
+        </label>
+        <label className="inline-flex items-center gap-2 text-[var(--pb-text-secondary)] cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={form.announceCorpus}
+            onChange={(e) => onPatch({ announceCorpus: e.target.checked })}
+            className="rounded border-emerald-500 text-emerald-600 focus:ring-emerald-500"
+          />
+          <span>{t.assetEditor.contextAnnounceCorpus}</span>
+        </label>
+      </div>
+
+      <div>
+        <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+          {t.assetEditor.contextInstructionsLabel}
+        </label>
+        <textarea
+          rows={5}
+          value={form.instructions}
+          onChange={(e) => onPatch({ instructions: e.target.value })}
+          placeholder={t.assetEditor.contextInstructionsPlaceholder}
+          className="w-full p-3 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] leading-relaxed text-[var(--pb-text)] focus:outline-none focus:border-blue-600"
+        />
+      </div>
+
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[12px] font-semibold text-[var(--pb-text-secondary)]">
+            {t.assetEditor.contextFilesLabel} ({form.files.length})
+          </span>
+          <button
+            type="button"
+            onClick={() => onPatch({ files: [...form.files, { filename: '', content: '' }] })}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-dashed border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] hover:border-emerald-500 text-[11.5px] font-semibold text-emerald-700 dark:text-emerald-400 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            {t.assetEditor.contextAddFile}
+          </button>
+        </div>
+
+        {form.files.map((f, idx) => (
+          <div
+            key={idx}
+            className="rounded-lg border border-[var(--pb-border)] bg-[var(--pb-surface-2)] p-2.5 space-y-2"
+          >
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={f.filename}
+                onChange={(e) =>
+                  onPatch({
+                    files: form.files.map((item, i) =>
+                      i === idx ? { ...item, filename: e.target.value } : item
+                    ),
+                  })
+                }
+                placeholder={t.assetEditor.contextFileNamePlaceholder}
+                className="flex-1 px-2.5 py-1 rounded border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] font-mono text-[12px]"
+              />
+              <button
+                type="button"
+                onClick={() => onPatch({ files: form.files.filter((_, i) => i !== idx) })}
+                className="p-1 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <textarea
+              rows={3}
+              value={f.content}
+              onChange={(e) =>
+                onPatch({
+                  files: form.files.map((item, i) =>
+                    i === idx ? { ...item, content: e.target.value } : item
+                  ),
+                })
+              }
+              placeholder={t.assetEditor.contextFileContentPlaceholder}
+              className="w-full p-2 rounded border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] font-mono text-[12px]"
+            />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+const McpSpecForm: React.FC<{
+  form: McpFormState;
+  onPatch: (patch: Partial<McpFormState>) => void;
+}> = ({ form, onPatch }) => {
+  const { t } = useI18n();
+  return (
+    <div className="space-y-3.5">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div>
+          <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+            {t.assetEditor.mcpTransportLabel}
+          </label>
+          <select
+            value={form.transport}
+            onChange={(e) => onPatch({ transport: e.target.value })}
+            className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px]"
+          >
+            <option value="stdio">stdio</option>
+            <option value="streamable_http">streamable_http</option>
+            <option value="tooldock_mcp">tooldock_mcp</option>
+          </select>
+        </div>
+        <div>
+          <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+            {t.assetEditor.mcpServerNameLabel}
+          </label>
+          <input
+            type="text"
+            value={form.serverName}
+            onChange={(e) => onPatch({ serverName: e.target.value })}
+            className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px]"
+          />
+        </div>
+        <div>
+          <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+            {t.assetEditor.mcpToolPrefixLabel}
+          </label>
+          <input
+            type="text"
+            value={form.toolPrefix}
+            onChange={(e) => onPatch({ toolPrefix: e.target.value })}
+            className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px]"
+          />
+        </div>
+      </div>
+
+      {form.transport === 'stdio' && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+              {t.assetEditor.mcpCommandLabel}
+            </label>
+            <input
+              type="text"
+              value={form.command}
+              onChange={(e) => onPatch({ command: e.target.value })}
+              placeholder="npx / python3 / uvx"
+              className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px]"
+            />
+          </div>
+          <div>
+            <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+              {t.assetEditor.mcpArgsLabel}
+            </label>
+            <input
+              type="text"
+              value={form.argsText}
+              onChange={(e) => onPatch({ argsText: e.target.value })}
+              placeholder="-y @modelcontextprotocol/server-filesystem /workspace"
+              className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px]"
+            />
+          </div>
+        </div>
+      )}
+
+      {form.transport === 'streamable_http' && (
+        <div className="space-y-3">
+          <div>
+            <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+              {t.assetEditor.mcpUrlLabel}
+            </label>
+            <input
+              type="text"
+              value={form.url}
+              onChange={(e) => onPatch({ url: e.target.value })}
+              placeholder="http://127.0.0.1:8787/mcp"
+              className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px]"
+            />
+          </div>
+          <div>
+            <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+              {t.assetEditor.mcpHeadersLabel}
+            </label>
+            <textarea
+              rows={3}
+              value={form.headersJson}
+              onChange={(e) => onPatch({ headersJson: e.target.value })}
+              placeholder='{"Authorization": "Bearer ..."}'
+              className="w-full p-2.5 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px]"
+            />
+          </div>
+        </div>
+      )}
+
+      {form.transport === 'tooldock_mcp' && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+              {t.assetEditor.mcpModeLabel}
+            </label>
+            <select
+              value={form.mode}
+              onChange={(e) => onPatch({ mode: e.target.value })}
+              className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px]"
+            >
+              <option value="mcp">mcp</option>
+              <option value="cli">cli</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+              {t.assetEditor.mcpToolsetsLabel}
+            </label>
+            <input
+              type="text"
+              value={form.toolsetsText}
+              onChange={(e) => onPatch({ toolsetsText: e.target.value })}
+              placeholder="reverse-tools, web-tools"
+              className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px]"
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+const NetProfileSpecForm: React.FC<{
+  form: NetProfileFormState;
+  onPatch: (patch: Partial<NetProfileFormState>) => void;
+}> = ({ form, onPatch }) => {
+  const { t } = useI18n();
+  const switches: Array<{
+    key: 'domain_url_filter' | 'time_cutoff' | 'content_guard' | 'snapshot_cache';
+    field: 'domFilter' | 'timeCutoff' | 'contentGuard' | 'snapshotCache';
+  }> = [
+    { key: 'domain_url_filter', field: 'domFilter' },
+    { key: 'time_cutoff', field: 'timeCutoff' },
+    { key: 'content_guard', field: 'contentGuard' },
+    { key: 'snapshot_cache', field: 'snapshotCache' },
+  ];
+
+  return (
+    <div className="space-y-3.5">
+      <div>
+        <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+          {t.assetEditor.netModeLabel}
+        </label>
+        <div className="inline-flex items-center rounded-lg p-0.5 border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)]">
+          {(['offline', 'filtered_egress', 'full'] as const).map((m) => (
+            <button
+              key={m}
+              type="button"
+              onClick={() => onPatch({ mode: m })}
+              className={`px-3 py-1 rounded-md font-mono text-[12px] font-semibold transition cursor-pointer ${
+                form.mode === m
+                  ? 'bg-rose-600 text-white'
+                  : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+              }`}
+            >
+              {m}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {form.mode === 'filtered_egress' && (
+        <>
+          <div className="grid grid-cols-2 gap-2.5 text-[12.5px]">
+            {switches.map(({ key, field }) => (
+              <label
+                key={key}
+                className="flex items-center gap-2 p-2.5 rounded-lg border border-[var(--pb-border)] bg-[var(--pb-surface-2)] cursor-pointer select-none"
+              >
+                <input
+                  type="checkbox"
+                  checked={form[field]}
+                  onChange={(e) => onPatch({ [field]: e.target.checked })}
+                  className="rounded border-rose-400 text-rose-600 focus:ring-rose-500"
+                />
+                <span className="font-medium text-[var(--pb-text)]">
+                  {t.catalog.netSwitches[key].label}
+                </span>
+              </label>
+            ))}
+          </div>
+
+          <div>
+            <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+              {t.assetEditor.netBlockedPatternsLabel}
+            </label>
+            <textarea
+              rows={4}
+              value={form.blockedText}
+              onChange={(e) => onPatch({ blockedText: e.target.value })}
+              placeholder="github.com/*/solutions*"
+              className="w-full p-2.5 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px]"
+            />
+          </div>
+        </>
+      )}
     </div>
   );
 };

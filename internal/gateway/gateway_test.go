@@ -2025,3 +2025,231 @@ func TestLosslessFullRequestResponseAndToolCallsInTrace(t *testing.T) {
 		t.Fatalf("expected compact ArgumentsPreview with ellipsis")
 	}
 }
+
+func TestColdSwapCumulativeBudgetEnforcement(t *testing.T) {
+	mockOpenAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// Per-request usage: 600 input (400 cached + 200 uncached) + 400 output = 1000 total, 600 billable.
+		// Cost on gpt-5 (Input=2/1M, CacheRead=0.50/1M, Output=10/1M):
+		//   200*2/1M + 400*0.50/1M + 400*10/1M = 0.0004 + 0.0002 + 0.0040 = 0.0046 USD.
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":     "chatcmpl-slice2",
+			"object": "chat.completion",
+			"model":  "gpt-5",
+			"choices": []map[string]any{{
+				"index":         0,
+				"message":       map[string]any{"role": "assistant", "content": "ok"},
+				"finish_reason": "stop",
+			}},
+			"usage": map[string]any{
+				"prompt_tokens":     600,
+				"completion_tokens": 400,
+				"total_tokens":      1000,
+				"prompt_tokens_details": map[string]any{
+					"cached_tokens": 400,
+				},
+			},
+		})
+	}))
+	defer mockOpenAI.Close()
+
+	chatBody := `{"model":"gpt-5","messages":[{"role":"user","content":"resume slice 2"}]}`
+
+	t.Run("max_turns_trips_at_exact_cumulative_ceiling", func(t *testing.T) {
+		// Slice #1 used 3 of 5 turns; Slice #2 gets turns 4 & 5, then turn 6 rejects with 429 max_turns.
+		tracePath := filepath.Join(t.TempDir(), "turns_slice2.jsonl")
+		gw, err := NewServer(&Config{
+			DefaultTrialID: "tr_swap_turns",
+			TracePath:      tracePath,
+			Upstream:       UpstreamConfig{Protocol: ProtocolOpenAIChat, BaseURL: mockOpenAI.URL},
+			Budget: BudgetConfig{
+				MaxTurns:     5,
+				InitialTurns: 3,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		defer gw.Close()
+		srv := httptest.NewServer(gw)
+		defer srv.Close()
+
+		for _, wantTurn := range []int{4, 5} {
+			resp := postJSON(t, srv.URL+"/v1/chat/completions", chatBody, nil)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("slice #2 turn %d: expected 200, got %d", wantTurn, resp.StatusCode)
+			}
+		}
+
+		rejected := postJSON(t, srv.URL+"/v1/chat/completions", chatBody, nil)
+		body, _ := io.ReadAll(rejected.Body)
+		rejected.Body.Close()
+		if rejected.StatusCode != http.StatusTooManyRequests || !strings.Contains(string(body), "max_turns") {
+			t.Fatalf("expected 429 max_turns at exact ceiling 5, got %d: %s", rejected.StatusCode, string(body))
+		}
+
+		recs := readTraceRecords(t, tracePath)
+		if len(recs) != 3 || recs[0].Turn != 4 || recs[1].Turn != 5 || recs[2].BudgetTripped != "max_turns" {
+			t.Fatalf("unexpected slice #2 turn trace records: %+v", recs)
+		}
+	})
+
+	t.Run("max_tokens_total_trips_at_exact_cumulative_ceiling", func(t *testing.T) {
+		// Slice #1 used 8,000 input (6,000 cached) + 1,000 output = 9,000 total tokens.
+		// Ceiling is 10,000: 1st request on Slice #2 (+1,000 total = 10,000) succeeds; 2nd rejects with 429 max_tokens.
+		tracePath := filepath.Join(t.TempDir(), "tokens_total_slice2.jsonl")
+		gw, err := NewServer(&Config{
+			DefaultTrialID: "tr_swap_tok_total",
+			TracePath:      tracePath,
+			Upstream:       UpstreamConfig{Protocol: ProtocolOpenAIChat, BaseURL: mockOpenAI.URL},
+			Budget: BudgetConfig{
+				MaxTokens:           10000,
+				TokenAccounting:     "total",
+				InitialInputTokens:  8000,
+				InitialOutputTokens: 1000,
+				InitialCachedTokens: 6000,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		defer gw.Close()
+		srv := httptest.NewServer(gw)
+		defer srv.Close()
+
+		r1 := postJSON(t, srv.URL+"/v1/chat/completions", chatBody, nil)
+		r1.Body.Close()
+		if r1.StatusCode != http.StatusOK {
+			t.Fatalf("slice #2 req 1 (9000 < 10000): expected 200, got %d", r1.StatusCode)
+		}
+
+		r2 := postJSON(t, srv.URL+"/v1/chat/completions", chatBody, nil)
+		b2, _ := io.ReadAll(r2.Body)
+		r2.Body.Close()
+		if r2.StatusCode != http.StatusTooManyRequests || !strings.Contains(string(b2), "max_tokens") {
+			t.Fatalf("expected 429 max_tokens at exact total ceiling 10000, got %d: %s", r2.StatusCode, string(b2))
+		}
+	})
+
+	t.Run("max_tokens_billable_ignores_cached_and_trips_at_exact_ceiling", func(t *testing.T) {
+		// Slice #1 used 8,000 input (6,000 cached -> 2,000 uncached) + 400 output = 2,400 billable (8,400 total).
+		// Ceiling is 3,000 billable:
+		// - Total tokens (8,400) already exceed 3,000, but billable (2,400) < 3,000 so req 1 MUST be allowed.
+		// - Req 1 adds 600 billable (200 uncached + 400 output) -> cumulative billable = 3,000 (exact ceiling).
+		// - Req 2 MUST trip max_tokens!
+		tracePath := filepath.Join(t.TempDir(), "tokens_billable_slice2.jsonl")
+		gw, err := NewServer(&Config{
+			DefaultTrialID: "tr_swap_tok_billable",
+			TracePath:      tracePath,
+			Upstream:       UpstreamConfig{Protocol: ProtocolOpenAIChat, BaseURL: mockOpenAI.URL},
+			Budget: BudgetConfig{
+				MaxTokens:           3000,
+				TokenAccounting:     "billable",
+				InitialInputTokens:  8000,
+				InitialOutputTokens: 400,
+				InitialCachedTokens: 6000,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		defer gw.Close()
+		srv := httptest.NewServer(gw)
+		defer srv.Close()
+
+		r1 := postJSON(t, srv.URL+"/v1/chat/completions", chatBody, nil)
+		r1.Body.Close()
+		if r1.StatusCode != http.StatusOK {
+			t.Fatalf("slice #2 req 1 (2400 billable < 3000): expected 200, got %d", r1.StatusCode)
+		}
+
+		r2 := postJSON(t, srv.URL+"/v1/chat/completions", chatBody, nil)
+		b2, _ := io.ReadAll(r2.Body)
+		r2.Body.Close()
+		if r2.StatusCode != http.StatusTooManyRequests || !strings.Contains(string(b2), "max_tokens") {
+			t.Fatalf("expected 429 max_tokens at exact billable ceiling 3000, got %d: %s", r2.StatusCode, string(b2))
+		}
+
+		// Also verify NewBudgetTracker directly stays below ceiling until exact uncached+output threshold.
+		bt := NewBudgetTracker(BudgetConfig{
+			MaxTokens:           3000,
+			TokenAccounting:     "billable",
+			InitialInputTokens:  8000,
+			InitialCachedTokens: 6000,
+			InitialOutputTokens: 400,
+		})
+		if _, reason, _ := bt.CheckAndBegin("tr_bt", false); reason != "" {
+			t.Fatalf("expected initial 2400 billable allowed, got %q", reason)
+		}
+		// Large cached read + 599 billable => 2999 billable (< 3000) -> still allowed!
+		bt.RecordUsageNative("tr_bt", Usage{UncachedInput: 300, CacheRead: 20000, Output: 299}, 0.001, "USD")
+		if _, reason, _ := bt.CheckAndBegin("tr_bt", false); reason != "" {
+			t.Fatalf("expected 2999 billable allowed, got %q", reason)
+		}
+		// +1 uncached token -> exact ceiling 3000 -> trips!
+		bt.RecordUsageNative("tr_bt", Usage{UncachedInput: 1}, 0.0, "USD")
+		if _, reason, _ := bt.CheckAndBegin("tr_bt", false); reason != "max_tokens" {
+			t.Fatalf("expected exact billable ceiling 3000 to trip max_tokens, got %q", reason)
+		}
+	})
+
+	t.Run("max_cost_trips_at_exact_cumulative_ceiling", func(t *testing.T) {
+		// Slice #1 spent 0.0054 USD; MaxCost is 0.0100 USD.
+		// Slice #2 req 1 adds 0.0046 USD -> cumulative 0.0100 USD (exact ceiling) -> req 2 trips 429 max_cost!
+		tracePath := filepath.Join(t.TempDir(), "cost_slice2.jsonl")
+		gw, err := NewServer(&Config{
+			DefaultTrialID: "tr_swap_cost",
+			TracePath:      tracePath,
+			Upstream:       UpstreamConfig{Protocol: ProtocolOpenAIChat, BaseURL: mockOpenAI.URL},
+			Budget: BudgetConfig{
+				MaxCost:           0.0100,
+				InitialCostNative: 0.0054,
+				InitialCostUSD:    0.0054,
+				InitialCurrency:   "USD",
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		defer gw.Close()
+		srv := httptest.NewServer(gw)
+		defer srv.Close()
+
+		r1 := postJSON(t, srv.URL+"/v1/chat/completions", chatBody, nil)
+		r1.Body.Close()
+		if r1.StatusCode != http.StatusOK {
+			t.Fatalf("slice #2 req 1 (0.0054 < 0.0100): expected 200, got %d", r1.StatusCode)
+		}
+
+		r2 := postJSON(t, srv.URL+"/v1/chat/completions", chatBody, nil)
+		b2, _ := io.ReadAll(r2.Body)
+		r2.Body.Close()
+		if r2.StatusCode != http.StatusTooManyRequests || !strings.Contains(string(b2), "max_cost") {
+			t.Fatalf("expected 429 max_cost at exact ceiling 0.0100, got %d: %s", r2.StatusCode, string(b2))
+		}
+
+		recs := readTraceRecords(t, tracePath)
+		if len(recs) != 2 || recs[1].BudgetTripped != "max_cost" {
+			t.Fatalf("expected 2nd trace record budget_tripped=max_cost, got %+v", recs)
+		}
+
+		// Verify native non-USD currency cumulative cost ceiling via NewBudgetTracker.
+		btCNY := NewBudgetTracker(BudgetConfig{
+			MaxCost:           1.00,
+			InitialCostNative: 0.75,
+			InitialCurrency:   "CNY",
+		})
+		if _, reason, _ := btCNY.CheckAndBegin("tr_cny", false); reason != "" {
+			t.Fatalf("expected 0.75 CNY allowed, got %q", reason)
+		}
+		btCNY.RecordUsageNative("tr_cny", Usage{UncachedInput: 1000, Output: 500}, 0.25, "CNY")
+		if _, reason, msg := btCNY.CheckAndBegin("tr_cny", false); reason != "max_cost" || !strings.Contains(msg, "CNY") {
+			t.Fatalf("expected max_cost in CNY at exact 1.00 ceiling, got reason=%q msg=%q", reason, msg)
+		}
+		snap := btCNY.Snapshots()["tr_cny"]
+		if snap.CostNative != 1.00 || snap.Currency != "CNY" || snap.CostUSD != 0 {
+			t.Fatalf("unexpected CNY snapshot: %+v", snap)
+		}
+	})
+}

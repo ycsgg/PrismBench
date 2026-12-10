@@ -53,22 +53,115 @@ export function formatNativeCost(
 }
 
 // =========================================================================
-// REST + SSE Client for Live prismd (/api/v1/*)
+// Structured HTTP Error & REST + SSE Client for Live prismd (/api/v1/*)
 // =========================================================================
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  body?: Record<string, unknown>;
+
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    body?: Record<string, unknown>
+  ) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.body = body;
+  }
+}
 
 async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
+    let code: string | undefined;
+    let parsedBody: Record<string, unknown> | undefined;
     try {
-      const errBody = (await res.json()) as { error?: string };
-      if (errBody?.error) msg = errBody.error;
+      const errBody = (await res.json()) as Record<string, unknown>;
+      if (errBody && typeof errBody === 'object') {
+        parsedBody = errBody;
+        if (typeof errBody.error === 'string' && errBody.error.trim()) {
+          msg = errBody.error;
+        } else if (typeof errBody.message === 'string' && errBody.message.trim()) {
+          msg = errBody.message;
+        }
+        if (typeof errBody.code === 'string' && errBody.code.trim()) {
+          code = errBody.code;
+        }
+      }
     } catch {
-      // ignore
+      // non-JSON error body
     }
-    throw new Error(msg);
+    throw new ApiError(msg, res.status, code, parsedBody);
   }
   return (await res.json()) as T;
+}
+
+export interface RemoteCompileAssetDigest {
+  id: string;
+  kind?: string;
+  sha256: string;
+  source_path?: string;
+}
+
+export interface RemoteCompileFormulaFactor {
+  axis: string;
+  mode: string;
+  label: string;
+  factor: number;
+  mounted_count?: number;
+  ablate_count?: number;
+}
+
+export interface RemoteCompileTrialLock {
+  trial_id: string;
+  group_key: string;
+  repeat_index: number;
+  axes: Record<string, string>;
+  mounted?: Record<string, string[]>;
+  model_slots?: Record<string, string>;
+  resolved_digests: Record<string, string>;
+  budget: Record<string, unknown>;
+}
+
+export interface RemoteCompileManifest {
+  schema_version: string;
+  lock_digest: string;
+  compiled_at: string;
+  experiment_name: string;
+  description?: string;
+  repeats: number;
+  concurrency: number;
+  formula?: RemoteCompileFormulaFactor[];
+  resolved_assets?: Record<string, Record<string, RemoteCompileAssetDigest>>;
+  trials: RemoteCompileTrialLock[];
+  estimated_max_cost_usd?: number;
+  warnings?: string[];
+}
+
+export interface RemoteCompileResult {
+  manifest: RemoteCompileManifest | null;
+  warnings?: string[];
+  trial_count: number;
+  estimated_max_cost_usd: number;
+  formula?: RemoteCompileFormulaFactor[];
+}
+
+export async function compileExperimentRemote(
+  yamlText: string,
+  signal?: AbortSignal
+): Promise<RemoteCompileResult> {
+  return apiJson<RemoteCompileResult>('/api/v1/experiments/compile', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ yaml: yamlText }),
+    signal,
+  });
 }
 
 export async function fetchAllAssets(): Promise<Record<DockKind, AssetEnvelope[]>> {

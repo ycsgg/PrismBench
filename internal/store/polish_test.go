@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prismbench/prismbench/internal/analytics"
 	"github.com/prismbench/prismbench/internal/domain"
 )
 
@@ -48,9 +49,13 @@ func TestComputeAblationPassAtKAndRepeatStdDev(t *testing.T) {
 	if err := st.CreateJob(ctx, job, trials); err != nil {
 		t.Fatalf("CreateJob: %v", err)
 	}
-	report, err := st.ComputeAblation(ctx, job.ID, nil)
+	loadedTrials, err := st.ListTrialsByJob(ctx, job.ID)
 	if err != nil {
-		t.Fatalf("ComputeAblation: %v", err)
+		t.Fatalf("ListTrialsByJob: %v", err)
+	}
+	report := analytics.ComputeAblation(job, loadedTrials, nil, nil)
+	if report == nil {
+		t.Fatalf("ComputeAblation returned nil")
 	}
 	if len(report.Groups) != 1 {
 		t.Fatalf("expected 1 group, got %d", len(report.Groups))
@@ -78,9 +83,13 @@ func TestComputeAblationPassAtKAndRepeatStdDev(t *testing.T) {
 	if err := st.CreateJob(ctx, singleJob, singleTrials); err != nil {
 		t.Fatalf("CreateJob single: %v", err)
 	}
-	singleRep, err := st.ComputeAblation(ctx, singleJob.ID, nil)
+	loadedSingle, err := st.ListTrialsByJob(ctx, singleJob.ID)
 	if err != nil {
-		t.Fatalf("ComputeAblation single: %v", err)
+		t.Fatalf("ListTrialsByJob single: %v", err)
+	}
+	singleRep := analytics.ComputeAblation(singleJob, loadedSingle, nil, nil)
+	if singleRep == nil {
+		t.Fatalf("ComputeAblation single returned nil")
 	}
 	if singleRep.Groups[0].PassAtK != nil || singleRep.Overall.PassAtK != nil {
 		t.Fatalf("expected PassAtK=nil for single repeat job, got group=%v overall=%v", singleRep.Groups[0].PassAtK, singleRep.Overall.PassAtK)

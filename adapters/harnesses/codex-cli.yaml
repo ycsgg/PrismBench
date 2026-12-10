@@ -8,6 +8,8 @@ spec:
   layer_image: "prismbench/harness-layer-codex:local"
   layer_mount: "/opt/prism-harness"
   layer_bin_dir: "/opt/prism-harness/bin"
+  env:
+    CODEX_HOME: "{{isolated_home}}/.codex"
   model_binding:
     protocol: openai_responses
     base_url_env: OPENAI_BASE_URL

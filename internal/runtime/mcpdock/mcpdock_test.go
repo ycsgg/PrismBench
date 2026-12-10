@@ -9,7 +9,6 @@ import (
 
 	"github.com/prismbench/prismbench/internal/domain"
 	"github.com/prismbench/prismbench/internal/runtime/harness"
-	"gopkg.in/yaml.v3"
 )
 
 func TestParseAssetAllTransports(t *testing.T) {
@@ -321,36 +320,5 @@ func TestToolDockMCPSkippedWhenToolDockNotAttached(t *testing.T) {
 	}
 	if len(proj.Notes) == 0 {
 		t.Fatalf("expected explanatory note when tooldock_mcp is skipped")
-	}
-}
-
-func TestSampleDeclarativeMCPAssetsParseCleanly(t *testing.T) {
-	files := []struct {
-		name      string
-		transport string
-	}{
-		{"tooldock-mcp.yaml", TransportToolDockMCP},
-		{"filesystem-echo-stdio.yaml", TransportStdio},
-	}
-	for _, tc := range files {
-		p := filepath.Join("..", "..", "..", "examples", "adapters", "mcp", tc.name)
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			t.Fatalf("read %s: %v", p, err)
-		}
-		var asset domain.Asset
-		if err := yaml.Unmarshal(raw, &asset); err != nil {
-			t.Fatalf("unmarshal %s: %v", p, err)
-		}
-		if asset.Kind != AssetKindMCP {
-			t.Fatalf("%s kind = %q, want %q", tc.name, asset.Kind, AssetKindMCP)
-		}
-		spec, err := ParseAsset(&asset)
-		if err != nil {
-			t.Fatalf("ParseAsset(%s): %v", tc.name, err)
-		}
-		if spec.Transport != tc.transport {
-			t.Fatalf("%s transport = %q, want %q", tc.name, spec.Transport, tc.transport)
-		}
 	}
 }

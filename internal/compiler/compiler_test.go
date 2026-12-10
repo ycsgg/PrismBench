@@ -705,67 +705,52 @@ sweep:
 }
 
 func TestCompileConcurrencyOmittedVsExplicitZero(t *testing.T) {
-	// 1. Omitted concurrency in YAML -> defaults to 4
-	specOmittedYAML, err := ParseExperimentYAML([]byte(`
-version: "0.2"
-name: "conc-omitted-yaml"
-sweep:
-  model: ["m1"]
-`))
-	if err != nil {
-		t.Fatalf("ParseExperimentYAML omitted: %v", err)
-	}
-	resOmittedYAML, err := Compile(context.Background(), specOmittedYAML, nil, CompileOptions{})
-	if err != nil {
-		t.Fatalf("Compile omitted YAML: %v", err)
-	}
-	if resOmittedYAML.Manifest.Concurrency != 4 {
-		t.Fatalf("expected omitted YAML concurrency to default to 4, got %d", resOmittedYAML.Manifest.Concurrency)
-	}
-
-	// 2. Explicit concurrency: 0 in YAML -> compiles as 0 (unlimited)
-	specZeroYAML, err := ParseExperimentYAML([]byte(`
-version: "0.2"
-name: "conc-zero-yaml"
-concurrency: 0
-sweep:
-  model: ["m1", "m2"]
-`))
-	if err != nil {
-		t.Fatalf("ParseExperimentYAML zero: %v", err)
-	}
-	resZeroYAML, err := Compile(context.Background(), specZeroYAML, nil, CompileOptions{})
-	if err != nil {
-		t.Fatalf("Compile zero YAML: %v", err)
-	}
-	if resZeroYAML.Manifest.Concurrency != 0 {
-		t.Fatalf("expected explicit YAML concurrency: 0 to compile as 0, got %d", resZeroYAML.Manifest.Concurrency)
+	cases := []struct {
+		name  string
+		parse func([]byte) (*domain.ExperimentSpec, error)
+		raw   string
+		want  int
+	}{
+		{
+			name:  "omitted_yaml_defaults_to_4",
+			parse: ParseExperimentYAML,
+			raw:   "version: \"0.2\"\nname: \"conc-omitted-yaml\"\nsweep:\n  model: [\"m1\"]\n",
+			want:  4,
+		},
+		{
+			name:  "explicit_zero_yaml_unlimited",
+			parse: ParseExperimentYAML,
+			raw:   "version: \"0.2\"\nname: \"conc-zero-yaml\"\nconcurrency: 0\nsweep:\n  model: [\"m1\", \"m2\"]\n",
+			want:  0,
+		},
+		{
+			name:  "explicit_zero_json_unlimited",
+			parse: ParseExperimentJSON,
+			raw:   `{"version":"0.2","name":"conc-zero-json","concurrency":0,"sweep":{"model":["m1","m2"]}}`,
+			want:  0,
+		},
+		{
+			name:  "omitted_json_defaults_to_4",
+			parse: ParseExperimentJSON,
+			raw:   `{"version":"0.2","name":"conc-omitted-json","sweep":{"model":["m1"]}}`,
+			want:  4,
+		},
 	}
 
-	// 3. Explicit "concurrency": 0 in JSON -> compiles as 0 (unlimited)
-	specZeroJSON, err := ParseExperimentJSON([]byte(`{"version":"0.2","name":"conc-zero-json","concurrency":0,"sweep":{"model":["m1","m2"]}}`))
-	if err != nil {
-		t.Fatalf("ParseExperimentJSON zero: %v", err)
-	}
-	resZeroJSON, err := Compile(context.Background(), specZeroJSON, nil, CompileOptions{})
-	if err != nil {
-		t.Fatalf("Compile zero JSON: %v", err)
-	}
-	if resZeroJSON.Manifest.Concurrency != 0 {
-		t.Fatalf("expected explicit JSON concurrency: 0 to compile as 0, got %d", resZeroJSON.Manifest.Concurrency)
-	}
-
-	// 4. Omitted concurrency in JSON -> defaults to 4
-	specOmittedJSON, err := ParseExperimentJSON([]byte(`{"version":"0.2","name":"conc-omitted-json","sweep":{"model":["m1"]}}`))
-	if err != nil {
-		t.Fatalf("ParseExperimentJSON omitted: %v", err)
-	}
-	resOmittedJSON, err := Compile(context.Background(), specOmittedJSON, nil, CompileOptions{})
-	if err != nil {
-		t.Fatalf("Compile omitted JSON: %v", err)
-	}
-	if resOmittedJSON.Manifest.Concurrency != 4 {
-		t.Fatalf("expected omitted JSON concurrency to default to 4, got %d", resOmittedJSON.Manifest.Concurrency)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, err := tc.parse([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("parse failed: %v", err)
+			}
+			res, err := Compile(context.Background(), spec, nil, CompileOptions{})
+			if err != nil {
+				t.Fatalf("Compile failed: %v", err)
+			}
+			if res.Manifest.Concurrency != tc.want {
+				t.Fatalf("Concurrency = %d, want %d", res.Manifest.Concurrency, tc.want)
+			}
+		})
 	}
 }
 

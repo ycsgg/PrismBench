@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useReducer } from 'react';
 import {
   Activity,
   CheckCircle2,
@@ -45,6 +45,51 @@ const PROTOCOL_OPTIONS: Array<{ id: ModelProtocol; label: string }> = [
   { id: 'anthropic_messages', label: 'Anthropic Messages' },
 ];
 
+interface ModelEditorState {
+  // Endpoint & Auth
+  baseUrl: string;
+  authMode: 'direct' | 'env';
+  apiKey: string;
+  apiKeyEnv: string;
+  hadExistingApiKey: boolean;
+  // Discover & Probe
+  upstreamModel: string;
+  protocol: ModelProtocol;
+  discovering: boolean;
+  discoverError: string | null;
+  discoveredModels: DiscoveredModel[];
+  discoverLatencyMs: number | null;
+  discoverFilter: string;
+  probing: boolean;
+  probeError: string | null;
+  probeResults: ProtocolProbeResult[];
+  recommendedProtocol: string | null;
+  supportedProtocols: string[];
+  hasReasoning: boolean;
+  // Identity & Concurrency
+  modelId: string;
+  displayName: string;
+  tagsText: string;
+  maxConcurrency: number;
+  maxOutputTokens: number;
+  // Native Pricing
+  pricingOpen: boolean;
+  currency: string;
+  perTokens: number;
+  priceInput: number;
+  priceOutput: number;
+  priceCacheRead: number;
+  priceCacheWrite: number;
+  // Submission
+  saving: boolean;
+  deleting: boolean;
+  formError: string | null;
+}
+
+type ModelEditorAction =
+  | { type: 'RESET'; editingModel?: AssetEnvelope | null }
+  | { type: 'PATCH'; patch: Partial<ModelEditorState> };
+
 function slugifyModelId(upstream: string): string {
   const tail = upstream.includes('/') ? upstream.split('/').pop() || upstream : upstream;
   return tail
@@ -70,6 +115,87 @@ function normalizeProtocol(raw: string): ModelProtocol {
   return 'openai_chat';
 }
 
+function createInitialModelState(editingModel?: AssetEnvelope | null): ModelEditorState {
+  const base: ModelEditorState = {
+    baseUrl: '',
+    authMode: 'direct',
+    apiKey: '',
+    apiKeyEnv: '',
+    hadExistingApiKey: false,
+    upstreamModel: '',
+    protocol: 'openai_chat',
+    discovering: false,
+    discoverError: null,
+    discoveredModels: [],
+    discoverLatencyMs: null,
+    discoverFilter: '',
+    probing: false,
+    probeError: null,
+    probeResults: [],
+    recommendedProtocol: null,
+    supportedProtocols: [],
+    hasReasoning: false,
+    modelId: '',
+    displayName: '',
+    tagsText: '',
+    maxConcurrency: 0,
+    maxOutputTokens: 0,
+    pricingOpen: false,
+    currency: 'USD',
+    perTokens: 1_000_000,
+    priceInput: 0,
+    priceOutput: 0,
+    priceCacheRead: 0,
+    priceCacheWrite: 0,
+    saving: false,
+    deleting: false,
+    formError: null,
+  };
+
+  if (!editingModel) return base;
+
+  const spec = asRecord(editingModel.spec);
+  const caps = asRecord(spec.capabilities);
+  const existingEnv = asString(spec.api_key_env);
+  const existingKey = asString(spec.api_key);
+  const pricing = getModelPricing(editingModel);
+  const isEnvOnly = Boolean(existingEnv && !existingKey);
+
+  return {
+    ...base,
+    baseUrl: asString(spec.base_url),
+    authMode: isEnvOnly ? 'env' : 'direct',
+    apiKey: '',
+    apiKeyEnv: existingEnv,
+    hadExistingApiKey: !isEnvOnly && (Boolean(existingKey) || !existingEnv),
+    upstreamModel: asString(spec.upstream_model),
+    protocol: normalizeProtocol(asString(spec.protocol) || asString(spec.upstream_protocol)),
+    supportedProtocols: asStringArray(caps.supported_protocols),
+    hasReasoning: Boolean(caps.reasoning),
+    modelId: editingModel.id,
+    displayName: editingModel.name,
+    tagsText: (editingModel.tags ?? []).join(', '),
+    maxConcurrency: asNumber(spec.max_concurrency, 0),
+    maxOutputTokens: asNumber(spec.max_output_tokens, 0),
+    pricingOpen: Boolean(pricing),
+    currency: pricing?.currency || 'USD',
+    perTokens: pricing?.per_tokens || 1_000_000,
+    priceInput: pricing?.input || 0,
+    priceOutput: pricing?.output || 0,
+    priceCacheRead: pricing?.cache_read || 0,
+    priceCacheWrite: pricing?.cache_write || 0,
+  };
+}
+
+function modelEditorReducer(state: ModelEditorState, action: ModelEditorAction): ModelEditorState {
+  switch (action.type) {
+    case 'RESET':
+      return createInitialModelState(action.editingModel);
+    case 'PATCH':
+      return { ...state, ...action.patch };
+  }
+}
+
 export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
   open,
   editingModel,
@@ -78,336 +204,208 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
   onDelete,
 }) => {
   const { t } = useI18n();
-
-  // Section 1: Endpoint & Auth
-  const [baseUrl, setBaseUrl] = useState('');
-  const [authMode, setAuthMode] = useState<'direct' | 'env'>('direct');
-  const [apiKey, setApiKey] = useState('');
-  const [apiKeyEnv, setApiKeyEnv] = useState('');
-  const [hadExistingApiKey, setHadExistingApiKey] = useState(false);
-
-  // Section 2: Discover & Probe
-  const [upstreamModel, setUpstreamModel] = useState('');
-  const [protocol, setProtocol] = useState<ModelProtocol>('openai_chat');
-  const [discovering, setDiscovering] = useState(false);
-  const [discoverError, setDiscoverError] = useState<string | null>(null);
-  const [discoveredModels, setDiscoveredModels] = useState<DiscoveredModel[]>([]);
-  const [discoverLatencyMs, setDiscoverLatencyMs] = useState<number | null>(null);
-  const [discoverFilter, setDiscoverFilter] = useState('');
-
-  const [probing, setProbing] = useState(false);
-  const [probeError, setProbeError] = useState<string | null>(null);
-  const [probeResults, setProbeResults] = useState<ProtocolProbeResult[]>([]);
-  const [recommendedProtocol, setRecommendedProtocol] = useState<string | null>(null);
-  const [supportedProtocols, setSupportedProtocols] = useState<string[]>([]);
-  const [hasReasoning, setHasReasoning] = useState<boolean>(false);
-
-  // Section 3: Identity & Concurrency
-  const [modelId, setModelId] = useState('');
-  const [displayName, setDisplayName] = useState('');
-  const [tagsText, setTagsText] = useState('');
-  const [maxConcurrency, setMaxConcurrency] = useState<number>(0);
-  const [maxOutputTokens, setMaxOutputTokens] = useState<number>(0);
-
-  // Section 4: Native Pricing
-  const [pricingOpen, setPricingOpen] = useState(false);
-  const [currency, setCurrency] = useState('USD');
-  const [perTokens, setPerTokens] = useState<number>(1_000_000);
-  const [priceInput, setPriceInput] = useState<number>(0);
-  const [priceOutput, setPriceOutput] = useState<number>(0);
-  const [priceCacheRead, setPriceCacheRead] = useState<number>(0);
-  const [priceCacheWrite, setPriceCacheWrite] = useState<number>(0);
-
-  // Submission state
-  const [saving, setSaving] = useState(false);
-  const [deleting, setDeleting] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
+  const [state, dispatch] = useReducer(modelEditorReducer, undefined, () =>
+    createInitialModelState(editingModel)
+  );
+  const patch = (next: Partial<ModelEditorState>) => dispatch({ type: 'PATCH', patch: next });
 
   useEffect(() => {
     if (!open) return;
-    setFormError(null);
-    setDiscoverError(null);
-    setProbeError(null);
-    setDiscoveredModels([]);
-    setDiscoverLatencyMs(null);
-    setDiscoverFilter('');
-    setProbeResults([]);
-    setRecommendedProtocol(null);
-
-    if (editingModel) {
-      const spec = asRecord(editingModel.spec);
-      const caps = asRecord(spec.capabilities);
-      const existingEnv = asString(spec.api_key_env);
-      const existingKey = asString(spec.api_key);
-      const pricing = getModelPricing(editingModel);
-
-      setBaseUrl(asString(spec.base_url));
-      if (existingEnv && !existingKey) {
-        setAuthMode('env');
-        setApiKeyEnv(existingEnv);
-        setApiKey('');
-        setHadExistingApiKey(false);
-      } else {
-        setAuthMode('direct');
-        setApiKey('');
-        setApiKeyEnv(existingEnv);
-        setHadExistingApiKey(Boolean(existingKey) || !existingEnv);
-      }
-
-      setUpstreamModel(asString(spec.upstream_model));
-      setProtocol(
-        normalizeProtocol(asString(spec.protocol) || asString(spec.upstream_protocol))
-      );
-      setSupportedProtocols(asStringArray(caps.supported_protocols));
-      setHasReasoning(Boolean(caps.reasoning));
-
-      setModelId(editingModel.id);
-      setDisplayName(editingModel.name);
-      setTagsText((editingModel.tags ?? []).join(', '));
-      setMaxConcurrency(asNumber(spec.max_concurrency, 0));
-      setMaxOutputTokens(asNumber(spec.max_output_tokens, 0));
-
-      if (pricing) {
-        setPricingOpen(true);
-        setCurrency(pricing.currency || 'USD');
-        setPerTokens(pricing.per_tokens || 1_000_000);
-        setPriceInput(pricing.input || 0);
-        setPriceOutput(pricing.output || 0);
-        setPriceCacheRead(pricing.cache_read || 0);
-        setPriceCacheWrite(pricing.cache_write || 0);
-      } else {
-        setPricingOpen(false);
-        setCurrency('USD');
-        setPerTokens(1_000_000);
-        setPriceInput(0);
-        setPriceOutput(0);
-        setPriceCacheRead(0);
-        setPriceCacheWrite(0);
-      }
-    } else {
-      setBaseUrl('');
-      setAuthMode('direct');
-      setApiKey('');
-      setApiKeyEnv('');
-      setHadExistingApiKey(false);
-      setUpstreamModel('');
-      setProtocol('openai_chat');
-      setSupportedProtocols([]);
-      setHasReasoning(false);
-      setModelId('');
-      setDisplayName('');
-      setTagsText('');
-      setMaxConcurrency(0);
-      setMaxOutputTokens(0);
-      setPricingOpen(false);
-      setCurrency('USD');
-      setPerTokens(1_000_000);
-      setPriceInput(0);
-      setPriceOutput(0);
-      setPriceCacheRead(0);
-      setPriceCacheWrite(0);
-    }
+    dispatch({ type: 'RESET', editingModel });
   }, [open, editingModel]);
 
   const filteredDiscovered = useMemo(() => {
-    const q = discoverFilter.trim().toLowerCase();
-    if (!q) return discoveredModels;
-    return discoveredModels.filter(
+    const q = state.discoverFilter.trim().toLowerCase();
+    if (!q) return state.discoveredModels;
+    return state.discoveredModels.filter(
       (m) =>
         m.id.toLowerCase().includes(q) ||
         (m.display_name ?? '').toLowerCase().includes(q) ||
         (m.owned_by ?? '').toLowerCase().includes(q)
     );
-  }, [discoveredModels, discoverFilter]);
+  }, [state.discoveredModels, state.discoverFilter]);
 
   if (!open) return null;
 
-  const authPayload = () => {
-    if (authMode === 'env') {
-      return { api_key_env: apiKeyEnv.trim() || undefined };
-    }
-    return { api_key: apiKey.trim() || undefined };
-  };
+  const authPayload = () =>
+    state.authMode === 'env'
+      ? { api_key_env: state.apiKeyEnv.trim() || undefined }
+      : { api_key: state.apiKey.trim() || undefined };
 
   const handleFetchModels = async () => {
-    if (!baseUrl.trim()) {
-      setDiscoverError(t.modelEditor.baseUrlRequired);
+    if (!state.baseUrl.trim()) {
+      patch({ discoverError: t.modelEditor.baseUrlRequired });
       return;
     }
-    setDiscovering(true);
-    setDiscoverError(null);
+    patch({ discovering: true, discoverError: null });
     try {
-      const resp = await discoverModels({
-        base_url: baseUrl.trim(),
-        ...authPayload(),
-      });
-      setDiscoverLatencyMs(resp.latency_ms ?? null);
+      const resp = await discoverModels({ base_url: state.baseUrl.trim(), ...authPayload() });
       if (!resp.ok) {
-        setDiscoverError(resp.error || t.common.loadError);
-        setDiscoveredModels([]);
+        patch({
+          discoverLatencyMs: resp.latency_ms ?? null,
+          discoverError: resp.error || t.common.loadError,
+          discoveredModels: [],
+        });
       } else {
-        setDiscoveredModels(resp.models ?? []);
+        patch({
+          discoverLatencyMs: resp.latency_ms ?? null,
+          discoveredModels: resp.models ?? [],
+        });
       }
     } catch (err) {
-      setDiscoverError(err instanceof Error ? err.message : t.common.loadError);
+      patch({ discoverError: err instanceof Error ? err.message : t.common.loadError });
     } finally {
-      setDiscovering(false);
+      patch({ discovering: false });
     }
   };
 
   const handleSelectDiscovered = (m: DiscoveredModel) => {
-    setUpstreamModel(m.id);
-    if (!editingModel && !modelId.trim()) {
-      setModelId(slugifyModelId(m.id));
-    }
-    if (!displayName.trim()) {
-      setDisplayName(m.display_name || prettifyModelName(m.id));
-    }
+    patch({
+      upstreamModel: m.id,
+      ...(!editingModel && !state.modelId.trim() ? { modelId: slugifyModelId(m.id) } : {}),
+      ...(!state.displayName.trim()
+        ? { displayName: m.display_name || prettifyModelName(m.id) }
+        : {}),
+    });
   };
 
   const handleProbeProtocols = async () => {
-    if (!baseUrl.trim()) {
-      setProbeError(t.modelEditor.baseUrlRequired);
+    if (!state.baseUrl.trim()) {
+      patch({ probeError: t.modelEditor.baseUrlRequired });
       return;
     }
-    if (!upstreamModel.trim()) {
-      setProbeError(t.modelEditor.upstreamRequired);
+    if (!state.upstreamModel.trim()) {
+      patch({ probeError: t.modelEditor.upstreamRequired });
       return;
     }
-    setProbing(true);
-    setProbeError(null);
+    patch({ probing: true, probeError: null });
     try {
       const resp = await probeModelProtocol({
-        base_url: baseUrl.trim(),
-        upstream_model: upstreamModel.trim(),
+        base_url: state.baseUrl.trim(),
+        upstream_model: state.upstreamModel.trim(),
         protocol: 'auto',
         ...(editingModel ? { model_id: editingModel.id } : {}),
         ...authPayload(),
       });
-      setProbeResults(resp.results ?? []);
-      if (resp.recommended_protocol) {
-        const rec = normalizeProtocol(resp.recommended_protocol);
-        setRecommendedProtocol(rec);
-        setProtocol(rec);
-      }
-      if (Array.isArray(resp.supported_protocols)) {
-        setSupportedProtocols(resp.supported_protocols);
-      }
-      if ((resp.results ?? []).some((r) => r.supported && r.has_reasoning)) {
-        setHasReasoning(true);
-      }
-      if (!resp.ok && resp.error) {
-        setProbeError(resp.error);
-      }
+      const rec = resp.recommended_protocol ? normalizeProtocol(resp.recommended_protocol) : null;
+      patch({
+        probeResults: resp.results ?? [],
+        ...(rec ? { recommendedProtocol: rec, protocol: rec } : {}),
+        ...(Array.isArray(resp.supported_protocols)
+          ? { supportedProtocols: resp.supported_protocols }
+          : {}),
+        ...((resp.results ?? []).some((r) => r.supported && r.has_reasoning)
+          ? { hasReasoning: true }
+          : {}),
+        ...(!resp.ok && resp.error ? { probeError: resp.error } : {}),
+      });
     } catch (err) {
-      setProbeError(err instanceof Error ? err.message : t.common.loadError);
+      patch({ probeError: err instanceof Error ? err.message : t.common.loadError });
     } finally {
-      setProbing(false);
+      patch({ probing: false });
     }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!baseUrl.trim()) {
-      setFormError(t.modelEditor.baseUrlRequired);
+    if (!state.baseUrl.trim()) {
+      patch({ formError: t.modelEditor.baseUrlRequired });
       return;
     }
-    if (!upstreamModel.trim()) {
-      setFormError(t.modelEditor.upstreamRequired);
+    if (!state.upstreamModel.trim()) {
+      patch({ formError: t.modelEditor.upstreamRequired });
       return;
     }
-    const finalName = displayName.trim() || prettifyModelName(upstreamModel.trim());
+    const finalName = state.displayName.trim() || prettifyModelName(state.upstreamModel.trim());
     if (!finalName) {
-      setFormError(t.modelEditor.nameRequired);
+      patch({ formError: t.modelEditor.nameRequired });
       return;
     }
 
-    const tags = tagsText
+    const tags = state.tagsText
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
 
     const hasPricing =
-      priceInput > 0 || priceOutput > 0 || priceCacheRead > 0 || priceCacheWrite > 0;
+      state.priceInput > 0 ||
+      state.priceOutput > 0 ||
+      state.priceCacheRead > 0 ||
+      state.priceCacheWrite > 0;
 
     const keepExisting =
       Boolean(editingModel) &&
-      authMode === 'direct' &&
-      !apiKey.trim() &&
-      hadExistingApiKey;
+      state.authMode === 'direct' &&
+      !state.apiKey.trim() &&
+      state.hadExistingApiKey;
 
     const finalSupported =
-      supportedProtocols.length > 0
-        ? Array.from(new Set([...supportedProtocols, protocol]))
-        : [protocol];
+      state.supportedProtocols.length > 0
+        ? Array.from(new Set([...state.supportedProtocols, state.protocol]))
+        : [state.protocol];
 
     const payload: ModelAssetPayload = {
-      ...(editingModel ? {} : { id: modelId.trim() || slugifyModelId(upstreamModel.trim()) }),
+      ...(editingModel
+        ? {}
+        : { id: state.modelId.trim() || slugifyModelId(state.upstreamModel.trim()) }),
       name: finalName,
       tags,
       ...(keepExisting ? { keep_existing_api_key: true } : {}),
       spec: {
-        base_url: baseUrl.trim(),
-        protocol,
-        upstream_protocol: protocol,
-        upstream_model: upstreamModel.trim(),
-        ...(authMode === 'env'
-          ? { api_key_env: apiKeyEnv.trim() || undefined }
-          : apiKey.trim()
-            ? { api_key: apiKey.trim() }
+        base_url: state.baseUrl.trim(),
+        protocol: state.protocol,
+        upstream_protocol: state.protocol,
+        upstream_model: state.upstreamModel.trim(),
+        ...(state.authMode === 'env'
+          ? { api_key_env: state.apiKeyEnv.trim() || undefined }
+          : state.apiKey.trim()
+            ? { api_key: state.apiKey.trim() }
             : {}),
-        max_concurrency: Math.max(0, Math.trunc(maxConcurrency)),
-        max_output_tokens: Math.max(0, Math.trunc(maxOutputTokens)),
+        max_concurrency: Math.max(0, Math.trunc(state.maxConcurrency)),
+        max_output_tokens: Math.max(0, Math.trunc(state.maxOutputTokens)),
         ...(hasPricing
           ? {
               pricing: {
-                currency: currency.trim().toUpperCase() || 'USD',
-                per_tokens: perTokens > 0 ? perTokens : 1_000_000,
-                input: priceInput,
-                output: priceOutput,
-                ...(priceCacheRead > 0 ? { cache_read: priceCacheRead } : {}),
-                ...(priceCacheWrite > 0 ? { cache_write: priceCacheWrite } : {}),
+                currency: state.currency.trim().toUpperCase() || 'USD',
+                per_tokens: state.perTokens > 0 ? state.perTokens : 1_000_000,
+                input: state.priceInput,
+                output: state.priceOutput,
+                ...(state.priceCacheRead > 0 ? { cache_read: state.priceCacheRead } : {}),
+                ...(state.priceCacheWrite > 0 ? { cache_write: state.priceCacheWrite } : {}),
               },
             }
           : {}),
         capabilities: {
           supported_protocols: finalSupported,
-          reasoning: hasReasoning,
+          reasoning: state.hasReasoning,
           tool_calling: true,
         },
       },
     };
 
-    setSaving(true);
-    setFormError(null);
+    patch({ saving: true, formError: null });
     try {
       await onSave(payload, editingModel?.id);
       onClose();
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : t.common.loadError);
+      patch({ formError: err instanceof Error ? err.message : t.common.loadError });
     } finally {
-      setSaving(false);
+      patch({ saving: false });
     }
   };
 
   const handleDelete = async () => {
     if (!editingModel || !onDelete) return;
-    setDeleting(true);
-    setFormError(null);
+    patch({ deleting: true, formError: null });
     try {
       await onDelete(editingModel.id);
       onClose();
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : t.common.loadError);
+      patch({ formError: err instanceof Error ? err.message : t.common.loadError });
     } finally {
-      setDeleting(false);
+      patch({ deleting: false });
     }
   };
-
-  const probeByProtocol = new Map<string, ProtocolProbeResult>();
-  for (const r of probeResults) {
-    probeByProtocol.set(r.protocol, r);
-  }
 
   return (
     <div
@@ -436,417 +434,34 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
 
         {/* Body */}
         <div className="p-5 space-y-5 overflow-y-auto flex-1">
-          {formError && (
+          {state.formError && (
             <div className="rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 px-3 py-2 text-[12.5px] text-rose-700 dark:text-rose-300">
-              {formError}
+              {state.formError}
             </div>
           )}
 
-          {/* Section 1: Endpoint & Authentication */}
-          <div className="space-y-3">
-            <div className="flex items-center gap-2 text-[12.5px] font-bold text-indigo-700 dark:text-indigo-300">
-              <KeyRound className="w-3.5 h-3.5" />
-              <span>{t.modelEditor.secEndpoint}</span>
-            </div>
+          <EndpointAuthSection
+            state={state}
+            isEditing={Boolean(editingModel)}
+            onPatch={patch}
+          />
 
-            <div>
-              <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                {t.modelEditor.baseUrlLabel} *
-              </label>
-              <input
-                type="text"
-                value={baseUrl}
-                onChange={(e) => setBaseUrl(e.target.value)}
-                placeholder={t.modelEditor.baseUrlPlaceholder}
-                className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-indigo-600"
-              />
-            </div>
+          <DiscoverProbeSection
+            state={state}
+            filteredDiscovered={filteredDiscovered}
+            onPatch={patch}
+            onFetchModels={() => void handleFetchModels()}
+            onSelectDiscovered={handleSelectDiscovered}
+            onProbeProtocols={() => void handleProbeProtocols()}
+          />
 
-            <div className="space-y-2">
-              <div className="inline-flex items-center rounded-lg p-0.5 border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)]">
-                <button
-                  type="button"
-                  onClick={() => setAuthMode('direct')}
-                  className={`px-2.5 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
-                    authMode === 'direct'
-                      ? 'bg-indigo-600 text-white'
-                      : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
-                  }`}
-                >
-                  {t.modelEditor.authDirect}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAuthMode('env')}
-                  className={`px-2.5 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
-                    authMode === 'env'
-                      ? 'bg-indigo-600 text-white'
-                      : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
-                  }`}
-                >
-                  {t.modelEditor.authEnv}
-                </button>
-              </div>
+          <IdentityConcurrencySection
+            state={state}
+            isEditing={Boolean(editingModel)}
+            onPatch={patch}
+          />
 
-              {authMode === 'direct' ? (
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  placeholder={
-                    editingModel && hadExistingApiKey
-                      ? t.modelEditor.apiKeyKeepPlaceholder
-                      : t.modelEditor.apiKeyPlaceholder
-                  }
-                  className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-indigo-600"
-                />
-              ) : (
-                <input
-                  type="text"
-                  value={apiKeyEnv}
-                  onChange={(e) => setApiKeyEnv(e.target.value)}
-                  placeholder={t.modelEditor.apiKeyEnvPlaceholder}
-                  className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-indigo-600"
-                />
-              )}
-            </div>
-          </div>
-
-          {/* Section 2: Discover Models & Auto-Detect Protocol */}
-          <div className="pt-4 border-t border-[var(--pb-border)] space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-[12.5px] font-bold text-indigo-700 dark:text-indigo-300">
-                <Activity className="w-3.5 h-3.5" />
-                <span>{t.modelEditor.secDiscover}</span>
-              </div>
-              <button
-                type="button"
-                disabled={discovering || !baseUrl.trim()}
-                onClick={() => void handleFetchModels()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/50 hover:bg-indigo-100 disabled:opacity-40 text-indigo-700 dark:text-indigo-300 text-[12px] font-semibold cursor-pointer"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${discovering ? 'animate-spin' : ''}`} />
-                {discovering ? t.modelEditor.fetchingModels : t.modelEditor.btnFetchModels}
-              </button>
-            </div>
-
-            {discoverError && (
-              <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-[12px] text-amber-900 dark:text-amber-200">
-                {discoverError}
-              </div>
-            )}
-
-            {/* Discovered Models Quick-Pick List */}
-            {discoveredModels.length > 0 && (
-              <div className="rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/35 dark:bg-indigo-950/20 p-3 space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[11.5px] font-semibold text-indigo-800 dark:text-indigo-300 font-mono">
-                    {t.modelEditor.discoveredCount}: {discoveredModels.length}
-                    {discoverLatencyMs != null ? ` (${discoverLatencyMs}ms)` : ''}
-                  </span>
-                  <div className="relative w-56">
-                    <Search className="w-3.5 h-3.5 text-[var(--pb-text-muted)] absolute left-2 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      value={discoverFilter}
-                      onChange={(e) => setDiscoverFilter(e.target.value)}
-                      placeholder={t.modelEditor.filterDiscoveredPlaceholder}
-                      className="w-full pl-7 pr-2 py-1 rounded border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] text-[11.5px] font-mono focus:outline-none focus:border-indigo-600"
-                    />
-                  </div>
-                </div>
-                <div className="max-h-36 overflow-y-auto flex flex-wrap gap-1.5">
-                  {filteredDiscovered.slice(0, 60).map((m) => {
-                    const active = upstreamModel === m.id;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => handleSelectDiscovered(m)}
-                        className={`px-2 py-1 rounded-md border font-mono text-[11.5px] transition cursor-pointer ${
-                          active
-                            ? 'bg-indigo-600 border-indigo-600 text-white font-semibold'
-                            : 'bg-[var(--pb-surface)] border-[var(--pb-border)] text-[var(--pb-text-secondary)] hover:border-indigo-400'
-                        }`}
-                      >
-                        {m.id}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {/* Upstream Model + Detect Protocol & Test Button */}
-            <div className="flex flex-wrap items-end gap-2.5">
-              <div className="flex-1 min-w-[220px]">
-                <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                  {t.modelEditor.upstreamModelLabel} *
-                </label>
-                <input
-                  type="text"
-                  value={upstreamModel}
-                  onChange={(e) => setUpstreamModel(e.target.value)}
-                  placeholder={t.modelEditor.upstreamModelPlaceholder}
-                  className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-indigo-600"
-                />
-              </div>
-              <button
-                type="button"
-                disabled={probing || !baseUrl.trim() || !upstreamModel.trim()}
-                onClick={() => void handleProbeProtocols()}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white text-[12.5px] font-semibold transition cursor-pointer shrink-0"
-              >
-                <Activity className={`w-3.5 h-3.5 ${probing ? 'animate-pulse' : ''}`} />
-                {probing ? t.modelEditor.probing : t.modelEditor.btnProbe}
-              </button>
-            </div>
-
-            {probeError && (
-              <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-[12px] text-amber-900 dark:text-amber-200">
-                {probeError}
-              </div>
-            )}
-
-            {/* 3 Protocol Cards with Live Probe Results */}
-            <div className="space-y-1.5">
-              <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)]">
-                {t.modelEditor.protocolLabel}
-              </label>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                {PROTOCOL_OPTIONS.map((opt) => {
-                  const res = probeByProtocol.get(opt.id);
-                  const isSelected = protocol === opt.id;
-                  const isRec = recommendedProtocol === opt.id;
-
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => setProtocol(opt.id)}
-                      className={`p-2.5 rounded-lg border text-left transition cursor-pointer space-y-1 ${
-                        isSelected
-                          ? 'bg-[#EEF2FF] dark:bg-indigo-500/18 border-indigo-600 dark:border-indigo-400'
-                          : 'bg-[var(--pb-surface-2)] border-[var(--pb-border)] hover:border-indigo-400'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <span className="text-[12px] font-bold text-[var(--pb-text)]">
-                          {opt.label}
-                        </span>
-                        {isRec && (
-                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-600 text-white">
-                            {t.modelEditor.recommendedBadge}
-                          </span>
-                        )}
-                      </div>
-                      <div className="font-mono text-[10.5px] text-[var(--pb-text-muted)]">
-                        {opt.id}
-                      </div>
-                      {res && (
-                        <div className="pt-1 border-t border-[var(--pb-border)] flex items-center gap-1 font-mono text-[11px]">
-                          {res.supported ? (
-                            <>
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                              <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
-                                TTFT {res.ttft_ms ?? res.latency_ms ?? 0}ms
-                              </span>
-                            </>
-                          ) : (
-                            <>
-                              <XCircle className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                              <span className="text-[var(--pb-text-muted)] truncate">
-                                {res.error || t.modelEditor.unsupportedLabel}
-                              </span>
-                            </>
-                          )}
-                        </div>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-
-          {/* Section 3: Identity & Gateway Concurrency Limit */}
-          <div className="pt-4 border-t border-[var(--pb-border)] space-y-3">
-            <div className="text-[12.5px] font-bold text-indigo-700 dark:text-indigo-300">
-              {t.modelEditor.secIdentity}
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                  {t.modelEditor.modelIdLabel}
-                </label>
-                <input
-                  type="text"
-                  readOnly={Boolean(editingModel)}
-                  value={modelId}
-                  onChange={(e) => setModelId(e.target.value)}
-                  placeholder={t.modelEditor.modelIdPlaceholder}
-                  className={`w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] font-mono text-[12.5px] focus:outline-none focus:border-indigo-600 ${
-                    editingModel
-                      ? 'bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-muted)] cursor-not-allowed'
-                      : 'bg-[var(--pb-surface-2)] text-[var(--pb-text)]'
-                  }`}
-                />
-              </div>
-              <div>
-                <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                  {t.modelEditor.displayNameLabel} *
-                </label>
-                <input
-                  type="text"
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  placeholder={t.modelEditor.displayNamePlaceholder}
-                  className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] text-[13px] text-[var(--pb-text)] focus:outline-none focus:border-indigo-600"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                {t.modelEditor.tagsLabel}
-              </label>
-              <input
-                type="text"
-                value={tagsText}
-                onChange={(e) => setTagsText(e.target.value)}
-                placeholder={t.modelEditor.tagsPlaceholder}
-                className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-indigo-600"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                  {t.modelEditor.maxConcurrencyLabel}
-                </label>
-                <NumericInput
-                  min={0}
-                  max={512}
-                  value={maxConcurrency}
-                  zeroMeansUnlimited
-                  unlimitedLabel={t.builder.unlimitedBadge}
-                  onChange={setMaxConcurrency}
-                  className="py-2 rounded-lg"
-                />
-                <p className="text-[11px] text-[var(--pb-text-muted)] mt-1">
-                  {t.modelEditor.maxConcurrencyHint}
-                </p>
-              </div>
-
-              <div>
-                <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
-                  {t.modelEditor.maxOutputTokensLabel}
-                </label>
-                <NumericInput
-                  min={0}
-                  value={maxOutputTokens}
-                  zeroMeansUnlimited
-                  unlimitedLabel={t.catalog.modelFields.maxOutputUnlimited}
-                  onChange={setMaxOutputTokens}
-                  className="py-2 rounded-lg"
-                />
-                <p className="text-[11px] text-[var(--pb-text-muted)] mt-1">
-                  {t.modelEditor.maxOutputTokensHint}
-                </p>
-              </div>
-            </div>
-          </div>
-
-          {/* Section 4: Native Currency Pricing (Collapsible) */}
-          <div className="pt-4 border-t border-[var(--pb-border)] space-y-3">
-            <button
-              type="button"
-              onClick={() => setPricingOpen((v) => !v)}
-              className="flex items-center gap-1.5 text-[12.5px] font-bold text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)] cursor-pointer"
-            >
-              {pricingOpen ? (
-                <ChevronDown className="w-4 h-4" />
-              ) : (
-                <ChevronRight className="w-4 h-4" />
-              )}
-              <span>{t.modelEditor.secPricing}</span>
-            </button>
-
-            {pricingOpen && (
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
-                    {t.modelEditor.currencyLabel}
-                  </label>
-                  <select
-                    value={currency}
-                    onChange={(e) => setCurrency(e.target.value)}
-                    className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px]"
-                  >
-                    <option value="USD">USD ($)</option>
-                    <option value="CNY">CNY (¥)</option>
-                    <option value="EUR">EUR (€)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
-                    {t.modelEditor.perTokensLabel}
-                  </label>
-                  <NumericInput
-                    min={1000}
-                    value={perTokens}
-                    onChange={setPerTokens}
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
-                    {t.modelEditor.inputPriceLabel} ({currency})
-                  </label>
-                  <NumericInput
-                    min={0}
-                    allowFloat
-                    value={priceInput}
-                    onChange={setPriceInput}
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
-                    {t.modelEditor.outputPriceLabel} ({currency})
-                  </label>
-                  <NumericInput
-                    min={0}
-                    allowFloat
-                    value={priceOutput}
-                    onChange={setPriceOutput}
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
-                    {t.modelEditor.cacheReadLabel} ({currency})
-                  </label>
-                  <NumericInput
-                    min={0}
-                    allowFloat
-                    value={priceCacheRead}
-                    onChange={setPriceCacheRead}
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
-                    {t.modelEditor.cacheWriteLabel} ({currency})
-                  </label>
-                  <NumericInput
-                    min={0}
-                    allowFloat
-                    value={priceCacheWrite}
-                    onChange={setPriceCacheWrite}
-                  />
-                </div>
-              </div>
-            )}
-          </div>
+          <NativePricingSection state={state} onPatch={patch} />
         </div>
 
         {/* Footer */}
@@ -855,12 +470,12 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
             {editingModel && onDelete && (
               <button
                 type="button"
-                disabled={deleting || saving}
+                disabled={state.deleting || state.saving}
                 onClick={() => void handleDelete()}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 disabled:opacity-50 text-rose-700 dark:text-rose-300 text-[12.5px] font-semibold cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                {deleting ? t.modelEditor.deleting : t.modelEditor.btnDeleteModel}
+                {state.deleting ? t.modelEditor.deleting : t.modelEditor.btnDeleteModel}
               </button>
             )}
           </div>
@@ -875,14 +490,459 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={saving || deleting}
+              disabled={state.saving || state.deleting}
               className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-[12.5px] font-semibold cursor-pointer"
             >
-              {saving ? t.modelEditor.btnSaving : t.modelEditor.btnSave}
+              {state.saving ? t.modelEditor.btnSaving : t.modelEditor.btnSave}
             </button>
           </div>
         </div>
       </form>
+    </div>
+  );
+};
+
+const EndpointAuthSection: React.FC<{
+  state: ModelEditorState;
+  isEditing: boolean;
+  onPatch: (patch: Partial<ModelEditorState>) => void;
+}> = ({ state, isEditing, onPatch }) => {
+  const { t } = useI18n();
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center gap-2 text-[12.5px] font-bold text-indigo-700 dark:text-indigo-300">
+        <KeyRound className="w-3.5 h-3.5" />
+        <span>{t.modelEditor.secEndpoint}</span>
+      </div>
+
+      <div>
+        <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+          {t.modelEditor.baseUrlLabel} *
+        </label>
+        <input
+          type="text"
+          value={state.baseUrl}
+          onChange={(e) => onPatch({ baseUrl: e.target.value })}
+          placeholder={t.modelEditor.baseUrlPlaceholder}
+          className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-indigo-600"
+        />
+      </div>
+
+      <div className="space-y-2">
+        <div className="inline-flex items-center rounded-lg p-0.5 border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)]">
+          <button
+            type="button"
+            onClick={() => onPatch({ authMode: 'direct' })}
+            className={`px-2.5 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
+              state.authMode === 'direct'
+                ? 'bg-indigo-600 text-white'
+                : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+            }`}
+          >
+            {t.modelEditor.authDirect}
+          </button>
+          <button
+            type="button"
+            onClick={() => onPatch({ authMode: 'env' })}
+            className={`px-2.5 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
+              state.authMode === 'env'
+                ? 'bg-indigo-600 text-white'
+                : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+            }`}
+          >
+            {t.modelEditor.authEnv}
+          </button>
+        </div>
+
+        {state.authMode === 'direct' ? (
+          <input
+            type="password"
+            autoComplete="new-password"
+            value={state.apiKey}
+            onChange={(e) => onPatch({ apiKey: e.target.value })}
+            placeholder={
+              isEditing && state.hadExistingApiKey
+                ? t.modelEditor.apiKeyKeepPlaceholder
+                : t.modelEditor.apiKeyPlaceholder
+            }
+            className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-indigo-600"
+          />
+        ) : (
+          <input
+            type="text"
+            value={state.apiKeyEnv}
+            onChange={(e) => onPatch({ apiKeyEnv: e.target.value })}
+            placeholder={t.modelEditor.apiKeyEnvPlaceholder}
+            className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-indigo-600"
+          />
+        )}
+      </div>
+    </div>
+  );
+};
+
+const DiscoverProbeSection: React.FC<{
+  state: ModelEditorState;
+  filteredDiscovered: DiscoveredModel[];
+  onPatch: (patch: Partial<ModelEditorState>) => void;
+  onFetchModels: () => void;
+  onSelectDiscovered: (m: DiscoveredModel) => void;
+  onProbeProtocols: () => void;
+}> = ({
+  state,
+  filteredDiscovered,
+  onPatch,
+  onFetchModels,
+  onSelectDiscovered,
+  onProbeProtocols,
+}) => {
+  const { t } = useI18n();
+  const probeByProtocol = new Map<string, ProtocolProbeResult>();
+  for (const r of state.probeResults) {
+    probeByProtocol.set(r.protocol, r);
+  }
+
+  return (
+    <div className="pt-4 border-t border-[var(--pb-border)] space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-[12.5px] font-bold text-indigo-700 dark:text-indigo-300">
+          <Activity className="w-3.5 h-3.5" />
+          <span>{t.modelEditor.secDiscover}</span>
+        </div>
+        <button
+          type="button"
+          disabled={state.discovering || !state.baseUrl.trim()}
+          onClick={onFetchModels}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/50 hover:bg-indigo-100 disabled:opacity-40 text-indigo-700 dark:text-indigo-300 text-[12px] font-semibold cursor-pointer"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${state.discovering ? 'animate-spin' : ''}`} />
+          {state.discovering ? t.modelEditor.fetchingModels : t.modelEditor.btnFetchModels}
+        </button>
+      </div>
+
+      {state.discoverError && (
+        <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-[12px] text-amber-900 dark:text-amber-200">
+          {state.discoverError}
+        </div>
+      )}
+
+      {state.discoveredModels.length > 0 && (
+        <div className="rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/35 dark:bg-indigo-950/20 p-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11.5px] font-semibold text-indigo-800 dark:text-indigo-300 font-mono">
+              {t.modelEditor.discoveredCount}: {state.discoveredModels.length}
+              {state.discoverLatencyMs != null ? ` (${state.discoverLatencyMs}ms)` : ''}
+            </span>
+            <div className="relative w-56">
+              <Search className="w-3.5 h-3.5 text-[var(--pb-text-muted)] absolute left-2 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={state.discoverFilter}
+                onChange={(e) => onPatch({ discoverFilter: e.target.value })}
+                placeholder={t.modelEditor.filterDiscoveredPlaceholder}
+                className="w-full pl-7 pr-2 py-1 rounded border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] text-[11.5px] font-mono focus:outline-none focus:border-indigo-600"
+              />
+            </div>
+          </div>
+          <div className="max-h-36 overflow-y-auto flex flex-wrap gap-1.5">
+            {filteredDiscovered.slice(0, 60).map((m) => {
+              const active = state.upstreamModel === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => onSelectDiscovered(m)}
+                  className={`px-2 py-1 rounded-md border font-mono text-[11.5px] transition cursor-pointer ${
+                    active
+                      ? 'bg-indigo-600 border-indigo-600 text-white font-semibold'
+                      : 'bg-[var(--pb-surface)] border-[var(--pb-border)] text-[var(--pb-text-secondary)] hover:border-indigo-400'
+                  }`}
+                >
+                  {m.id}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-end gap-2.5">
+        <div className="flex-1 min-w-[220px]">
+          <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+            {t.modelEditor.upstreamModelLabel} *
+          </label>
+          <input
+            type="text"
+            value={state.upstreamModel}
+            onChange={(e) => onPatch({ upstreamModel: e.target.value })}
+            placeholder={t.modelEditor.upstreamModelPlaceholder}
+            className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-indigo-600"
+          />
+        </div>
+        <button
+          type="button"
+          disabled={state.probing || !state.baseUrl.trim() || !state.upstreamModel.trim()}
+          onClick={onProbeProtocols}
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white text-[12.5px] font-semibold transition cursor-pointer shrink-0"
+        >
+          <Activity className={`w-3.5 h-3.5 ${state.probing ? 'animate-pulse' : ''}`} />
+          {state.probing ? t.modelEditor.probing : t.modelEditor.btnProbe}
+        </button>
+      </div>
+
+      {state.probeError && (
+        <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-[12px] text-amber-900 dark:text-amber-200">
+          {state.probeError}
+        </div>
+      )}
+
+      <div className="space-y-1.5">
+        <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)]">
+          {t.modelEditor.protocolLabel}
+        </label>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          {PROTOCOL_OPTIONS.map((opt) => {
+            const res = probeByProtocol.get(opt.id);
+            const isSelected = state.protocol === opt.id;
+            const isRec = state.recommendedProtocol === opt.id;
+
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => onPatch({ protocol: opt.id })}
+                className={`p-2.5 rounded-lg border text-left transition cursor-pointer space-y-1 ${
+                  isSelected
+                    ? 'bg-[#EEF2FF] dark:bg-indigo-500/18 border-indigo-600 dark:border-indigo-400'
+                    : 'bg-[var(--pb-surface-2)] border-[var(--pb-border)] hover:border-indigo-400'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-[12px] font-bold text-[var(--pb-text)]">{opt.label}</span>
+                  {isRec && (
+                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-600 text-white">
+                      {t.modelEditor.recommendedBadge}
+                    </span>
+                  )}
+                </div>
+                <div className="font-mono text-[10.5px] text-[var(--pb-text-muted)]">{opt.id}</div>
+                {res && (
+                  <div className="pt-1 border-t border-[var(--pb-border)] flex items-center gap-1 font-mono text-[11px]">
+                    {res.supported ? (
+                      <>
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                          TTFT {res.ttft_ms ?? res.latency_ms ?? 0}ms
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <XCircle className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        <span className="text-[var(--pb-text-muted)] truncate">
+                          {res.error || t.modelEditor.unsupportedLabel}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const IdentityConcurrencySection: React.FC<{
+  state: ModelEditorState;
+  isEditing: boolean;
+  onPatch: (patch: Partial<ModelEditorState>) => void;
+}> = ({ state, isEditing, onPatch }) => {
+  const { t } = useI18n();
+  return (
+    <div className="pt-4 border-t border-[var(--pb-border)] space-y-3">
+      <div className="text-[12.5px] font-bold text-indigo-700 dark:text-indigo-300">
+        {t.modelEditor.secIdentity}
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+            {t.modelEditor.modelIdLabel}
+          </label>
+          <input
+            type="text"
+            readOnly={isEditing}
+            value={state.modelId}
+            onChange={(e) => onPatch({ modelId: e.target.value })}
+            placeholder={t.modelEditor.modelIdPlaceholder}
+            className={`w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] font-mono text-[12.5px] focus:outline-none focus:border-indigo-600 ${
+              isEditing
+                ? 'bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-muted)] cursor-not-allowed'
+                : 'bg-[var(--pb-surface-2)] text-[var(--pb-text)]'
+            }`}
+          />
+        </div>
+        <div>
+          <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+            {t.modelEditor.displayNameLabel} *
+          </label>
+          <input
+            type="text"
+            value={state.displayName}
+            onChange={(e) => onPatch({ displayName: e.target.value })}
+            placeholder={t.modelEditor.displayNamePlaceholder}
+            className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] text-[13px] text-[var(--pb-text)] focus:outline-none focus:border-indigo-600"
+          />
+        </div>
+      </div>
+
+      <div>
+        <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+          {t.modelEditor.tagsLabel}
+        </label>
+        <input
+          type="text"
+          value={state.tagsText}
+          onChange={(e) => onPatch({ tagsText: e.target.value })}
+          placeholder={t.modelEditor.tagsPlaceholder}
+          className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12.5px] text-[var(--pb-text)] focus:outline-none focus:border-indigo-600"
+        />
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+            {t.modelEditor.maxConcurrencyLabel}
+          </label>
+          <NumericInput
+            min={0}
+            max={512}
+            value={state.maxConcurrency}
+            zeroMeansUnlimited
+            unlimitedLabel={t.builder.unlimitedBadge}
+            onChange={(v) => onPatch({ maxConcurrency: v })}
+            className="py-2 rounded-lg"
+          />
+          <p className="text-[11px] text-[var(--pb-text-muted)] mt-1">
+            {t.modelEditor.maxConcurrencyHint}
+          </p>
+        </div>
+
+        <div>
+          <label className="block text-[12px] font-semibold text-[var(--pb-text-secondary)] mb-1">
+            {t.modelEditor.maxOutputTokensLabel}
+          </label>
+          <NumericInput
+            min={0}
+            value={state.maxOutputTokens}
+            zeroMeansUnlimited
+            unlimitedLabel={t.catalog.modelFields.maxOutputUnlimited}
+            onChange={(v) => onPatch({ maxOutputTokens: v })}
+            className="py-2 rounded-lg"
+          />
+          <p className="text-[11px] text-[var(--pb-text-muted)] mt-1">
+            {t.modelEditor.maxOutputTokensHint}
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const NativePricingSection: React.FC<{
+  state: ModelEditorState;
+  onPatch: (patch: Partial<ModelEditorState>) => void;
+}> = ({ state, onPatch }) => {
+  const { t } = useI18n();
+  return (
+    <div className="pt-4 border-t border-[var(--pb-border)] space-y-3">
+      <button
+        type="button"
+        onClick={() => onPatch({ pricingOpen: !state.pricingOpen })}
+        className="flex items-center gap-1.5 text-[12.5px] font-bold text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)] cursor-pointer"
+      >
+        {state.pricingOpen ? (
+          <ChevronDown className="w-4 h-4" />
+        ) : (
+          <ChevronRight className="w-4 h-4" />
+        )}
+        <span>{t.modelEditor.secPricing}</span>
+      </button>
+
+      {state.pricingOpen && (
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+          <div>
+            <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
+              {t.modelEditor.currencyLabel}
+            </label>
+            <select
+              value={state.currency}
+              onChange={(e) => onPatch({ currency: e.target.value })}
+              className="w-full px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[13px]"
+            >
+              <option value="USD">USD ($)</option>
+              <option value="CNY">CNY (¥)</option>
+              <option value="EUR">EUR (€)</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
+              {t.modelEditor.perTokensLabel}
+            </label>
+            <NumericInput
+              min={1000}
+              value={state.perTokens}
+              onChange={(v) => onPatch({ perTokens: v })}
+            />
+          </div>
+          <div>
+            <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
+              {t.modelEditor.inputPriceLabel} ({state.currency})
+            </label>
+            <NumericInput
+              min={0}
+              allowFloat
+              value={state.priceInput}
+              onChange={(v) => onPatch({ priceInput: v })}
+            />
+          </div>
+          <div>
+            <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
+              {t.modelEditor.outputPriceLabel} ({state.currency})
+            </label>
+            <NumericInput
+              min={0}
+              allowFloat
+              value={state.priceOutput}
+              onChange={(v) => onPatch({ priceOutput: v })}
+            />
+          </div>
+          <div>
+            <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
+              {t.modelEditor.cacheReadLabel} ({state.currency})
+            </label>
+            <NumericInput
+              min={0}
+              allowFloat
+              value={state.priceCacheRead}
+              onChange={(v) => onPatch({ priceCacheRead: v })}
+            />
+          </div>
+          <div>
+            <label className="block text-[11.5px] text-[var(--pb-text-muted)] mb-1">
+              {t.modelEditor.cacheWriteLabel} ({state.currency})
+            </label>
+            <NumericInput
+              min={0}
+              allowFloat
+              value={state.priceCacheWrite}
+              onChange={(v) => onPatch({ priceCacheWrite: v })}
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

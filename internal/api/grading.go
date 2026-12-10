@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prismbench/prismbench/internal/analytics"
 	"github.com/prismbench/prismbench/internal/domain"
 )
 
@@ -581,15 +582,26 @@ func (s *Server) handleJobArenaNext(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleJobArenaLeaderboard(w http.ResponseWriter, r *http.Request) {
 	jobID := r.PathValue("id")
-	lb, err := s.store.ComputeArenaLeaderboard(r.Context(), jobID)
+	job, err := s.store.GetJob(r.Context(), jobID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if lb == nil {
+	if job == nil {
 		writeError(w, http.StatusNotFound, fmt.Sprintf("job %q not found", jobID))
 		return
 	}
+	trials, err := s.store.ListTrialsByJob(r.Context(), jobID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	comparisons, err := s.store.ListComparisonsByJob(r.Context(), jobID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	lb := analytics.ComputeArenaLeaderboard(jobID, trials, comparisons)
 	writeJSON(w, http.StatusOK, lb)
 }
 

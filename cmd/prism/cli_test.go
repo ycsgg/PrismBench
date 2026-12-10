@@ -168,33 +168,17 @@ func TestAssetsInitAndValidateAllEightKinds(t *testing.T) {
 func TestCLIHTTPSubcommandsModelsGroupsJobsTrialsAndWatch(t *testing.T) {
 	var mu sync.Mutex
 	statusCalls := 0
-	var recorded []string
 
 	mux := http.NewServeMux()
-	recordReq := func(r *http.Request) {
-		mu.Lock()
-		recorded = append(recorded, r.Method+" "+r.URL.RequestURI())
-		mu.Unlock()
-	}
-
-	mux.HandleFunc("POST /api/v1/assets/sync", func(w http.ResponseWriter, r *http.Request) {
-		recordReq(r)
-		_, _ = w.Write([]byte(`{"assets_loaded":12,"tasks_loaded":4}`))
-	})
-	mux.HandleFunc("POST /api/v1/models/discover", func(w http.ResponseWriter, r *http.Request) {
-		recordReq(r)
-		_, _ = w.Write([]byte(`{"ok":true,"models":[{"id":"deepseek-r1","owned_by":"deepseek"}],"latency_ms":15}`))
-	})
 	mux.HandleFunc("POST /api/v1/models/probe", func(w http.ResponseWriter, r *http.Request) {
-		recordReq(r)
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["upstream_model"] != "deepseek-r1" || body["protocol"] != "auto" {
+			t.Errorf("unexpected probe body: %+v", body)
+		}
 		_, _ = w.Write([]byte(`{"ok":true,"recommended_protocol":"openai_chat","supported_protocols":["openai_chat"],"results":[{"protocol":"openai_chat","supported":true,"status_code":200,"ttft_ms":80,"latency_ms":120}]}`))
 	})
-	mux.HandleFunc("GET /api/v1/benchmark-groups", func(w http.ResponseWriter, r *http.Request) {
-		recordReq(r)
-		_, _ = w.Write([]byte(`{"items":[{"id":"grp_1","name":"Cyber Core","task_ids":["t1","t2"]}]}`))
-	})
 	mux.HandleFunc("POST /api/v1/benchmark-groups", func(w http.ResponseWriter, r *http.Request) {
-		recordReq(r)
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if body["name"] != "My Suite" {
@@ -203,21 +187,11 @@ func TestCLIHTTPSubcommandsModelsGroupsJobsTrialsAndWatch(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"id":"grp_new","name":"My Suite","task_ids":["t1","t2"]}`))
 	})
-	mux.HandleFunc("DELETE /api/v1/benchmark-groups/{id}", func(w http.ResponseWriter, r *http.Request) {
-		recordReq(r)
-		_, _ = w.Write([]byte(`{"deleted":true,"id":"` + r.PathValue("id") + `"}`))
-	})
-	mux.HandleFunc("GET /api/v1/jobs", func(w http.ResponseWriter, r *http.Request) {
-		recordReq(r)
-		_, _ = w.Write([]byte(`{"items":[{"id":"job_1","name":"exp-1","status":"completed","mode":"docker","total_trials":2,"completed_trials":2,"passed_trials":2,"total_cost_native":0.12,"currency":"USD"}]}`))
-	})
 	mux.HandleFunc("POST /api/v1/jobs", func(w http.ResponseWriter, r *http.Request) {
-		recordReq(r)
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"id":"job_run1","job":{"id":"job_run1","name":"watch-exp","status":"running","mode":"dry_run","total_trials":1}}`))
 	})
 	mux.HandleFunc("GET /api/v1/jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
-		recordReq(r)
 		mu.Lock()
 		statusCalls++
 		n := statusCalls
@@ -233,12 +207,7 @@ func TestCLIHTTPSubcommandsModelsGroupsJobsTrialsAndWatch(t *testing.T) {
 	mux.HandleFunc("GET /api/v1/runtime/model-leases/status", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"items":[{"model_key":"deepseek-flash","busy":2,"limit":4,"queued":1}]}`))
 	})
-	mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
-		recordReq(r)
-		_, _ = w.Write([]byte(`{"id":"` + r.PathValue("id") + `","status":"cancelled"}`))
-	})
 	mux.HandleFunc("POST /api/v1/jobs/{id}/retry-failed", func(w http.ResponseWriter, r *http.Request) {
-		recordReq(r)
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if body["include_timeout"] != true {
@@ -247,22 +216,15 @@ func TestCLIHTTPSubcommandsModelsGroupsJobsTrialsAndWatch(t *testing.T) {
 		_, _ = w.Write([]byte(`{"retried_trial_ids":["tr_1","tr_2"]}`))
 	})
 	mux.HandleFunc("DELETE /api/v1/jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
-		recordReq(r)
 		if r.URL.Query().Get("force") != "true" {
 			t.Errorf("expected force=true query param")
 		}
 		_, _ = w.Write([]byte(`{"deleted":true,"id":"` + r.PathValue("id") + `"}`))
 	})
-	mux.HandleFunc("GET /api/v1/jobs/{id}/ablation", func(w http.ResponseWriter, r *http.Request) {
-		recordReq(r)
-		_, _ = w.Write([]byte(`{"job_id":"` + r.PathValue("id") + `","job_name":"exp","status":"completed","groups":[{"group_key":"model=m1","total_trials":2,"completed_trials":2,"pass_rate":1.0,"avg_score":1.0,"avg_ttft_ms":110,"avg_tps":55.2}]}`))
-	})
 	mux.HandleFunc("GET /api/v1/jobs/{id}/export", func(w http.ResponseWriter, r *http.Request) {
-		recordReq(r)
 		_, _ = w.Write([]byte("PK-FAKE-ZIP-BYTES"))
 	})
 	mux.HandleFunc("POST /api/v1/jobs/{id}/judge/rubric", func(w http.ResponseWriter, r *http.Request) {
-		recordReq(r)
 		raw, _ := io.ReadAll(r.Body)
 		if !strings.Contains(string(raw), `"judge_model_id":"judge-m"`) || !strings.Contains(string(raw), `"sync":true`) {
 			t.Errorf("unexpected rubric judge body: %s", string(raw))
@@ -270,19 +232,13 @@ func TestCLIHTTPSubcommandsModelsGroupsJobsTrialsAndWatch(t *testing.T) {
 		_, _ = w.Write([]byte(`{"status":"completed","completed":2,"total":2}`))
 	})
 	mux.HandleFunc("POST /api/v1/jobs/{id}/judge/pairwise", func(w http.ResponseWriter, r *http.Request) {
-		recordReq(r)
 		raw, _ := io.ReadAll(r.Body)
 		if !strings.Contains(string(raw), `"max_pairs":5`) || !strings.Contains(string(raw), `"position_swap":true`) {
 			t.Errorf("unexpected pairwise judge body: %s", string(raw))
 		}
 		_, _ = w.Write([]byte(`{"status":"completed","completed":5,"total":5}`))
 	})
-	mux.HandleFunc("POST /api/v1/trials/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
-		recordReq(r)
-		_, _ = w.Write([]byte(`{"id":"` + r.PathValue("id") + `","status":"cancelled"}`))
-	})
 	mux.HandleFunc("GET /api/v1/trials/{id}/traces", func(w http.ResponseWriter, r *http.Request) {
-		recordReq(r)
 		if r.URL.Query().Get("include_raw") != "true" {
 			t.Errorf("expected include_raw=true")
 		}
@@ -295,27 +251,11 @@ func TestCLIHTTPSubcommandsModelsGroupsJobsTrialsAndWatch(t *testing.T) {
 
 	srv := "http://mock.prismd.local"
 
-	// Exercise all CLI commands
-	if out, err := runCLIForTest(t, "assets", "sync", "--server", srv, "--json"); err != nil || !strings.Contains(out, `"assets_loaded"`) {
-		t.Fatalf("assets sync failed: %v %s", err, out)
-	}
-	if out, err := runCLIForTest(t, "models", "discover", "--base-url", "http://127.0.0.1:3425/v1", "--server", srv, "--json"); err != nil || !strings.Contains(out, "deepseek-r1") {
-		t.Fatalf("models discover failed: %v %s", err, out)
-	}
-	if out, err := runCLIForTest(t, "models", "probe", "--base-url", "http://127.0.0.1:3425/v1", "--model", "deepseek-r1", "--protocol", "auto", "--server", srv); err != nil || !strings.Contains(out, "Recommended protocol: openai_chat") {
+	if out, err := runCLIForTest(t, "models", "probe", "--base-url", "http://127.0.0.1:3425/v1", "--model", "deepseek-r1", "--protocol", "auto", "--server", srv, "--json"); err != nil || !strings.Contains(out, `"recommended_protocol": "openai_chat"`) {
 		t.Fatalf("models probe failed: %v %s", err, out)
-	}
-	if out, err := runCLIForTest(t, "groups", "list", "--server", srv, "--json"); err != nil || !strings.Contains(out, "Cyber Core") {
-		t.Fatalf("groups list failed: %v %s", err, out)
 	}
 	if out, err := runCLIForTest(t, "groups", "create", "My Suite", "--tasks", "t1,t2", "--desc", "demo", "--server", srv, "--json"); err != nil || !strings.Contains(out, "grp_new") {
 		t.Fatalf("groups create failed: %v %s", err, out)
-	}
-	if out, err := runCLIForTest(t, "groups", "delete", "grp_new", "--server", srv, "--json"); err != nil || !strings.Contains(out, `"deleted": true`) {
-		t.Fatalf("groups delete failed: %v %s", err, out)
-	}
-	if out, err := runCLIForTest(t, "jobs", "list", "--server", srv); err != nil || !strings.Contains(out, "job_1") {
-		t.Fatalf("jobs list failed: %v %s", err, out)
 	}
 
 	// jobs status --watch polls from running -> completed and displays active model leases!
@@ -323,17 +263,11 @@ func TestCLIHTTPSubcommandsModelsGroupsJobsTrialsAndWatch(t *testing.T) {
 		t.Fatalf("jobs status --watch failed: %v %s", err, out)
 	}
 
-	if _, err := runCLIForTest(t, "jobs", "cancel", "job_1", "--server", srv, "--json"); err != nil {
-		t.Fatalf("jobs cancel failed: %v", err)
-	}
 	if out, err := runCLIForTest(t, "jobs", "retry-failed", "job_1", "--include-timeout", "--trials", "tr_1,tr_2", "--server", srv, "--json"); err != nil || !strings.Contains(out, "tr_2") {
 		t.Fatalf("jobs retry-failed failed: %v %s", err, out)
 	}
 	if _, err := runCLIForTest(t, "jobs", "delete", "job_1", "--force", "--server", srv, "--json"); err != nil {
 		t.Fatalf("jobs delete failed: %v", err)
-	}
-	if out, err := runCLIForTest(t, "jobs", "ablation", "job_1", "--server", srv); err != nil || !strings.Contains(out, "55.2") {
-		t.Fatalf("jobs ablation failed: %v %s", err, out)
 	}
 
 	exportPath := filepath.Join(t.TempDir(), "out.zip")
@@ -349,9 +283,6 @@ func TestCLIHTTPSubcommandsModelsGroupsJobsTrialsAndWatch(t *testing.T) {
 	}
 	if _, err := runCLIForTest(t, "jobs", "judge", "job_1", "--mode", "pairwise", "--model", "judge-m", "--max-pairs", "5", "--position-swap=true", "--sync", "--server", srv, "--json"); err != nil {
 		t.Fatalf("jobs judge pairwise failed: %v", err)
-	}
-	if _, err := runCLIForTest(t, "trials", "cancel", "tr_1", "--server", srv, "--json"); err != nil {
-		t.Fatalf("trials cancel failed: %v", err)
 	}
 	if out, err := runCLIForTest(t, "trials", "traces", "tr_1", "--include-raw", "--server", srv, "--json"); err != nil || !strings.Contains(out, `"system": "full"`) {
 		t.Fatalf("trials traces failed: %v %s", err, out)

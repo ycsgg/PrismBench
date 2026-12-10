@@ -156,6 +156,30 @@ func TestStreamingLongActiveExceedsIdleAndHeaderTimeout(t *testing.T) {
 	})
 }
 
+func startTestGateway(t *testing.T, proto Protocol, upstreamURL string, idleSec int) (string, string) {
+	t.Helper()
+	tracePath := filepath.Join(t.TempDir(), "trace.jsonl")
+	gw, err := NewServer(&Config{
+		DefaultTrialID: "tr_" + strings.ReplaceAll(t.Name(), "/", "_"),
+		TracePath:      tracePath,
+		Upstream: UpstreamConfig{
+			Protocol:             proto,
+			BaseURL:              upstreamURL,
+			TimeoutSec:           5,
+			StreamIdleTimeoutSec: idleSec,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	gwSrv := httptest.NewServer(gw)
+	t.Cleanup(func() {
+		gwSrv.Close()
+		_ = gw.Close()
+	})
+	return gwSrv.URL, tracePath
+}
+
 func TestStreamingStalledAbortsWithoutFakeCompletion(t *testing.T) {
 	t.Parallel()
 
@@ -176,26 +200,10 @@ func TestStreamingStalledAbortsWithoutFakeCompletion(t *testing.T) {
 		}))
 		defer mockUp.Close()
 
-		tracePath := filepath.Join(t.TempDir(), "stall_resp_xlate.jsonl")
-		gw, err := NewServer(&Config{
-			DefaultTrialID: "tr_stall_resp_xlate",
-			TracePath:      tracePath,
-			Upstream: UpstreamConfig{
-				Protocol:             ProtocolOpenAIChat,
-				BaseURL:              mockUp.URL,
-				TimeoutSec:           5,
-				StreamIdleTimeoutSec: 1,
-			},
-		})
-		if err != nil {
-			t.Fatalf("NewServer: %v", err)
-		}
-		defer gw.Close()
-		gwSrv := httptest.NewServer(gw)
-		defer gwSrv.Close()
+		gwURL, tracePath := startTestGateway(t, ProtocolOpenAIChat, mockUp.URL, 1)
 
 		start := time.Now()
-		resp := postJSON(t, gwSrv.URL+"/v1/responses", `{"model":"gpt-5","stream":true,"input":"stall"}`, nil)
+		resp := postJSON(t, gwURL+"/v1/responses", `{"model":"gpt-5","stream":true,"input":"stall"}`, nil)
 		defer resp.Body.Close()
 
 		evs := collectSSEEvents(t, resp.Body)
@@ -246,25 +254,9 @@ func TestStreamingStalledAbortsWithoutFakeCompletion(t *testing.T) {
 		}))
 		defer mockUp.Close()
 
-		tracePath := filepath.Join(t.TempDir(), "stall_resp_pt.jsonl")
-		gw, err := NewServer(&Config{
-			DefaultTrialID: "tr_stall_resp_pt",
-			TracePath:      tracePath,
-			Upstream: UpstreamConfig{
-				Protocol:             ProtocolOpenAIResponses,
-				BaseURL:              mockUp.URL,
-				TimeoutSec:           5,
-				StreamIdleTimeoutSec: 1,
-			},
-		})
-		if err != nil {
-			t.Fatalf("NewServer: %v", err)
-		}
-		defer gw.Close()
-		gwSrv := httptest.NewServer(gw)
-		defer gwSrv.Close()
+		gwURL, tracePath := startTestGateway(t, ProtocolOpenAIResponses, mockUp.URL, 1)
 
-		resp := postJSON(t, gwSrv.URL+"/v1/responses", `{"model":"gpt-5-codex","stream":true,"input":"stall"}`, nil)
+		resp := postJSON(t, gwURL+"/v1/responses", `{"model":"gpt-5-codex","stream":true,"input":"stall"}`, nil)
 		defer resp.Body.Close()
 
 		evs := collectSSEEvents(t, resp.Body)
@@ -307,25 +299,9 @@ func TestStreamingStalledAbortsWithoutFakeCompletion(t *testing.T) {
 		}))
 		defer mockUp.Close()
 
-		tracePath := filepath.Join(t.TempDir(), "stall_anth.jsonl")
-		gw, err := NewServer(&Config{
-			DefaultTrialID: "tr_stall_anth",
-			TracePath:      tracePath,
-			Upstream: UpstreamConfig{
-				Protocol:             ProtocolOpenAIChat,
-				BaseURL:              mockUp.URL,
-				TimeoutSec:           5,
-				StreamIdleTimeoutSec: 1,
-			},
-		})
-		if err != nil {
-			t.Fatalf("NewServer: %v", err)
-		}
-		defer gw.Close()
-		gwSrv := httptest.NewServer(gw)
-		defer gwSrv.Close()
+		gwURL, _ := startTestGateway(t, ProtocolOpenAIChat, mockUp.URL, 1)
 
-		resp := postJSON(t, gwSrv.URL+"/v1/messages", `{"model":"gpt-5","max_tokens":128,"stream":true,"messages":[{"role":"user","content":"stall"}]}`, nil)
+		resp := postJSON(t, gwURL+"/v1/messages", `{"model":"gpt-5","max_tokens":128,"stream":true,"messages":[{"role":"user","content":"stall"}]}`, nil)
 		defer resp.Body.Close()
 
 		evs := collectSSEEvents(t, resp.Body)
@@ -363,25 +339,9 @@ func TestStreamingStalledAbortsWithoutFakeCompletion(t *testing.T) {
 		}))
 		defer mockUp.Close()
 
-		tracePath := filepath.Join(t.TempDir(), "stall_chat.jsonl")
-		gw, err := NewServer(&Config{
-			DefaultTrialID: "tr_stall_chat",
-			TracePath:      tracePath,
-			Upstream: UpstreamConfig{
-				Protocol:             ProtocolOpenAIChat,
-				BaseURL:              mockUp.URL,
-				TimeoutSec:           5,
-				StreamIdleTimeoutSec: 1,
-			},
-		})
-		if err != nil {
-			t.Fatalf("NewServer: %v", err)
-		}
-		defer gw.Close()
-		gwSrv := httptest.NewServer(gw)
-		defer gwSrv.Close()
+		gwURL, _ := startTestGateway(t, ProtocolOpenAIChat, mockUp.URL, 1)
 
-		resp := postJSON(t, gwSrv.URL+"/v1/chat/completions", `{"model":"gpt-5","stream":true,"messages":[{"role":"user","content":"stall"}]}`, nil)
+		resp := postJSON(t, gwURL+"/v1/chat/completions", `{"model":"gpt-5","stream":true,"messages":[{"role":"user","content":"stall"}]}`, nil)
 		defer resp.Body.Close()
 
 		evs := collectSSEEvents(t, resp.Body)
@@ -416,25 +376,9 @@ func TestStreamingUnexpectedEOFBeforeDoneDoesNotFakeCompletion(t *testing.T) {
 	}))
 	defer mockUp.Close()
 
-	tracePath := filepath.Join(t.TempDir(), "eof_resp.jsonl")
-	gw, err := NewServer(&Config{
-		DefaultTrialID: "tr_eof",
-		TracePath:      tracePath,
-		Upstream: UpstreamConfig{
-			Protocol:             ProtocolOpenAIChat,
-			BaseURL:              mockUp.URL,
-			TimeoutSec:           5,
-			StreamIdleTimeoutSec: 5,
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
-	defer gw.Close()
-	gwSrv := httptest.NewServer(gw)
-	defer gwSrv.Close()
+	gwURL, tracePath := startTestGateway(t, ProtocolOpenAIChat, mockUp.URL, 5)
 
-	resp := postJSON(t, gwSrv.URL+"/v1/responses", `{"model":"gpt-5","stream":true,"input":"cut off"}`, nil)
+	resp := postJSON(t, gwURL+"/v1/responses", `{"model":"gpt-5","stream":true,"input":"cut off"}`, nil)
 	defer resp.Body.Close()
 
 	evs := collectSSEEvents(t, resp.Body)

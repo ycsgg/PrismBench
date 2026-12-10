@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -277,11 +276,14 @@ func TestTimeSliceRoundRobinColdSwapFairness(t *testing.T) {
 	if trSlow.Status != domain.StatusCompleted {
 		t.Fatalf("expected tr_slow completed, got %s", trSlow.Status)
 	}
-	if trSlow.Extra["swap_mode"] != execution.SwapModeColdSwap {
-		t.Fatalf("expected swap_mode=%q, got %v", execution.SwapModeColdSwap, trSlow.Extra["swap_mode"])
+	if trSlow.Runtime == nil || trSlow.Runtime.SwapMode != execution.SwapModeColdSwap {
+		t.Fatalf("expected runtime swap_mode=%q, got runtime=%+v", execution.SwapModeColdSwap, trSlow.Runtime)
 	}
-	if trialPauseCount(trSlow) != 1 {
-		t.Fatalf("expected pause_count=1, got %d", trialPauseCount(trSlow))
+	if trialPauseCount(trSlow) != 1 || trialColdSwapCount(trSlow) != 1 {
+		t.Fatalf("expected pause_count=1 cold_swap_count=1, got runtime=%+v", trSlow.Runtime)
+	}
+	if _, polluted := trSlow.Extra["swap_mode"]; polluted {
+		t.Fatalf("expected Extra unpolluted by runtime keys, got extra=%v", trSlow.Extra)
 	}
 	gotJob, _ := st.GetJob(context.Background(), job.ID)
 	if gotJob.Status != domain.StatusCompleted || gotJob.PassedTrials != 3 {
@@ -451,8 +453,8 @@ func TestHotFreezeFallbackWithinAndOverMemoryLimit(t *testing.T) {
 		if trHot.Status != domain.StatusCompleted || trFast.Status != domain.StatusCompleted {
 			t.Fatalf("expected both completed, got hot=%s fast=%s", trHot.Status, trFast.Status)
 		}
-		if trHot.Extra["swap_mode"] != execution.SwapModeHotFreeze {
-			t.Fatalf("expected swap_mode=%q, got %v", execution.SwapModeHotFreeze, trHot.Extra["swap_mode"])
+		if trHot.Runtime == nil || trHot.Runtime.SwapMode != execution.SwapModeHotFreeze {
+			t.Fatalf("expected runtime swap_mode=%q, got runtime=%+v", execution.SwapModeHotFreeze, trHot.Runtime)
 		}
 	})
 
@@ -530,12 +532,6 @@ func TestHotFreezeFallbackWithinAndOverMemoryLimit(t *testing.T) {
 			t.Fatalf("expected surviving trial %s completed, got %s", surv.ID, surv.Status)
 		}
 	})
-}
-
-func TestErrTrialPreemptedSentinel(t *testing.T) {
-	if !errors.Is(execution.ErrTrialPreempted, execution.ErrTrialPreempted) {
-		t.Fatal("sentinel check failed")
-	}
 }
 
 func TestResetTrialForRetryClearsPreemptionMetadata(t *testing.T) {
@@ -702,60 +698,193 @@ func TestAutoRetryErrorsRunsAfterAllOtherTrialsFinish(t *testing.T) {
 		t.Fatalf("expected completed with 3 passed / 0 failed, got status=%s passed=%d failed=%d", gotJob.Status, gotJob.PassedTrials, gotJob.FailedTrials)
 	}
 	gotTr1, _ := st.GetTrial(context.Background(), "tr_1")
-	if trialExtraInt(gotTr1, "auto_retry_count") != 1 {
-		t.Fatalf("expected tr_1 auto_retry_count=1, got extra=%v", gotTr1.Extra)
+	if gotTr1.Runtime == nil || gotTr1.Runtime.AutoRetryCount != 1 {
+		t.Fatalf("expected tr_1 runtime auto_retry_count=1, got runtime=%+v", gotTr1.Runtime)
 	}
 }
 
-func TestAutoRetryErrorsRespectsMaxRetriesCap(t *testing.T) {
-	runner := &flakyRetryRunner{
-		attempts:   map[string]int{},
-		failBefore: map[string]int{"tr_perm": 99},
+func TestAutoRetryErrorsPolicyLimits(t *testing.T) {
+	cases := []struct {
+		name               string
+		jobID              string
+		trialID            string
+		failBefore         int
+		policy             domain.PreemptionPolicy
+		wantAttempts       int
+		wantAutoRetryCount int
+	}{
+		{
+			name:       "respects_max_retries_cap",
+			jobID:      "job_auto_retry_cap",
+			trialID:    "tr_perm",
+			failBefore: 99,
+			policy: domain.PreemptionPolicy{
+				AutoRetryErrors: true,
+				MaxErrorRetries: 2,
+			},
+			wantAttempts:       3, // 1 initial + 2 retries
+			wantAutoRetryCount: 2,
+		},
+		{
+			name:       "disabled_does_not_retry",
+			jobID:      "job_no_auto_retry",
+			trialID:    "tr_once",
+			failBefore: 1,
+			policy: domain.PreemptionPolicy{
+				AutoRetryErrors: false,
+			},
+			wantAttempts:       1,
+			wantAutoRetryCount: 0,
+		},
 	}
-	_, st, sched := setupPreemptionTestServer(t, runner)
-	job, trials := createJobWithTrials(t, st, "job_auto_retry_cap", 1, domain.PreemptionPolicy{
-		AutoRetryErrors: true,
-		MaxErrorRetries: 2,
-	}, []string{"tr_perm"})
 
-	sched.Enqueue(job, trials)
-	doneCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if !sched.WaitJob(doneCtx, job.ID) {
-		t.Fatalf("job_auto_retry_cap did not finish (infinite loop?)")
-	}
-	runner.mu.Lock()
-	att := runner.attempts["tr_perm"]
-	runner.mu.Unlock()
-	if att != 3 {
-		t.Fatalf("expected 1 initial + 2 retries = 3 attempts, got %d", att)
-	}
-	gotTr, _ := st.GetTrial(context.Background(), "tr_perm")
-	if gotTr.Status != domain.StatusFailed || trialExtraInt(gotTr, "auto_retry_count") != 2 {
-		t.Fatalf("expected failed with auto_retry_count=2, got status=%s extra=%v", gotTr.Status, gotTr.Extra)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &flakyRetryRunner{
+				attempts:   map[string]int{},
+				failBefore: map[string]int{tc.trialID: tc.failBefore},
+			}
+			_, st, sched := setupPreemptionTestServer(t, runner)
+			job, trials := createJobWithTrials(t, st, tc.jobID, 1, tc.policy, []string{tc.trialID})
+
+			sched.Enqueue(job, trials)
+			doneCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if !sched.WaitJob(doneCtx, job.ID) {
+				t.Fatalf("%s did not finish", tc.jobID)
+			}
+			runner.mu.Lock()
+			att := runner.attempts[tc.trialID]
+			runner.mu.Unlock()
+			if att != tc.wantAttempts {
+				t.Fatalf("expected %d attempts, got %d", tc.wantAttempts, att)
+			}
+			gotTr, _ := st.GetTrial(context.Background(), tc.trialID)
+			gotCount := 0
+			if gotTr.Runtime != nil {
+				gotCount = gotTr.Runtime.AutoRetryCount
+			}
+			if gotTr.Status != domain.StatusFailed || gotCount != tc.wantAutoRetryCount {
+				t.Fatalf("expected failed with auto_retry_count=%d, got status=%s runtime=%+v", tc.wantAutoRetryCount, gotTr.Status, gotTr.Runtime)
+			}
+		})
 	}
 }
 
-func TestAutoRetryErrorsDisabledDoesNotRetry(t *testing.T) {
-	runner := &flakyRetryRunner{
-		attempts:   map[string]int{},
-		failBefore: map[string]int{"tr_once": 1},
-	}
-	_, st, sched := setupPreemptionTestServer(t, runner)
-	job, trials := createJobWithTrials(t, st, "job_no_auto_retry", 1, domain.PreemptionPolicy{
-		AutoRetryErrors: false,
-	}, []string{"tr_once"})
+func TestAllIndividuallyPausedTrialsBlockWithoutBusySpin(t *testing.T) {
+	t.Run("resume_completes_cleanly", func(t *testing.T) {
+		runner := newControllableRunner()
+		runner.slowIDs["tr_p1"] = true
+		runner.slowIDs["tr_p2"] = true
 
-	sched.Enqueue(job, trials)
-	doneCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if !sched.WaitJob(doneCtx, job.ID) {
-		t.Fatalf("job_no_auto_retry did not finish")
-	}
-	runner.mu.Lock()
-	att := runner.attempts["tr_once"]
-	runner.mu.Unlock()
-	if att != 1 {
-		t.Fatalf("expected 1 attempt when AutoRetryErrors=false, got %d", att)
-	}
+		srv, st, sched := setupPreemptionTestServer(t, runner)
+		job, trials := createJobWithTrials(t, st, "job_all_paused_resume", 1, domain.PreemptionPolicy{}, []string{"tr_p1", "tr_p2"})
+		sched.Enqueue(job, trials)
+
+		select {
+		case <-runner.startedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for tr_p1 to start")
+		}
+
+		// Individually pause EVERY trial in the job (without calling PauseJob).
+		for _, tid := range []string{"tr_p2", "tr_p1"} {
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/trials/"+tid+"/pause", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("pause %s failed: %d %s", tid, rec.Code, rec.Body.String())
+			}
+		}
+
+		// Wait until both trials are paused AND job surfaces paused status.
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			t1, _ := st.GetTrial(context.Background(), "tr_p1")
+			t2, _ := st.GetTrial(context.Background(), "tr_p2")
+			jb, _ := st.GetJob(context.Background(), job.ID)
+			if t1.Status == domain.StatusPaused && t2.Status == domain.StatusPaused && jb.Status == domain.StatusPaused {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		jb, _ := st.GetJob(context.Background(), job.ID)
+		if jb.Status != domain.StatusPaused {
+			t.Fatalf("expected job status=paused when all remaining trials paused, got %s", jb.Status)
+		}
+
+		// P0 regression check: coordinator must park on cond.Wait() with zero busy-spin over 150ms!
+		sched.mu.Lock()
+		jState := sched.jobStates[job.ID]
+		sched.mu.Unlock()
+		if jState == nil {
+			t.Fatalf("expected active jState for paused job")
+		}
+		time.Sleep(20 * time.Millisecond) // allow coordinator to settle into cond.Wait()
+		beforeTicks := jState.dispatchLoopTicks.Load()
+		time.Sleep(150 * time.Millisecond)
+		afterTicks := jState.dispatchLoopTicks.Load()
+		if delta := afterTicks - beforeTicks; delta > 2 {
+			t.Fatalf("P0 busy-spin regression: coordinator executed %d loop iterations in 150ms while all trials paused", delta)
+		}
+
+		// Resume both trials individually -> job must transition back to running and complete cleanly!
+		close(runner.releaseSlow)
+		for _, tid := range []string{"tr_p1", "tr_p2"} {
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/trials/"+tid+"/resume", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("resume %s failed: %d %s", tid, rec.Code, rec.Body.String())
+			}
+		}
+
+		doneCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if !sched.WaitJob(doneCtx, job.ID) {
+			t.Fatalf("timed out waiting for resumed job to finish")
+		}
+		finalJob, _ := st.GetJob(context.Background(), job.ID)
+		if finalJob.Status != domain.StatusCompleted || finalJob.PassedTrials != 2 {
+			t.Fatalf("expected completed job with 2 passed, got status=%s passed=%d", finalJob.Status, finalJob.PassedTrials)
+		}
+	})
+
+	t.Run("cancel_while_all_paused_exits_cleanly", func(t *testing.T) {
+		runner := newControllableRunner()
+		runner.slowIDs["tr_c1"] = true
+
+		srv, st, sched := setupPreemptionTestServer(t, runner)
+		job, trials := createJobWithTrials(t, st, "job_all_paused_cancel", 1, domain.PreemptionPolicy{}, []string{"tr_c1"})
+		sched.Enqueue(job, trials)
+
+		select {
+		case <-runner.startedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for tr_c1 to start")
+		}
+
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/trials/tr_c1/pause", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("pause tr_c1 failed: %d", rec.Code)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			jb, _ := st.GetJob(context.Background(), job.ID)
+			if jb.Status == domain.StatusPaused {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		recC := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recC, httptest.NewRequest(http.MethodPost, "/api/v1/jobs/"+job.ID+"/cancel", nil))
+		if recC.Code != http.StatusOK {
+			t.Fatalf("cancel job failed: %d %s", recC.Code, recC.Body.String())
+		}
+		doneCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if !sched.WaitJob(doneCtx, job.ID) {
+			t.Fatalf("all-paused job did not exit cleanly on cancel")
+		}
+	})
 }

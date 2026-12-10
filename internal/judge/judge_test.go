@@ -378,107 +378,81 @@ func TestComparePairwisePositionSwapAgreementAndBlindness(t *testing.T) {
 	}
 }
 
-func TestComparePairwisePositionBiasDebiasedToTie(t *testing.T) {
-	var calls atomic.Int32
-
-	// Position-biased judge: ALWAYS picks slot "a" regardless of content!
-	client := newMockHTTPClient(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{
-				{
-					"message": map[string]any{
-						"content": `{"winner": "a", "rationale": "First candidate looks slightly better."}`,
-					},
-				},
-			},
-		})
-	})
+func TestComparePairwiseDebiasingAndSwapModes(t *testing.T) {
+	noSwap := false
+	cases := []struct {
+		name         string
+		mockReply    string
+		positionSwap *bool
+		wantWinner   string
+		wantCalls    int32
+	}{
+		{
+			// Position-biased judge always picks slot "a" regardless of swap -> debiased to tie.
+			name:         "position_bias_debiased_to_tie",
+			mockReply:    `{"winner": "a", "rationale": "First candidate looks slightly better."}`,
+			positionSwap: nil,
+			wantWinner:   "tie",
+			wantCalls:    2,
+		},
+		{
+			name:         "both_bad_with_swap",
+			mockReply:    `{"winner": "both_bad", "rationale": "Neither solved the prompt."}`,
+			positionSwap: nil,
+			wantWinner:   "both_bad",
+			wantCalls:    2,
+		},
+		{
+			name:         "both_bad_no_swap",
+			mockReply:    `{"winner": "both_bad", "rationale": "Neither solved the prompt."}`,
+			positionSwap: &noSwap,
+			wantWinner:   "both_bad",
+			wantCalls:    1,
+		},
+	}
 
 	modelAsset := &domain.Asset{
-		ID:   "biased-judge",
+		ID:   "test-judge",
 		Kind: domain.AssetKindModel,
 		Spec: map[string]any{
 			"protocol":       "openai_chat",
 			"base_url":       "http://mock.local/v1",
 			"api_key":        "k",
-			"upstream_model": "biased",
+			"upstream_model": "m",
 		},
 	}
 
-	j := New(client)
-	cmp, err := j.ComparePairwise(context.Background(), modelAsset, PairwiseRequest{
-		JobID:       "job_bias",
-		TaskID:      "task_essay",
-		TaskName:    "Essay",
-		Instruction: "Write a concise summary.",
-		CandidateA:  CandidateInput{TrialID: "tr_a", Deliverables: []domain.Deliverable{{Name: "a.md", Kind: "markdown", InlineText: "Version A"}}},
-		CandidateB:  CandidateInput{TrialID: "tr_b", Deliverables: []domain.Deliverable{{Name: "b.md", Kind: "markdown", InlineText: "Version B"}}},
-	})
-	if err != nil {
-		t.Fatalf("ComparePairwise error: %v", err)
-	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			client := newMockHTTPClient(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{
+						{"message": map[string]any{"content": tc.mockReply}},
+					},
+				})
+			})
 
-	if calls.Load() != 2 {
-		t.Fatalf("expected 2 passes, got %d", calls.Load())
-	}
-	if cmp.Winner != "tie" {
-		t.Errorf("expected position-biased judge to be debiased to 'tie', got %q", cmp.Winner)
-	}
-	if !strings.Contains(cmp.Rationale, "[position-swap inconsistent -> tie]") {
-		t.Errorf("expected inconsistency note in rationale, got %q", cmp.Rationale)
-	}
-}
-
-func TestComparePairwiseBothBadAndNoSwap(t *testing.T) {
-	var calls atomic.Int32
-	client := newMockHTTPClient(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{
-				{"message": map[string]any{"content": `{"winner": "both_bad", "rationale": "Neither solved the prompt."}`}},
-			},
+			j := New(client)
+			cmp, err := j.ComparePairwise(context.Background(), modelAsset, PairwiseRequest{
+				JobID:        "job_1",
+				TaskID:       "t1",
+				CandidateA:   CandidateInput{TrialID: "tr_a", Deliverables: []domain.Deliverable{{Name: "a.txt", InlineText: "Version A"}}},
+				CandidateB:   CandidateInput{TrialID: "tr_b", Deliverables: []domain.Deliverable{{Name: "b.txt", InlineText: "Version B"}}},
+				PositionSwap: tc.positionSwap,
+			})
+			if err != nil {
+				t.Fatalf("ComparePairwise error: %v", err)
+			}
+			if calls.Load() != tc.wantCalls {
+				t.Errorf("calls = %d, want %d", calls.Load(), tc.wantCalls)
+			}
+			if cmp.Winner != tc.wantWinner {
+				t.Errorf("winner = %q, want %q", cmp.Winner, tc.wantWinner)
+			}
 		})
-	})
-
-	modelAsset := &domain.Asset{
-		ID:   "strict-judge",
-		Kind: domain.AssetKindModel,
-		Spec: map[string]any{"protocol": "openai_chat", "base_url": "http://mock.local/v1", "upstream_model": "m"},
-	}
-
-	j := New(client)
-	// With default swap=true, both_bad + both_bad => both_bad.
-	cmp, err := j.ComparePairwise(context.Background(), modelAsset, PairwiseRequest{
-		JobID:      "job_1",
-		TaskID:     "t1",
-		CandidateA: CandidateInput{TrialID: "tr_a", Deliverables: []domain.Deliverable{{Name: "a.txt", InlineText: "broken"}}},
-		CandidateB: CandidateInput{TrialID: "tr_b", Deliverables: []domain.Deliverable{{Name: "b.txt", InlineText: "empty"}}},
-	})
-	if err != nil {
-		t.Fatalf("ComparePairwise error: %v", err)
-	}
-	if cmp.Winner != "both_bad" || calls.Load() != 2 {
-		t.Errorf("got winner=%q calls=%d, want both_bad / 2", cmp.Winner, calls.Load())
-	}
-
-	// With swap=false, only 1 call should be made.
-	calls.Store(0)
-	noSwap := false
-	cmp2, err := j.ComparePairwise(context.Background(), modelAsset, PairwiseRequest{
-		JobID:        "job_1",
-		TaskID:       "t1",
-		CandidateA:   CandidateInput{TrialID: "tr_a", Deliverables: []domain.Deliverable{{Name: "a.txt", InlineText: "broken"}}},
-		CandidateB:   CandidateInput{TrialID: "tr_b", Deliverables: []domain.Deliverable{{Name: "b.txt", InlineText: "empty"}}},
-		PositionSwap: &noSwap,
-	})
-	if err != nil {
-		t.Fatalf("ComparePairwise noSwap error: %v", err)
-	}
-	if cmp2.Winner != "both_bad" || calls.Load() != 1 {
-		t.Errorf("got winner=%q calls=%d, want both_bad / 1", cmp2.Winner, calls.Load())
 	}
 }
 

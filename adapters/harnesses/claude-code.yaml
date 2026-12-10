@@ -10,6 +10,7 @@ spec:
     DISABLE_AUTOUPDATER: "1"
     DISABLE_TELEMETRY: "1"
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+    CLAUDE_CONFIG_DIR: "{{isolated_home}}/.claude"
   model_binding:
     protocol: anthropic_messages
     base_url_env: ANTHROPIC_BASE_URL

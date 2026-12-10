@@ -1,0 +1,211 @@
+package runtime
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/execution"
+	"github.com/prismbench/prismbench/internal/runtime/benchdock"
+	"github.com/prismbench/prismbench/internal/telemetry"
+)
+
+func (s *trialSession) collectGradeAndFinalize(ctx context.Context, outcome sessionWaitResult) (*execution.TrialRunResult, error) {
+	// Capture Harness logs (appending slice divider on cold-resume). In Mode A, remove Harness immediately BEFORE grading;
+	// in Mode B, CommitAndGrade commits the stopped container first, then removes it BEFORE grading!
+	logCtx, logCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	harnessLogs, _ := s.runner.docker.Logs(logCtx, s.harnessName)
+	appendOrWriteHarnessLog(filepath.Join(s.logsDir, "harness.log"), harnessLogs, s.isColdResume, s.resumeCount)
+	if !s.useModeB || outcome.preemptedColdSwap || outcome.hotFreezeErr != nil {
+		_ = s.runner.docker.RemoveContainer(logCtx, s.harnessName, true)
+	}
+
+	// Gracefully stop sidecars so they flush JSONL trace buffers cleanly
+	_ = s.runner.docker.StopContainer(logCtx, s.gwName, 2)
+	if s.netEnabled {
+		_ = s.runner.docker.StopContainer(logCtx, s.ndName, 2)
+	}
+	logCancel()
+
+	// Halt background live trace tailer cleanly and flush any remaining unread JSONL lines (zero duplicates).
+	if s.stopTailer != nil {
+		s.stopTailer()
+		s.stopTailer = nil
+	}
+	if s.tailer != nil {
+		_ = s.tailer.FlushFinal()
+	}
+	allEvents := readAllTraceEventsFromLogs(s.logsDir, s.trial.ID)
+
+	// Return ONLY this slice's active duration; runSingleTrial accumulates priorDurationMS + res.DurationMS once.
+	sliceDurationMS := outcome.activeDuration.Milliseconds()
+	if sliceDurationMS <= 0 {
+		sliceDurationMS = time.Since(s.startTime).Milliseconds()
+	}
+	res := &execution.TrialRunResult{
+		DurationMS:           sliceDurationMS,
+		ModeBCheckpointImage: s.keepCheckpointImg,
+	}
+
+	if outcome.preemptedColdSwap {
+		applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents, nil))
+		return res, execution.ErrTrialPreempted
+	}
+	if outcome.hotFreezeErr != nil {
+		applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents, nil))
+		return res, outcome.hotFreezeErr
+	}
+
+	// Collect declared or fallback deliverables into <trialDir>/deliverables/ BEFORE teardown!
+	deliverables, _ := CollectDeliverables(s.absTrialDir, s.workspaceDir, s.logsDir, s.job.ID, s.trial.ID, s.benchAsset)
+	res.Deliverables = deliverables
+
+	if ctx.Err() != nil {
+		applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents, nil))
+		return res, ctx.Err()
+	}
+
+	// Post-trial Isolated Grader (Harbor tests/test.sh), subjective pending_evaluation, or Stage 1 exit-code check.
+	res.Reward = s.gradeObjective(ctx, outcome)
+
+	// Align three-stream telemetry & compute behavioral ablation metrics (incl. PostSearchAbandoned).
+	applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents, res.Reward))
+
+	if outcome.waitErr != nil && !outcome.timedOut {
+		return res, outcome.waitErr
+	}
+	return res, nil
+}
+
+func (s *trialSession) gradeObjective(ctx context.Context, outcome sessionWaitResult) *domain.Reward {
+	if s.taskHandle != nil && s.taskHandle.HasTestsScript {
+		var graderExtraNets []string
+		if s.composeStack != nil {
+			graderExtraNets = s.composeStack.GraderNetworks
+		}
+		gradeOpts := benchdock.GradeOptions{
+			JobID:         s.job.ID,
+			TrialID:       s.trial.ID,
+			NetworkName:   s.netName,
+			ExtraNetworks: graderExtraNets,
+			WorkspaceDir:  s.workspaceDir,
+			VerifierDir:   s.verifierDir,
+			Labels:        s.labels,
+			Resources:     s.effectiveResources,
+		}
+		var reward *domain.Reward
+		var gradeErr error
+		if s.useModeB {
+			reward, gradeErr = s.runner.benchdock.CommitAndGrade(ctx, s.taskHandle, s.harnessName, gradeOpts)
+		} else {
+			reward, gradeErr = s.runner.benchdock.Grade(ctx, s.taskHandle, gradeOpts)
+		}
+		if gradeErr != nil {
+			return &domain.Reward{
+				Passed:         false,
+				Score:          0.0,
+				Status:         "grader_error",
+				VerifierOutput: fmt.Sprintf("isolated grader error: %v", gradeErr),
+				GradedAt:       time.Now().UTC(),
+				Extra:          map[string]any{"mode": "docker", "exit_code": outcome.exitCode, "timed_out": outcome.timedOut},
+			}
+		}
+		if reward.Extra == nil {
+			reward.Extra = map[string]any{}
+		}
+		reward.Extra["mode"] = "docker"
+		reward.Extra["benchpod_mode"] = s.taskHandle.BenchPodMode
+		reward.Extra["harness_exit_code"] = outcome.exitCode
+		reward.Extra["timed_out"] = outcome.timedOut
+		return reward
+	}
+
+	if s.taskHandle != nil && !s.taskHandle.HasTestsScript {
+		// Subjective / open-ended task without automated test.sh: complete cleanly for Blind Arena / Observations!
+		if s.useModeB {
+			_ = s.runner.docker.RemoveContainer(context.Background(), s.harnessName, true)
+		}
+		status := "pending_evaluation"
+		verifierOut := "no tests/test.sh; deliverables collected for Blind Arena or human/LLM observation"
+		if outcome.timedOut {
+			status = "timeout"
+			verifierOut = fmt.Sprintf("harness exceeded wall_timeout (%s)", s.wallTimeout)
+		}
+		return &domain.Reward{
+			Passed:         false,
+			Score:          0.0,
+			Status:         status,
+			VerifierOutput: verifierOut,
+			GradedAt:       time.Now().UTC(),
+			Extra: map[string]any{
+				"mode":              "docker",
+				"benchpod_mode":     s.taskHandle.BenchPodMode,
+				"harness_exit_code": outcome.exitCode,
+				"timed_out":         outcome.timedOut,
+				"subjective":        true,
+			},
+		}
+	}
+
+	passed := outcome.waitErr == nil && outcome.exitCode == 0 && !outcome.timedOut
+	score := 0.0
+	status := "fail"
+	verifierOut := fmt.Sprintf("harness exited with code %d", outcome.exitCode)
+	if outcome.timedOut {
+		status = "timeout"
+		verifierOut = fmt.Sprintf("harness exceeded wall_timeout (%s)", s.wallTimeout)
+	} else if outcome.waitErr != nil {
+		verifierOut = fmt.Sprintf("harness wait error: %v", outcome.waitErr)
+	} else if passed {
+		score = 1.0
+		status = "pass"
+		verifierOut = "harness exited 0 (stage 1 runtime check)"
+	}
+
+	return &domain.Reward{
+		Passed:         passed,
+		Score:          score,
+		Status:         status,
+		Breakdown:      map[string]float64{"harness_exit_ok": score},
+		VerifierOutput: verifierOut,
+		GradedAt:       time.Now().UTC(),
+		Extra: map[string]any{
+			"mode":      "docker",
+			"exit_code": outcome.exitCode,
+			"timed_out": outcome.timedOut,
+		},
+	}
+}
+
+func applyTelemetrySummary(res *execution.TrialRunResult, s telemetry.Summary) {
+	res.Turns = s.Turns
+	res.InputTokens = s.InputTokens
+	res.OutputTokens = s.OutputTokens
+	res.CachedTokens = s.CachedTokens
+	res.CostNative = s.CostNative
+	res.Currency = s.Currency
+	res.CostUSD = s.CostUSD
+	res.AvgTTFTMS = s.AvgTTFTMS
+	res.TPS = s.TPS
+	res.ToolCalls = s.ToolCalls
+	res.NetRequests = s.NetRequests
+	res.PostSearchAbandoned = s.PostSearchAbandoned
+}
+
+func appendOrWriteHarnessLog(path, content string, isColdResume bool, resumeCount int) {
+	if !isColdResume {
+		_ = os.WriteFile(path, []byte(content), 0o644)
+		return
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	header := fmt.Sprintf("\n--- [PRISMBENCH COLD-SWAP RESUME SLICE #%d] ---\n", resumeCount+1)
+	_, _ = f.WriteString(header)
+	_, _ = f.WriteString(content)
+}

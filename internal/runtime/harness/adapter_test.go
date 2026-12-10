@@ -18,14 +18,18 @@ func TestLoadAndRenderDeclarativeHarnesses(t *testing.T) {
 	}
 
 	inv, err := claude.Render(RenderContext{
-		JobID:       "job_1",
-		TrialID:     "tr_01",
-		ModelID:     "claude-sonnet-4-5",
-		Instruction: "Solve task 1",
-		GatewayURL:  "http://model-gateway:8080",
+		JobID:           "job_1",
+		TrialID:         "tr_01",
+		ModelID:         "claude-sonnet-4-5",
+		Instruction:     "Solve task 1",
+		GatewayURL:      "http://model-gateway:8080",
+		IsolatedHomeDir: DefaultIsolatedHomeDir,
 	})
 	if err != nil {
 		t.Fatalf("Render claude-code: %v", err)
+	}
+	if inv.EnvMap["CLAUDE_CONFIG_DIR"] != DefaultIsolatedHomeDir+"/.claude" {
+		t.Fatalf("expected declarative CLAUDE_CONFIG_DIR expanded, got %q", inv.EnvMap["CLAUDE_CONFIG_DIR"])
 	}
 	if inv.EnvMap["ANTHROPIC_BASE_URL"] != "http://model-gateway:8080" {
 		t.Fatalf("unexpected ANTHROPIC_BASE_URL: %q", inv.EnvMap["ANTHROPIC_BASE_URL"])
@@ -55,9 +59,13 @@ func TestLoadAndRenderDeclarativeHarnesses(t *testing.T) {
 		Instruction:         "Solve task 2",
 		ProxyURL:            "http://netdock-proxy:8081",
 		CACertContainerPath: "/etc/prismbench/netdock-ca.crt",
+		IsolatedHomeDir:     DefaultIsolatedHomeDir,
 	})
 	if err != nil {
 		t.Fatalf("Render codex-cli: %v", err)
+	}
+	if inv2.EnvMap["CODEX_HOME"] != DefaultIsolatedHomeDir+"/.codex" {
+		t.Fatalf("expected declarative CODEX_HOME expanded, got %q", inv2.EnvMap["CODEX_HOME"])
 	}
 	if inv2.EnvMap["OPENAI_BASE_URL"] != "http://model-gateway:8080/v1" {
 		t.Fatalf("unexpected OPENAI_BASE_URL: %q", inv2.EnvMap["OPENAI_BASE_URL"])
@@ -181,6 +189,7 @@ func TestModeBInjectHarnessSuffixPathAndIsolatedHome(t *testing.T) {
 			LayerMount:     "/opt/prism-harness",
 			LayerBinDir:    "/opt/prism-harness/bin",
 			LayerInvokeCmd: []string{"/opt/prism-harness/bin/codex", "exec", "{{instruction}}"},
+			Env:            map[string]string{"CODEX_HOME": "{{isolated_home}}/.codex"},
 			ModelBinding: ModelBinding{
 				Protocol:   "openai_responses",
 				BaseURLEnv: "OPENAI_BASE_URL",
@@ -234,6 +243,9 @@ func TestImplicitToolbusDefaultsAndSingleModeLayerOnly(t *testing.T) {
 		Name: "Layer Only Agent",
 		Spec: map[string]any{
 			"layer_image": "prismbench/harness-layer-only:local",
+			"env": map[string]any{
+				"CUSTOM_AGENT_HOME": "{{isolated_home}}/.custom",
+			},
 			"model_binding": map[string]any{
 				"protocol":        "openai_chat",
 				"base_url_env":    "OPENAI_BASE_URL",
@@ -270,18 +282,21 @@ func TestImplicitToolbusDefaultsAndSingleModeLayerOnly(t *testing.T) {
 		t.Fatalf("Render layer-only: %v", err)
 	}
 	wantEnvKeys := map[string]string{
-		"HOME":                 DefaultIsolatedHomeDir,
-		"XDG_CONFIG_HOME":      DefaultIsolatedHomeDir + "/.config",
-		"XDG_CACHE_HOME":       DefaultIsolatedHomeDir + "/.cache",
-		"XDG_DATA_HOME":        DefaultIsolatedHomeDir + "/.local/share",
-		"XDG_STATE_HOME":       DefaultIsolatedHomeDir + "/.local/state",
-		"CODEX_HOME":           DefaultIsolatedHomeDir + "/.codex",
-		"CLAUDE_CONFIG_DIR":    DefaultIsolatedHomeDir + "/.claude",
-		"LANCER_SESSIONS_ROOT": DefaultIsolatedHomeDir + "/lancer-sessions",
+		"HOME":              DefaultIsolatedHomeDir,
+		"XDG_CONFIG_HOME":   DefaultIsolatedHomeDir + "/.config",
+		"XDG_CACHE_HOME":    DefaultIsolatedHomeDir + "/.cache",
+		"XDG_DATA_HOME":     DefaultIsolatedHomeDir + "/.local/share",
+		"XDG_STATE_HOME":    DefaultIsolatedHomeDir + "/.local/state",
+		"CUSTOM_AGENT_HOME": DefaultIsolatedHomeDir + "/.custom",
 	}
 	for k, want := range wantEnvKeys {
 		if inv.EnvMap[k] != want {
 			t.Fatalf("env[%s] = %q, want %q", k, inv.EnvMap[k], want)
+		}
+	}
+	for _, leaked := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "LANCER_SESSIONS_ROOT"} {
+		if _, exists := inv.EnvMap[leaked]; exists {
+			t.Fatalf("generic Render must NOT hardcode harness-specific env %q", leaked)
 		}
 	}
 	if inv.ConfigFile == nil || inv.ConfigFile.ContainerPath != DefaultIsolatedHomeDir+"/.codex/config.toml" {

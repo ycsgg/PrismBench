@@ -145,6 +145,7 @@ CREATE TABLE IF NOT EXISTS trials (
 	started_at            TEXT,
 	finished_at           TEXT,
 	error                 TEXT NOT NULL DEFAULT '',
+	runtime_json          TEXT NOT NULL DEFAULT '{}',
 	extra_json            TEXT NOT NULL DEFAULT '{}',
 	FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
 );
@@ -218,15 +219,101 @@ CREATE INDEX IF NOT EXISTS idx_benchmark_groups_updated_at ON benchmark_groups(u
 	if _, err := s.db.Exec(ddl); err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)
 	}
-	// Backfill newer columns on existing databases if upgrading in place.
-	_, _ = s.db.Exec(`ALTER TABLE jobs ADD COLUMN total_cost_native REAL NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE jobs ADD COLUMN currency TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE trials ADD COLUMN mounted_json TEXT NOT NULL DEFAULT '{}'`)
-	_, _ = s.db.Exec(`ALTER TABLE trials ADD COLUMN model_slots_json TEXT NOT NULL DEFAULT '{}'`)
-	_, _ = s.db.Exec(`ALTER TABLE trials ADD COLUMN cost_native REAL NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE trials ADD COLUMN currency TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE trials ADD COLUMN avg_ttft_ms REAL NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE trials ADD COLUMN tps REAL NOT NULL DEFAULT 0`)
+
+	var curVersion int
+	if err := s.db.QueryRow(`PRAGMA user_version;`).Scan(&curVersion); err != nil {
+		return fmt.Errorf("read sqlite user_version: %w", err)
+	}
+
+	type schemaMigration struct {
+		version int
+		apply   func(db *sql.DB) error
+	}
+	migrations := []schemaMigration{
+		{
+			version: 1,
+			apply: func(db *sql.DB) error {
+				cols := [][3]string{
+					{"jobs", "total_cost_native", "REAL NOT NULL DEFAULT 0"},
+					{"jobs", "currency", "TEXT NOT NULL DEFAULT ''"},
+					{"trials", "mounted_json", "TEXT NOT NULL DEFAULT '{}'"},
+					{"trials", "model_slots_json", "TEXT NOT NULL DEFAULT '{}'"},
+					{"trials", "cost_native", "REAL NOT NULL DEFAULT 0"},
+					{"trials", "currency", "TEXT NOT NULL DEFAULT ''"},
+					{"trials", "avg_ttft_ms", "REAL NOT NULL DEFAULT 0"},
+					{"trials", "tps", "REAL NOT NULL DEFAULT 0"},
+				}
+				for _, c := range cols {
+					if err := ensureColumn(db, c[0], c[1], c[2]); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		},
+		{
+			version: 2,
+			apply: func(db *sql.DB) error {
+				return ensureColumn(db, "trials", "runtime_json", "TEXT NOT NULL DEFAULT '{}'")
+			},
+		},
+	}
+
+	for _, m := range migrations {
+		if m.version <= curVersion {
+			continue
+		}
+		if err := m.apply(s.db); err != nil {
+			return fmt.Errorf("apply sqlite migration v%d: %w", m.version, err)
+		}
+		if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA user_version = %d;`, m.version)); err != nil {
+			return fmt.Errorf("set sqlite user_version=%d: %w", m.version, err)
+		}
+		curVersion = m.version
+	}
+	return nil
+}
+
+// SchemaVersion returns the current SQLite PRAGMA user_version.
+func (s *Store) SchemaVersion(ctx context.Context) (int, error) {
+	var v int
+	if err := s.db.QueryRowContext(ctx, `PRAGMA user_version;`).Scan(&v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+func ensureColumn(db *sql.DB, table, column, definition string) error {
+	rows, err := db.Query(fmt.Sprintf(`PRAGMA table_info(%s);`, table))
+	if err != nil {
+		return fmt.Errorf("inspect table_info(%s): %w", table, err)
+	}
+	exists := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan table_info(%s): %w", table, err)
+		}
+		if strings.EqualFold(name, column) {
+			exists = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if exists {
+		return nil
+	}
+	if _, err := db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, definition)); err != nil {
+		return fmt.Errorf("add column %s.%s: %w", table, column, err)
+	}
 	return nil
 }
 
@@ -398,15 +485,15 @@ INSERT INTO trials (
 	axes_json, mounted_json, model_slots_json, digests_json, budget_json, reward_json,
 	passed, score, turns, input_tokens, output_tokens, cached_tokens,
 	cost_native, currency, cost_usd, duration_ms, avg_ttft_ms, tps, tool_calls, net_requests, post_search_abandoned,
-	artifact_dir, started_at, finished_at, error, extra_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	artifact_dir, started_at, finished_at, error, runtime_json, extra_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
 		tr.ID, tr.JobID, tr.LockTrialID, tr.GroupKey, tr.RepeatIndex, tr.Status,
 		mustJSON(tr.Axes, "{}"), mustJSON(tr.Mounted, "{}"), mustJSON(tr.ModelSlots, "{}"), mustJSON(tr.ResolvedDigests, "{}"), mustJSON(tr.Budget, "{}"), rewardJSON,
 		passed, score, tr.Turns, tr.InputTokens, tr.OutputTokens, tr.CachedTokens,
 		tr.CostNative, tr.Currency, tr.CostUSD, tr.DurationMS, tr.AvgTTFTMS, tr.TPS, tr.ToolCalls, tr.NetRequests, abandoned,
 		tr.ArtifactDir, formatNullableTime(tr.StartedAt), formatNullableTime(tr.FinishedAt),
-		tr.Error, mustJSON(tr.Extra, "{}"),
+		tr.Error, marshalRuntimeJSON(tr.Runtime), mustJSON(tr.Extra, "{}"),
 	)
 	return err
 }
@@ -555,6 +642,7 @@ UPDATE trials SET
 	started_at            = ?,
 	finished_at           = ?,
 	error                 = ?,
+	runtime_json          = ?,
 	extra_json            = ?
 WHERE id = ?
 `,
@@ -562,7 +650,7 @@ WHERE id = ?
 		tr.Turns, tr.InputTokens, tr.OutputTokens, tr.CachedTokens,
 		tr.CostNative, tr.Currency, tr.CostUSD, tr.DurationMS, tr.AvgTTFTMS, tr.TPS, tr.ToolCalls, tr.NetRequests, abandoned,
 		tr.ArtifactDir, formatNullableTime(tr.StartedAt), formatNullableTime(tr.FinishedAt),
-		tr.Error, mustJSON(tr.Extra, "{}"), tr.ID,
+		tr.Error, marshalRuntimeJSON(tr.Runtime), mustJSON(tr.Extra, "{}"), tr.ID,
 	)
 	return err
 }
@@ -573,7 +661,7 @@ SELECT id, job_id, lock_trial_id, group_key, repeat_index, status,
 	axes_json, mounted_json, model_slots_json, digests_json, budget_json, reward_json,
 	turns, input_tokens, output_tokens, cached_tokens,
 	cost_native, currency, cost_usd, duration_ms, avg_ttft_ms, tps, tool_calls, net_requests, post_search_abandoned,
-	artifact_dir, started_at, finished_at, error, extra_json
+	artifact_dir, started_at, finished_at, error, runtime_json, extra_json
 FROM trials WHERE id = ?
 `, id)
 	tr, err := scanTrial(row)
@@ -647,6 +735,7 @@ UPDATE trials SET
 	started_at            = NULL,
 	finished_at           = NULL,
 	error                 = '',
+	runtime_json          = '{}',
 	extra_json            = ?
 WHERE id = ?
 `, domain.StatusPending, cleanedExtraJSON, trialID)
@@ -696,7 +785,7 @@ SELECT id, job_id, lock_trial_id, group_key, repeat_index, status,
 	axes_json, mounted_json, model_slots_json, digests_json, budget_json, reward_json,
 	turns, input_tokens, output_tokens, cached_tokens,
 	cost_native, currency, cost_usd, duration_ms, avg_ttft_ms, tps, tool_calls, net_requests, post_search_abandoned,
-	artifact_dir, started_at, finished_at, error, extra_json
+	artifact_dir, started_at, finished_at, error, runtime_json, extra_json
 FROM trials WHERE job_id = ? ORDER BY group_key ASC, repeat_index ASC, id ASC
 `, jobID)
 	if err != nil {
@@ -763,361 +852,6 @@ func (s *Store) RecalculateJobSummary(ctx context.Context, jobID string) (*domai
 		return nil, err
 	}
 	return job, nil
-}
-
-// ComputeAblation aggregates trial metrics by treatment group (or custom groupByAxes).
-func (s *Store) ComputeAblation(ctx context.Context, jobID string, groupByAxes []string) (*domain.AblationReport, error) {
-	job, err := s.GetJob(ctx, jobID)
-	if err != nil || job == nil {
-		return nil, err
-	}
-	trials, err := s.ListTrialsByJob(ctx, jobID)
-	if err != nil {
-		return nil, err
-	}
-
-	var axesOrder []string
-	if job.Manifest != nil && len(job.Manifest.AxesOrder) > 0 {
-		axesOrder = job.Manifest.AxesOrder
-	}
-
-	type cellStat struct {
-		completed int
-		passed    int
-	}
-	type acc struct {
-		groupKey        string
-		axes            map[string]string
-		total           int
-		completed       int
-		passed          int
-		scoreSum        float64
-		costNativeSum   float64
-		currency        string
-		costUSDSum      float64
-		inTokSum        int
-		outTokSum       int
-		turnsSum        int
-		durSum          int64
-		durations       []float64
-		costs           []float64
-		ttftSum         float64
-		ttftCount       int
-		tpsSum          float64
-		tpsCount        int
-		toolSum         int
-		netSum          int
-		searchTrials    int
-		abandonedTrials int
-		taskCells       map[string]*cellStat
-		byRepeat        map[int]*cellStat
-		maxRepeat       int
-	}
-
-	buckets := map[string]*acc{}
-	var overall domain.AblationSummary
-	var overallTurns, overallSearch, overallAbandoned int
-	overallTaskCells := map[string]*cellStat{}
-	overallByRepeat := map[int]*cellStat{}
-	configuredRepeats := 1
-	if job.Manifest != nil && job.Manifest.Repeats > 1 {
-		configuredRepeats = job.Manifest.Repeats
-	}
-	overallMaxRepeat := configuredRepeats
-
-	for _, tr := range trials {
-		gKey := tr.GroupKey
-		gAxes := map[string]string{}
-		if len(groupByAxes) > 0 {
-			var parts []string
-			for _, ax := range groupByAxes {
-				v := tr.Axes[ax]
-				gAxes[ax] = v
-				parts = append(parts, ax+"="+v)
-			}
-			gKey = strings.Join(parts, "|")
-		} else {
-			hasNonBenchmark := false
-			for k := range tr.Axes {
-				if k != domain.AssetKindBenchmark {
-					hasNonBenchmark = true
-					break
-				}
-			}
-			for k, v := range tr.Axes {
-				if hasNonBenchmark && k == domain.AssetKindBenchmark {
-					continue
-				}
-				gAxes[k] = v
-			}
-		}
-
-		b, ok := buckets[gKey]
-		if !ok {
-			b = &acc{
-				groupKey:  gKey,
-				axes:      gAxes,
-				taskCells: map[string]*cellStat{},
-				byRepeat:  map[int]*cellStat{},
-				maxRepeat: configuredRepeats,
-			}
-			buckets[gKey] = b
-		}
-		b.total++
-		overall.TotalTrials++
-
-		repIdx := tr.RepeatIndex
-		if repIdx <= 0 {
-			repIdx = 1
-		}
-		if repIdx > b.maxRepeat {
-			b.maxRepeat = repIdx
-		}
-		if repIdx > overallMaxRepeat {
-			overallMaxRepeat = repIdx
-		}
-
-		cellKey := tr.GroupKey + "|" + tr.Axes[domain.AssetKindBenchmark]
-		tc := b.taskCells[cellKey]
-		if tc == nil {
-			tc = &cellStat{}
-			b.taskCells[cellKey] = tc
-		}
-		otc := overallTaskCells[cellKey]
-		if otc == nil {
-			otc = &cellStat{}
-			overallTaskCells[cellKey] = otc
-		}
-		rc := b.byRepeat[repIdx]
-		if rc == nil {
-			rc = &cellStat{}
-			b.byRepeat[repIdx] = rc
-		}
-		orc := overallByRepeat[repIdx]
-		if orc == nil {
-			orc = &cellStat{}
-			overallByRepeat[repIdx] = orc
-		}
-
-		isDone := tr.Status == domain.StatusCompleted || tr.Status == domain.StatusFailed || tr.Status == domain.StatusCancelled
-		if isDone {
-			b.completed++
-			overall.CompletedTrials++
-			tc.completed++
-			otc.completed++
-			rc.completed++
-			orc.completed++
-			b.durations = append(b.durations, float64(tr.DurationMS))
-		}
-		if tr.Reward != nil {
-			b.scoreSum += tr.Reward.Score
-			if tr.Reward.Passed {
-				b.passed++
-				overall.PassedTrials++
-				tc.passed++
-				otc.passed++
-				rc.passed++
-				orc.passed++
-			}
-		}
-		cn, cur := effectiveTrialCost(tr)
-		if isDone {
-			b.costs = append(b.costs, cn)
-		}
-		b.costNativeSum += cn
-		b.currency = mergeCurrency(b.currency, cur)
-		if cur == "USD" {
-			b.costUSDSum += cn
-		}
-		b.inTokSum += tr.InputTokens
-		b.outTokSum += tr.OutputTokens
-		b.turnsSum += tr.Turns
-		b.durSum += tr.DurationMS
-		if tr.AvgTTFTMS > 0 {
-			b.ttftSum += tr.AvgTTFTMS
-			b.ttftCount++
-		}
-		if tr.TPS > 0 {
-			b.tpsSum += tr.TPS
-			b.tpsCount++
-		}
-		b.toolSum += tr.ToolCalls
-		b.netSum += tr.NetRequests
-		if tr.NetRequests > 0 {
-			b.searchTrials++
-			overallSearch++
-		}
-		if tr.PostSearchAbandoned {
-			b.abandonedTrials++
-			overallAbandoned++
-		}
-
-		overall.TotalCostNative += cn
-		overall.Currency = mergeCurrency(overall.Currency, cur)
-		if cur == "USD" {
-			overall.TotalCostUSD += cn
-		}
-		overall.TotalTokens += tr.InputTokens + tr.OutputTokens
-		overallTurns += tr.Turns
-	}
-
-	computePassAtK := func(cells map[string]*cellStat, targetK int) *float64 {
-		if targetK <= 1 {
-			return nil
-		}
-		var sum float64
-		count := 0
-		for _, c := range cells {
-			if c.completed <= 0 {
-				continue
-			}
-			k := targetK
-			if c.completed < k {
-				k = c.completed
-			}
-			sum += unbiasedPassAtK(c.completed, c.passed, k)
-			count++
-		}
-		if count == 0 {
-			return nil
-		}
-		v := round4(sum / float64(count))
-		return &v
-	}
-
-	computeRepeatPassStdDev := func(byRep map[int]*cellStat) *float64 {
-		if len(byRep) <= 1 {
-			return nil
-		}
-		var rates []float64
-		for _, c := range byRep {
-			if c.completed > 0 {
-				rates = append(rates, float64(c.passed)/float64(c.completed))
-			}
-		}
-		if len(rates) <= 1 {
-			return nil
-		}
-		v := round4(popStdDev(rates))
-		return &v
-	}
-
-	keys := make([]string, 0, len(buckets))
-	for k := range buckets {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	groups := make([]domain.AblationGroup, 0, len(keys))
-	for _, k := range keys {
-		b := buckets[k]
-		denom := float64(maxInt(b.completed, 1))
-		passRate := 0.0
-		if b.completed > 0 {
-			passRate = float64(b.passed) / float64(b.completed)
-		}
-		abandonRate := 0.0
-		if b.searchTrials > 0 {
-			abandonRate = float64(b.abandonedTrials) / float64(b.searchTrials)
-		}
-		avgTTFT := 0.0
-		if b.ttftCount > 0 {
-			avgTTFT = round2(b.ttftSum / float64(b.ttftCount))
-		}
-		avgTPS := 0.0
-		if b.tpsCount > 0 {
-			avgTPS = round2(b.tpsSum / float64(b.tpsCount))
-		}
-		effRepeats := b.maxRepeat
-		for _, tc := range b.taskCells {
-			if tc.completed > effRepeats {
-				effRepeats = tc.completed
-			}
-		}
-		durStd := 0.0
-		if len(b.durations) > 1 {
-			durStd = round2(popStdDev(b.durations))
-		}
-		costStd := 0.0
-		if len(b.costs) > 1 {
-			costStd = round4(popStdDev(b.costs))
-		}
-		groups = append(groups, domain.AblationGroup{
-			GroupKey:                  b.groupKey,
-			Axes:                      b.axes,
-			TotalTrials:               b.total,
-			CompletedTrials:           b.completed,
-			PassedTrials:              b.passed,
-			PassRate:                  round4(passRate),
-			Repeats:                   effRepeats,
-			UniqueTasks:               len(b.taskCells),
-			PassAtK:                   computePassAtK(b.taskCells, effRepeats),
-			PassRateStdDev:            computeRepeatPassStdDev(b.byRepeat),
-			AvgScore:                  round4(b.scoreSum / denom),
-			AvgCostNative:             round4(b.costNativeSum / denom),
-			CostStdDevNative:          costStd,
-			TotalCostNative:           round4(b.costNativeSum),
-			Currency:                  b.currency,
-			AvgCostUSD:                round4(b.costUSDSum / denom),
-			TotalCostUSD:              round4(b.costUSDSum),
-			AvgInputTokens:            round2(float64(b.inTokSum) / denom),
-			AvgOutputTokens:           round2(float64(b.outTokSum) / denom),
-			AvgTurns:                  round2(float64(b.turnsSum) / denom),
-			AvgDurationMS:             round2(float64(b.durSum) / denom),
-			DurationStdDevMS:          durStd,
-			AvgTTFTMS:                 avgTTFT,
-			AvgTPS:                    avgTPS,
-			AvgToolCalls:              round2(float64(b.toolSum) / denom),
-			AvgNetRequests:            round2(float64(b.netSum) / denom),
-			PostSearchAbandonmentRate: round4(abandonRate),
-		})
-	}
-
-	if overall.CompletedTrials > 0 {
-		overall.PassRate = round4(float64(overall.PassedTrials) / float64(overall.CompletedTrials))
-		overall.AvgTurns = round2(float64(overallTurns) / float64(overall.CompletedTrials))
-	}
-	for _, tc := range overallTaskCells {
-		if tc.completed > overallMaxRepeat {
-			overallMaxRepeat = tc.completed
-		}
-	}
-	overall.Repeats = overallMaxRepeat
-	overall.PassAtK = computePassAtK(overallTaskCells, overallMaxRepeat)
-	overall.PassRateStdDev = computeRepeatPassStdDev(overallByRepeat)
-	if overallSearch > 0 {
-		overall.PostSearchAbandonmentRate = round4(float64(overallAbandoned) / float64(overallSearch))
-	}
-	overall.TotalCostNative = round4(overall.TotalCostNative)
-	overall.TotalCostUSD = round4(overall.TotalCostUSD)
-
-	// Populate Arena Elo / WinRate / ArenaMatches on AblationGroup when comparisons exist
-	if len(groupByAxes) == 0 {
-		if lb, lbErr := s.ComputeArenaLeaderboard(ctx, jobID); lbErr == nil && lb != nil && lb.TotalComparisons > 0 {
-			byGroup := make(map[string]domain.ArenaLeaderboardEntry, len(lb.Entries))
-			for _, e := range lb.Entries {
-				byGroup[e.GroupKey] = e
-			}
-			for i := range groups {
-				if e, ok := byGroup[groups[i].GroupKey]; ok && e.Matches > 0 {
-					elo := e.Elo
-					wr := e.WinRate
-					groups[i].Elo = &elo
-					groups[i].WinRate = &wr
-					groups[i].ArenaMatches = e.Matches
-				}
-			}
-		}
-	}
-
-	return &domain.AblationReport{
-		JobID:     job.ID,
-		JobName:   job.Name,
-		Status:    job.Status,
-		AxesOrder: axesOrder,
-		Groups:    groups,
-		Overall:   overall,
-	}, nil
 }
 
 // RecoverySummary reports interrupted jobs and zombie trials recovered during prismd startup.
@@ -1208,45 +942,6 @@ func (s *Store) RecoverInterruptedRuns(ctx context.Context) (*RecoverySummary, e
 	return summary, nil
 }
 
-// unbiasedPassAtK computes Chen et al. (2021) unbiased Pass@k = 1 - C(n-c, k)/C(n, k).
-func unbiasedPassAtK(n, c, k int) float64 {
-	if n <= 0 || c <= 0 || k <= 0 {
-		return 0.0
-	}
-	if n-c < k {
-		return 1.0
-	}
-	prod := 1.0
-	for i := 0; i < k; i++ {
-		prod *= float64(n-c-i) / float64(n-i)
-	}
-	res := 1.0 - prod
-	if res < 0 {
-		return 0
-	}
-	if res > 1 {
-		return 1
-	}
-	return res
-}
-
-func popStdDev(vals []float64) float64 {
-	if len(vals) <= 1 {
-		return 0
-	}
-	var sum float64
-	for _, v := range vals {
-		sum += v
-	}
-	mean := sum / float64(len(vals))
-	var sq float64
-	for _, v := range vals {
-		d := v - mean
-		sq += d * d
-	}
-	return math.Sqrt(sq / float64(len(vals)))
-}
-
 // --- SQL Row Scanners & Helpers ---
 
 type rowScanner interface {
@@ -1308,7 +1003,7 @@ func scanJob(r rowScanner) (*domain.Job, error) {
 
 func scanTrial(r rowScanner) (*domain.Trial, error) {
 	var tr domain.Trial
-	var axesJSON, mountedJSON, modelSlotsJSON, digestsJSON, budgetJSON, extraJSON string
+	var axesJSON, mountedJSON, modelSlotsJSON, digestsJSON, budgetJSON, runtimeJSON, extraJSON string
 	var rewardJSON, startedAt, finishedAt sql.NullString
 	var abandoned int
 	if err := r.Scan(
@@ -1316,7 +1011,7 @@ func scanTrial(r rowScanner) (*domain.Trial, error) {
 		&axesJSON, &mountedJSON, &modelSlotsJSON, &digestsJSON, &budgetJSON, &rewardJSON,
 		&tr.Turns, &tr.InputTokens, &tr.OutputTokens, &tr.CachedTokens,
 		&tr.CostNative, &tr.Currency, &tr.CostUSD, &tr.DurationMS, &tr.AvgTTFTMS, &tr.TPS, &tr.ToolCalls, &tr.NetRequests, &abandoned,
-		&tr.ArtifactDir, &startedAt, &finishedAt, &tr.Error, &extraJSON,
+		&tr.ArtifactDir, &startedAt, &finishedAt, &tr.Error, &runtimeJSON, &extraJSON,
 	); err != nil {
 		return nil, err
 	}
@@ -1344,7 +1039,64 @@ func scanTrial(r rowScanner) (*domain.Trial, error) {
 	if len(tr.Extra) == 0 {
 		tr.Extra = nil
 	}
+
+	// Load typed TrialRuntimeState from runtime_json; fall back to hydrating legacy extra_json keys.
+	trimmedRT := strings.TrimSpace(runtimeJSON)
+	if trimmedRT != "" && trimmedRT != "{}" && trimmedRT != "null" {
+		var rt domain.TrialRuntimeState
+		if err := json.Unmarshal([]byte(trimmedRT), &rt); err == nil && !rt.IsZero() {
+			tr.Runtime = &rt
+		}
+	}
+	if tr.Runtime == nil && len(tr.Extra) > 0 {
+		tr.Runtime = hydrateLegacyRuntimeFromExtra(tr.Extra)
+	}
 	return &tr, nil
+}
+
+func marshalRuntimeJSON(rt *domain.TrialRuntimeState) string {
+	if rt == nil || rt.IsZero() {
+		return "{}"
+	}
+	return mustJSON(rt, "{}")
+}
+
+func hydrateLegacyRuntimeFromExtra(extra map[string]any) *domain.TrialRuntimeState {
+	if len(extra) == 0 {
+		return nil
+	}
+	rt := &domain.TrialRuntimeState{
+		PauseCount:           extraInt(extra, "pause_count"),
+		ColdSwapCount:        extraInt(extra, "cold_swap_count"),
+		SwapMode:             extraString(extra, "swap_mode"),
+		PausedReason:         extraString(extra, "paused_reason"),
+		FrozenMemoryMB:       extraInt(extra, "frozen_memory_mb"),
+		SliceStartedAt:       extraString(extra, "slice_started_at"),
+		ModeBCheckpointImage: extraString(extra, "mode_b_checkpoint_image"),
+		AutoRetryCount:       extraInt(extra, "auto_retry_count"),
+	}
+	if rt.IsZero() {
+		return nil
+	}
+	return rt
+}
+
+func extraInt(m map[string]any, key string) int {
+	switch v := m[key].(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	default:
+		return 0
+	}
+}
+
+func extraString(m map[string]any, key string) string {
+	s, _ := m[key].(string)
+	return s
 }
 
 func mustJSON(v any, fallback string) string {
@@ -1403,10 +1155,3 @@ func mergeCurrency(existing, next string) string {
 }
 
 func round4(v float64) float64 { return math.Round(v*10000) / 10000 }
-func round2(v float64) float64 { return math.Round(v*100) / 100 }
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}

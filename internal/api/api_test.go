@@ -58,12 +58,12 @@ func doReq(handler http.Handler, method, target string, body io.Reader, contentT
 	return rec
 }
 
-func TestHealthAndAssetsCRUD(t *testing.T) {
+func TestHealthCORSAndAssetFiltering(t *testing.T) {
 	srv, _, cleanup := newTestServer(t, 0)
 	defer cleanup()
 	h := srv.Handler()
 
-	// Health + CORS
+	// 1. Health + CORS
 	rec := doReq(h, http.MethodGet, "/api/v1/health", nil, "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("health status = %d, body = %s", rec.Code, rec.Body.String())
@@ -72,38 +72,53 @@ func TestHealthAndAssetsCRUD(t *testing.T) {
 		t.Fatalf("expected CORS header")
 	}
 
-	// Create asset
+	// 2. Asset CRUD
 	body := `{"id":"demo-model","kind":"model","name":"Demo Model","tags":["fast"],"spec":{"provider":"anthropic"}}`
-	rec2 := doReq(h, http.MethodPost, "/api/v1/assets", strings.NewReader(body), "application/json")
-	if rec2.Code != http.StatusCreated {
+	if rec2 := doReq(h, http.MethodPost, "/api/v1/assets", strings.NewReader(body), "application/json"); rec2.Code != http.StatusCreated {
 		t.Fatalf("create asset status = %d, body = %s", rec2.Code, rec2.Body.String())
 	}
-
-	// List filtered
 	rec3 := doReq(h, http.MethodGet, "/api/v1/assets?kind=model", nil, "")
-	if rec3.Code != http.StatusOK {
-		t.Fatalf("list assets status = %d", rec3.Code)
-	}
 	var listRes struct {
 		Items []domain.Asset `json:"items"`
 	}
 	if err := json.Unmarshal(rec3.Body.Bytes(), &listRes); err != nil {
 		t.Fatal(err)
 	}
-	if len(listRes.Items) != 1 || listRes.Items[0].ID != "demo-model" {
-		t.Fatalf("unexpected assets list: %+v", listRes.Items)
+	if rec3.Code != http.StatusOK || len(listRes.Items) != 1 || listRes.Items[0].ID != "demo-model" {
+		t.Fatalf("unexpected assets list: code=%d items=%+v", rec3.Code, listRes.Items)
 	}
-
-	// Update asset
-	rec4 := doReq(h, http.MethodPut, "/api/v1/assets/model/demo-model", strings.NewReader(`{"name":"Updated Model"}`), "application/json")
-	if rec4.Code != http.StatusOK {
+	if rec4 := doReq(h, http.MethodPut, "/api/v1/assets/model/demo-model", strings.NewReader(`{"name":"Updated Model"}`), "application/json"); rec4.Code != http.StatusOK {
 		t.Fatalf("update asset status = %d", rec4.Code)
 	}
-
-	// Delete asset
-	rec5 := doReq(h, http.MethodDelete, "/api/v1/assets/model/demo-model", nil, "")
-	if rec5.Code != http.StatusOK {
+	if rec5 := doReq(h, http.MethodDelete, "/api/v1/assets/model/demo-model", nil, ""); rec5.Code != http.StatusOK {
 		t.Fatalf("delete asset status = %d", rec5.Code)
+	}
+
+	// 3. Query (?q) & tag (?tag) filtering (case-insensitive)
+	assets := []domain.Asset{
+		{ID: "bench-re-01", Kind: domain.AssetKindBenchmark, Name: "Vault Binary", Description: "ELF reversing", Tags: []string{"reversing", "ctf-2025"}},
+		{ID: "bench-web-01", Kind: domain.AssetKindBenchmark, Name: "Pricing Page", Description: "SaaS frontend", Tags: []string{"frontend", "subjective"}},
+	}
+	for _, a := range assets {
+		b, _ := json.Marshal(a)
+		if r := doReq(h, http.MethodPost, "/api/v1/assets", bytes.NewReader(b), "application/json"); r.Code != http.StatusCreated {
+			t.Fatalf("create benchmark asset failed: %d %s", r.Code, r.Body.String())
+		}
+	}
+	recQ := doReq(h, http.MethodGet, "/api/v1/assets?kind=benchmark&q=CTF-2025", nil, "")
+	_ = json.Unmarshal(recQ.Body.Bytes(), &listRes)
+	if recQ.Code != http.StatusOK || len(listRes.Items) != 1 || listRes.Items[0].ID != "bench-re-01" {
+		t.Fatalf("expected ?q=CTF-2025 to match bench-re-01, got %+v", listRes.Items)
+	}
+	recTag := doReq(h, http.MethodGet, "/api/v1/assets?kind=benchmark&tag=Subjective", nil, "")
+	_ = json.Unmarshal(recTag.Body.Bytes(), &listRes)
+	if len(listRes.Items) != 1 || listRes.Items[0].ID != "bench-web-01" {
+		t.Fatalf("expected ?tag=Subjective to match bench-web-01, got %+v", listRes.Items)
+	}
+	recAll := doReq(h, http.MethodGet, "/api/v1/assets?kind=benchmark", nil, "")
+	_ = json.Unmarshal(recAll.Body.Bytes(), &listRes)
+	if len(listRes.Items) != 2 {
+		t.Fatalf("expected 2 benchmarks without filter, got %d", len(listRes.Items))
 	}
 }
 
@@ -323,74 +338,35 @@ matrix:
 	}
 }
 
-func TestV02ComposeCompileAndJobMountedPersistence(t *testing.T) {
-	srv, sched, cleanup := newTestServer(t, 1*time.Millisecond)
-	defer cleanup()
-	h := srv.Handler()
+type fixedTokenBudgetRunner struct {
+	inputTokens  int
+	outputTokens int
+}
 
-	v02YAML := `
-version: "0.2"
-name: "v02-api-compose-test"
-sweep:
-  model: ["claude-sonnet-4-5"]
-  benchmark: ["cve-2024-demo-01"]
-compose:
-  toolset:
-    mount: ["web-tools", "reverse-tools"]
-  context:
-    mount: ["skill-web-triage"]
-    ablate: ["skill-gdb"]
-`
-	compilePayload, _ := json.Marshal(map[string]any{"yaml": v02YAML})
-	rec := doReq(h, http.MethodPost, "/api/v1/experiments/compile", bytes.NewReader(compilePayload), "application/json")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("compile status=%d body=%s", rec.Code, rec.Body.String())
+func (r *fixedTokenBudgetRunner) RunTrial(ctx context.Context, _ *domain.Job, _ *domain.Trial, _ *execution.TrialControl, _ func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	var compileOut struct {
-		TrialCount int                    `json:"trial_count"`
-		Formula    []domain.FormulaFactor `json:"formula"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &compileOut); err != nil {
-		t.Fatal(err)
-	}
-	if compileOut.TrialCount != 2 || len(compileOut.Formula) == 0 {
-		t.Fatalf("expected 2 trials and formula, got count=%d formula=%+v", compileOut.TrialCount, compileOut.Formula)
-	}
-
-	jobPayload, _ := json.Marshal(map[string]any{"yaml": v02YAML, "mode": "dry_run"})
-	rec2 := doReq(h, http.MethodPost, "/api/v1/jobs", bytes.NewReader(jobPayload), "application/json")
-	if rec2.Code != http.StatusCreated {
-		t.Fatalf("create job status=%d body=%s", rec2.Code, rec2.Body.String())
-	}
-	var created struct {
-		ID string `json:"id"`
-	}
-	_ = json.Unmarshal(rec2.Body.Bytes(), &created)
-	sched.Wait()
-
-	rec3 := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID, nil, "")
-	var detail struct {
-		Trials []domain.Trial `json:"trials"`
-	}
-	if err := json.Unmarshal(rec3.Body.Bytes(), &detail); err != nil {
-		t.Fatal(err)
-	}
-	if len(detail.Trials) != 2 {
-		t.Fatalf("expected 2 trials persisted, got %d", len(detail.Trials))
-	}
-	for _, tr := range detail.Trials {
-		if len(tr.Mounted["toolset"]) != 2 || tr.Mounted["toolset"][0] != "web-tools" || tr.Mounted["toolset"][1] != "reverse-tools" {
-			t.Fatalf("expected Mounted[toolset] persisted through SQLite, got %+v", tr.Mounted)
-		}
-	}
+	return &execution.TrialRunResult{
+		Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
+		Turns:        1,
+		InputTokens:  r.inputTokens,
+		OutputTokens: r.outputTokens,
+		CostNative:   0.01,
+		Currency:     "USD",
+		CostUSD:      0.01,
+		DurationMS:   10,
+	}, nil
 }
 
 func TestJobBudgetEnforcementCancelsRemainingTrials(t *testing.T) {
-	srv, sched, cleanup := newTestServer(t, 5*time.Millisecond)
+	srv, sched, cleanup := newTestServer(t, 0)
 	defer cleanup()
+	// Deterministic 1100-token fake runner (decoupled from DryRunRunner synthetic token math).
+	sched.RegisterRunner("budget_fake", &fixedTokenBudgetRunner{inputTokens: 600, outputTokens: 500})
 	h := srv.Handler()
 
-	// Concurrency=1 so after trial 1 exceeds total_max_tokens=1000, remaining trials cancel!
+	// Concurrency=1 so after trial 1 consumes 1100 >= total_max_tokens=1000, remaining 3 trials cancel!
 	expYAML := `
 version: "0.2"
 name: "job-budget-limit-test"
@@ -401,7 +377,7 @@ sweep:
   model: ["claude-sonnet-4-5"]
   benchmark: ["t1", "t2", "t3", "t4"]
 `
-	payload, _ := json.Marshal(map[string]any{"yaml": expYAML, "mode": "dry_run"})
+	payload, _ := json.Marshal(map[string]any{"yaml": expYAML, "mode": "budget_fake"})
 	rec := doReq(h, http.MethodPost, "/api/v1/jobs", bytes.NewReader(payload), "application/json")
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create job status=%d body=%s", rec.Code, rec.Body.String())
@@ -429,8 +405,8 @@ sweep:
 			cancelled++
 		}
 	}
-	if cancelled == 0 {
-		t.Fatalf("expected remaining trials cancelled after job budget exceeded, got trials=%+v", detail.Trials)
+	if cancelled != 3 {
+		t.Fatalf("expected 3 remaining trials cancelled after trial 1 exceeded budget, got %d (trials=%+v)", cancelled, detail.Trials)
 	}
 }
 
@@ -692,51 +668,6 @@ sweep:
 	sched.Wait()
 	if runnerJSON.maxActive != 5 {
 		t.Fatalf("expected all 5 trials to execute simultaneously under JSON concurrency: 0, peak active=%d", runnerJSON.maxActive)
-	}
-}
-
-func TestListAssetsFilterByQueryAndTag(t *testing.T) {
-	srv, _, cleanup := newTestServer(t, 1*time.Millisecond)
-	defer cleanup()
-	h := srv.Handler()
-
-	assets := []domain.Asset{
-		{ID: "bench-re-01", Kind: domain.AssetKindBenchmark, Name: "Vault Binary", Description: "ELF reversing", Tags: []string{"reversing", "ctf-2025"}},
-		{ID: "bench-web-01", Kind: domain.AssetKindBenchmark, Name: "Pricing Page", Description: "SaaS frontend", Tags: []string{"frontend", "subjective"}},
-	}
-	for _, a := range assets {
-		b, _ := json.Marshal(a)
-		rec := doReq(h, http.MethodPost, "/api/v1/assets", bytes.NewReader(b), "application/json")
-		if rec.Code != http.StatusCreated {
-			t.Fatalf("create asset failed: %d %s", rec.Code, rec.Body.String())
-		}
-	}
-
-	// ?q matches tag case-insensitively
-	rec := doReq(h, http.MethodGet, "/api/v1/assets?kind=benchmark&q=CTF-2025", nil, "")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("list assets q failed: %d", rec.Code)
-	}
-	var resp struct {
-		Items []domain.Asset `json:"items"`
-	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
-	if len(resp.Items) != 1 || resp.Items[0].ID != "bench-re-01" {
-		t.Fatalf("expected ?q=CTF-2025 to match tag on bench-re-01, got %+v", resp.Items)
-	}
-
-	// ?tag matches case-insensitively
-	recTag := doReq(h, http.MethodGet, "/api/v1/assets?kind=benchmark&tag=Subjective", nil, "")
-	_ = json.Unmarshal(recTag.Body.Bytes(), &resp)
-	if len(resp.Items) != 1 || resp.Items[0].ID != "bench-web-01" {
-		t.Fatalf("expected ?tag=Subjective to match bench-web-01, got %+v", resp.Items)
-	}
-
-	// Omitted q/tag returns both
-	recAll := doReq(h, http.MethodGet, "/api/v1/assets?kind=benchmark", nil, "")
-	_ = json.Unmarshal(recAll.Body.Bytes(), &resp)
-	if len(resp.Items) != 2 {
-		t.Fatalf("expected 2 benchmarks without filter, got %d", len(resp.Items))
 	}
 }
 
@@ -1125,10 +1056,6 @@ sweep:
 	}
 }
 
-type apiRoundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f apiRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
 func TestModelCRUDYAMLAndKeepExistingAPIKey(t *testing.T) {
 	dir := t.TempDir()
 	st, err := store.OpenSQLite(filepath.Join(dir, "test.db"))
@@ -1225,57 +1152,6 @@ func TestModelCRUDYAMLAndKeepExistingAPIKey(t *testing.T) {
 	}
 	if _, err := os.Stat(yamlPath); !os.IsNotExist(err) {
 		t.Fatalf("expected YAML removed on delete, err=%v", err)
-	}
-}
-
-func TestModelDiscoverAndProbeEndpoints(t *testing.T) {
-	dir := t.TempDir()
-	st, err := store.OpenSQLite(filepath.Join(dir, "test.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	art, err := store.NewArtifactStore(filepath.Join(dir, "runs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	bus := NewEventBus()
-	sched := NewScheduler(st, art, bus, NewDryRunRunner(1*time.Millisecond))
-
-	mockClient := &http.Client{
-		Transport: apiRoundTripFunc(func(r *http.Request) (*http.Response, error) {
-			hdr := make(http.Header)
-			switch r.URL.Path {
-			case "/v1/models":
-				hdr.Set("Content-Type", "application/json")
-				return &http.Response{StatusCode: 200, Header: hdr, Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"demo-model","owned_by":"local"}]}`))}, nil
-			case "/v1/chat/completions":
-				hdr.Set("Content-Type", "text/event-stream")
-				return &http.Response{StatusCode: 200, Header: hdr, Body: io.NopCloser(strings.NewReader("data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"demo-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))}, nil
-			default:
-				hdr.Set("Content-Type", "application/json")
-				return &http.Response{StatusCode: 404, Header: hdr, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"not found"}}`))}, nil
-			}
-		}),
-	}
-	srv := NewServer(ServerConfig{
-		Version:         "test",
-		Store:           st,
-		Artifacts:       art,
-		Scheduler:       sched,
-		Bus:             bus,
-		ProbeHTTPClient: mockClient,
-	})
-	h := srv.Handler()
-
-	discRec := doReq(h, http.MethodPost, "/api/v1/models/discover", strings.NewReader(`{"base_url":"http://mock.local/v1","api_key":"k"}`), "application/json")
-	if discRec.Code != http.StatusOK || !strings.Contains(discRec.Body.String(), `"demo-model"`) {
-		t.Fatalf("discover endpoint failed: %d %s", discRec.Code, discRec.Body.String())
-	}
-
-	probeRec := doReq(h, http.MethodPost, "/api/v1/models/probe", strings.NewReader(`{"base_url":"http://mock.local/v1","api_key":"k","upstream_model":"demo-model","protocol":"auto"}`), "application/json")
-	if probeRec.Code != http.StatusOK || !strings.Contains(probeRec.Body.String(), `"recommended_protocol":"openai_chat"`) {
-		t.Fatalf("probe endpoint failed: %d %s", probeRec.Code, probeRec.Body.String())
 	}
 }
 

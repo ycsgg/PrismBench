@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -106,26 +107,57 @@ func TestDockerClientNetworkAndDualNIC(t *testing.T) {
 	}
 }
 
-func TestReapManaged(t *testing.T) {
-	fx := &fakeExecutor{
-		fn: func(args []string) (string, string, int, error) {
-			if args[0] == "ps" {
-				return "c1\nc2\n", "", 0, nil
+func TestReapManagedCLIArgs(t *testing.T) {
+	runCase := func(t *testing.T, extra map[string]string, wantCalls [][]string) {
+		t.Helper()
+		fx := &fakeExecutor{
+			fn: func(args []string) (string, string, int, error) {
+				if args[0] == "ps" {
+					return "c1\nc2\n", "", 0, nil
+				}
+				if args[0] == "network" && len(args) > 1 && args[1] == "ls" {
+					return "net1\n", "", 0, nil
+				}
+				return "", "", 0, nil
+			},
+		}
+		cli := NewClientWithExecutor(fx)
+		res, err := cli.ReapManaged(context.Background(), extra)
+		if err != nil {
+			t.Fatalf("ReapManaged: %v", err)
+		}
+		if !reflect.DeepEqual(res.RemovedContainers, []string{"c1", "c2"}) || !reflect.DeepEqual(res.RemovedNetworks, []string{"net1"}) {
+			t.Fatalf("unexpected reap result: %+v", res)
+		}
+		if len(fx.calls) != len(wantCalls) {
+			t.Fatalf("call count = %d, want %d; calls=%v", len(fx.calls), len(wantCalls), fx.calls)
+		}
+		for i, want := range wantCalls {
+			if !reflect.DeepEqual(fx.calls[i].args, want) {
+				t.Fatalf("call[%d] = %v, want %v", i, fx.calls[i].args, want)
 			}
-			if args[0] == "network" && args[1] == "ls" {
-				return "net1\n", "", 0, nil
-			}
-			return "", "", 0, nil
-		},
+		}
 	}
-	cli := NewClientWithExecutor(fx)
-	res, err := cli.ReapManaged(context.Background(), nil)
-	if err != nil {
-		t.Fatalf("ReapManaged: %v", err)
-	}
-	if len(res.RemovedContainers) != 2 || len(res.RemovedNetworks) != 1 {
-		t.Fatalf("unexpected reap result: %+v", res)
-	}
+
+	t.Run("default_managed_filter", func(t *testing.T) {
+		runCase(t, nil, [][]string{
+			{"ps", "-aq", "--filter", "label=prismbench.managed=true"},
+			{"rm", "-f", "c1"},
+			{"rm", "-f", "c2"},
+			{"network", "ls", "-q", "--filter", "label=prismbench.managed=true"},
+			{"network", "rm", "net1"},
+		})
+	})
+
+	t.Run("custom_job_label_filter", func(t *testing.T) {
+		runCase(t, map[string]string{"prismbench.job": "job_42"}, [][]string{
+			{"ps", "-aq", "--filter", "label=prismbench.job=job_42", "--filter", "label=prismbench.managed=true"},
+			{"rm", "-f", "c1"},
+			{"rm", "-f", "c2"},
+			{"network", "ls", "-q", "--filter", "label=prismbench.job=job_42", "--filter", "label=prismbench.managed=true"},
+			{"network", "rm", "net1"},
+		})
+	})
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -212,9 +244,50 @@ func TestImageMountInspectEnvCommitAndRemoveImage(t *testing.T) {
 	if err := cli.CommitContainer(ctx, "prism-tr-modeb", "prismbench/trial-state-tr:tmp"); err != nil {
 		t.Fatalf("CommitContainer: %v", err)
 	}
+	wantCommit := []string{"commit", "prism-tr-modeb", "prismbench/trial-state-tr:tmp"}
+	if !reflect.DeepEqual(fx.calls[2].args, wantCommit) {
+		t.Fatalf("commit args = %v, want %v", fx.calls[2].args, wantCommit)
+	}
 	if err := cli.RemoveImage(ctx, "prismbench/trial-state-tr:tmp", true); err != nil {
 		t.Fatalf("RemoveImage: %v", err)
 	}
+	wantRmi := []string{"rmi", "-f", "prismbench/trial-state-tr:tmp"}
+	if !reflect.DeepEqual(fx.calls[3].args, wantRmi) {
+		t.Fatalf("rmi args = %v, want %v", fx.calls[3].args, wantRmi)
+	}
+}
+
+func TestBuildRunArgsResourceLimits(t *testing.T) {
+	unlimited := buildRunArgs(RunOptions{
+		Name:  "test-unlimited",
+		Image: "alpine:latest",
+		Cmd:   []string{"echo", "ok"},
+	}, true)
+	for _, flag := range []string{"--memory", "--cpus", "--pids-limit"} {
+		if slices.Contains(unlimited, flag) {
+			t.Fatalf("expected %s omitted when 0, got %v", flag, unlimited)
+		}
+	}
+
+	limited := buildRunArgs(RunOptions{
+		Name:      "test-limited",
+		Image:     "alpine:latest",
+		MemoryMB:  2048,
+		CPUs:      1.5,
+		PidsLimit: 256,
+		Cmd:       []string{"echo", "ok"},
+	}, true)
+
+	assertPair := func(flag, val string) {
+		t.Helper()
+		idx := slices.Index(limited, flag)
+		if idx < 0 || idx+1 >= len(limited) || limited[idx+1] != val {
+			t.Fatalf("expected %s %s in %v", flag, val, limited)
+		}
+	}
+	assertPair("--memory", "2048m")
+	assertPair("--cpus", "1.50")
+	assertPair("--pids-limit", "256")
 }
 
 func TestSubnetPoolAllocationRecyclingAndConcurrency(t *testing.T) {

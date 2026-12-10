@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -586,5 +587,139 @@ func TestHotSyncWorkspaceAssets(t *testing.T) {
 	}
 	if rec := doReq(h, http.MethodGet, "/api/v1/assets/prompt/hot-prompt-01", nil, ""); rec.Code != http.StatusOK {
 		t.Fatalf("expected hot-prompt-01 available immediately after hot-sync, got %d", rec.Code)
+	}
+}
+
+func TestOpsControlPlaneSentinelHTTPStatusTable(t *testing.T) {
+	ctx := context.Background()
+	gate := make(chan struct{})
+	started := make(chan string, 4)
+
+	runner := newControllableTrialRunner(func(rCtx context.Context, tr *domain.Trial, _ int, _ func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
+		started <- tr.ID
+		select {
+		case <-gate:
+			return &execution.TrialRunResult{
+				Reward: &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
+				Turns:  1,
+			}, nil
+		case <-rCtx.Done():
+			return nil, rCtx.Err()
+		}
+	})
+
+	srv, sched, st, _, cleanup := newOpsTestServer(t, "", runner)
+	defer func() {
+		select {
+		case <-gate:
+		default:
+			close(gate)
+		}
+		cleanup()
+	}()
+	h := srv.Handler()
+
+	// Seed a completed (inactive) job + terminal trial directly in SQLite.
+	now := time.Now().UTC()
+	doneJob := &domain.Job{ID: "job_done_ops", Name: "done", Status: domain.StatusCompleted, Mode: "dry_run", TotalTrials: 1, CompletedTrials: 1, PassedTrials: 1, CreatedAt: now}
+	doneTrial := domain.Trial{ID: "tr_done_ops", JobID: doneJob.ID, GroupKey: "g1", Status: domain.StatusCompleted, Axes: map[string]string{"benchmark": "t1"}, Reward: &domain.Reward{Passed: true, Score: 1}}
+	if err := st.CreateJob(ctx, doneJob, []domain.Trial{doneTrial}); err != nil {
+		t.Fatalf("CreateJob done: %v", err)
+	}
+
+	// Seed an active running job (and pause it mid-table to test ErrJobPaused -> 409).
+	activeJobID, activeTrials := createOpsJob(t, h, []string{"task-active-1"}, 1)
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for active trial to start")
+	}
+
+	// Verify typed sentinel error wrapping on Scheduler methods directly.
+	if _, err := sched.PauseJob(ctx, doneJob.ID); !errors.Is(err, ErrJobNotActive) {
+		t.Fatalf("expected ErrJobNotActive from PauseJob on completed job, got %v", err)
+	}
+	if _, err := sched.ResumeJob(ctx, doneJob.ID); !errors.Is(err, ErrJobNotActive) {
+		t.Fatalf("expected ErrJobNotActive from ResumeJob on completed job, got %v", err)
+	}
+	if _, err := sched.PauseTrial(ctx, doneTrial.ID); !errors.Is(err, ErrTrialTerminal) {
+		t.Fatalf("expected ErrTrialTerminal from PauseTrial on completed trial, got %v", err)
+	}
+	if _, err := sched.ResumeTrial(ctx, doneTrial.ID); !errors.Is(err, ErrTrialTerminal) {
+		t.Fatalf("expected ErrTrialTerminal from ResumeTrial on completed trial, got %v", err)
+	}
+
+	// Seed an inactive job with a pending (non-terminal) trial to test ErrJobNotActive on trial endpoints.
+	staleJob := &domain.Job{ID: "job_stale_ops", Name: "stale", Status: domain.StatusFailed, Mode: "dry_run", TotalTrials: 1, CreatedAt: now}
+	staleTrial := domain.Trial{ID: "tr_stale_ops", JobID: staleJob.ID, GroupKey: "g1", Status: domain.StatusPending, Axes: map[string]string{"benchmark": "t2"}}
+	if err := st.CreateJob(ctx, staleJob, []domain.Trial{staleTrial}); err != nil {
+		t.Fatalf("CreateJob stale: %v", err)
+	}
+
+	cases := []struct {
+		name       string
+		method     string
+		path       string
+		body       string
+		wantStatus int
+	}{
+		// 404 Not Found
+		{name: "pause_unknown_job", method: http.MethodPost, path: "/api/v1/jobs/job_missing/pause", wantStatus: http.StatusNotFound},
+		{name: "resume_unknown_job", method: http.MethodPost, path: "/api/v1/jobs/job_missing/resume", wantStatus: http.StatusNotFound},
+		{name: "pause_unknown_trial", method: http.MethodPost, path: "/api/v1/trials/tr_missing/pause", wantStatus: http.StatusNotFound},
+		{name: "resume_unknown_trial", method: http.MethodPost, path: "/api/v1/trials/tr_missing/resume", wantStatus: http.StatusNotFound},
+		{name: "cancel_unknown_trial", method: http.MethodPost, path: "/api/v1/trials/tr_missing/cancel", wantStatus: http.StatusNotFound},
+		{name: "retry_unknown_job", method: http.MethodPost, path: "/api/v1/jobs/job_missing/retry-failed", wantStatus: http.StatusNotFound},
+		{name: "delete_unknown_job", method: http.MethodDelete, path: "/api/v1/jobs/job_missing", wantStatus: http.StatusNotFound},
+
+		// 409 Conflict (typed sentinel errors & active-job guards)
+		{name: "pause_inactive_job", method: http.MethodPost, path: "/api/v1/jobs/" + doneJob.ID + "/pause", wantStatus: http.StatusConflict},
+		{name: "resume_inactive_job", method: http.MethodPost, path: "/api/v1/jobs/" + doneJob.ID + "/resume", wantStatus: http.StatusConflict},
+		{name: "pause_terminal_trial", method: http.MethodPost, path: "/api/v1/trials/" + doneTrial.ID + "/pause", wantStatus: http.StatusConflict},
+		{name: "resume_terminal_trial", method: http.MethodPost, path: "/api/v1/trials/" + doneTrial.ID + "/resume", wantStatus: http.StatusConflict},
+		{name: "pause_trial_of_inactive_job", method: http.MethodPost, path: "/api/v1/trials/" + staleTrial.ID + "/pause", wantStatus: http.StatusConflict},
+		{name: "resume_trial_of_inactive_job", method: http.MethodPost, path: "/api/v1/trials/" + staleTrial.ID + "/resume", wantStatus: http.StatusConflict},
+		{name: "retry_active_job", method: http.MethodPost, path: "/api/v1/jobs/" + activeJobID + "/retry-failed", wantStatus: http.StatusConflict},
+		{name: "delete_active_job_without_force", method: http.MethodDelete, path: "/api/v1/jobs/" + activeJobID, wantStatus: http.StatusConflict},
+
+		// 400 Bad Request
+		{name: "retry_invalid_json", method: http.MethodPost, path: "/api/v1/jobs/" + doneJob.ID + "/retry-failed", body: "{invalid", wantStatus: http.StatusBadRequest},
+		{name: "retry_foreign_trial_id", method: http.MethodPost, path: "/api/v1/jobs/" + doneJob.ID + "/retry-failed", body: `{"trial_ids":["tr_other"]}`, wantStatus: http.StatusBadRequest},
+		{name: "retry_no_eligible_trials", method: http.MethodPost, path: "/api/v1/jobs/" + doneJob.ID + "/retry-failed", body: `{}`, wantStatus: http.StatusBadRequest},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var bodyReader *strings.Reader
+			ct := ""
+			if tc.body != "" {
+				bodyReader = strings.NewReader(tc.body)
+				ct = "application/json"
+			}
+			var r *strings.Reader
+			if bodyReader != nil {
+				r = bodyReader
+			}
+			var rec *httptest.ResponseRecorder
+			if r != nil {
+				rec = doReq(h, tc.method, tc.path, r, ct)
+			} else {
+				rec = doReq(h, tc.method, tc.path, nil, "")
+			}
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("%s %s: expected status %d, got %d (body=%s)", tc.method, tc.path, tc.wantStatus, rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	// Pause active job -> ResumeTrial while whole job is paused must return ErrJobPaused -> HTTP 409!
+	if rec := doReq(h, http.MethodPost, "/api/v1/jobs/"+activeJobID+"/pause", nil, ""); rec.Code != http.StatusOK {
+		t.Fatalf("pause active job failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := sched.ResumeTrial(ctx, activeTrials[0].ID); !errors.Is(err, ErrJobPaused) {
+		t.Fatalf("expected ErrJobPaused from ResumeTrial while job paused, got %v", err)
+	}
+	if rec := doReq(h, http.MethodPost, "/api/v1/trials/"+activeTrials[0].ID+"/resume", nil, ""); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict resuming trial while job paused, got %d (%s)", rec.Code, rec.Body.String())
 	}
 }

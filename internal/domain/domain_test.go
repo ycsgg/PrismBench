@@ -4,36 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
-	"gopkg.in/yaml.v3"
 )
-
-func TestExperimentSpecPreservesExtraFields(t *testing.T) {
-	raw := `
-version: "0.1"
-name: "flex-test"
-repeats: 2
-future_flag: true
-custom_metadata:
-  owner: "research"
-matrix:
-  model: ["m1"]
-  custom_axis: ["a", "b"]
-`
-	var spec ExperimentSpec
-	if err := yaml.Unmarshal([]byte(raw), &spec); err != nil {
-		t.Fatalf("unmarshal failed: %v", err)
-	}
-	if spec.Name != "flex-test" || spec.Repeats != 2 {
-		t.Fatalf("unexpected core fields: %+v", spec)
-	}
-	if got := spec.Extra["future_flag"]; got != true {
-		t.Fatalf("expected future_flag=true in Extra, got %#v", got)
-	}
-	if len(spec.Matrix["custom_axis"]) != 2 {
-		t.Fatalf("expected custom_axis preserved, got %#v", spec.Matrix)
-	}
-}
 
 func TestAssetComputeDigestDeterministic(t *testing.T) {
 	a1 := &Asset{

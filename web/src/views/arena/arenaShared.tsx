@@ -3,6 +3,7 @@ import { ArrowRight, Award, ChevronDown, ChevronUp } from 'lucide-react';
 import type { ArenaNextResponse, DockKind, RevealedCandidate } from '../../types/prism';
 import { DOCK_META } from '../../data/dockMeta';
 import { formatNativeCost } from '../../utils/apiClient';
+import { extractHarnessParamName, isHarnessParamAxis } from '../../utils/trialFormat';
 import { useI18n } from '../../i18n';
 
 export const AxesChips: React.FC<{ axes: Record<string, string> }> = ({ axes }) => {
@@ -12,16 +13,19 @@ export const AxesChips: React.FC<{ axes: Record<string, string> }> = ({ axes }) 
     <div className="flex flex-wrap gap-1.5">
       {entries.map(([k, v]) => {
         const meta = DOCK_META[k as DockKind];
+        const isHarnessParam = isHarnessParamAxis(k);
         return (
           <span
             key={k}
             className={`font-mono text-[11px] px-2 py-0.5 rounded ${
               meta
                 ? meta.badgeClass
-                : 'bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-secondary)] border border-[var(--pb-border)]'
+                : isHarnessParam
+                  ? 'bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-300 border border-teal-200 dark:border-teal-800'
+                  : 'bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-secondary)] border border-[var(--pb-border)]'
             }`}
           >
-            {meta ? meta.isoPrefix : k}: {v}
+            {meta ? meta.isoPrefix : isHarnessParam ? extractHarnessParamName(k) : k}: {v}
           </span>
         );
       })}

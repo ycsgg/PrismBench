@@ -70,6 +70,9 @@ type ToolbusAttach struct {
 }
 
 const (
+	ExecutionModeDocker    = "docker_container"
+	ExecutionModeDirectLLM = "direct_llm"
+
 	DefaultLayerMount = "/opt/prism-harness"
 	// Use /run/prism-harness-home rather than /tmp: Codex CLI explicitly refuses to
 	// create helper binaries (e.g. apply_patch) when CODEX_HOME is inside /tmp.
@@ -84,6 +87,7 @@ const (
 
 // AdapterSpec mirrors the declarative `spec:` block of adapters/harnesses/*.yaml.
 type AdapterSpec struct {
+	ExecutionMode     string            `yaml:"execution_mode,omitempty" json:"execution_mode,omitempty"`
 	Image             string            `yaml:"image,omitempty" json:"image,omitempty"`
 	WorkDir           string            `yaml:"work_dir,omitempty" json:"work_dir,omitempty"`
 	Entrypoint        []string          `yaml:"entrypoint,omitempty" json:"entrypoint,omitempty"`
@@ -96,9 +100,11 @@ type AdapterSpec struct {
 	ModelBinding      ModelBinding      `yaml:"model_binding" json:"model_binding"`
 	ContextProjection ContextProjection `yaml:"context_projection,omitempty" json:"context_projection,omitempty"`
 	ToolbusAttach     ToolbusAttach     `yaml:"toolbus_attach,omitempty" json:"toolbus_attach,omitempty"`
-	InvokeCmd         []string          `yaml:"invoke_cmd,omitempty" json:"invoke_cmd,omitempty"`
-	Env               map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
-	Extra             map[string]any    `yaml:"extra,omitempty" json:"extra,omitempty"`
+	InvokeCmd         []string                   `yaml:"invoke_cmd,omitempty" json:"invoke_cmd,omitempty"`
+	Env               map[string]string          `yaml:"env,omitempty" json:"env,omitempty"`
+	Params            map[string]HarnessParamDef `yaml:"params,omitempty" json:"params,omitempty"`
+	Presets           []HarnessPresetDef         `yaml:"presets,omitempty" json:"presets,omitempty"`
+	Extra             map[string]any             `yaml:"extra,omitempty" json:"extra,omitempty"`
 }
 
 // Adapter is a parsed HarnessDock declarative adapter.
@@ -106,6 +112,12 @@ type Adapter struct {
 	ID   string
 	Name string
 	Spec AdapterSpec
+}
+
+// IsDirectLLM reports whether this harness executes directly via an in-process Model Gateway
+// without launching any agent container, ToolDock, MCP, or NetDock sidecars.
+func (a *Adapter) IsDirectLLM() bool {
+	return a != nil && strings.EqualFold(strings.TrimSpace(a.Spec.ExecutionMode), ExecutionModeDirectLLM)
 }
 
 // SupportsLayerInjection reports whether this harness declares a read-only OCI layer image
@@ -210,6 +222,9 @@ type RenderContext struct {
 	// and expands `{{resume_prompt}}` (falling back to `{{instruction}}`).
 	Resume       bool
 	ResumePrompt string
+
+	// HarnessParams holds per-trial ablation parameter overrides projected onto env, CLI args, and config files.
+	HarnessParams map[string]any
 }
 
 // RenderedConfigFile represents an optional rendered multi-model config file to bind-mount into the Harness.
@@ -244,6 +259,11 @@ func (a *Adapter) Render(rctx RenderContext) (*RenderedInvocation, error) {
 		}
 	} else if strings.TrimSpace(a.Spec.Image) == "" {
 		return nil, fmt.Errorf("harness %q has empty spec.image", a.ID)
+	}
+
+	projected, err := ResolveAndProjectParams(&a.Spec, rctx.HarnessParams)
+	if err != nil {
+		return nil, fmt.Errorf("resolve harness %q params: %w", a.ID, err)
 	}
 
 	wsDir := rctx.WorkspaceDir
@@ -335,25 +355,43 @@ func (a *Adapter) Render(rctx RenderContext) (*RenderedInvocation, error) {
 
 	// Optional config_template rendering for harnesses configured via JSON/YAML/TOML file
 	var configFile *RenderedConfigFile
-	if mb.ConfigPath != "" && mb.ConfigTemplate != "" {
-		pairs := []string{
-			"{{base_url}}", baseURL,
-			"{{api_key}}", trialAPIKey,
-			"{{trial_id}}", rctx.TrialID,
-			"{{model}}", primaryModelValue,
+	if mb.ConfigPath != "" && (mb.ConfigTemplate != "" || len(projected.ConfigPatch) > 0) {
+		content := ""
+		if mb.ConfigTemplate != "" {
+			pairs := []string{
+				"{{base_url}}", baseURL,
+				"{{api_key}}", trialAPIKey,
+				"{{trial_id}}", rctx.TrialID,
+				"{{model}}", primaryModelValue,
+			}
+			slotKeys := make([]string, 0, len(resolvedSlotValues))
+			for k := range resolvedSlotValues {
+				slotKeys = append(slotKeys, k)
+			}
+			sort.Strings(slotKeys)
+			for _, sk := range slotKeys {
+				pairs = append(pairs, "{{slot."+sk+"}}", resolvedSlotValues[sk])
+			}
+			paramKeys := make([]string, 0, len(projected.Resolved))
+			for k := range projected.Resolved {
+				paramKeys = append(paramKeys, k)
+			}
+			sort.Strings(paramKeys)
+			for _, pk := range paramKeys {
+				pairs = append(pairs, "{{param."+pk+"}}", domain.CanonicalParamString(projected.Resolved[pk]))
+			}
+			content = strings.NewReplacer(pairs...).Replace(mb.ConfigTemplate)
 		}
-		slotKeys := make([]string, 0, len(resolvedSlotValues))
-		for k := range resolvedSlotValues {
-			slotKeys = append(slotKeys, k)
-		}
-		sort.Strings(slotKeys)
-		for _, sk := range slotKeys {
-			pairs = append(pairs, "{{slot."+sk+"}}", resolvedSlotValues[sk])
-		}
-		content := strings.NewReplacer(pairs...).Replace(mb.ConfigTemplate)
 		cfgTarget := mb.ConfigPath
 		if homeDir != "" && strings.HasPrefix(cfgTarget, "/root/") {
 			cfgTarget = homeDir + strings.TrimPrefix(cfgTarget, "/root")
+		}
+		if len(projected.ConfigPatch) > 0 {
+			patched, patchErr := applyConfigPatch(cfgTarget, content, projected.ConfigPatch)
+			if patchErr != nil {
+				return nil, fmt.Errorf("apply harness %q config_patch: %w", a.ID, patchErr)
+			}
+			content = patched
 		}
 		configFile = &RenderedConfigFile{
 			ContainerPath: cfgTarget,
@@ -367,6 +405,14 @@ func (a *Adapter) Render(rctx RenderContext) (*RenderedInvocation, error) {
 	}
 	for k, v := range CACertEnv(rctx.CACertContainerPath) {
 		envMap[k] = v
+	}
+
+	// Projected harness parameter env vars (never overriding protected gateway/proxy/toolbus/home core env).
+	for _, k := range sortedStringKeys(projected.Env) {
+		if isProtectedEnvKey(k, mb) {
+			continue
+		}
+		envMap[k] = projected.Env[k]
 	}
 
 	// Caller-supplied extra env (e.g. smoke harness test URLs, ToolDock env)
@@ -396,13 +442,25 @@ func (a *Adapter) Render(rctx RenderContext) (*RenderedInvocation, error) {
 	if strings.TrimSpace(resumePrompt) == "" {
 		resumePrompt = rctx.Instruction
 	}
-	replacer := strings.NewReplacer(
+	quotedHarnessArgs := QuoteShellArgs(projected.CLIArgs)
+	cmdPairs := []string{
 		"{{instruction}}", rctx.Instruction,
 		"{{resume_prompt}}", resumePrompt,
 		"{{model}}", primaryModelValue,
 		"{{trial_id}}", rctx.TrialID,
 		"{{workspace}}", wsDir,
-	)
+	}
+	if quotedHarnessArgs == "" {
+		cmdPairs = append(cmdPairs,
+			" {{harness_args}} ", " ",
+			" {{harness_args}}", "",
+			"{{harness_args}} ", "",
+			"{{harness_args}}", "",
+		)
+	} else {
+		cmdPairs = append(cmdPairs, "{{harness_args}}", quotedHarnessArgs)
+	}
+	replacer := strings.NewReplacer(cmdPairs...)
 	var rawCmd []string
 	if rctx.Resume {
 		if rctx.InjectLayer && len(a.Spec.LayerResumeCmd) > 0 {
@@ -418,9 +476,16 @@ func (a *Adapter) Render(rctx RenderContext) (*RenderedInvocation, error) {
 			rawCmd = a.Spec.LayerInvokeCmd
 		}
 	}
-	cmd := make([]string, 0, len(rawCmd))
+	cmd := make([]string, 0, len(rawCmd)+len(projected.CLIArgs))
+	hasHarnessArgsPlaceholder := false
 	for _, arg := range rawCmd {
+		if strings.Contains(arg, "{{harness_args}}") {
+			hasHarnessArgsPlaceholder = true
+		}
 		cmd = append(cmd, replacer.Replace(arg))
+	}
+	if !hasHarnessArgsPlaceholder && len(projected.CLIArgs) > 0 && !isShellWrapperCmd(cmd) {
+		cmd = append(cmd, projected.CLIArgs...)
 	}
 
 	keys := make([]string, 0, len(envMap))

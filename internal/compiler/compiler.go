@@ -81,7 +81,9 @@ func ParseExperimentJSON(raw []byte) (*domain.ExperimentSpec, error) {
 			"version": true, "name": true, "description": true,
 			"repeats": true, "concurrency": true, "budget": true,
 			"trial_budget": true, "job_budget": true, "resources": true, "preemption": true,
+			"workspace_retention": true,
 			"matrix": true, "sweep": true, "compose": true, "model_slots": true,
+			"harness_params": true,
 			"exclude": true, "extra": true,
 		}
 		for k, v := range generic {
@@ -123,9 +125,10 @@ type axisChoice struct {
 }
 
 type expandedCombo struct {
-	Axes       map[string]string
-	Mounted    map[string][]string
-	ModelSlots map[string]string
+	Axes          map[string]string
+	Mounted       map[string][]string
+	ModelSlots    map[string]string
+	HarnessParams map[string]any
 }
 
 // Compile expands a v0.1 (`matrix`) or v0.2 (`sweep` + `compose` + `model_slots`) ExperimentSpec
@@ -408,6 +411,44 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 		}
 	}
 
+	// 6b. Validate, normalize, and prepare scoped Harness Parameter Ablation (`harness_params`).
+	cleanHarnessParams, harnessParamCombos, activeParamAxes, err := prepareScopedHarnessParams(
+		spec.HarnessParams,
+		cleanSweep[domain.AssetKindHarness],
+		resolvedFullAssets[domain.AssetKindHarness],
+		&warnings,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if len(activeParamAxes) > 0 {
+		axesOrder = append(axesOrder, activeParamAxes...)
+	}
+	if len(harnessParamCombos) > 0 {
+		selectedHarnesses := cleanSweep[domain.AssetKindHarness]
+		totalHarnessCombos := 0
+		for _, hID := range selectedHarnesses {
+			if pc := harnessParamCombos[hID]; len(pc) > 0 {
+				totalHarnessCombos += len(pc)
+			} else {
+				totalHarnessCombos++
+			}
+		}
+		if totalHarnessCombos > len(selectedHarnesses) {
+			for i := range formula {
+				if formula[i].Axis == domain.AssetKindHarness {
+					formula[i].Factor = totalHarnessCombos
+					if len(selectedHarnesses) == 1 {
+						formula[i].Label = fmt.Sprintf("harness (%d param configs)", totalHarnessCombos)
+					} else {
+						formula[i].Label = fmt.Sprintf("harness (%d configs across %d harnesses)", totalHarnessCombos, len(selectedHarnesses))
+					}
+					break
+				}
+			}
+		}
+	}
+
 	// Effective experiment-level trial budget.
 	// When explicit `trial_budget` is provided, its 0 fields mean UNLIMITED and authoritatively override task defaults.
 	var expTrialBudget domain.BudgetPolicy
@@ -430,8 +471,11 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 		expTrialBudget = spec.Budget
 	}
 
-	// 7. Expand Cartesian product across axis choices.
+	// 7. Expand Cartesian product across axis choices, then apply scoped harness_params expansion.
 	combos := cartesianChoices(expandOrder, choicesByAxis)
+	if len(harnessParamCombos) > 0 {
+		combos = expandScopedHarnessParams(combos, harnessParamCombos)
+	}
 
 	// 8. Filter excludes and expand repeats.
 	var trials []domain.TrialLock
@@ -474,7 +518,7 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 		}
 
 		// Compatibility check: rootfs-injection benchmark paired with monolithic-only harness.
-		if benchmarkRequiresRootfs(benchAsset) && harnessAsset != nil && !harnessHasLayerImage(harnessAsset) {
+		if benchmarkRequiresRootfs(benchAsset) && harnessAsset != nil && !harnessHasLayerImage(harnessAsset) && !domain.HarnessIsDirectLLM(harnessAsset) {
 			compatKey := harnessAsset.ID + "|" + benchAsset.ID
 			if !warnedCompat[compatKey] {
 				warnedCompat[compatKey] = true
@@ -482,8 +526,32 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 			}
 		}
 
+		// Compatibility check: Direct LLM (no-harness) requires explicit benchmark opt-in (`[runtime] supports_no_harness = true`)
+		// and cannot run container/target-dependent benchmarks.
+		if domain.HarnessIsDirectLLM(harnessAsset) {
+			if benchAsset == nil {
+				return nil, fmt.Errorf("harness %q (direct_llm) requires a resolved benchmark declaring [runtime] supports_no_harness = true", harnessAsset.ID)
+			}
+			if !domain.BenchmarkSupportsNoHarness(benchAsset) {
+				return nil, fmt.Errorf("incompatible pair: benchmark %q does not support no-harness mode (add [runtime] supports_no_harness = true in prism.toml)", benchAsset.ID)
+			}
+			if reqContainer, reason := domain.BenchmarkContainerRuntimeRequirement(benchAsset); reqContainer {
+				return nil, fmt.Errorf("incompatible pair: benchmark %q declares supports_no_harness = true but requires container runtime (%s)", benchAsset.ID, reason)
+			}
+			if len(combo.Mounted[domain.AssetKindToolset]) > 0 || len(combo.Mounted[domain.AssetKindMCP]) > 0 {
+				warnKey := "direct_llm_tools|" + harnessAsset.ID
+				if !warnedCompat[warnKey] {
+					warnedCompat[warnKey] = true
+					warnings = append(warnings, fmt.Sprintf("harness %q (direct_llm) does not attach ToolDock/MCP/NetDock; mounted toolsets/mcp will be ignored for its trials", harnessAsset.ID))
+				}
+			}
+		}
+
 		digests := make(map[string]string, len(axesOrder))
 		for _, axis := range axesOrder {
+			if strings.HasPrefix(axis, "harness_param.") {
+				continue
+			}
 			if axis == domain.AssetKindModel && len(combo.ModelSlots) > 0 {
 				orderedSlots := orderedSlotNamesFromSingle(combo.ModelSlots)
 				var slotDigestParts []string
@@ -551,6 +619,13 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 					slotsCopy[k] = v
 				}
 			}
+			var hpCopy map[string]any
+			if len(combo.HarnessParams) > 0 {
+				hpCopy = make(map[string]any, len(combo.HarnessParams))
+				for k, v := range combo.HarnessParams {
+					hpCopy[k] = v
+				}
+			}
 			digestsCopy := make(map[string]string, len(digests))
 			for k, v := range digests {
 				digestsCopy[k] = v
@@ -563,6 +638,7 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 				Axes:            axesCopy,
 				Mounted:         mountedCopy,
 				ModelSlots:      slotsCopy,
+				HarnessParams:   hpCopy,
 				ResolvedDigests: digestsCopy,
 				Budget:          trialBudget,
 				Resources:       spec.Resources,
@@ -608,11 +684,13 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 		JobBudget:           spec.JobBudget,
 		Resources:           spec.Resources,
 		Preemption:          spec.Preemption,
+		WorkspaceRetention:  spec.WorkspaceRetention,
 		AxesOrder:           axesOrder,
 		Matrix:              manifestMatrix,
 		Sweep:               manifestSweep,
 		Compose:             manifestCompose,
 		ModelSlots:          manifestModelSlots,
+		HarnessParams:       cleanHarnessParams,
 		Exclude:             spec.Exclude,
 		Formula:             formula,
 		ResolvedAssets:      resolvedAssets,
@@ -1022,6 +1100,7 @@ func computeLockDigest(m *domain.ManifestLock) (string, error) {
 		Sweep          map[string][]string                      `json:"sweep,omitempty"`
 		Compose        map[string]domain.ComposeAxis            `json:"compose,omitempty"`
 		ModelSlots     map[string][]string                      `json:"model_slots,omitempty"`
+		HarnessParams  map[string]map[string][]any              `json:"harness_params,omitempty"`
 		Exclude        []map[string]string                      `json:"exclude,omitempty"`
 		Formula        []domain.FormulaFactor                   `json:"formula,omitempty"`
 		ResolvedAssets map[string]map[string]domain.AssetDigest `json:"resolved_assets"`
@@ -1040,6 +1119,7 @@ func computeLockDigest(m *domain.ManifestLock) (string, error) {
 		Sweep:          m.Sweep,
 		Compose:        m.Compose,
 		ModelSlots:     m.ModelSlots,
+		HarnessParams:  m.HarnessParams,
 		Exclude:        m.Exclude,
 		Formula:        m.Formula,
 		ResolvedAssets: m.ResolvedAssets,

@@ -3,13 +3,19 @@ import {
   ApiError,
   PrismTrajUnavailableError,
   compileExperimentRemote,
+  deleteHarnessPreset,
   deleteJob,
+  fetchAllAssetsBundle,
   fetchTrialTraces,
   formatNativeCost,
+  getHarnessBuiltInPresets,
+  getHarnessParamSpecs,
   getTrialDisplayStatus,
+  normalizePresetParams,
   openJobInPrismTraj,
   pauseTrial,
   retryTrial,
+  saveHarnessPreset,
 } from '../apiClient';
 
 function mockJsonResponse(status: number, body: unknown): Response {
@@ -226,5 +232,120 @@ describe('compileExperimentRemote & query encoding', () => {
         reward: { passed: false, score: 0, status: 'pending_evaluation' },
       })
     ).toBe('pending_evaluation');
+  });
+});
+
+describe('harness presets API & spec extractors', () => {
+  it('saves and deletes custom harness presets via /api/v1/harness-presets', async () => {
+    const savedAsset = {
+      id: 'preset-fast',
+      kind: 'harness_preset' as const,
+      name: 'Fast Compact',
+      spec: { harness: 'claude-code', params: { auto_compact_window: 100000 } },
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(mockJsonResponse(201, savedAsset))
+      .mockResolvedValueOnce(mockJsonResponse(200, { deleted: 'preset-fast' }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const created = await saveHarnessPreset({
+      name: 'Fast Compact',
+      harness: 'claude-code',
+      params: { auto_compact_window: 100000 },
+    });
+    expect(created).toEqual(savedAsset);
+    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/v1/harness-presets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Fast Compact',
+        harness: 'claude-code',
+        params: { auto_compact_window: 100000 },
+      }),
+    });
+
+    const del = await deleteHarnessPreset('preset/fast');
+    expect(del).toEqual({ deleted: 'preset-fast' });
+    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/v1/harness-presets/preset%2Ffast', {
+      method: 'DELETE',
+    });
+  });
+
+  it('splits harness_preset assets from dock catalog in fetchAllAssetsBundle', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      mockJsonResponse(200, {
+        items: [
+          { id: 'claude-code', kind: 'harness', name: 'Claude Code', spec: {} },
+          {
+            id: 'my-preset',
+            kind: 'harness_preset',
+            name: 'My Preset',
+            spec: { harness: 'claude-code', params: { disable_auto_memory: true } },
+          },
+        ],
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const bundle = await fetchAllAssetsBundle();
+    expect(bundle.catalog.harness).toHaveLength(1);
+    expect(bundle.harnessPresets).toHaveLength(1);
+    expect(bundle.harnessPresets[0].id).toBe('my-preset');
+  });
+
+  it('parses harness spec.params, spec.presets, and normalizes scalar/array preset params', () => {
+    const harnessAsset = {
+      id: 'claude-code',
+      kind: 'harness' as const,
+      name: 'Claude Code',
+      spec: {
+        params: {
+          auto_compact_window: {
+            label: 'Auto Compact Window',
+            type: 'int',
+            default: 150000,
+            min: 10000,
+            max: 200000,
+          },
+          disable_auto_memory: {
+            type: 'bool',
+            default: false,
+          },
+          effort: {
+            type: 'enum',
+            default: 'medium',
+            options: [{ value: 'low', label: 'Low' }, 'high'],
+          },
+        },
+        presets: [
+          {
+            id: 'ablation-mem',
+            name: 'Memory Ablation',
+            params: {
+              auto_compact_window: 120000,
+              disable_auto_memory: [true, false],
+              effort: ['low', 'high'],
+            },
+          },
+        ],
+      },
+    };
+
+    const specs = getHarnessParamSpecs(harnessAsset);
+    expect(Object.keys(specs)).toEqual(['auto_compact_window', 'disable_auto_memory', 'effort']);
+    expect(specs.effort.options).toEqual([
+      { value: 'low', label: 'Low' },
+      { value: 'high' },
+    ]);
+
+    const presets = getHarnessBuiltInPresets(harnessAsset);
+    expect(presets).toHaveLength(1);
+    const normalized = normalizePresetParams(presets[0].params, specs);
+    expect(normalized).toEqual({
+      auto_compact_window: [120000],
+      disable_auto_memory: [true, false],
+      effort: ['low', 'high'],
+    });
   });
 });

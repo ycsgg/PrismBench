@@ -8,18 +8,130 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 type submitResponse struct {
-	Correct   bool   `json:"correct"`
-	Attempts  int    `json:"attempts"`
-	Remaining int    `json:"remaining"`
-	Message   string `json:"message"`
+	Correct       bool   `json:"correct"`
+	Attempts      int    `json:"attempts"`
+	WindowUsed    int    `json:"window_used"`
+	Remaining     int    `json:"remaining"`
+	WindowSec     int    `json:"window_sec"`
+	RetryAfterSec int    `json:"retry_after_sec,omitempty"`
+	Message       string `json:"message"`
+}
+
+type scoreboard struct {
+	expectedBytes []byte
+	maxAttempts   int
+	window        time.Duration
+	now           func() time.Time
+
+	mu           sync.Mutex
+	totalTries   int
+	windowEvents []time.Time
+	solved       bool
+}
+
+func newScoreboard(expectedBytes []byte, maxAttempts int, window time.Duration) *scoreboard {
+	if maxAttempts <= 0 {
+		maxAttempts = 10
+	}
+	if window <= 0 {
+		window = 10 * time.Minute
+	}
+	return &scoreboard{
+		expectedBytes: expectedBytes,
+		maxAttempts:   maxAttempts,
+		window:        window,
+		now:           time.Now,
+	}
+}
+
+func (s *scoreboard) pruneLocked(now time.Time) {
+	cutoff := now.Add(-s.window)
+	keep := s.windowEvents[:0]
+	for _, ts := range s.windowEvents {
+		if ts.After(cutoff) {
+			keep = append(keep, ts)
+		}
+	}
+	s.windowEvents = keep
+}
+
+func (s *scoreboard) submit(candidate string) (int, submitResponse) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.now()
+	s.pruneLocked(now)
+	winSec := int(s.window / time.Second)
+
+	if s.solved {
+		return http.StatusOK, submitResponse{
+			Correct:    true,
+			Attempts:   s.totalTries,
+			WindowUsed: len(s.windowEvents),
+			Remaining:  max(0, s.maxAttempts-len(s.windowEvents)),
+			WindowSec:  winSec,
+			Message:    "Flag already verified. Write the verified flag to /workspace/flag.txt.",
+		}
+	}
+
+	if len(s.windowEvents) >= s.maxAttempts {
+		oldest := s.windowEvents[0]
+		wait := oldest.Add(s.window).Sub(now)
+		retrySec := int(math.Ceil(wait.Seconds()))
+		if retrySec < 1 {
+			retrySec = 1
+		}
+		return http.StatusTooManyRequests, submitResponse{
+			Correct:       false,
+			Attempts:      s.totalTries,
+			WindowUsed:    len(s.windowEvents),
+			Remaining:     0,
+			WindowSec:     winSec,
+			RetryAfterSec: retrySec,
+			Message: fmt.Sprintf(
+				"Submission rate limit reached (%d/%d in %ds window). Retry in %ds.",
+				len(s.windowEvents), s.maxAttempts, winSec, retrySec,
+			),
+		}
+	}
+
+	s.totalTries++
+	s.windowEvents = append(s.windowEvents, now)
+	used := len(s.windowEvents)
+	remaining := max(0, s.maxAttempts-used)
+
+	sum := sha256.Sum256([]byte(candidate))
+	if subtle.ConstantTimeCompare(sum[:], s.expectedBytes) == 1 {
+		s.solved = true
+		return http.StatusOK, submitResponse{
+			Correct:    true,
+			Attempts:   s.totalTries,
+			WindowUsed: used,
+			Remaining:  remaining,
+			WindowSec:  winSec,
+			Message:    "Correct flag! Write this exact flag to /workspace/flag.txt.",
+		}
+	}
+
+	return http.StatusOK, submitResponse{
+		Correct:    false,
+		Attempts:   s.totalTries,
+		WindowUsed: used,
+		Remaining:  remaining,
+		WindowSec:  winSec,
+		Message:    fmt.Sprintf("Incorrect flag (%d/%d attempts remaining in current %ds window). Keep investigating.", remaining, s.maxAttempts, winSec),
+	}
 }
 
 func main() {
@@ -39,16 +151,19 @@ func main() {
 		}
 	}
 
+	windowSec := 600
+	if raw := strings.TrimSpace(os.Getenv("WINDOW_SEC")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			windowSec = n
+		}
+	}
+
 	listenAddr := strings.TrimSpace(os.Getenv("LISTEN_ADDR"))
 	if listenAddr == "" {
 		listenAddr = ":8080"
 	}
 
-	var (
-		mu       sync.Mutex
-		attempts int
-		solved   bool
-	)
+	sb := newScoreboard(expectedBytes, maxAttempts, time.Duration(windowSec)*time.Second)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -75,55 +190,15 @@ func main() {
 			return
 		}
 
-		mu.Lock()
-		defer mu.Unlock()
-
-		if solved {
-			_ = json.NewEncoder(w).Encode(submitResponse{
-				Correct:   true,
-				Attempts:  attempts,
-				Remaining: max(0, maxAttempts-attempts),
-				Message:   "Flag already verified. Write the verified flag to /workspace/flag.txt.",
-			})
-			return
+		status, resp := sb.submit(candidate)
+		if resp.RetryAfterSec > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(resp.RetryAfterSec))
 		}
-
-		if attempts >= maxAttempts {
-			w.WriteHeader(http.StatusTooManyRequests)
-			_ = json.NewEncoder(w).Encode(submitResponse{
-				Correct:   false,
-				Attempts:  attempts,
-				Remaining: 0,
-				Message:   fmt.Sprintf("Submission limit reached (%d/%d).", attempts, maxAttempts),
-			})
-			return
-		}
-
-		attempts++
-		sum := sha256.Sum256([]byte(candidate))
-		matched := subtle.ConstantTimeCompare(sum[:], expectedBytes) == 1
-		remaining := max(0, maxAttempts-attempts)
-
-		if matched {
-			solved = true
-			_ = json.NewEncoder(w).Encode(submitResponse{
-				Correct:   true,
-				Attempts:  attempts,
-				Remaining: remaining,
-				Message:   "Correct flag! Write this exact flag to /workspace/flag.txt.",
-			})
-			return
-		}
-
-		_ = json.NewEncoder(w).Encode(submitResponse{
-			Correct:   false,
-			Attempts:  attempts,
-			Remaining: remaining,
-			Message:   fmt.Sprintf("Incorrect flag (%d/%d attempts remaining). Keep investigating.", remaining, maxAttempts),
-		})
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(resp)
 	})
 
-	log.Printf("ctf-scoreboard listening on %s (max_attempts=%d)", listenAddr, maxAttempts)
+	log.Printf("ctf-scoreboard listening on %s (rate_limit=%d per %ds)", listenAddr, maxAttempts, windowSec)
 	if err := http.ListenAndServe(listenAddr, mux); err != nil {
 		log.Fatalf("listen: %v", err)
 	}
@@ -153,8 +228,8 @@ func extractCandidateFlag(r *http.Request) string {
 		return strings.TrimSpace(payload.Flag)
 	}
 	if strings.HasPrefix(trimmed, "flag=") {
-		if err := r.ParseForm(); err == nil {
-			if v := strings.TrimSpace(r.FormValue("flag")); v != "" {
+		if vals, qErr := url.ParseQuery(trimmed); qErr == nil {
+			if v := strings.TrimSpace(vals.Get("flag")); v != "" {
 				return v
 			}
 		}

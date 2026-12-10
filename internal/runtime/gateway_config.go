@@ -44,6 +44,21 @@ func BuildMultiSlotGatewayConfig(
 	promptAssets []*domain.Asset,
 	netMode string,
 ) (*gateway.Config, []string, error) {
+	return BuildMultiSlotGatewayConfigWithOpts(job, trial, slotModels, slotModelIDs, promptAssets, netMode, true)
+}
+
+// BuildMultiSlotGatewayConfigWithOpts constructs a Model Gateway config for either Docker sidecar
+// execution (rewriteLoopback=true -> 127.0.0.1 rewritten to host.docker.internal) or in-process
+// host execution (rewriteLoopback=false -> keeps 127.0.0.1/localhost untouched).
+func BuildMultiSlotGatewayConfigWithOpts(
+	job *domain.Job,
+	trial *domain.Trial,
+	slotModels map[string]*domain.Asset,
+	slotModelIDs map[string]string,
+	promptAssets []*domain.Asset,
+	netMode string,
+	rewriteLoopback bool,
+) (*gateway.Config, []string, error) {
 	slotNames := orderedSlotKeys(slotModels, slotModelIDs)
 	if len(slotNames) == 0 {
 		slotNames = []string{"primary"}
@@ -69,9 +84,14 @@ func BuildMultiSlotGatewayConfig(
 			modelID = trial.Axes[domain.AssetKindModel]
 		}
 
-		upstream, mp, provider, secretName, secretVal, stripTools, err := resolveSlotUpstream(modelID, asset, isSingleSlot)
+		upstream, mp, provider, secretName, secretVal, stripTools, err := resolveSlotUpstream(modelID, asset, isSingleSlot, rewriteLoopback)
 		if err != nil {
 			return nil, nil, fmt.Errorf("slot %q (%s): %w", slot, modelID, err)
+		}
+		// For in-process host execution, inject resolved secret value directly when inline APIKey
+		// was empty (e.g. sourced from PRISM_UPSTREAM_API_KEY fallback) so gateway auth matches sidecar.
+		if !rewriteLoopback && upstream.APIKey == "" && secretVal != "" {
+			upstream.APIKey = secretVal
 		}
 
 		alias := "slot/" + slot
@@ -220,6 +240,7 @@ func resolveSlotUpstream(
 	modelID string,
 	modelAsset *domain.Asset,
 	allowEnvModelOverride bool,
+	rewriteLoopback bool,
 ) (
 	upstream gateway.UpstreamConfig,
 	pricing *gateway.ModelPricing,
@@ -273,7 +294,9 @@ func resolveSlotUpstream(
 			baseURL = "https://api.openai.com/v1"
 		}
 	}
-	baseURL = rewriteLoopbackForDocker(baseURL)
+	if rewriteLoopback {
+		baseURL = rewriteLoopbackForDocker(baseURL)
+	}
 
 	inlineAPIKey := getString(spec, "api_key")
 	apiKeyEnv := getString(spec, "api_key_env")

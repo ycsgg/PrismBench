@@ -3,11 +3,15 @@ import {
   COMPOSABLE_DOCKS,
   isComposableDock,
   type AssetEnvelope,
+  type CompiledTrial,
   type ComposableDockConfig,
+  type ComposableDockKind,
   type DockKind,
   type ExperimentConfig,
   type FormulaFactor,
+  type HarnessFactorBreakdown,
   type HarnessModelSlot,
+  type HarnessParamValue,
   type ManifestLock,
   type SlotFactorInfo,
 } from '../types/prism';
@@ -15,9 +19,11 @@ import { DOCK_ORDER } from '../data/dockMeta';
 import {
   asRecord,
   asString,
+  benchmarkSupportsNoHarness,
   getModelPricing,
   getModelSlotsFromHarness,
   getNetProfileMode,
+  isDirectLLMHarness,
 } from './apiClient';
 
 export function getDeclaredModelSlots(
@@ -44,6 +50,79 @@ export function isBySlotActive(
   return config.model_mode === 'by_slot' && declaredSlots.length > 1;
 }
 
+export function sanitizeHarnessParams(
+  config: ExperimentConfig
+): Record<string, Record<string, HarnessParamValue[]>> {
+  const out: Record<string, Record<string, HarnessParamValue[]>> = {};
+  if (!config.harness_params) return out;
+  for (const hid of config.sweep.harness) {
+    const paramMap = config.harness_params[hid];
+    if (!paramMap) continue;
+    const cleanParams: Record<string, HarnessParamValue[]> = {};
+    for (const [paramName, vals] of Object.entries(paramMap)) {
+      if (Array.isArray(vals) && vals.length > 0) {
+        cleanParams[paramName] = vals;
+      }
+    }
+    if (Object.keys(cleanParams).length > 0) {
+      out[hid] = cleanParams;
+    }
+  }
+  return out;
+}
+
+export function expandHarnessParamCombos(
+  paramMap?: Record<string, HarnessParamValue[]>
+): Array<Record<string, HarnessParamValue> | undefined> {
+  if (!paramMap) return [undefined];
+  const entries = Object.entries(paramMap)
+    .filter(([, vals]) => Array.isArray(vals) && vals.length > 0)
+    .sort(([a], [b]) => a.localeCompare(b));
+  if (entries.length === 0) return [undefined];
+
+  let combos: Array<Record<string, HarnessParamValue>> = [{}];
+  for (const [paramName, vals] of entries) {
+    const next: Array<Record<string, HarnessParamValue>> = [];
+    for (const base of combos) {
+      for (const val of vals) {
+        next.push({ ...base, [paramName]: val });
+      }
+    }
+    combos = next;
+  }
+  return combos;
+}
+
+export function computeHarnessFactor(config: ExperimentConfig): {
+  factor: number;
+  selectedCount: number;
+  breakdown: HarnessFactorBreakdown[];
+} {
+  const harnesses = config.sweep.harness ?? [];
+  const breakdown: HarnessFactorBreakdown[] = [];
+  let factor = 0;
+
+  for (const hid of harnesses) {
+    const paramMap = config.harness_params?.[hid];
+    const activeEntries = paramMap
+      ? Object.entries(paramMap).filter(([, vals]) => Array.isArray(vals) && vals.length > 0)
+      : [];
+    const paramFactor = activeEntries.reduce((prod, [, vals]) => prod * vals.length, 1);
+    breakdown.push({
+      harnessId: hid,
+      paramFactor,
+      configuredParamCount: activeEntries.length,
+    });
+    factor += paramFactor;
+  }
+
+  return {
+    factor,
+    selectedCount: harnesses.length,
+    breakdown,
+  };
+}
+
 export function inferExperimentCurrency(
   config: ExperimentConfig,
   catalog?: Record<DockKind, AssetEnvelope[]>
@@ -65,8 +144,19 @@ export function serializeExperimentYaml(
   config: ExperimentConfig,
   catalog?: Record<DockKind, AssetEnvelope[]>
 ): string {
+  const selectedHarnessAssets = catalog
+    ? config.sweep.harness
+        .map((id) => catalog.harness.find((a) => a.id === id))
+        .filter((a): a is AssetEnvelope => Boolean(a))
+    : [];
+  const isPureDirectLLM =
+    selectedHarnessAssets.length > 0 && selectedHarnessAssets.every(isDirectLLMHarness);
+
   const composeYaml: Record<string, unknown> = {};
   for (const kind of COMPOSABLE_DOCKS) {
+    if (isPureDirectLLM && (kind === 'toolset' || kind === 'mcp')) {
+      continue;
+    }
     const cfg = config.compose[kind];
     if (cfg.mode === 'variants') {
       composeYaml[kind] = {
@@ -88,7 +178,9 @@ export function serializeExperimentYaml(
   const sweepBlock: Record<string, unknown> = {};
   if (!useBySlot && config.sweep.model.length > 0) sweepBlock.model = config.sweep.model;
   if (config.sweep.harness.length > 0) sweepBlock.harness = config.sweep.harness;
-  if (config.sweep.net_profile.length > 0) sweepBlock.net_profile = config.sweep.net_profile;
+  if (!isPureDirectLLM && config.sweep.net_profile.length > 0) {
+    sweepBlock.net_profile = config.sweep.net_profile;
+  }
   if (config.sweep.benchmark.length > 0) sweepBlock.benchmark = config.sweep.benchmark;
 
   const modelSlotsBlock: Record<string, string[]> = {};
@@ -105,12 +197,14 @@ export function serializeExperimentYaml(
     }
   }
 
-  const hasFilteredEgress = catalog
-    ? config.sweep.net_profile.some((nid) => {
-        const asset = catalog.net_profile.find((a) => a.id === nid);
-        return asset ? getNetProfileMode(asset) === 'filtered_egress' : false;
-      })
-    : Boolean(config.net_modules);
+  const hasFilteredEgress = isPureDirectLLM
+    ? false
+    : catalog
+      ? config.sweep.net_profile.some((nid) => {
+          const asset = catalog.net_profile.find((a) => a.id === nid);
+          return asset ? getNetProfileMode(asset) === 'filtered_egress' : false;
+        })
+      : Boolean(config.net_modules);
 
   let netModulesOut: Record<string, unknown> | undefined;
   if (hasFilteredEgress && config.net_modules) {
@@ -188,6 +282,8 @@ export function serializeExperimentYaml(
     }
   }
 
+  const harnessParamsOut = sanitizeHarnessParams(config);
+
   const extraBlock: Record<string, unknown> = {};
   if (netModulesOut) extraBlock.net_modules = netModulesOut;
 
@@ -203,6 +299,7 @@ export function serializeExperimentYaml(
     ...(Object.keys(resourcesBlock).length > 0 ? { resources: resourcesBlock } : {}),
     ...(Object.keys(preemptionBlock).length > 0 ? { preemption: preemptionBlock } : {}),
     ...(useBySlot ? { model_slots: modelSlotsBlock } : {}),
+    ...(Object.keys(harnessParamsOut).length > 0 ? { harness_params: harnessParamsOut } : {}),
     sweep: sweepBlock,
     ...(Object.keys(composeYaml).length > 0 ? { compose: composeYaml } : {}),
     ...(config.exclude.length > 0 ? { exclude: config.exclude } : {}),
@@ -268,9 +365,28 @@ export function compileExperimentMatrix(
     for (const a of catalog[kind]) assetByKey.set(`${kind}:${a.id}`, a);
   }
 
+  const selectedHarnessAssets = config.sweep.harness
+    .map((id) => assetByKey.get(`harness:${id}`))
+    .filter((a): a is AssetEnvelope => Boolean(a));
+  const hasDirectLLM = selectedHarnessAssets.some(isDirectLLMHarness);
+  const isPureDirectLLM =
+    selectedHarnessAssets.length > 0 && selectedHarnessAssets.every(isDirectLLMHarness);
+
   for (const kind of ['harness', 'net_profile', 'benchmark'] as const) {
+    if (kind === 'net_profile' && isPureDirectLLM) continue;
     if (!config.sweep[kind] || config.sweep[kind].length === 0) {
       warnings.push(`互斥层 "${kind}" 至少需要选择 1 个组件才能编译试验。`);
+    }
+  }
+
+  if (hasDirectLLM) {
+    for (const bid of config.sweep.benchmark ?? []) {
+      const bAsset = assetByKey.get(`benchmark:${bid}`);
+      if (bAsset && !benchmarkSupportsNoHarness(bAsset)) {
+        warnings.push(
+          `题目 "${bid}" 未声明 supports_no_harness = true，无法使用 No Harness (Direct LLM) 模式。`
+        );
+      }
     }
   }
 
@@ -303,6 +419,8 @@ export function compileExperimentMatrix(
     }
   }
 
+  const harnessInfo = computeHarnessFactor(config);
+
   const formulaFactors: FormulaFactor[] = DOCK_ORDER.map((kind) => {
     if (kind === 'model') {
       return {
@@ -317,7 +435,33 @@ export function compileExperimentMatrix(
         slotFactors: modelInfo.slotFactors,
       };
     }
+    if (kind === 'harness') {
+      return {
+        kind: 'harness',
+        isComposable: false,
+        factor: harnessInfo.factor,
+        selectedCount: harnessInfo.selectedCount,
+        mountCount: 0,
+        ablateCount: 0,
+        variantCount: 0,
+        ...(harnessInfo.breakdown.some((b) => b.configuredParamCount > 0)
+          ? { harnessBreakdown: harnessInfo.breakdown }
+          : {}),
+      };
+    }
     if (isComposableDock(kind)) {
+      if (isPureDirectLLM && (kind === 'toolset' || kind === 'mcp')) {
+        return {
+          kind,
+          isComposable: true,
+          factor: 1,
+          mode: 'mount_ablate',
+          selectedCount: 0,
+          mountCount: 0,
+          ablateCount: 0,
+          variantCount: 0,
+        };
+      }
       const cfg = config.compose[kind];
       return {
         kind,
@@ -329,6 +473,17 @@ export function compileExperimentMatrix(
         mountCount: cfg.mount.length,
         ablateCount: cfg.ablate.length,
         variantCount: cfg.variants.length,
+      };
+    }
+    if (kind === 'net_profile' && isPureDirectLLM) {
+      return {
+        kind,
+        isComposable: false,
+        factor: 1,
+        selectedCount: 0,
+        mountCount: 0,
+        ablateCount: 0,
+        variantCount: 0,
       };
     }
     const count = config.sweep[kind]?.length ?? 0;
@@ -368,6 +523,16 @@ export function compileExperimentMatrix(
   const cartesianTotal =
     formulaFactors.reduce((prod, f) => prod * f.factor, 1) * repeats;
 
+  const trials = buildPreviewTrials({
+    config,
+    assetByKey,
+    declaredSlots,
+    bySlotActive,
+    isPureDirectLLM,
+    repeats,
+    cartesianTotal,
+  });
+
   const currency = inferExperimentCurrency(config, catalog);
   const perTrialCap = Math.max(0, config.budget.max_cost ?? 0);
   const jobCap = Math.max(0, config.job_budget?.total_max_cost ?? 0);
@@ -391,9 +556,208 @@ export function compileExperimentMatrix(
     currency,
     formula_factors: formulaFactors,
     resolved_asset_digests: resolvedAssetDigests,
-    trials: [],
+    trials,
     warnings,
   };
+}
+
+const MAX_PREVIEW_TRIALS = 500;
+
+interface ComposableChoice {
+  label: string;
+  items: string[];
+}
+
+function expandComposableChoices(
+  kind: ComposableDockKind,
+  cfg: ComposableDockConfig,
+  isPureDirectLLM: boolean
+): ComposableChoice[] {
+  if (isPureDirectLLM && (kind === 'toolset' || kind === 'mcp')) {
+    return [{ label: 'default', items: [] }];
+  }
+  if (cfg.mode === 'variants') {
+    return cfg.variants.map((v) => ({
+      label: v.name || (v.items.length > 0 ? v.items.join(' + ') : 'default'),
+      items: [...v.items],
+    }));
+  }
+  const ablateList = cfg.ablate ?? [];
+  const totalMasks = 1 << ablateList.length;
+  const out: ComposableChoice[] = [];
+  for (let mask = 0; mask < totalMasks; mask++) {
+    const items = [...cfg.mount];
+    for (let bit = 0; bit < ablateList.length; bit++) {
+      if ((mask & (1 << bit)) !== 0) {
+        items.push(ablateList[bit]);
+      }
+    }
+    out.push({
+      label: items.length > 0 ? items.join(' + ') : 'default',
+      items,
+    });
+  }
+  return out;
+}
+
+interface ModelChoice {
+  modelAxis: string;
+  modelSlots?: Record<string, string>;
+}
+
+function expandModelChoices(
+  config: ExperimentConfig,
+  declaredSlots: HarnessModelSlot[],
+  bySlotActive: boolean
+): ModelChoice[] {
+  if (!bySlotActive) {
+    return (config.sweep.model ?? []).map((mid) => ({ modelAxis: mid }));
+  }
+  const primaryList = config.model_slots?.primary ?? [];
+  if (primaryList.length === 0) return [];
+
+  let combos: Array<Record<string, string>> = primaryList.map((p) => ({ primary: p }));
+  for (const slotDef of declaredSlots) {
+    if (slotDef.slot === 'primary') continue;
+    const picked = config.model_slots?.[slotDef.slot] ?? [];
+    if (picked.length === 0) {
+      combos = combos.map((c) => ({ ...c, [slotDef.slot]: c.primary }));
+    } else {
+      const next: Array<Record<string, string>> = [];
+      for (const c of combos) {
+        for (const mid of picked) {
+          next.push({ ...c, [slotDef.slot]: mid });
+        }
+      }
+      combos = next;
+    }
+  }
+
+  return combos.map((slotMap) => ({
+    modelAxis: Object.entries(slotMap)
+      .map(([s, m]) => `${s}=${m}`)
+      .join('+'),
+    modelSlots: slotMap,
+  }));
+}
+
+function buildPreviewTrials(params: {
+  config: ExperimentConfig;
+  assetByKey: Map<string, AssetEnvelope>;
+  declaredSlots: HarnessModelSlot[];
+  bySlotActive: boolean;
+  isPureDirectLLM: boolean;
+  repeats: number;
+  cartesianTotal: number;
+}): CompiledTrial[] {
+  const {
+    config,
+    assetByKey,
+    declaredSlots,
+    bySlotActive,
+    isPureDirectLLM,
+    repeats,
+    cartesianTotal,
+  } = params;
+  if (cartesianTotal <= 0) return [];
+
+  const modelChoices = expandModelChoices(config, declaredSlots, bySlotActive);
+  const harnessChoices = (config.sweep.harness ?? []).flatMap((harnessId) =>
+    expandHarnessParamCombos(config.harness_params?.[harnessId]).map((hp) => ({
+      harnessId,
+      harnessParams: hp,
+    }))
+  );
+  const promptChoices = expandComposableChoices('prompt', config.compose.prompt, isPureDirectLLM);
+  const contextChoices = expandComposableChoices('context', config.compose.context, isPureDirectLLM);
+  const toolsetChoices = expandComposableChoices('toolset', config.compose.toolset, isPureDirectLLM);
+  const mcpChoices = expandComposableChoices('mcp', config.compose.mcp, isPureDirectLLM);
+  const netChoices = isPureDirectLLM ? [''] : config.sweep.net_profile ?? [];
+  const benchChoices = config.sweep.benchmark ?? [];
+
+  const trials: CompiledTrial[] = [];
+  let seq = 0;
+
+  outer: for (const modelChoice of modelChoices) {
+    for (const hChoice of harnessChoices) {
+      for (const promptChoice of promptChoices) {
+        for (const contextChoice of contextChoices) {
+          for (const toolsetChoice of toolsetChoices) {
+            for (const mcpChoice of mcpChoices) {
+              for (const netId of netChoices) {
+                for (const benchId of benchChoices) {
+                  const axes: Record<string, string> = {
+                    model: modelChoice.modelAxis,
+                    harness: hChoice.harnessId,
+                    prompt: promptChoice.label,
+                    context: contextChoice.label,
+                    toolset: toolsetChoice.label,
+                    mcp: mcpChoice.label,
+                    ...(netId ? { net_profile: netId } : {}),
+                    benchmark: benchId,
+                  };
+
+                  if (hChoice.harnessParams) {
+                    const sortedKeys = Object.keys(hChoice.harnessParams).sort((a, b) =>
+                      a.localeCompare(b)
+                    );
+                    for (const paramName of sortedKeys) {
+                      axes[`harness_param.${paramName}`] = String(hChoice.harnessParams[paramName]);
+                    }
+                  }
+
+                  const groupKey = Object.entries(axes)
+                    .sort(([a], [b]) => a.localeCompare(b))
+                    .map(([k, v]) => `${k}=${v}`)
+                    .join('|');
+
+                  const resolvedDigests = {} as Record<DockKind, string>;
+                  const primaryModelId = modelChoice.modelSlots?.primary ?? modelChoice.modelAxis;
+                  const mSha = assetByKey.get(`model:${primaryModelId}`)?.sha256;
+                  if (mSha) resolvedDigests.model = mSha;
+                  const hSha = assetByKey.get(`harness:${hChoice.harnessId}`)?.sha256;
+                  if (hSha) resolvedDigests.harness = hSha;
+                  if (netId) {
+                    const nSha = assetByKey.get(`net_profile:${netId}`)?.sha256;
+                    if (nSha) resolvedDigests.net_profile = nSha;
+                  }
+                  const bSha = assetByKey.get(`benchmark:${benchId}`)?.sha256;
+                  if (bSha) resolvedDigests.benchmark = bSha;
+
+                  for (let r = 1; r <= repeats; r++) {
+                    if (trials.length >= MAX_PREVIEW_TRIALS) break outer;
+                    seq += 1;
+                    trials.push({
+                      trial_id: `tr_${String(seq).padStart(4, '0')}`,
+                      group_key: groupKey,
+                      repeat_index: r,
+                      axes: { ...axes },
+                      mounted: {
+                        toolset: [...toolsetChoice.items],
+                        mcp: [...mcpChoice.items],
+                        context: [...contextChoice.items],
+                        prompt: [...promptChoice.items],
+                      },
+                      ...(modelChoice.modelSlots
+                        ? { model_slots: { ...modelChoice.modelSlots } }
+                        : {}),
+                      ...(hChoice.harnessParams
+                        ? { harness_params: { ...hChoice.harnessParams } }
+                        : {}),
+                      resolved_digests: resolvedDigests,
+                      budget: { ...config.budget },
+                    });
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return trials;
 }
 
 export const compileExperiment = compileExperimentMatrix;

@@ -1,7 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { ArenaLeaderboardRow, Trial } from '../../types/prism';
 import { formatNativeCost } from '../../utils/apiClient';
-import { formatWallClock } from '../../utils/trialFormat';
+import {
+  formatAxisLabel,
+  formatWallClock,
+  isHarnessParamAxis,
+} from '../../utils/trialFormat';
 import { useI18n } from '../../i18n';
 import {
   aggregateTrials,
@@ -107,9 +111,13 @@ export const AblationTable: React.FC<AblationTableProps> = ({
     if (axis !== 'group_key') return rk;
     const sample = trials.find((tr) => getAxisVal(tr, 'group_key') === rk);
     if (!sample) return rk;
-    const activeVarying = varyingAxes.filter((ax) => ax !== effectiveColAxis);
+    const activeVarying = varyingAxes.filter(
+      (ax) => ax !== effectiveColAxis && !(isHarnessParamAxis(ax) && !sample.axes?.[ax])
+    );
     if (activeVarying.length === 0) return t.analytics.baselineConfigLabel;
-    return activeVarying.map((ax) => `${ax}=${sample.axes?.[ax] || '—'}`).join(' · ');
+    return activeVarying
+      .map((ax) => `${formatAxisLabel(ax)}=${sample.axes?.[ax] || '—'}`)
+      .join(' · ');
   };
 
   return (
@@ -126,7 +134,7 @@ export const AblationTable: React.FC<AblationTableProps> = ({
             >
               {availableAxes.map((ax) => (
                 <option key={ax} value={ax}>
-                  {ax}
+                  {formatAxisLabel(ax, { withPrefix: true })}
                 </option>
               ))}
             </select>
@@ -142,7 +150,7 @@ export const AblationTable: React.FC<AblationTableProps> = ({
               <option value="none">{t.analytics.colSummary}</option>
               {availableAxes.map((ax) => (
                 <option key={ax} value={ax}>
-                  {ax}
+                  {formatAxisLabel(ax, { withPrefix: true })}
                 </option>
               ))}
             </select>
@@ -174,7 +182,7 @@ export const AblationTable: React.FC<AblationTableProps> = ({
               <React.Fragment key={item.key}>
                 {idx > 0 && <span>·</span>}
                 <span className="font-mono">
-                  {item.key}={item.value}
+                  {formatAxisLabel(item.key)}={item.value}
                 </span>
               </React.Fragment>
             ))}
@@ -187,7 +195,9 @@ export const AblationTable: React.FC<AblationTableProps> = ({
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-[var(--pb-border)] text-[12px] font-semibold text-[var(--pb-text-muted)] bg-[var(--pb-surface-2)]">
-                <th className="py-3 px-3.5 font-mono">{effectiveRowAxis}</th>
+                <th className="py-3 px-3.5 font-mono">
+                  {formatAxisLabel(effectiveRowAxis, { withPrefix: true })}
+                </th>
                 <th className="py-3 px-3.5 text-right">{t.analytics.thPass}</th>
                 {hasRepeats && <th className="py-3 px-3.5 text-right">Pass@{repeatK}</th>}
                 <th className="py-3 px-3.5 text-right">{t.analytics.thCost}</th>
@@ -325,7 +335,8 @@ export const AblationTable: React.FC<AblationTableProps> = ({
             <thead>
               <tr className="border-b border-[var(--pb-border)] text-[12px] font-semibold text-[var(--pb-text-muted)] bg-[var(--pb-surface-2)]">
                 <th className="py-3 px-3.5 font-mono">
-                  {effectiveRowAxis} \ {effectiveColAxis}
+                  {formatAxisLabel(effectiveRowAxis, { withPrefix: true })} \{' '}
+                  {formatAxisLabel(effectiveColAxis, { withPrefix: true })}
                 </th>
                 {colKeys.map((ck) => (
                   <th key={ck} className="py-3 px-3.5 font-mono">

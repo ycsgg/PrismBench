@@ -51,6 +51,40 @@ export interface ModelPricing {
   cache_write_1h?: number;
 }
 
+export type AssetKind = DockKind | 'harness_preset';
+
+export interface HarnessPresetAsset extends Omit<AssetEnvelope, 'kind'> {
+  kind: 'harness_preset';
+}
+
+export interface HarnessParamOption {
+  value: string;
+  label?: string;
+}
+
+export interface HarnessParamSpec {
+  label?: string;
+  description?: string;
+  type: 'int' | 'string' | 'enum' | 'bool';
+  default?: string | number | boolean;
+  min?: number;
+  max?: number;
+  options?: HarnessParamOption[];
+  omit_when_zero?: boolean;
+  omit_when_empty?: boolean;
+  omit_when_default?: boolean;
+}
+
+export interface HarnessPresetDef {
+  id: string;
+  name: string;
+  description?: string;
+  params: Record<string, unknown>;
+}
+
+export type HarnessParamValue = string | number | boolean;
+export type HarnessParamsSweep = Record<string, Record<string, HarnessParamValue[]>>;
+
 export interface HarnessModelSlot {
   slot: string;
   label: string;
@@ -142,6 +176,7 @@ export interface ExperimentConfig {
   preemption?: PreemptionConfig;
   model_mode?: 'uniform' | 'by_slot';
   model_slots?: Record<string, string[]>;
+  harness_params?: HarnessParamsSweep;
   net_modules?: NetModulesConfig;
   sweep: Record<ExclusiveDockKind, string[]>;
   compose: Record<ComposableDockKind, ComposableDockConfig>;
@@ -155,6 +190,12 @@ export interface SlotFactorInfo {
   inheritsPrimary: boolean;
 }
 
+export interface HarnessFactorBreakdown {
+  harnessId: string;
+  paramFactor: number;
+  configuredParamCount: number;
+}
+
 export interface FormulaFactor {
   kind: DockKind;
   isComposable: boolean;
@@ -165,16 +206,18 @@ export interface FormulaFactor {
   ablateCount: number;
   variantCount: number;
   slotFactors?: SlotFactorInfo[];
+  harnessBreakdown?: HarnessFactorBreakdown[];
 }
 
 export interface CompiledTrial {
   trial_id: string;
   group_key: string;
   repeat_index: number;
-  axes: Record<DockKind, string>;
+  axes: Record<string, string>;
   mounted: Record<ComposableDockKind, string[]>;
   model_slots?: Record<string, string>;
   model_slot_digests?: Record<string, string>;
+  harness_params?: Record<string, HarnessParamValue>;
   resolved_digests: Record<DockKind, string>;
   budget: BudgetConfig;
 }
@@ -238,6 +281,7 @@ export interface Trial {
   axes: Record<string, string>;
   mounted?: Record<string, string[]>;
   model_slots?: Record<string, string>;
+  harness_params?: Record<string, HarnessParamValue>;
   resolved_digests?: Record<string, string>;
   budget?: Partial<BudgetConfig>;
   reward?: Reward | null;
@@ -412,6 +456,7 @@ export interface ArenaNextResponse {
   session_token?: string;
   candidates: ArenaCandidate[];
   remaining_pairs?: number;
+  total_comparisons?: number;
   message?: string;
 }
 

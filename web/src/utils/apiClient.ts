@@ -14,6 +14,11 @@ import type {
   DisplayTrialStatus,
   DockKind,
   HarnessModelSlot,
+  HarnessParamOption,
+  HarnessParamSpec,
+  HarnessParamValue,
+  HarnessPresetAsset,
+  HarnessPresetDef,
   Job,
   JudgeRun,
   ModelAssetPayload,
@@ -125,6 +130,7 @@ export interface RemoteCompileTrialLock {
   axes: Record<string, string>;
   mounted?: Record<string, string[]>;
   model_slots?: Record<string, string>;
+  harness_params?: Record<string, HarnessParamValue>;
   resolved_digests: Record<string, string>;
   budget: Record<string, unknown>;
 }
@@ -164,9 +170,14 @@ export async function compileExperimentRemote(
   });
 }
 
-export async function fetchAllAssets(): Promise<Record<DockKind, AssetEnvelope[]>> {
-  const data = await apiJson<{ items?: AssetEnvelope[] }>('/api/v1/assets');
-  const grouped: Record<DockKind, AssetEnvelope[]> = {
+export interface WorkspaceAssetsBundle {
+  catalog: Record<DockKind, AssetEnvelope[]>;
+  harnessPresets: HarnessPresetAsset[];
+}
+
+export async function fetchAllAssetsBundle(): Promise<WorkspaceAssetsBundle> {
+  const data = await apiJson<{ items?: Array<AssetEnvelope | HarnessPresetAsset> }>('/api/v1/assets');
+  const catalog: Record<DockKind, AssetEnvelope[]> = {
     model: [],
     harness: [],
     prompt: [],
@@ -176,12 +187,54 @@ export async function fetchAllAssets(): Promise<Record<DockKind, AssetEnvelope[]
     net_profile: [],
     benchmark: [],
   };
+  const harnessPresets: HarnessPresetAsset[] = [];
   for (const item of data.items ?? []) {
-    if (DOCK_ORDER.includes(item.kind)) {
-      grouped[item.kind].push(item);
+    if (item.kind === 'harness_preset') {
+      harnessPresets.push(item as HarnessPresetAsset);
+    } else if (DOCK_ORDER.includes(item.kind)) {
+      catalog[item.kind].push(item as AssetEnvelope);
     }
   }
-  return grouped;
+  return { catalog, harnessPresets };
+}
+
+export async function fetchAllAssets(): Promise<Record<DockKind, AssetEnvelope[]>> {
+  const { catalog } = await fetchAllAssetsBundle();
+  return catalog;
+}
+
+export async function fetchHarnessPresets(): Promise<HarnessPresetAsset[]> {
+  const data = await apiJson<{ items?: HarnessPresetAsset[] }>(
+    '/api/v1/assets?kind=harness_preset'
+  );
+  return (data.items ?? []).filter((item) => item.kind === 'harness_preset');
+}
+
+export interface SaveHarnessPresetPayload {
+  id?: string;
+  name: string;
+  description?: string;
+  harness: string;
+  params: Record<string, unknown>;
+}
+
+export async function saveHarnessPreset(
+  payload: SaveHarnessPresetPayload
+): Promise<HarnessPresetAsset> {
+  return apiJson<HarnessPresetAsset>('/api/v1/harness-presets', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteHarnessPreset(id: string): Promise<{ deleted: string }> {
+  return apiJson<{ deleted: string }>(
+    `/api/v1/harness-presets/${encodeURIComponent(id)}`,
+    {
+      method: 'DELETE',
+    }
+  );
 }
 
 export async function fetchJobs(): Promise<Job[]> {
@@ -349,6 +402,8 @@ export async function getArenaNext(
     candidates,
     remaining_pairs:
       typeof raw.remaining_pairs === 'number' ? raw.remaining_pairs : undefined,
+    total_comparisons:
+      typeof raw.total_comparisons === 'number' ? raw.total_comparisons : undefined,
     message: asString(raw.message) || undefined,
   };
 }
@@ -812,6 +867,7 @@ export async function openJobInPrismTraj(
 }
 
 export interface JobEventHandlers {
+  onOpen?: () => void;
   onJobUpdated?: (job: Job) => void;
   onTrialUpdated?: (trial: Trial) => void;
   onTraceEvent?: (ev: TraceEvent) => void;
@@ -820,6 +876,10 @@ export interface JobEventHandlers {
 
 export function subscribeJobEvents(jobId: string, handlers: JobEventHandlers): () => void {
   const es = new EventSource(`/api/v1/jobs/${encodeURIComponent(jobId)}/events`);
+
+  es.onopen = () => {
+    handlers.onOpen?.();
+  };
 
   es.addEventListener('job.updated', (e) => {
     try {
@@ -956,6 +1016,173 @@ export function getModelSlotsFromHarness(asset: AssetEnvelope): HarnessModelSlot
   return out;
 }
 
+export function getHarnessParamSpecs(
+  asset?: AssetEnvelope | null
+): Record<string, HarnessParamSpec> {
+  if (!asset || !asset.spec) return {};
+  const spec = asRecord(asset.spec);
+  const rawParams = asRecord(spec.params);
+  const out: Record<string, HarnessParamSpec> = {};
+
+  for (const [paramKey, rawVal] of Object.entries(rawParams)) {
+    const obj = asRecord(rawVal);
+    const rawType = asString(obj.type).toLowerCase();
+    if (rawType !== 'int' && rawType !== 'string' && rawType !== 'enum' && rawType !== 'bool') {
+      continue;
+    }
+
+    let options: HarnessParamOption[] | undefined;
+    if (Array.isArray(obj.options)) {
+      options = obj.options
+        .map((item): HarnessParamOption | null => {
+          if (typeof item === 'string') return { value: item };
+          const rec = asRecord(item);
+          const val =
+            typeof rec.value === 'string'
+              ? rec.value
+              : typeof rec.value === 'number' || typeof rec.value === 'boolean'
+                ? String(rec.value)
+                : '';
+          if (!val) return null;
+          const lbl = asString(rec.label);
+          return lbl ? { value: val, label: lbl } : { value: val };
+        })
+        .filter((x): x is HarnessParamOption => x !== null);
+    }
+
+    let defaultVal: string | number | boolean | undefined;
+    if (
+      typeof obj.default === 'string' ||
+      typeof obj.default === 'number' ||
+      typeof obj.default === 'boolean'
+    ) {
+      defaultVal = obj.default;
+    }
+
+    out[paramKey] = {
+      type: rawType,
+      ...(asString(obj.label) ? { label: asString(obj.label) } : {}),
+      ...(asString(obj.description) ? { description: asString(obj.description) } : {}),
+      ...(defaultVal !== undefined ? { default: defaultVal } : {}),
+      ...(typeof obj.min === 'number' && !Number.isNaN(obj.min) ? { min: obj.min } : {}),
+      ...(typeof obj.max === 'number' && !Number.isNaN(obj.max) ? { max: obj.max } : {}),
+      ...(options && options.length > 0 ? { options } : {}),
+      ...(typeof obj.omit_when_zero === 'boolean' ? { omit_when_zero: obj.omit_when_zero } : {}),
+      ...(typeof obj.omit_when_empty === 'boolean'
+        ? { omit_when_empty: obj.omit_when_empty }
+        : {}),
+      ...(typeof obj.omit_when_default === 'boolean'
+        ? { omit_when_default: obj.omit_when_default }
+        : {}),
+    };
+  }
+
+  return out;
+}
+
+export function getHarnessBuiltInPresets(asset?: AssetEnvelope | null): HarnessPresetDef[] {
+  if (!asset || !asset.spec) return [];
+  const spec = asRecord(asset.spec);
+  const rawPresets = spec.presets;
+  const out: HarnessPresetDef[] = [];
+
+  if (Array.isArray(rawPresets)) {
+    for (const entry of rawPresets) {
+      const obj = asRecord(entry);
+      const id = asString(obj.id).trim();
+      const name = asString(obj.name).trim() || id;
+      if (!id && !name) continue;
+      out.push({
+        id: id || name,
+        name,
+        ...(asString(obj.description) ? { description: asString(obj.description) } : {}),
+        params: asRecord(obj.params),
+      });
+    }
+  } else if (rawPresets && typeof rawPresets === 'object') {
+    for (const [idKey, entry] of Object.entries(asRecord(rawPresets))) {
+      const obj = asRecord(entry);
+      const name = asString(obj.name).trim() || idKey;
+      out.push({
+        id: asString(obj.id).trim() || idKey,
+        name,
+        ...(asString(obj.description) ? { description: asString(obj.description) } : {}),
+        params: asRecord(obj.params),
+      });
+    }
+  }
+
+  return out;
+}
+
+export function getHarnessPresetSpec(presetAsset: HarnessPresetAsset): {
+  harness: string;
+  params: Record<string, unknown>;
+} {
+  const spec = asRecord(presetAsset.spec);
+  return {
+    harness: asString(spec.harness).trim(),
+    params: asRecord(spec.params),
+  };
+}
+
+export function coerceHarnessParamValue(
+  raw: unknown,
+  spec?: HarnessParamSpec
+): HarnessParamValue | null {
+  if (raw === null || raw === undefined) return null;
+  if (!spec) {
+    if (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') {
+      return raw;
+    }
+    return String(raw);
+  }
+  switch (spec.type) {
+    case 'bool': {
+      if (typeof raw === 'boolean') return raw;
+      if (typeof raw === 'string') {
+        const low = raw.trim().toLowerCase();
+        if (low === 'true' || low === '1') return true;
+        if (low === 'false' || low === '0') return false;
+      }
+      if (typeof raw === 'number') return raw !== 0;
+      return null;
+    }
+    case 'int': {
+      const num = typeof raw === 'number' ? raw : Number(String(raw).trim());
+      if (!Number.isFinite(num) || !Number.isInteger(num)) return null;
+      return num;
+    }
+    case 'enum':
+    case 'string': {
+      const str = String(raw);
+      return str;
+    }
+  }
+}
+
+export function normalizePresetParams(
+  rawParams: Record<string, unknown>,
+  paramSpecs: Record<string, HarnessParamSpec>
+): Record<string, HarnessParamValue[]> {
+  const out: Record<string, HarnessParamValue[]> = {};
+  for (const [paramKey, rawVal] of Object.entries(rawParams)) {
+    const spec = paramSpecs[paramKey];
+    const list = Array.isArray(rawVal) ? rawVal : [rawVal];
+    const coerced: HarnessParamValue[] = [];
+    for (const item of list) {
+      const val = coerceHarnessParamValue(item, spec);
+      if (val !== null && !coerced.some((existing) => existing === val)) {
+        coerced.push(val);
+      }
+    }
+    if (coerced.length > 0) {
+      out[paramKey] = coerced;
+    }
+  }
+  return out;
+}
+
 export function getNetProfileMode(asset: AssetEnvelope): NetMode {
   const mode = asString(asRecord(asset.spec).mode, 'offline');
   if (mode === 'filtered_egress' || mode === 'full' || mode === 'offline') return mode;
@@ -1001,6 +1228,20 @@ export function getDefaultNetModulesConfig(asset?: AssetEnvelope): NetModulesCon
   };
 }
 
+export function isDirectLLMHarness(asset?: AssetEnvelope | null): boolean {
+  if (!asset || !asset.spec) return false;
+  return asString(asRecord(asset.spec).execution_mode).toLowerCase() === 'direct_llm';
+}
+
+export function benchmarkSupportsNoHarness(asset?: AssetEnvelope | null): boolean {
+  if (!asset || !asset.spec) return false;
+  const spec = asRecord(asset.spec);
+  if (spec.supports_no_harness === true) return true;
+  const prismToml = asRecord(spec.prism_toml);
+  const rt = asRecord(prismToml.runtime);
+  return rt.supports_no_harness === true;
+}
+
 export function getTrialDisplayStatus(trial: Trial): DisplayTrialStatus {
   if (trial.status === 'pending') return 'pending';
   if (trial.status === 'running') return 'running';
@@ -1009,11 +1250,7 @@ export function getTrialDisplayStatus(trial: Trial): DisplayTrialStatus {
   if (trial.status === 'cancelled' || trial.status === 'canceled') return 'cancelled';
   if (trial.status === 'failed') return 'error';
   if (trial.status === 'completed') {
-    if (
-      !trial.reward ||
-      trial.reward.status === 'pending_evaluation' ||
-      (trial.reward.extra?.subjective === true && !trial.reward.passed)
-    ) {
+    if (!trial.reward || trial.reward.status === 'pending_evaluation') {
       return 'pending_evaluation';
     }
     if (trial.reward.passed) return 'passed';

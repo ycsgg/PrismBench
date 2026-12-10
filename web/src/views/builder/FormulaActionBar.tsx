@@ -8,6 +8,7 @@ import { useI18n } from '../../i18n';
 export interface FormulaActionBarProps {
   config: ExperimentConfig;
   lock: ManifestLock;
+  compileError?: string | null;
   submitting: boolean;
   submitError: string | null;
   onSelectDock: (dock: DockKind) => void;
@@ -17,6 +18,7 @@ export interface FormulaActionBarProps {
 export const FormulaActionBar: React.FC<FormulaActionBarProps> = ({
   config,
   lock,
+  compileError,
   submitting,
   submitError,
   onSelectDock,
@@ -33,6 +35,16 @@ export const FormulaActionBar: React.FC<FormulaActionBarProps> = ({
         .map((sf) => (sf.inheritsPrimary ? `${sf.label}(=)` : `${sf.label}(${sf.factor})`))
         .join(' × ');
       return `${name} [${inner}]`;
+    }
+    if (f.kind === 'harness' && f.harnessBreakdown && f.harnessBreakdown.length > 0) {
+      const hasAnySweep = f.harnessBreakdown.some((b) => b.paramFactor > 1);
+      if (hasAnySweep) {
+        if (f.harnessBreakdown.length === 1) {
+          return `${name} (1×${f.factor})`;
+        }
+        const sumExpr = f.harnessBreakdown.map((b) => b.paramFactor).join('+');
+        return `${name} (${sumExpr}=${f.factor})`;
+      }
     }
     if (!f.isComposable) {
       return `${name} (${f.factor})`;
@@ -124,7 +136,7 @@ export const FormulaActionBar: React.FC<FormulaActionBarProps> = ({
           </div>
 
           <button
-            disabled={lock.trial_count === 0 || submitting}
+            disabled={lock.trial_count === 0 || Boolean(compileError) || submitting}
             onClick={onLaunch}
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white text-[13px] font-semibold transition cursor-pointer"
           >
@@ -134,10 +146,10 @@ export const FormulaActionBar: React.FC<FormulaActionBarProps> = ({
         </div>
       </div>
 
-      {submitError && (
+      {(submitError || compileError) && (
         <div className="rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 px-3.5 py-2.5 text-[12.5px] text-rose-700 dark:text-rose-300 flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 shrink-0" />
-          <span>{submitError}</span>
+          <span>{submitError || compileError}</span>
         </div>
       )}
     </div>

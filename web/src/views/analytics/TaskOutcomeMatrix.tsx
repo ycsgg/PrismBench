@@ -1,7 +1,10 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
+import { BarChart3, Table2 } from 'lucide-react';
 import type { Job, Trial } from '../../types/prism';
 import { formatNativeCost, getTrialDisplayStatus } from '../../utils/apiClient';
+import { formatAxisLabel, isHarnessParamAxis } from '../../utils/trialFormat';
 import { useI18n } from '../../i18n';
+import { AnalysisChartPanel } from './AnalysisChartPanel';
 
 export interface TaskOutcomeMatrixProps {
   job: Job;
@@ -17,6 +20,7 @@ export const TaskOutcomeMatrix: React.FC<TaskOutcomeMatrixProps> = ({
   onInspectTrialTrace,
 }) => {
   const { t } = useI18n();
+  const [viewMode, setViewMode] = useState<'table' | 'chart'>('table');
 
   const heatmapTasks = useMemo(
     () => Array.from(new Set(trials.map((tr) => tr.axes?.benchmark || '—'))),
@@ -30,7 +34,10 @@ export const TaskOutcomeMatrix: React.FC<TaskOutcomeMatrixProps> = ({
 
   const conditionLabel = (tr: Trial) => {
     if (varyingNonBenchAxes.length === 0) return t.analytics.baselineConfigLabel;
-    return varyingNonBenchAxes.map((ax) => `${ax}=${tr.axes?.[ax] || '—'}`).join(' · ');
+    const parts = varyingNonBenchAxes
+      .filter((ax) => !(isHarnessParamAxis(ax) && !tr.axes?.[ax]))
+      .map((ax) => `${formatAxisLabel(ax)}=${tr.axes?.[ax] || '—'}`);
+    return parts.length > 0 ? parts.join(' · ') : t.analytics.baselineConfigLabel;
   };
 
   const heatmapConditions = useMemo(
@@ -40,11 +47,54 @@ export const TaskOutcomeMatrix: React.FC<TaskOutcomeMatrixProps> = ({
 
   return (
     <div className="surface-card rounded-xl p-5 space-y-4">
-      <div>
-        <h2 className="text-[15.5px] font-bold">{t.analytics.heatmapTitle}</h2>
-        <p className="text-[13px] text-[var(--pb-text-muted)] mt-0.5">{t.analytics.heatmapDesc}</p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-[15.5px] font-bold">{t.analytics.heatmapTitle}</h2>
+          <p className="text-[13px] text-[var(--pb-text-muted)] mt-0.5">
+            {viewMode === 'table' ? t.analytics.heatmapDesc : t.analytics.chartModeDesc}
+          </p>
+        </div>
+
+        {/* Top-Right Table | Chart Mode Segmented Toggle */}
+        <div
+          role="tablist"
+          aria-label={t.analytics.heatmapTitle}
+          className="inline-flex items-center p-0.5 rounded-lg bg-[var(--pb-surface-2)] border border-[var(--pb-border)] shrink-0"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'table'}
+            onClick={() => setViewMode('table')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12.5px] font-semibold transition cursor-pointer ${
+              viewMode === 'table'
+                ? 'bg-blue-600 text-white shadow-xs'
+                : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+            }`}
+          >
+            <Table2 className="w-3.5 h-3.5" />
+            <span>{t.analytics.viewModeTable}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'chart'}
+            onClick={() => setViewMode('chart')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12.5px] font-semibold transition cursor-pointer ${
+              viewMode === 'chart'
+                ? 'bg-blue-600 text-white shadow-xs'
+                : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+            }`}
+          >
+            <BarChart3 className="w-3.5 h-3.5" />
+            <span>{t.analytics.viewModeChart}</span>
+          </button>
+        </div>
       </div>
 
+      {viewMode === 'chart' ? (
+        <AnalysisChartPanel job={job} trials={trials} />
+      ) : (
       <div className="overflow-x-auto">
         <table className="w-full text-left border-collapse">
           <thead>
@@ -112,6 +162,7 @@ export const TaskOutcomeMatrix: React.FC<TaskOutcomeMatrixProps> = ({
           </tbody>
         </table>
       </div>
+      )}
     </div>
   );
 };

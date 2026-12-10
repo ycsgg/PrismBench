@@ -11,6 +11,7 @@ import {
   getTrialDisplayStatus,
   type OpenPrismTrajPayload,
 } from '../utils/apiClient';
+import { formatAxisLabel } from '../utils/trialFormat';
 import { useI18n } from '../i18n';
 import { JobHeaderBar, type MonitorSubTab } from './monitor/JobHeaderBar';
 import { TrialsTable } from './monitor/TrialsTable';
@@ -80,6 +81,14 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   const [traceTrialId, setTraceTrialId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [modelLeases, setModelLeases] = useState<ModelLeaseStatus[]>([]);
+
+  useEffect(() => {
+    setDrawerTrialId(null);
+    setTraceTrialId(null);
+    setConfirmDeleteJob(false);
+    setStatusFilter('all');
+    setSearchText('');
+  }, [selectedJobId]);
 
   const job = jobs.find((j) => j.id === selectedJobId) ?? jobs[0] ?? null;
   const anyJobRunning = useMemo(
@@ -197,7 +206,9 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
       if (statusFilter !== 'all' && disp !== statusFilter) return false;
       if (searchText.trim()) {
         const q = searchText.toLowerCase();
-        const axesText = Object.values(tr.axes ?? {}).join(' ');
+        const axesText = Object.entries(tr.axes ?? {})
+          .map(([k, v]) => `${k} ${formatAxisLabel(k)}=${v} ${v}`)
+          .join(' ');
         const hay = `${tr.id} ${tr.group_key} ${axesText} ${tr.error ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }

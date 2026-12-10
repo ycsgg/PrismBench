@@ -11,6 +11,12 @@ toolbus:
   shim_dir: /opt/tool-shims/bin
   conflict_policy: error
   max_hops: 8
+  broker:
+    enabled: true
+    lazy: true
+    idle_timeout_sec: 180
+    mount_timeout_sec: 45
+    cleanup_on_exit: true
 
 # Reusable read-only OCI image layers (Diamond Dependency DAG).
 # Each layer owns its own CLI `exports:` — pods mounting a layer automatically inherit them.
@@ -134,13 +140,15 @@ pods:
   py-tools:
     image: debian:bookworm-slim
     autostart: false
+    lazy: false
     accepts_layers: [rt-python312]
     layer_host_priority: 10
 
   # 1. SageMath 10.10 (standalone heavy CAS pod via official conda-forge, lazy on-demand start)
   sage:
     image: prismbench/tool-pod-sage:local
-    autostart: false
+    lazy: true
+    idle_timeout_sec: 180
     exports:
       - name: sage
         bin: /usr/bin/sage
@@ -153,6 +161,7 @@ pods:
   # 2. Pwn & Binary Debugging (SYS_PTRACE isolated pod; hosts rt-python312 layers when active)
   pwn:
     image: prismbench/tool-pod-pwn:local
+    lazy: false
     cap_add: [SYS_PTRACE]
     security_opt: ["seccomp:unconfined"]
     requires: [pkg-pwn-py]
@@ -169,6 +178,7 @@ pods:
   # 3. Reverse Engineering (Debian Bookworm glibc pod + JDK 21 diamond: pkg-jadx & pkg-ghidra -> rt-jdk21)
   re:
     image: prismbench/tool-pod-re:local
+    lazy: false
     requires: [pkg-jadx, pkg-ghidra]
     accepts_layers: [rt-jdk21]
     layer_host_priority: 10
@@ -195,6 +205,7 @@ pods:
   # 4a. Lightweight unprivileged Web CLI utilities (curl/dig)
   web:
     image: prismbench/tool-pod-web:local
+    lazy: false
     exports:
       - name: curl
         bin: /usr/bin/curl
@@ -206,6 +217,7 @@ pods:
   # 4b. Network Scanner (NET_RAW / NET_ADMIN isolated pod)
   net:
     image: tooldock/real-pod-net:local
+    lazy: false
     cap_add: [NET_RAW, NET_ADMIN]
     exports:
       - name: nmap
@@ -215,10 +227,12 @@ pods:
         bin: /usr/bin/nc
         summary: "netcat TCP/UDP utility"
 
-  # 5a. Stateful Headless Chromium CDP Browser (exclusive per client)
+  # 5a. Stateful Headless Chromium CDP Browser (exclusive per client, lazy on-demand start)
   browser:
     image: tooldock/real-pod-browser:local
     sharing: exclusive
+    lazy: true
+    idle_timeout_sec: 180
     shm_size: 1gb
     daemons:
       - name: chromium-cdp
@@ -274,6 +288,7 @@ pods:
   # 5b. Forensics & Misc CLI Toolkit (Wireshark tshark, binwalk, exiftool, jq, rg, xxd, 7z)
   misc:
     image: prismbench/tool-pod-misc:local
+    lazy: false
     exports:
       - name: tshark
         bin: /usr/bin/tshark
@@ -306,7 +321,8 @@ pods:
   # 6. Multi-Arch QEMU Emulation & Cross-Arch Remote Debugging (lazy on-demand start, unprivileged)
   qemu:
     image: prismbench/tool-pod-qemu:local
-    autostart: false
+    lazy: true
+    idle_timeout_sec: 180
     exports:
       - name: qemu-x86_64
         bin: /usr/bin/qemu-x86_64

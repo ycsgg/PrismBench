@@ -32,24 +32,27 @@ const (
 var validAssetIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 
 var kindToAdapterFolder = map[string]string{
-	domain.AssetKindModel:      "models",
-	domain.AssetKindHarness:    "harnesses",
-	domain.AssetKindPrompt:     "prompts",
-	domain.AssetKindContext:    "contexts",
-	domain.AssetKindToolset:    "toolsets",
-	domain.AssetKindMCP:        "mcp",
-	domain.AssetKindNetProfile: "net-profiles",
+	domain.AssetKindModel:         "models",
+	domain.AssetKindHarness:       "harnesses",
+	domain.AssetKindHarnessPreset: "harness-presets",
+	domain.AssetKindPrompt:        "prompts",
+	domain.AssetKindContext:       "contexts",
+	domain.AssetKindToolset:       "toolsets",
+	domain.AssetKindMCP:           "mcp",
+	domain.AssetKindNetProfile:    "net-profiles",
 }
 
 var adapterFolderToKind = map[string]string{
-	"models":       domain.AssetKindModel,
-	"harnesses":    domain.AssetKindHarness,
-	"prompts":      domain.AssetKindPrompt,
-	"contexts":     domain.AssetKindContext,
-	"toolsets":     domain.AssetKindToolset,
-	"mcp":          domain.AssetKindMCP,
-	"net-profiles": domain.AssetKindNetProfile,
-	"net_profiles": domain.AssetKindNetProfile,
+	"models":          domain.AssetKindModel,
+	"harnesses":       domain.AssetKindHarness,
+	"harness-presets": domain.AssetKindHarnessPreset,
+	"harness_presets": domain.AssetKindHarnessPreset,
+	"prompts":         domain.AssetKindPrompt,
+	"contexts":        domain.AssetKindContext,
+	"toolsets":        domain.AssetKindToolset,
+	"mcp":             domain.AssetKindMCP,
+	"net-profiles":    domain.AssetKindNetProfile,
+	"net_profiles":    domain.AssetKindNetProfile,
 }
 
 type declarativeAssetYAML struct {

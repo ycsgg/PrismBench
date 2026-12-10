@@ -312,7 +312,7 @@ describe('compiler lightweight offline fallback & server lock merge', () => {
     // model(1) * harness(1) * prompt(1) * context(1) * toolset(2^1=2) * mcp(2 variants) * net(1) * bench(2) * repeats(2) = 16
     expect(lock.cartesian_total).toBe(16);
     expect(lock.trial_count).toBe(16);
-    expect(lock.trials).toEqual([]);
+    expect(lock.trials).toHaveLength(16);
     expect(lock.currency).toBe('CNY');
     expect(inferExperimentCurrency(cfg, catalog)).toBe('CNY');
     // 16 * 2.5 = 40, capped by job_budget.total_max_cost = 25
@@ -368,5 +368,250 @@ describe('compiler lightweight offline fallback & server lock merge', () => {
     expect(merged.trials).toHaveLength(1);
     expect(merged.trials[0].trial_id).toBe('tr_001');
     expect(merged.warnings).toEqual(['server warning']);
+  });
+
+  it('omits toolset/mcp/net_profile for pure no-harness YAML and warns on unsupported benchmarks', () => {
+    const catalog = makeCatalog();
+    catalog.harness.push({
+      id: 'no-harness',
+      kind: 'harness',
+      name: 'No Harness (Direct LLM)',
+      sha256: 'sha256:no-harness',
+      spec: { execution_mode: 'direct_llm' },
+    });
+    catalog.benchmark.push({
+      id: 'creative-story',
+      kind: 'benchmark',
+      name: 'Creative Story',
+      sha256: 'sha256:story',
+      spec: { supports_no_harness: true },
+    });
+
+    const cfg = makeBaseConfig();
+    cfg.repeats = 1;
+    cfg.sweep.harness = ['no-harness'];
+    cfg.sweep.net_profile = [];
+    cfg.sweep.benchmark = ['creative-story'];
+
+    const yamlText = serializeExperimentYaml(cfg, catalog);
+    const parsed = yaml.load(yamlText) as Record<string, any>;
+    expect(parsed.sweep.harness).toEqual(['no-harness']);
+    expect(parsed.sweep.net_profile).toBeUndefined();
+    expect(parsed.compose?.toolset).toBeUndefined();
+    expect(parsed.compose?.mcp).toBeUndefined();
+    expect(parsed.compose?.prompt).toBeDefined();
+
+    const okLock = compileExperimentMatrix(cfg, catalog);
+    expect(okLock.trial_count).toBe(1);
+    expect(okLock.warnings.some((w) => w.includes('supports_no_harness'))).toBe(false);
+
+    // Unsupported benchmark triggers explicit warning
+    cfg.sweep.benchmark = ['task-1'];
+    const badLock = compileExperimentMatrix(cfg, catalog);
+    expect(badLock.warnings.some((w) => w.includes('supports_no_harness'))).toBe(true);
+  });
+});
+
+describe('harness_params scoped ablation expansion & YAML serialization', () => {
+  function makeMinimalConfig(): ExperimentConfig {
+    return {
+      version: '0.2',
+      name: 'harness-params-test',
+      description: '',
+      repeats: 1,
+      concurrency: 2,
+      budget: {
+        max_turns: 20,
+        max_tokens: 100_000,
+        max_cost: 1.0,
+        wall_timeout_sec: 300,
+        token_accounting: 'billable',
+      },
+      job_budget: { total_max_tokens: 0, total_max_cost: 0 },
+      model_mode: 'uniform',
+      sweep: {
+        model: ['claude-sonnet'],
+        harness: ['claude-code'],
+        net_profile: ['net-offline'],
+        benchmark: ['task-1'],
+      },
+      compose: {
+        toolset: { mode: 'mount_ablate', mount: [], ablate: [], variants: [] },
+        mcp: { mode: 'mount_ablate', mount: [], ablate: [], variants: [] },
+        context: { mode: 'mount_ablate', mount: [], ablate: [], variants: [] },
+        prompt: { mode: 'mount_ablate', mount: [], ablate: [], variants: [] },
+      },
+      exclude: [],
+    };
+  }
+
+  it('omits harness_params from YAML and trials when empty or targeting unselected harness', () => {
+    const catalog = makeCatalog();
+    const cfg = makeMinimalConfig();
+    cfg.harness_params = {
+      'claude-code': { auto_compact_window: [] },
+      'unselected-harness': { effort: ['high'] },
+    };
+
+    const parsed = yaml.load(serializeExperimentYaml(cfg, catalog)) as Record<string, unknown>;
+    expect(parsed.harness_params).toBeUndefined();
+
+    const lock = compileExperimentMatrix(cfg, catalog);
+    expect(lock.trial_count).toBe(1);
+    expect(lock.trials).toHaveLength(1);
+    expect(lock.trials[0].axes.harness).toBe('claude-code');
+    expect(lock.trials[0].harness_params).toBeUndefined();
+    expect(Object.keys(lock.trials[0].axes).some((k) => k.startsWith('harness_param.'))).toBe(
+      false
+    );
+    const harnessFactor = lock.formula_factors.find((f) => f.kind === 'harness');
+    expect(harnessFactor?.factor).toBe(1);
+    expect(harnessFactor?.harnessBreakdown).toBeUndefined();
+  });
+
+  it('expands all 4 parameter types (int | string | enum | bool) with typed harness_params and string axes', () => {
+    const catalog = makeCatalog();
+    const cfg = makeMinimalConfig();
+    cfg.harness_params = {
+      'claude-code': {
+        auto_compact_window: [100000, 150000], // int (2)
+        disable_auto_memory: [true, false], // bool (2)
+        reasoning_effort: ['medium', 'high'], // enum (2)
+        custom_flag: ['alpha'], // string (1)
+      },
+    };
+
+    const parsed = yaml.load(serializeExperimentYaml(cfg, catalog)) as Record<string, unknown>;
+    expect(parsed.harness_params).toEqual({
+      'claude-code': {
+        auto_compact_window: [100000, 150000],
+        disable_auto_memory: [true, false],
+        reasoning_effort: ['medium', 'high'],
+        custom_flag: ['alpha'],
+      },
+    });
+
+    const lock = compileExperimentMatrix(cfg, catalog);
+    // 2 * 2 * 2 * 1 = 8 trials
+    expect(lock.cartesian_total).toBe(8);
+    expect(lock.trial_count).toBe(8);
+    expect(lock.trials).toHaveLength(8);
+
+    const harnessFactor = lock.formula_factors.find((f) => f.kind === 'harness');
+    expect(harnessFactor?.factor).toBe(8);
+    expect(harnessFactor?.selectedCount).toBe(1);
+
+    for (const tr of lock.trials) {
+      expect(tr.axes.harness).toBe('claude-code');
+      expect(tr.harness_params).toBeDefined();
+      expect(typeof tr.harness_params!.auto_compact_window).toBe('number');
+      expect(typeof tr.harness_params!.disable_auto_memory).toBe('boolean');
+      expect(typeof tr.harness_params!.reasoning_effort).toBe('string');
+      expect(tr.harness_params!.custom_flag).toBe('alpha');
+      expect(tr.axes['harness_param.auto_compact_window']).toBe(
+        String(tr.harness_params!.auto_compact_window)
+      );
+      expect(tr.axes['harness_param.disable_auto_memory']).toBe(
+        String(tr.harness_params!.disable_auto_memory)
+      );
+      expect(tr.axes['harness_param.reasoning_effort']).toBe(
+        String(tr.harness_params!.reasoning_effort)
+      );
+      expect(tr.axes['harness_param.custom_flag']).toBe('alpha');
+    }
+
+    const uniqueGroupKeys = new Set(lock.trials.map((t) => t.group_key));
+    expect(uniqueGroupKeys.size).toBe(8);
+  });
+
+  it('uses scoped per-harness expansion for multi-harness (claude-code 2x2 + codex-cli 1 = 5 trials, NOT 8)', () => {
+    const catalog = makeCatalog();
+    catalog.harness.push({
+      id: 'codex-cli',
+      kind: 'harness',
+      name: 'OpenAI Codex CLI',
+      sha256: 'sha256:harness-codex',
+      spec: {},
+    });
+
+    const cfg = makeMinimalConfig();
+    cfg.sweep.harness = ['claude-code', 'codex-cli'];
+    cfg.harness_params = {
+      'claude-code': {
+        auto_compact_window: [100000, 150000],
+        disable_auto_memory: [true, false],
+      },
+    };
+
+    const lock = compileExperimentMatrix(cfg, catalog);
+    expect(lock.cartesian_total).toBe(5);
+    expect(lock.trial_count).toBe(5);
+    expect(lock.trials).toHaveLength(5);
+
+    const harnessFactor = lock.formula_factors.find((f) => f.kind === 'harness');
+    expect(harnessFactor?.factor).toBe(5);
+    expect(harnessFactor?.selectedCount).toBe(2);
+    expect(harnessFactor?.harnessBreakdown).toEqual([
+      { harnessId: 'claude-code', paramFactor: 4, configuredParamCount: 2 },
+      { harnessId: 'codex-cli', paramFactor: 1, configuredParamCount: 0 },
+    ]);
+
+    const ccTrials = lock.trials.filter((t) => t.axes.harness === 'claude-code');
+    const codexTrials = lock.trials.filter((t) => t.axes.harness === 'codex-cli');
+    expect(ccTrials).toHaveLength(4);
+    expect(codexTrials).toHaveLength(1);
+
+    for (const tr of ccTrials) {
+      expect(tr.harness_params).toBeDefined();
+      expect(tr.axes['harness_param.auto_compact_window']).toBeDefined();
+      expect(tr.axes['harness_param.disable_auto_memory']).toBeDefined();
+    }
+
+    // Sibling harness is NEVER multiplied or polluted with claude-code params
+    expect(codexTrials[0].harness_params).toBeUndefined();
+    expect(
+      Object.keys(codexTrials[0].axes).some((k) => k.startsWith('harness_param.'))
+    ).toBe(false);
+  });
+
+  it('preserves harness_params and harness_param.* axes when merging server compile output', () => {
+    const catalog = makeCatalog();
+    const cfg = makeMinimalConfig();
+    cfg.harness_params = { 'claude-code': { auto_compact_window: [100000] } };
+    const fallback = compileExperimentMatrix(cfg, catalog);
+
+    const remote: RemoteCompileResult = {
+      trial_count: 1,
+      estimated_max_cost_usd: 1.0,
+      manifest: {
+        schema_version: '0.2',
+        lock_digest: 'sha256:hp-digest',
+        compiled_at: '2026-12-10T00:00:00Z',
+        experiment_name: 'harness-params-test',
+        repeats: 1,
+        concurrency: 2,
+        trials: [
+          {
+            trial_id: 'tr_hp_01',
+            group_key: 'g_hp',
+            repeat_index: 1,
+            axes: {
+              model: 'claude-sonnet',
+              harness: 'claude-code',
+              benchmark: 'task-1',
+              'harness_param.auto_compact_window': '100000',
+            },
+            harness_params: { auto_compact_window: 100000 },
+            resolved_digests: { harness: 'sha256:harness-cc' },
+            budget: { max_turns: 20 },
+          },
+        ],
+      },
+    };
+
+    const merged = mergeRemoteCompileIntoLock(remote, fallback);
+    expect(merged.trials).toHaveLength(1);
+    expect(merged.trials[0].harness_params).toEqual({ auto_compact_window: 100000 });
+    expect(merged.trials[0].axes['harness_param.auto_compact_window']).toBe('100000');
   });
 });

@@ -166,3 +166,67 @@ func TestRecoverInterruptedRuns(t *testing.T) {
 		t.Fatalf("expected idempotent 0 recovery on second call, got %+v", rec2)
 	}
 }
+
+func TestRecoverInterruptedRunsPreservesColdPausedJobs(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenSQLite(filepath.Join(t.TempDir(), "durable_pause.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+
+	// 1. Cleanly paused job with cold-swapped paused trial + pending trial + completed trial -> MUST survive restart!
+	coldJob := &domain.Job{ID: "job_cold_paused", Name: "cold-paused", Status: domain.StatusPaused, Mode: "docker", TotalTrials: 3, CreatedAt: now}
+	coldTrials := []domain.Trial{
+		{ID: "tc1", JobID: coldJob.ID, Status: domain.StatusCompleted, Reward: &domain.Reward{Passed: true, Score: 1}},
+		{
+			ID: "tc2", JobID: coldJob.ID, Status: domain.StatusPaused,
+			Runtime: &domain.TrialRuntimeState{PauseCount: 2, ColdSwapCount: 2, SwapMode: "cold_swap"},
+		},
+		{ID: "tc3", JobID: coldJob.ID, Status: domain.StatusPending},
+	}
+	if err := st.CreateJob(ctx, coldJob, coldTrials); err != nil {
+		t.Fatalf("CreateJob cold: %v", err)
+	}
+
+	// 2. Paused job with a hot-frozen trial -> container cannot survive restart -> MUST be recovered as failed!
+	hotJob := &domain.Job{ID: "job_hot_paused", Name: "hot-paused", Status: domain.StatusPaused, Mode: "docker", TotalTrials: 1, CreatedAt: now}
+	hotTrials := []domain.Trial{
+		{
+			ID: "th1", JobID: hotJob.ID, Status: domain.StatusPaused,
+			Runtime: &domain.TrialRuntimeState{PauseCount: 1, SwapMode: "hot_freeze", FrozenMemoryMB: 512},
+		},
+	}
+	if err := st.CreateJob(ctx, hotJob, hotTrials); err != nil {
+		t.Fatalf("CreateJob hot: %v", err)
+	}
+
+	rec, err := st.RecoverInterruptedRuns(ctx)
+	if err != nil {
+		t.Fatalf("RecoverInterruptedRuns: %v", err)
+	}
+	if len(rec.RecoveredJobs) != 1 || rec.RecoveredJobs[0] != hotJob.ID || rec.RecoveredTrials != 1 {
+		t.Fatalf("expected only hot-frozen job recovered, got %+v", rec)
+	}
+
+	gotCold, _ := st.GetJob(ctx, coldJob.ID)
+	if gotCold.Status != domain.StatusPaused {
+		t.Fatalf("expected cold-paused job preserved as paused, got %s", gotCold.Status)
+	}
+	gotTC2, _ := st.GetTrial(ctx, "tc2")
+	gotTC3, _ := st.GetTrial(ctx, "tc3")
+	if gotTC2.Status != domain.StatusPaused || gotTC2.Runtime == nil || gotTC2.Runtime.ColdSwapCount != 2 {
+		t.Fatalf("expected tc2 preserved as paused with ColdSwapCount=2, got %+v", gotTC2)
+	}
+	if gotTC3.Status != domain.StatusPending {
+		t.Fatalf("expected tc3 preserved as pending, got %s", gotTC3.Status)
+	}
+
+	gotHot, _ := st.GetJob(ctx, hotJob.ID)
+	gotTH1, _ := st.GetTrial(ctx, "th1")
+	if gotHot.Status != domain.StatusFailed || gotTH1.Status != domain.StatusFailed {
+		t.Fatalf("expected hot-frozen job/trial recovered as failed, got job=%s trial=%s", gotHot.Status, gotTH1.Status)
+	}
+}

@@ -8,6 +8,7 @@ import {
   type ExcludeRule,
   type ExclusiveDockKind,
   type ExperimentConfig,
+  type HarnessParamValue,
   type NetFilterEngine,
   type NetModulesConfig,
   type NetSwitches,
@@ -19,9 +20,11 @@ import {
   serializeExperimentYaml,
 } from '../../utils/compiler';
 import {
+  benchmarkSupportsNoHarness,
   getDefaultNetModulesConfig,
   getModelRoleMap,
   getNetProfileMode,
+  isDirectLLMHarness,
 } from '../../utils/apiClient';
 import { extractTagCounts, filterAssets } from '../../utils/assetGroups';
 import { useDebouncedCompile } from '../../hooks/useDebouncedCompile';
@@ -42,6 +45,7 @@ export function useExperimentBuilder({
   const [pickerDock, setPickerDock] = useState<DockKind>('model');
   const [pickerSearch, setPickerSearch] = useState('');
   const [pickerTag, setPickerTag] = useState<string | null>(null);
+  const [onlyNoHarnessBenchmarks, setOnlyNoHarnessBenchmarks] = useState(false);
   const [pickerViewModeByDock, setPickerViewModeByDock] = useState<
     Partial<Record<DockKind, 'compact' | 'cards'>>
   >({});
@@ -97,12 +101,20 @@ export function useExperimentBuilder({
     () => catalog.harness.filter((a) => config.sweep.harness.includes(a.id)),
     [catalog.harness, config.sweep.harness]
   );
+  const hasDirectLLMHarness = useMemo(
+    () => selectedHarnesses.some(isDirectLLMHarness),
+    [selectedHarnesses]
+  );
+  const isPureDirectLLM =
+    selectedHarnesses.length > 0 && selectedHarnesses.every(isDirectLLMHarness);
   const selectedBenchmarks = useMemo(
     () => catalog.benchmark.filter((a) => config.sweep.benchmark.includes(a.id)),
     [catalog.benchmark, config.sweep.benchmark]
   );
 
-  const firstFilteredNet = selectedNets.find((n) => getNetProfileMode(n) === 'filtered_egress');
+  const firstFilteredNet = isPureDirectLLM
+    ? undefined
+    : selectedNets.find((n) => getNetProfileMode(n) === 'filtered_egress');
   const hasFilteredEgress = Boolean(firstFilteredNet);
   const effectiveNetModules: NetModulesConfig =
     config.net_modules ?? getDefaultNetModulesConfig(firstFilteredNet);
@@ -112,15 +124,21 @@ export function useExperimentBuilder({
     () => new Set((catalog.benchmark ?? []).map((b) => b.id)),
     [catalog.benchmark]
   );
-  const pickerTagCounts = useMemo(() => extractTagCounts(currentDockAssets), [currentDockAssets]);
-  const filteredPickerAssets = useMemo(
-    () =>
-      filterAssets(currentDockAssets, {
-        query: pickerSearch,
-        activeTag: pickerTag,
-      }),
-    [currentDockAssets, pickerSearch, pickerTag]
+  const noHarnessCompatibleCount = useMemo(
+    () => (catalog.benchmark ?? []).filter(benchmarkSupportsNoHarness).length,
+    [catalog.benchmark]
   );
+  const pickerTagCounts = useMemo(() => extractTagCounts(currentDockAssets), [currentDockAssets]);
+  const filteredPickerAssets = useMemo(() => {
+    const base = filterAssets(currentDockAssets, {
+      query: pickerSearch,
+      activeTag: pickerTag,
+    });
+    if (pickerDock === 'benchmark' && onlyNoHarnessBenchmarks) {
+      return base.filter(benchmarkSupportsNoHarness);
+    }
+    return base;
+  }, [currentDockAssets, pickerSearch, pickerTag, pickerDock, onlyNoHarnessBenchmarks]);
 
   const effectivePickerViewMode: 'compact' | 'cards' =
     pickerViewModeByDock[pickerDock] ??
@@ -423,6 +441,62 @@ export function useExperimentBuilder({
     onChangeConfig({ ...config, exclude: config.exclude.filter((_, i) => i !== idx) });
   };
 
+  // --- Harness Parameters & Presets Mutations ---
+  const setHarnessParamValues = (
+    harnessId: string,
+    paramKey: string,
+    values: HarnessParamValue[]
+  ) => {
+    const nextAll = { ...(config.harness_params ?? {}) };
+    const nextForHarness = { ...(nextAll[harnessId] ?? {}) };
+    if (values.length === 0) {
+      delete nextForHarness[paramKey];
+    } else {
+      nextForHarness[paramKey] = values;
+    }
+    if (Object.keys(nextForHarness).length === 0) {
+      delete nextAll[harnessId];
+    } else {
+      nextAll[harnessId] = nextForHarness;
+    }
+    onChangeConfig({
+      ...config,
+      harness_params: Object.keys(nextAll).length > 0 ? nextAll : undefined,
+    });
+  };
+
+  const applyHarnessPreset = (
+    harnessId: string,
+    params: Record<string, HarnessParamValue[]>
+  ) => {
+    const nextAll = { ...(config.harness_params ?? {}) };
+    const clean: Record<string, HarnessParamValue[]> = {};
+    for (const [k, vals] of Object.entries(params)) {
+      if (Array.isArray(vals) && vals.length > 0) {
+        clean[k] = vals;
+      }
+    }
+    if (Object.keys(clean).length === 0) {
+      delete nextAll[harnessId];
+    } else {
+      nextAll[harnessId] = clean;
+    }
+    onChangeConfig({
+      ...config,
+      harness_params: Object.keys(nextAll).length > 0 ? nextAll : undefined,
+    });
+  };
+
+  const resetHarnessParams = (harnessId: string) => {
+    if (!config.harness_params?.[harnessId]) return;
+    const nextAll = { ...config.harness_params };
+    delete nextAll[harnessId];
+    onChangeConfig({
+      ...config,
+      harness_params: Object.keys(nextAll).length > 0 ? nextAll : undefined,
+    });
+  };
+
   return {
     pickerDock,
     setPickerDock,
@@ -451,6 +525,11 @@ export function useExperimentBuilder({
     selectedModels,
     selectedNets,
     selectedHarnesses,
+    hasDirectLLMHarness,
+    isPureDirectLLM,
+    onlyNoHarnessBenchmarks,
+    setOnlyNoHarnessBenchmarks,
+    noHarnessCompatibleCount,
     selectedBenchmarks,
     hasFilteredEgress,
     effectiveNetModules,
@@ -474,5 +553,8 @@ export function useExperimentBuilder({
     toggleBenchmarkGroup,
     addExcludeRule,
     removeExcludeRule,
+    setHarnessParamValues,
+    applyHarnessPreset,
+    resetHarnessParams,
   };
 }

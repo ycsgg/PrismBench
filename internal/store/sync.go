@@ -23,15 +23,17 @@ type SyncSummary struct {
 // folderKindAliases maps directory names under adapters/ to canonical asset kinds.
 // Unknown directory names are accepted as open kinds (singularized if needed).
 var folderKindAliases = map[string]string{
-	"models":       domain.AssetKindModel,
-	"harnesses":    domain.AssetKindHarness,
-	"prompts":      domain.AssetKindPrompt,
-	"contexts":     domain.AssetKindContext,
-	"toolsets":     domain.AssetKindToolset,
-	"mcp":          domain.AssetKindMCP,
-	"net-profiles": domain.AssetKindNetProfile,
-	"net_profiles": domain.AssetKindNetProfile,
-	"benchmarks":   domain.AssetKindBenchmark,
+	"models":          domain.AssetKindModel,
+	"harnesses":       domain.AssetKindHarness,
+	"harness-presets": domain.AssetKindHarnessPreset,
+	"harness_presets": domain.AssetKindHarnessPreset,
+	"prompts":         domain.AssetKindPrompt,
+	"contexts":        domain.AssetKindContext,
+	"toolsets":        domain.AssetKindToolset,
+	"mcp":             domain.AssetKindMCP,
+	"net-profiles":    domain.AssetKindNetProfile,
+	"net_profiles":    domain.AssetKindNetProfile,
+	"benchmarks":      domain.AssetKindBenchmark,
 }
 
 // SyncWorkspaceAssets scans declarative YAML assets in <workspaceDir>/adapters/
@@ -211,6 +213,16 @@ func loadYAMLAsset(workspaceDir, adaptersDir, filePath string) (*domain.Asset, e
 	}
 	if a.Name == "" {
 		a.Name = a.ID
+	}
+	if a.Kind == domain.AssetKindHarnessPreset && a.Spec != nil {
+		if rawParams, ok := a.Spec["params"].(map[string]any); ok {
+			norm := domain.NormalizeHarnessParamValues(rawParams)
+			normalizedAny := make(map[string]any, len(norm))
+			for k, v := range norm {
+				normalizedAny[k] = v
+			}
+			a.Spec["params"] = normalizedAny
+		}
 	}
 	rel, _ := filepath.Rel(workspaceDir, filePath)
 	a.SourcePath = filepath.ToSlash(rel)

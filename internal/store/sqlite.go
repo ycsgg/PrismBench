@@ -848,9 +848,39 @@ type RecoverySummary struct {
 	RecoveredTrials int      `json:"recovered_trials"`
 }
 
+// isDurableColdPausedJob reports whether a persisted paused job has cleanly released all
+// trial containers (no running/grading trials and no hot-frozen memory-resident trials)
+// and therefore can survive a prismd restart intact for later ResumeJob.
+func isDurableColdPausedJob(job *domain.Job, trials []domain.Trial) bool {
+	if job == nil || job.Status != domain.StatusPaused {
+		return false
+	}
+	hasResumable := false
+	for i := range trials {
+		tr := trials[i]
+		switch tr.Status {
+		case domain.StatusCompleted, domain.StatusFailed, domain.StatusCancelled:
+			continue
+		case domain.StatusPending:
+			hasResumable = true
+		case domain.StatusPaused:
+			if tr.Runtime != nil && tr.Runtime.SwapMode == "hot_freeze" {
+				return false
+			}
+			hasResumable = true
+		default:
+			// StatusRunning, StatusGrading, or unknown active state cannot survive restart.
+			return false
+		}
+	}
+	return hasResumable
+}
+
 // RecoverInterruptedRuns marks any jobs/trials left in running/grading/pending state from a
 // previous prismd crash or ungraceful restart as failed so they don't remain stuck forever,
 // allowing the user to resume them cleanly via POST /api/v1/jobs/{id}/retry-failed.
+// Cleanly paused jobs whose trials have already released their containers (cold-swap or pending)
+// are preserved intact so users can resume them across prismd restarts without losing progress.
 func (s *Store) RecoverInterruptedRuns(ctx context.Context) (*RecoverySummary, error) {
 	summary := &RecoverySummary{RecoveredJobs: []string{}}
 	affected := map[string]bool{}
@@ -893,9 +923,16 @@ func (s *Store) RecoverInterruptedRuns(ctx context.Context) (*RecoverySummary, e
 
 	now := time.Now().UTC()
 	for _, jid := range jobIDs {
+		jobRec, err := s.GetJob(ctx, jid)
+		if err != nil {
+			return summary, err
+		}
 		trials, err := s.ListTrialsByJob(ctx, jid)
 		if err != nil {
 			return summary, err
+		}
+		if isDurableColdPausedJob(jobRec, trials) {
+			continue
 		}
 		for i := range trials {
 			tr := trials[i]

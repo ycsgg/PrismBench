@@ -1,6 +1,50 @@
 import type { Trial } from '../types/prism';
 import { formatNativeCost, getTrialDisplayStatus } from './apiClient';
 
+export const HARNESS_PARAM_AXIS_PREFIX = 'harness_param.';
+
+export function isHarnessParamAxis(axisKey: string): boolean {
+  return axisKey.startsWith(HARNESS_PARAM_AXIS_PREFIX);
+}
+
+export function extractHarnessParamName(axisKey: string): string {
+  return isHarnessParamAxis(axisKey)
+    ? axisKey.slice(HARNESS_PARAM_AXIS_PREFIX.length)
+    : axisKey;
+}
+
+export function formatAxisLabel(
+  axisKey: string,
+  opts?: { withPrefix?: boolean }
+): string {
+  if (isHarnessParamAxis(axisKey)) {
+    const paramName = extractHarnessParamName(axisKey);
+    return opts?.withPrefix ? `Harness: ${paramName}` : paramName;
+  }
+  return axisKey;
+}
+
+export function extractTrialHarnessParams(
+  tr: Pick<Trial, 'axes' | 'harness_params'>
+): Array<{ key: string; value: string }> {
+  const byKey = new Map<string, string>();
+  for (const [k, v] of Object.entries(tr.axes ?? {})) {
+    if (isHarnessParamAxis(k) && v !== undefined && v !== '') {
+      byKey.set(extractHarnessParamName(k), v);
+    }
+  }
+  if (tr.harness_params) {
+    for (const [k, v] of Object.entries(tr.harness_params)) {
+      if (!byKey.has(k) && v !== undefined) {
+        byKey.set(k, String(v));
+      }
+    }
+  }
+  return Array.from(byKey.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, value]) => ({ key, value }));
+}
+
 export const TRIAL_AXIS_PRIORITY = [
   'harness',
   'benchmark',
@@ -17,10 +61,24 @@ export function orderedAxisKeys(allTrials: Trial[]): string[] {
   for (const tr of allTrials) {
     for (const k of Object.keys(tr.axes ?? {})) seen.add(k);
   }
-  const rest = Array.from(seen)
-    .filter((k) => !TRIAL_AXIS_PRIORITY.includes(k))
+  const harnessParams = Array.from(seen)
+    .filter((k) => isHarnessParamAxis(k))
     .sort();
-  return [...TRIAL_AXIS_PRIORITY.filter((k) => seen.has(k)), ...rest];
+  const rest = Array.from(seen)
+    .filter((k) => !TRIAL_AXIS_PRIORITY.includes(k) && !isHarnessParamAxis(k))
+    .sort();
+  const ordered: string[] = [];
+  for (const k of TRIAL_AXIS_PRIORITY) {
+    if (seen.has(k)) ordered.push(k);
+    if (k === 'harness' && harnessParams.length > 0) {
+      ordered.push(...harnessParams);
+    }
+  }
+  if (!seen.has('harness') && harnessParams.length > 0) {
+    ordered.push(...harnessParams);
+  }
+  ordered.push(...rest);
+  return ordered;
 }
 
 export function formatWallClock(ms: number | undefined | null): string {
@@ -58,8 +116,12 @@ export function formatTrialOptionLabel(
   }
 
   const axisParts = pickedKeys
-    .map((k) => tr.axes?.[k])
-    .filter((v): v is string => Boolean(v && v !== 'default'));
+    .map((k) => {
+      const val = tr.axes?.[k];
+      if (!val || val === 'default') return null;
+      return isHarnessParamAxis(k) ? `${extractHarnessParamName(k)}=${val}` : val;
+    })
+    .filter((v): v is string => Boolean(v));
 
   const disp = getTrialDisplayStatus(tr);
   const statusMark =

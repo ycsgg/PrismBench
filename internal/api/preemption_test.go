@@ -888,3 +888,98 @@ func TestAllIndividuallyPausedTrialsBlockWithoutBusySpin(t *testing.T) {
 		}
 	})
 }
+
+func TestCrossRestartDurableColdPausedResumeAndCancel(t *testing.T) {
+	ctx := context.Background()
+	runner := newControllableRunner()
+	srv, st, sched := setupPreemptionTestServer(t, runner)
+	sched.RegisterRunner("docker", runner)
+
+	now := time.Now().UTC()
+	job := &domain.Job{
+		ID:          "job_restart_resume",
+		Name:        "restart-resume",
+		Status:      domain.StatusPaused,
+		Mode:        "docker",
+		TotalTrials: 3,
+		Manifest:    &domain.ManifestLock{Concurrency: 2},
+		CreatedAt:   now,
+	}
+	trials := []domain.Trial{
+		{ID: "tr_r_done", JobID: job.ID, Status: domain.StatusCompleted, Reward: &domain.Reward{Passed: true, Score: 1, Status: "pass"}},
+		{
+			ID: "tr_r_cold", JobID: job.ID, Status: domain.StatusPaused, Turns: 42, DurationMS: 90000,
+			Runtime: &domain.TrialRuntimeState{PauseCount: 2, ColdSwapCount: 2, SwapMode: execution.SwapModeColdSwap},
+		},
+		{ID: "tr_r_pend", JobID: job.ID, Status: domain.StatusPending},
+	}
+	if err := st.CreateJob(ctx, job, trials); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+
+	// Startup recovery MUST keep this cold-paused job intact.
+	rec, err := st.RecoverInterruptedRuns(ctx)
+	if err != nil {
+		t.Fatalf("RecoverInterruptedRuns: %v", err)
+	}
+	if len(rec.RecoveredJobs) != 0 {
+		t.Fatalf("expected 0 recovered jobs for cold-paused job, got %+v", rec)
+	}
+
+	// Single-trial resume while whole job is durably paused must return 409 Conflict (ErrJobPaused).
+	recT := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recT, httptest.NewRequest(http.MethodPost, "/api/v1/trials/tr_r_cold/resume", nil))
+	if recT.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for ResumeTrial while durably paused, got %d: %s", recT.Code, recT.Body.String())
+	}
+
+	// ResumeJob must rehydrate from SQLite, pass ColdSwapCount=2 into TrialControl, and finish cleanly.
+	recJ := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recJ, httptest.NewRequest(http.MethodPost, "/api/v1/jobs/"+job.ID+"/resume", nil))
+	if recJ.Code != http.StatusOK {
+		t.Fatalf("ResumeJob failed: %d %s", recJ.Code, recJ.Body.String())
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if !sched.WaitJob(waitCtx, job.ID) {
+		t.Fatalf("rehydrated job did not complete in time")
+	}
+
+	runner.mu.Lock()
+	coldRC := runner.resumeCounts["tr_r_cold"]
+	pendRC := runner.resumeCounts["tr_r_pend"]
+	runner.mu.Unlock()
+	if coldRC != 2 {
+		t.Fatalf("expected tr_r_cold resumed with ResumeCount=2, got %d", coldRC)
+	}
+	if pendRC != 0 {
+		t.Fatalf("expected tr_r_pend started fresh with ResumeCount=0, got %d", pendRC)
+	}
+
+	finalJob, _ := st.GetJob(ctx, job.ID)
+	if finalJob.Status != domain.StatusCompleted || finalJob.PassedTrials != 3 {
+		t.Fatalf("expected completed job with 3 passed trials, got %+v", finalJob)
+	}
+
+	// Also verify CancelJob on a persisted paused job (jState == nil) cancels its paused/pending trials.
+	cancelJob := &domain.Job{ID: "job_restart_cancel", Name: "restart-cancel", Status: domain.StatusPaused, Mode: "docker", TotalTrials: 1, CreatedAt: now}
+	cancelTrials := []domain.Trial{
+		{
+			ID: "tr_rc_1", JobID: cancelJob.ID, Status: domain.StatusPaused,
+			Runtime: &domain.TrialRuntimeState{PauseCount: 1, ColdSwapCount: 1, SwapMode: execution.SwapModeColdSwap},
+		},
+	}
+	if err := st.CreateJob(ctx, cancelJob, cancelTrials); err != nil {
+		t.Fatalf("CreateJob cancel: %v", err)
+	}
+	recC := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recC, httptest.NewRequest(http.MethodPost, "/api/v1/jobs/"+cancelJob.ID+"/cancel", nil))
+	if recC.Code != http.StatusOK {
+		t.Fatalf("CancelJob on persisted paused job failed: %d %s", recC.Code, recC.Body.String())
+	}
+	gotCancelJob, _ := st.GetJob(ctx, cancelJob.ID)
+	gotCancelTrial, _ := st.GetTrial(ctx, "tr_rc_1")
+	if gotCancelJob.Status != domain.StatusCancelled || gotCancelTrial.Status != domain.StatusCancelled {
+		t.Fatalf("expected job+trial cancelled, got job=%s trial=%s", gotCancelJob.Status, gotCancelTrial.Status)
+	}
+}

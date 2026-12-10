@@ -507,13 +507,30 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 			})
 		}
 
-		att, err := s.runner.tooldock.PrepareWithOptions(ctx, s.trial.ID, s.absTrialDir, s.toolsetAssets, tooldock.PrepareOptions{
+		tdOpts := tooldock.PrepareOptions{
 			DefaultNetInternal: true,
 			ExternalNetworks:   tdExtNets,
 			PodEnv:             tdPodEnv,
 			PodMounts:          tdPodMounts,
 			Labels:             s.labels,
-		})
+		}
+		if s.job != nil && s.job.Manifest != nil && s.job.Manifest.Extra != nil {
+			if lm := getString(s.job.Manifest.Extra, "tooldock_lazy_mode"); lm != "" {
+				tdOpts.LazyMode = lm
+			}
+			if rawIdle, ok := s.job.Manifest.Extra["tooldock_idle_timeout_sec"]; ok {
+				switch v := rawIdle.(type) {
+				case int:
+					tdOpts.IdleTimeoutSec = v
+				case int64:
+					tdOpts.IdleTimeoutSec = int(v)
+				case float64:
+					tdOpts.IdleTimeoutSec = int(v)
+				}
+			}
+		}
+
+		att, err := s.runner.tooldock.PrepareWithOptions(ctx, s.trial.ID, s.absTrialDir, s.toolsetAssets, tdOpts)
 		if err != nil {
 			return fmt.Errorf("tooldock prepare: %w", err)
 		}
@@ -604,6 +621,7 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 		IsolatedHomeDir:     harness.DefaultIsolatedHomeDir,
 		Resume:              s.isColdResume,
 		ResumePrompt:        resumePrompt,
+		HarnessParams:       extractTrialHarnessParams(s.job, s.trial),
 	})
 	if err != nil {
 		return fmt.Errorf("render harness invocation: %w", err)
@@ -869,6 +887,30 @@ func collectHarnessExtraEnv(job *domain.Job, trial *domain.Trial) map[string]str
 		applyEnvMap(trial.Extra)
 	}
 	return out
+}
+
+func extractTrialHarnessParams(job *domain.Job, trial *domain.Trial) map[string]any {
+	if trial != nil && trial.Extra != nil {
+		if m, ok := asMap(trial.Extra["harness_params"]); ok && len(m) > 0 {
+			cp := make(map[string]any, len(m))
+			for k, v := range m {
+				cp[k] = v
+			}
+			return cp
+		}
+	}
+	if job != nil && job.Manifest != nil && trial != nil && trial.LockTrialID != "" {
+		for _, tl := range job.Manifest.Trials {
+			if tl.TrialID == trial.LockTrialID && len(tl.HarnessParams) > 0 {
+				cp := make(map[string]any, len(tl.HarnessParams))
+				for k, v := range tl.HarnessParams {
+					cp[k] = v
+				}
+				return cp
+			}
+		}
+	}
+	return nil
 }
 
 func adaptContextMountForModeB(m docker.Mount, workDir, isolatedHome, instructionFile string) docker.Mount {

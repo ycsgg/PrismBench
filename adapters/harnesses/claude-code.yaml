@@ -37,12 +37,92 @@ spec:
   invoke_cmd:
     - "/bin/sh"
     - "-c"
-    - "printf '%s' \"$1\" > /tmp/.prism_inst && exec 0</tmp/.prism_inst && rm -f /tmp/.prism_inst && exec claude --print --dangerously-skip-permissions --output-format json"
+    - "printf '%s' \"$1\" > /tmp/.prism_inst && exec 0</tmp/.prism_inst && rm -f /tmp/.prism_inst && exec claude --print --dangerously-skip-permissions --output-format json {{harness_args}}"
     - "--"
     - "{{instruction}}"
   resume_cmd:
     - "/bin/sh"
     - "-c"
-    - "printf '%s' \"$1\" > /tmp/.prism_inst && exec 0</tmp/.prism_inst && rm -f /tmp/.prism_inst && exec claude --print --continue --dangerously-skip-permissions --output-format json"
+    - "printf '%s' \"$1\" > /tmp/.prism_inst && exec 0</tmp/.prism_inst && rm -f /tmp/.prism_inst && exec claude --print --continue --dangerously-skip-permissions --output-format json {{harness_args}}"
     - "--"
     - "{{resume_prompt}}"
+  params:
+    auto_compact_window:
+      label: "Auto-Compact Window"
+      description: "Token threshold for Claude Code proactive auto-compaction (0 = model default)"
+      type: int
+      default: 0
+      min: 0
+      max: 1000000
+      omit_when_zero: true
+      env:
+        CLAUDE_CODE_AUTO_COMPACT_WINDOW: "{{value}}"
+    max_context_tokens:
+      label: "Max Context Tokens"
+      description: "Override Claude Code maximum context token window (0 = model default)"
+      type: int
+      default: 0
+      min: 0
+      max: 1000000
+      omit_when_zero: true
+      env:
+        CLAUDE_CODE_MAX_CONTEXT_TOKENS: "{{value}}"
+    disable_auto_compact:
+      label: "Disable Auto-Compact"
+      description: "Disable automatic context compaction in Claude Code"
+      type: bool
+      default: false
+      when_true:
+        env:
+          DISABLE_AUTO_COMPACT: "1"
+    subagents:
+      label: "Subagents"
+      description: "Allow Claude Code to spawn Agent subagents"
+      type: bool
+      default: true
+      when_false:
+        cli_args: ["--disallowedTools", "Agent"]
+    effort:
+      label: "Reasoning Effort"
+      description: "Claude Code reasoning effort level"
+      type: enum
+      default: "high"
+      omit_when_default: true
+      options:
+        - value: "low"
+          label: "Low"
+        - value: "medium"
+          label: "Medium"
+        - value: "high"
+          label: "High"
+      cli_args: ["--effort", "{{value}}"]
+    max_turns:
+      label: "Max Turns"
+      description: "Maximum agent turns enforced by Claude Code CLI (0 = unlimited)"
+      type: int
+      default: 0
+      min: 0
+      max: 10000
+      omit_when_zero: true
+      cli_args: ["--max-turns", "{{value}}"]
+  presets:
+    - id: reactive-1m
+      name: "Reactive 1M"
+      description: "Full 1M context window with default reactive compaction"
+      params:
+        auto_compact_window: 1000000
+    - id: proactive-200k
+      name: "Proactive 200k"
+      description: "Proactively compact context at 200k tokens"
+      params:
+        auto_compact_window: 200000
+    - id: proactive-256k
+      name: "Proactive 256k"
+      description: "Proactively compact context at 256k tokens"
+      params:
+        auto_compact_window: 256000
+    - id: no-subagents
+      name: "No Subagents"
+      description: "Disable Agent tool subagent spawning"
+      params:
+        subagents: false

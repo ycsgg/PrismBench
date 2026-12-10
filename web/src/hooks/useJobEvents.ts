@@ -5,6 +5,7 @@ import { subscribeJobEvents } from '../utils/apiClient';
 export interface UseJobEventsOptions {
   jobId: string | null;
   jobStatus?: string | null;
+  onConnected?: (jobId: string) => void;
   onJobUpdated?: (job: Job) => void;
   onTrialUpdated?: (trial: Trial) => void;
   onJobTerminal?: (job: Job) => void;
@@ -32,6 +33,7 @@ function isActiveStatus(status?: string | null): boolean {
 export function useJobEvents({
   jobId,
   jobStatus,
+  onConnected,
   onJobUpdated,
   onTrialUpdated,
   onJobTerminal,
@@ -42,8 +44,8 @@ export function useJobEvents({
   const [sseConnected, setSseConnected] = useState(false);
   const [reconnectTick, setReconnectTick] = useState(0);
 
-  const handlersRef = useRef({ onJobUpdated, onTrialUpdated, onJobTerminal });
-  handlersRef.current = { onJobUpdated, onTrialUpdated, onJobTerminal };
+  const handlersRef = useRef({ onConnected, onJobUpdated, onTrialUpdated, onJobTerminal });
+  handlersRef.current = { onConnected, onJobUpdated, onTrialUpdated, onJobTerminal };
 
   const clearLiveEvents = useCallback(() => {
     setLiveTraceEvents([]);
@@ -61,11 +63,16 @@ export function useJobEvents({
 
     let disposed = false;
     let reconnectTimer: number | null = null;
-    setSseConnected(true);
 
     const unsubscribe = subscribeJobEvents(jobId, {
+      onOpen: () => {
+        if (disposed) return;
+        setSseConnected(true);
+        handlersRef.current.onConnected?.(jobId);
+      },
       onJobUpdated: (updatedJob) => {
         if (disposed) return;
+        setSseConnected(true);
         handlersRef.current.onJobUpdated?.(updatedJob);
         if (TERMINAL_STATUSES.has(updatedJob.status)) {
           setSseConnected(false);

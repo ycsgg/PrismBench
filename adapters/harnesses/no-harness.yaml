@@ -1,0 +1,59 @@
+id: no-harness
+kind: harness
+name: No Harness (Direct LLM)
+description: Direct single-shot LLM evaluation without any agent container, ToolDock, MCP, or NetDock. Supports PromptDock injection, text deliverables, Blind Arena, LLM-as-a-Judge, and isolated objective grading for benchmarks declaring supports_no_harness = true.
+tags: ["direct-llm", "no-harness", "zero-shot"]
+spec:
+  execution_mode: direct_llm
+  model_binding:
+    protocol: openai_chat
+    model_slots:
+      primary:
+        label: "Model"
+        required: true
+  params:
+    temperature:
+      label: "Temperature"
+      description: "Sampling temperature override for direct LLM calls (empty = task/model default)"
+      type: string
+      default: ""
+      omit_when_empty: true
+    max_tokens:
+      label: "Max Output Tokens"
+      description: "Maximum completion tokens override (0 = task/model default)"
+      type: int
+      default: 0
+      min: 0
+      max: 128000
+      omit_when_zero: true
+    reasoning_effort:
+      label: "Reasoning Effort"
+      description: "Reasoning effort level forwarded to compatible models (empty = default)"
+      type: enum
+      default: ""
+      omit_when_empty: true
+      options:
+        - value: ""
+          label: "Default"
+        - value: "low"
+          label: "Low"
+        - value: "medium"
+          label: "Medium"
+        - value: "high"
+          label: "High"
+  presets:
+    - id: deterministic
+      name: "Deterministic"
+      description: "Greedy decoding (temperature 0)"
+      params:
+        temperature: "0"
+    - id: balanced
+      name: "Balanced"
+      description: "Balanced sampling (temperature 0.7)"
+      params:
+        temperature: "0.7"
+    - id: creative
+      name: "Creative"
+      description: "Higher sampling diversity (temperature 1.0)"
+      params:
+        temperature: "1.0"

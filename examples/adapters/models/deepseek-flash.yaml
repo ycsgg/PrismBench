@@ -6,7 +6,7 @@ tags: ["deepseek", "magpie", "local", "reasoning"]
 spec:
   provider: magpie
   upstream_protocol: openai_chat
-  base_url: "http://host.docker.internal:3425/v1"
+  base_url: "http://127.0.0.1:3425/v1"
   api_key_env: "MAGPIE_API_KEY"
   upstream_model: "dpsk-modelhub/deepseek-flash"
   pricing:

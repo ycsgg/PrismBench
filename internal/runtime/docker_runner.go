@@ -145,8 +145,14 @@ func (r *DockerTrialRunner) RunTrial(
 	if err := sess.resolveAssets(ctx); err != nil {
 		return nil, err
 	}
+	if sess.adapter.IsDirectLLM() {
+		return sess.runDirectLLM(ctx)
+	}
 	if err := sess.prepareWorkspaceAndConfigs(ctx); err != nil {
 		return nil, err
+	}
+	if !sess.isColdResume {
+		_ = RecordWorkspaceSeedManifest(sess.absTrialDir, sess.workspaceDir)
 	}
 	if err := sess.startTargetNetworkAndBenchDock(ctx); err != nil {
 		return nil, err

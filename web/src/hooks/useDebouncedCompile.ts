@@ -61,7 +61,12 @@ export function mergeRemoteCompileIntoLock(
       if (!rf) return local;
       return {
         ...local,
-        factor: rf.factor,
+        factor:
+          local.kind === 'harness' &&
+          local.harnessBreakdown?.some((b) => b.paramFactor > 1) &&
+          rf.factor === local.selectedCount
+            ? local.factor
+            : rf.factor,
         mountCount: rf.mounted_count ?? local.mountCount,
         ablateCount: rf.ablate_count ?? local.ablateCount,
       };
@@ -75,7 +80,7 @@ export function mergeRemoteCompileIntoLock(
       context: tr.mounted?.context ?? [],
       prompt: tr.mounted?.prompt ?? [],
     };
-    const axes = { ...(tr.axes ?? {}) } as Record<DockKind, string>;
+    const axes: Record<string, string> = { ...(tr.axes ?? {}) };
     for (const k of Object.keys(mounted) as ComposableDockKind[]) {
       if (!axes[k] && isComposableDock(k)) {
         axes[k] = mounted[k].length > 0 ? mounted[k].join(' + ') : 'default';
@@ -88,6 +93,9 @@ export function mergeRemoteCompileIntoLock(
       axes,
       mounted,
       ...(tr.model_slots ? { model_slots: tr.model_slots } : {}),
+      ...(tr.harness_params && Object.keys(tr.harness_params).length > 0
+        ? { harness_params: tr.harness_params }
+        : {}),
       resolved_digests: (tr.resolved_digests ?? {}) as Record<DockKind, string>,
       budget: {
         max_turns: Number(tr.budget?.max_turns ?? 0),

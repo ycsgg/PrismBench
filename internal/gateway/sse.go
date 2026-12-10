@@ -281,11 +281,12 @@ func writeSSEStreamError(sse *sseWriter, proto Protocol, model, resID, msg strin
 			},
 		})
 	case ProtocolAnthropicMessages:
+		errType, errMsg := normalizeAnthropicError(0, "api_error", msg)
 		sse.WriteEvent("error", map[string]any{
 			"type": "error",
 			"error": map[string]any{
-				"type":    "api_error",
-				"message": msg,
+				"type":    errType,
+				"message": errMsg,
 			},
 		})
 	default:

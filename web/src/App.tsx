@@ -65,7 +65,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (activeMonitorJobId) void workspace.loadJobDetail(activeMonitorJobId);
-  }, [activeMonitorJobId, workspace.loadJobDetail]);
+  }, [activeMonitorJobId, activeView, workspace.loadJobDetail]);
 
   useEffect(() => {
     if (activeAnalyticsJobId && activeAnalyticsJobId !== activeMonitorJobId) {
@@ -78,13 +78,47 @@ export const App: React.FC = () => {
     [workspace.jobs, activeMonitorJobId]
   );
 
+  const anyJobActive = useMemo(
+    () =>
+      workspace.jobs.some(
+        (j) => j.status === 'running' || j.status === 'pending' || j.status === 'paused'
+      ),
+    [workspace.jobs]
+  );
+
   const { liveTraceEvents, sseConnected, clearLiveEvents } = useJobEvents({
     jobId: activeMonitorJobId,
     jobStatus: monitorJob?.status,
+    onConnected: (jid) => void workspace.loadJobDetail(jid),
     onJobUpdated: workspace.applyJobUpdate,
     onTrialUpdated: workspace.applyTrialUpdate,
-    onJobTerminal: (job) => void workspace.loadJobDetail(job.id),
+    onJobTerminal: (job) => {
+      void workspace.loadJobDetail(job.id);
+      void workspace.refreshJobsList();
+    },
   });
+
+  // Keep multi-job list and currently selected monitor job in sync even when multiple jobs run concurrently.
+  useEffect(() => {
+    if (!anyJobActive) return;
+    if (activeView !== 'monitor' && activeView !== 'overview') return;
+    const timer = window.setInterval(() => {
+      void workspace.refreshJobsList();
+      if (activeView === 'monitor' && activeMonitorJobId) {
+        void workspace.loadJobDetail(activeMonitorJobId);
+      }
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [anyJobActive, activeView, activeMonitorJobId, workspace.refreshJobsList, workspace.loadJobDetail]);
+
+  const handleSelectMonitorJob = useCallback(
+    (jobId: string) => {
+      setMonitorJobId(jobId);
+      clearLiveEvents();
+      void workspace.loadJobDetail(jobId);
+    },
+    [clearLiveEvents, workspace.loadJobDetail]
+  );
 
   const handleLaunchJob = useCallback(
     async (yamlText: string) => {
@@ -275,7 +309,7 @@ export const App: React.FC = () => {
               onRefresh={() => void workspace.refreshAll()}
               onNavigate={setActiveView}
               onOpenJobInMonitor={(jobId) => {
-                setMonitorJobId(jobId);
+                handleSelectMonitorJob(jobId);
                 setActiveView('monitor');
               }}
               onOpenJobInAnalytics={(jobId) => {
@@ -323,6 +357,9 @@ export const App: React.FC = () => {
               onSaveBenchmarkGroup={workspace.handleSaveBenchmarkGroup}
               onDeleteBenchmarkGroup={workspace.handleDeleteBenchmarkGroup}
               onSaveModelAsset={workspace.handleSaveModelAsset}
+              harnessPresets={workspace.harnessPresets}
+              onSaveHarnessPreset={workspace.handleSaveHarnessPreset}
+              onDeleteHarnessPreset={workspace.handleDeleteHarnessPreset}
             />
           )}
 
@@ -333,7 +370,7 @@ export const App: React.FC = () => {
               trials={activeMonitorJobId ? workspace.trialsByJobId[activeMonitorJobId] ?? [] : []}
               loading={workspace.loadingData}
               sseConnected={sseConnected}
-              onSelectJob={setMonitorJobId}
+              onSelectJob={handleSelectMonitorJob}
               onRefreshJob={() => {
                 void workspace.refreshAll();
                 if (activeMonitorJobId) void workspace.loadJobDetail(activeMonitorJobId);
@@ -382,6 +419,10 @@ export const App: React.FC = () => {
               trials={activeAnalyticsJobId ? workspace.trialsByJobId[activeAnalyticsJobId] ?? [] : []}
               modelAssets={workspace.catalog.model}
               onSelectJob={setAnalyticsJobId}
+              onComparisonSubmitted={(jid) => {
+                void workspace.loadJobDetail(jid);
+                void workspace.refreshJobsList();
+              }}
             />
           )}
         </main>

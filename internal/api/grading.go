@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
@@ -291,10 +292,101 @@ func (s *Server) handleCreateJobComparison(w http.ResponseWriter, r *http.Reques
 		_ = s.artifacts.AppendComparisonJSONL(jobID, cmp)
 	}
 
+	// Reconcile pending_evaluation subjective trials so MonitorView & job pass counters
+	// immediately reflect human/judge arena decisions instead of staying stuck in pending_evaluation.
+	s.applyComparisonToPendingTrials(r.Context(), jobID, &cmp, trialMap)
+
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"comparison": cmp,
 		"revealed":   revealed,
 	})
+}
+
+func (s *Server) applyComparisonToPendingTrials(ctx context.Context, jobID string, cmp *domain.Comparison, trialMap map[string]domain.Trial) {
+	if cmp == nil {
+		return
+	}
+	type evalOutcome struct {
+		passed bool
+		score  float64
+		status string
+		label  string
+	}
+	updates := map[string]evalOutcome{}
+	switch cmp.Mode {
+	case "pairwise":
+		switch cmp.Winner {
+		case "a":
+			updates[cmp.TrialAID] = evalOutcome{passed: true, score: 1.0, status: "pass", label: "win"}
+			updates[cmp.TrialBID] = evalOutcome{passed: false, score: 0.0, status: "fail", label: "loss"}
+		case "b":
+			updates[cmp.TrialAID] = evalOutcome{passed: false, score: 0.0, status: "fail", label: "loss"}
+			updates[cmp.TrialBID] = evalOutcome{passed: true, score: 1.0, status: "pass", label: "win"}
+		case "tie":
+			updates[cmp.TrialAID] = evalOutcome{passed: true, score: 0.5, status: "pass", label: "tie"}
+			updates[cmp.TrialBID] = evalOutcome{passed: true, score: 0.5, status: "pass", label: "tie"}
+		case "both_bad":
+			updates[cmp.TrialAID] = evalOutcome{passed: false, score: 0.0, status: "fail", label: "both_bad"}
+			updates[cmp.TrialBID] = evalOutcome{passed: false, score: 0.0, status: "fail", label: "both_bad"}
+		}
+	case "ranking":
+		n := len(cmp.Ranking)
+		for idx, tid := range cmp.Ranking {
+			score := 0.0
+			if n > 1 {
+				score = float64(n-1-idx) / float64(n-1)
+			}
+			passed := score >= 0.5
+			status := "fail"
+			if passed {
+				status = "pass"
+			}
+			updates[tid] = evalOutcome{passed: passed, score: score, status: status, label: fmt.Sprintf("rank_%d", idx+1)}
+		}
+	}
+
+	now := time.Now().UTC()
+	anyUpdated := false
+	for tid, out := range updates {
+		tr, ok := trialMap[tid]
+		if !ok || tr.Status != domain.StatusCompleted {
+			continue
+		}
+		// Only transition trials that are still awaiting evaluation (or previously updated by arena comparison);
+		// never overwrite objective auto-graded rewards or explicit rubric human observations.
+		isPending := tr.Reward == nil || tr.Reward.Status == "pending_evaluation"
+		isArenaScored := tr.Reward != nil && tr.Reward.Extra != nil && tr.Reward.Extra["source"] == "arena_comparison"
+		if !isPending && !isArenaScored {
+			continue
+		}
+		extra := map[string]any{}
+		if tr.Reward != nil && tr.Reward.Extra != nil {
+			for k, v := range tr.Reward.Extra {
+				extra[k] = v
+			}
+		}
+		extra["source"] = "arena_comparison"
+		extra["comparison_id"] = cmp.ID
+		extra["arena_outcome"] = out.label
+		tr.Reward = &domain.Reward{
+			Passed:   out.passed,
+			Score:    out.score,
+			Status:   out.status,
+			GradedAt: now,
+			Extra:    extra,
+		}
+		if err := s.store.UpdateTrial(ctx, &tr); err == nil {
+			anyUpdated = true
+			if s.bus != nil {
+				s.bus.Publish(jobID, "trial.updated", tr)
+			}
+		}
+	}
+	if anyUpdated {
+		if updatedJob, err := s.store.RecalculateJobSummary(ctx, jobID); err == nil && updatedJob != nil && s.bus != nil {
+			s.bus.Publish(jobID, "job.updated", *updatedJob)
+		}
+	}
 }
 
 func (s *Server) handleJobArenaNext(w http.ResponseWriter, r *http.Request) {

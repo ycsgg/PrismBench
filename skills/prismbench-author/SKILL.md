@@ -127,6 +127,23 @@ benchmarks/<id>/
 **Stateful Target Services & Cold-Resume (`prism.toml` `[runtime]`):**
 - If a benchmark runs stateful target containers (e.g., in-memory databases, per-boot random seeds/tokens, live sessions), declare `[runtime]\nstateful_target = true` in `prism.toml`. When a trial is paused or time-sliced and later resumed in fresh containers, PrismBench injects an explicit `[System Note]` informing the agent that `/workspace` survived while target containers restarted cleanly.
 
+**No Harness / Direct LLM Mode (`prism.toml` `[runtime]` + `[no_harness]`):**
+- For lightweight single-shot tasks (creative writing, story generation, UI/HTML snippets, standalone code/SQL/regex generation) that do NOT need an agent container, ToolDock, MCP, or target services, explicitly opt in inside `prism.toml`:
+  ```toml
+  [runtime]
+  supports_no_harness = true
+
+  [no_harness]
+  output_mode = "raw"          # "raw" (default) | "code_block" | "multi_file"
+  output_path = "story.md"     # defaults to [[deliverables.items]][0].path or "output.md"
+  code_lang = "python"         # optional preferred fence language for code_block
+  include_files = ["starter.py"] # optional static text files from environment/workspace/ inlined into user prompt
+  temperature = 0.7            # optional sampling temperature
+  max_output_tokens = 8192     # optional max output tokens
+  ```
+- Benchmarks without `supports_no_harness = true` (or benchmarks requiring compose/target/rootfs) are strictly rejected by the compiler when paired with the built-in `no-harness` (`execution_mode: direct_llm`) harness.
+- Subjective No Harness benchmarks need **no `environment/Dockerfile` and no `tests/test.sh`** and execute with zero Docker containers; objective No Harness benchmarks with `tests/test.sh` extract outputs into `/workspace` and run the isolated Docker grader (`--network none`).
+
 **CTF Interactive Flag Verification (Optional `scoreboard` Compose Service):**
 - Keep PrismBench's control plane domain-agnostic by adding a lightweight `scoreboard` service (`prismbench/ctf-scoreboard:local`, built from `deploy/ctf-scoreboard/`) directly into the CTF task's `environment/docker-compose.yaml` on the same `internal: true` agent network (`FLAG_SHA256` + `MAX_ATTEMPTS: "10"` — zero plaintext flag exposed to the agent).
 - Mention `POST http://scoreboard:8080/submit` (`{"flag": "..."}`) in `instruction.md` so agents can verify candidate flags and retry on decoy/typo flags before writing `/workspace/flag.txt`.

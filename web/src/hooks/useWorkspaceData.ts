@@ -9,6 +9,7 @@ import type {
   DeclarativeAssetUpdatePayload,
   DockKind,
   ExperimentConfig,
+  HarnessPresetAsset,
   Job,
   ModelAssetPayload,
   RunMode,
@@ -23,9 +24,11 @@ import {
   createModelAsset,
   deleteAsset,
   deleteBenchmarkGroup,
+  deleteHarnessPreset,
   deleteJob,
   deleteModelAsset,
   fetchAllAssets,
+  fetchAllAssetsBundle,
   fetchJobDetail,
   fetchJobs,
   listBenchmarkGroups,
@@ -35,10 +38,12 @@ import {
   resumeTrial,
   retryFailedTrials,
   retryTrial,
+  saveHarnessPreset,
   syncWorkspaceAssets,
   updateAsset,
   updateBenchmarkGroup,
   updateModelAsset,
+  type SaveHarnessPresetPayload,
 } from '../utils/apiClient';
 import { EMPTY_CATALOG, makeInitialBuilderConfig } from '../utils/builderDefaults';
 
@@ -53,6 +58,7 @@ export interface UseWorkspaceDataOptions {
  */
 export function useWorkspaceData(options?: UseWorkspaceDataOptions) {
   const [catalog, setCatalog] = useState<Record<DockKind, AssetEnvelope[]>>(EMPTY_CATALOG);
+  const [harnessPresets, setHarnessPresets] = useState<HarnessPresetAsset[]>([]);
   const [benchmarkGroups, setBenchmarkGroups] = useState<BenchmarkGroup[]>([]);
   const [builderConfig, setBuilderConfig] = useState<ExperimentConfig>(() =>
     makeInitialBuilderConfig(EMPTY_CATALOG)
@@ -73,16 +79,17 @@ export function useWorkspaceData(options?: UseWorkspaceDataOptions) {
     setLoadingData(true);
     setLoadError(null);
     try {
-      const [assetsData, jobsData, groupsData] = await Promise.all([
-        fetchAllAssets(),
+      const [assetsBundle, jobsData, groupsData] = await Promise.all([
+        fetchAllAssetsBundle(),
         fetchJobs(),
         listBenchmarkGroups().catch(() => [] as BenchmarkGroup[]),
       ]);
-      setCatalog(assetsData);
+      setCatalog(assetsBundle.catalog);
+      setHarnessPresets(assetsBundle.harnessPresets);
       setBenchmarkGroups(groupsData);
       if (!builderInitialized.current) {
         builderInitialized.current = true;
-        setBuilderConfig(makeInitialBuilderConfig(assetsData));
+        setBuilderConfig(makeInitialBuilderConfig(assetsBundle.catalog));
       }
       setJobs(jobsData);
       if (jobsData.length > 0) {
@@ -98,6 +105,15 @@ export function useWorkspaceData(options?: UseWorkspaceDataOptions) {
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
+
+  const refreshJobsList = useCallback(async () => {
+    try {
+      const jobsData = await fetchJobs();
+      setJobs(jobsData);
+    } catch {
+      // ignore transient background poll error
+    }
+  }, []);
 
   const loadJobDetail = useCallback(async (jobId: string) => {
     try {
@@ -227,12 +243,42 @@ export function useWorkspaceData(options?: UseWorkspaceDataOptions) {
 
   const handleSyncAssets = useCallback(async (): Promise<AssetsSyncResponse> => {
     const res = await syncWorkspaceAssets();
-    setCatalog(await fetchAllAssets());
+    const bundle = await fetchAllAssetsBundle();
+    setCatalog(bundle.catalog);
+    setHarnessPresets(bundle.harnessPresets);
     return res;
   }, []);
 
   const handleRefreshCatalog = useCallback(async () => {
-    setCatalog(await fetchAllAssets());
+    const bundle = await fetchAllAssetsBundle();
+    setCatalog(bundle.catalog);
+    setHarnessPresets(bundle.harnessPresets);
+  }, []);
+
+  const handleSaveHarnessPreset = useCallback(
+    async (payload: SaveHarnessPresetPayload): Promise<HarnessPresetAsset> => {
+      const saved = await saveHarnessPreset(payload);
+      setHarnessPresets((prev) => [saved, ...prev.filter((p) => p.id !== saved.id)]);
+      void fetchAllAssetsBundle()
+        .then((bundle) => {
+          setCatalog(bundle.catalog);
+          setHarnessPresets(bundle.harnessPresets);
+        })
+        .catch(() => {});
+      return saved;
+    },
+    []
+  );
+
+  const handleDeleteHarnessPreset = useCallback(async (id: string) => {
+    await deleteHarnessPreset(id);
+    setHarnessPresets((prev) => prev.filter((p) => p.id !== id));
+    void fetchAllAssetsBundle()
+      .then((bundle) => {
+        setCatalog(bundle.catalog);
+        setHarnessPresets(bundle.harnessPresets);
+      })
+      .catch(() => {});
   }, []);
 
   const handleLaunchJob = useCallback(async (yamlText: string): Promise<Job | null> => {
@@ -334,6 +380,7 @@ export function useWorkspaceData(options?: UseWorkspaceDataOptions) {
 
   return {
     catalog,
+    harnessPresets,
     benchmarkGroups,
     builderConfig,
     setBuilderConfig,
@@ -344,6 +391,7 @@ export function useWorkspaceData(options?: UseWorkspaceDataOptions) {
     submittingJob,
     submitError,
     refreshAll,
+    refreshJobsList,
     loadJobDetail,
     applyJobUpdate,
     applyTrialUpdate,
@@ -355,6 +403,8 @@ export function useWorkspaceData(options?: UseWorkspaceDataOptions) {
     handleDeleteAnyAsset,
     handleSyncAssets,
     handleRefreshCatalog,
+    handleSaveHarnessPreset,
+    handleDeleteHarnessPreset,
     handleLaunchJob,
     handleCancelJob,
     handlePauseJob,

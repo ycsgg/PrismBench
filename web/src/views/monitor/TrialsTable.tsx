@@ -1,11 +1,15 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   ArrowUpRight,
   CheckCircle2,
   ClipboardCheck,
   Clock,
   ExternalLink,
+  MoreHorizontal,
   Package,
   Pause,
   Play,
@@ -15,13 +19,13 @@ import {
   StopCircle,
   XCircle,
 } from 'lucide-react';
-import type { Job, Trial } from '../../types/prism';
+import type { DisplayTrialStatus, Job, Trial } from '../../types/prism';
 import {
   formatNativeCost,
   getTrialDisplayStatus,
   type OpenPrismTrajPayload,
 } from '../../utils/apiClient';
-import { formatWallClock } from '../../utils/trialFormat';
+import { extractTrialHarnessParams, formatWallClock } from '../../utils/trialFormat';
 import { getTrialRuntime } from '../../utils/trialRuntime';
 import { useI18n } from '../../i18n';
 import { getLiveDurationMs, STATUS_STYLE } from './monitorStyles';
@@ -36,6 +40,21 @@ const STATUS_FILTER_OPTIONS = [
   'error',
   'pending',
 ] as const;
+
+type TrialSortKey = 'status' | 'turns' | 'tokens' | 'cost' | 'duration';
+type SortDir = 'asc' | 'desc';
+
+const STATUS_SORT_RANK: Record<DisplayTrialStatus, number> = {
+  running: 0,
+  grading: 1,
+  paused: 2,
+  pending: 3,
+  error: 4,
+  failed: 5,
+  pending_evaluation: 6,
+  passed: 7,
+  cancelled: 8,
+};
 
 export interface TrialsTableProps {
   job: Job;
@@ -92,6 +111,105 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
 }) => {
   const { t } = useI18n();
   const [confirmRetryTrialId, setConfirmRetryTrialId] = useState<string | null>(null);
+  const [sortKey, setSortKey] = useState<TrialSortKey | null>(null);
+  const [sortDir, setSortDir] = useState<SortDir>('desc');
+  const [openMenu, setOpenMenu] = useState<{
+    trialId: string;
+    top: number;
+    right: number;
+    openUp: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!openMenu) return;
+    const close = () => setOpenMenu(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenMenu(null);
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('resize', close);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', close);
+    };
+  }, [openMenu]);
+
+  const toggleRowMenu = (trialId: string, buttonEl: HTMLButtonElement) => {
+    setOpenMenu((prev) => {
+      if (prev?.trialId === trialId) return null;
+      const rect = buttonEl.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - rect.bottom;
+      const openUp = spaceBelow < 210 && rect.top > 210;
+      return {
+        trialId,
+        top: openUp ? rect.top - 6 : rect.bottom + 6,
+        right: Math.max(12, window.innerWidth - rect.right),
+        openUp,
+      };
+    });
+  };
+
+  const handleToggleSort = (key: TrialSortKey) => {
+    const defaultDir: SortDir = key === 'status' ? 'asc' : 'desc';
+    const oppositeDir: SortDir = defaultDir === 'asc' ? 'desc' : 'asc';
+    if (sortKey !== key) {
+      setSortKey(key);
+      setSortDir(defaultDir);
+    } else if (sortDir === defaultDir) {
+      setSortDir(oppositeDir);
+    } else {
+      setSortKey(null);
+    }
+  };
+
+  const sortedTrials = useMemo(() => {
+    if (!sortKey) return trials;
+    const copy = [...trials];
+    const dir = sortDir === 'asc' ? 1 : -1;
+    copy.sort((a, b) => {
+      let diff = 0;
+      switch (sortKey) {
+        case 'status':
+          diff =
+            STATUS_SORT_RANK[getTrialDisplayStatus(a)] -
+            STATUS_SORT_RANK[getTrialDisplayStatus(b)];
+          break;
+        case 'turns':
+          diff = (a.turns || 0) - (b.turns || 0);
+          break;
+        case 'tokens':
+          diff =
+            (a.input_tokens || 0) +
+            (a.output_tokens || 0) -
+            ((b.input_tokens || 0) + (b.output_tokens || 0));
+          break;
+        case 'cost':
+          diff = (a.cost_native ?? a.cost_usd ?? 0) - (b.cost_native ?? b.cost_usd ?? 0);
+          break;
+        case 'duration':
+          diff = getLiveDurationMs(a, nowMs) - getLiveDurationMs(b, nowMs);
+          break;
+      }
+      if (diff !== 0) return diff * dir;
+      return a.id.localeCompare(b.id);
+    });
+    return copy;
+  }, [trials, sortKey, sortDir, nowMs]);
+
+  const renderSortIcon = (key: TrialSortKey) => {
+    if (sortKey !== key) {
+      return <ArrowUpDown className="w-3 h-3 opacity-40 group-hover:opacity-80 shrink-0" />;
+    }
+    return sortDir === 'asc' ? (
+      <ArrowUp className="w-3 h-3 text-blue-600 dark:text-blue-400 shrink-0" />
+    ) : (
+      <ArrowDown className="w-3 h-3 text-blue-600 dark:text-blue-400 shrink-0" />
+    );
+  };
 
   return (
     <div className="surface-card rounded-xl overflow-hidden">
@@ -128,16 +246,63 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
             <tr className="border-b border-[var(--pb-border)] text-[12px] font-semibold text-[var(--pb-text-muted)] bg-[var(--pb-surface-2)]">
               <th className="py-3 px-3.5">{t.monitor.colTrial}</th>
               <th className="py-3 px-3.5">{t.monitor.colTaskStack}</th>
-              <th className="py-3 px-3.5">{t.monitor.colStatus}</th>
-              <th className="py-3 px-3.5 text-right">{t.monitor.colTurns}</th>
-              <th className="py-3 px-3.5 text-right">{t.monitor.colTokens}</th>
-              <th className="py-3 px-3.5 text-right">{t.monitor.colCost}</th>
-              <th className="py-3 px-3.5 text-right">{t.monitor.colDuration}</th>
+              <th
+                className="py-3 px-3.5 whitespace-nowrap"
+                aria-sort={
+                  sortKey === 'status'
+                    ? sortDir === 'asc'
+                      ? 'ascending'
+                      : 'descending'
+                    : 'none'
+                }
+              >
+                <button
+                  type="button"
+                  onClick={() => handleToggleSort('status')}
+                  className={`group inline-flex items-center gap-1 cursor-pointer select-none transition hover:text-[var(--pb-text)] ${
+                    sortKey === 'status' ? 'text-blue-600 dark:text-blue-400' : ''
+                  }`}
+                >
+                  <span>{t.monitor.colStatus}</span>
+                  {renderSortIcon('status')}
+                </button>
+              </th>
+              {(
+                [
+                  ['turns', t.monitor.colTurns],
+                  ['tokens', t.monitor.colTokens],
+                  ['cost', t.monitor.colCost],
+                  ['duration', t.monitor.colDuration],
+                ] as const
+              ).map(([key, label]) => (
+                <th
+                  key={key}
+                  className="py-3 px-3.5 text-right whitespace-nowrap"
+                  aria-sort={
+                    sortKey === key
+                      ? sortDir === 'asc'
+                        ? 'ascending'
+                        : 'descending'
+                      : 'none'
+                  }
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleToggleSort(key)}
+                    className={`group inline-flex items-center justify-end gap-1 cursor-pointer select-none transition hover:text-[var(--pb-text)] ${
+                      sortKey === key ? 'text-blue-600 dark:text-blue-400' : ''
+                    }`}
+                  >
+                    <span>{label}</span>
+                    {renderSortIcon(key)}
+                  </button>
+                </th>
+              ))}
               <th className="py-3 px-3.5 text-right">{t.monitor.colActions}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--pb-border)] text-[13px]">
-            {trials.map((tr) => {
+            {sortedTrials.map((tr) => {
               const disp = getTrialDisplayStatus(tr);
               const rt = getTrialRuntime(tr);
               const cachePct =
@@ -151,6 +316,7 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
               const pauseCount = rt.pause_count ?? 0;
               const frozenMemMB = rt.frozen_memory_mb ?? 0;
               const autoRetryCount = rt.auto_retry_count ?? 0;
+              const harnessParamEntries = extractTrialHarnessParams(tr);
 
               return (
                 <tr
@@ -187,6 +353,15 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
                           {tr.axes.harness}
                         </span>
                       )}
+                      {harnessParamEntries.map(({ key, value }) => (
+                        <span
+                          key={key}
+                          title={`harness_param.${key}=${value}`}
+                          className="px-1.5 py-0.5 rounded bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-300 border border-teal-200 dark:border-teal-800"
+                        >
+                          {key}={value}
+                        </span>
+                      ))}
                       {tr.axes?.benchmark && (
                         <span className="px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300 border border-sky-200 dark:border-sky-800 font-semibold">
                           {tr.axes.benchmark}
@@ -275,6 +450,7 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
                   </td>
                   <td className="py-3 px-3.5 text-right whitespace-nowrap">
                     <div className="inline-flex items-center gap-1.5">
+                      {/* 1. Primary contextual control button: Pause / Resume / Retry */}
                       {(disp === 'running' || disp === 'pending') && canPauseTrial && (
                         <button
                           type="button"
@@ -301,23 +477,6 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
                         >
                           <Play className="w-3 h-3" />
                           {t.monitor.btnResumeTrial}
-                        </button>
-                      )}
-                      {(disp === 'running' ||
-                        disp === 'pending' ||
-                        disp === 'paused' ||
-                        disp === 'grading') && (
-                        <button
-                          type="button"
-                          disabled={stoppingTrialId === tr.id}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onStopTrial(tr.id);
-                          }}
-                          className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md border border-rose-300 dark:border-rose-800 bg-rose-50/70 dark:bg-rose-950/40 hover:bg-rose-100 disabled:opacity-50 text-rose-700 dark:text-rose-300 text-[11.5px] font-semibold cursor-pointer"
-                        >
-                          <StopCircle className="w-3 h-3" />
-                          {t.monitor.btnStopTrial}
                         </button>
                       )}
                       {canRetryTrial &&
@@ -372,28 +531,8 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
                             {t.monitor.btnRetryTrial}
                           </button>
                         ))}
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onOpenLiveTrace(tr.id);
-                        }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 text-blue-700 dark:text-blue-300 text-[11.5px] font-semibold cursor-pointer"
-                      >
-                        <Radio className="w-3 h-3" />
-                        {t.monitor.btnLiveTrace}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onToggleDrawer(tr.id);
-                        }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-blue-500 text-[11.5px] font-medium cursor-pointer"
-                      >
-                        <Package className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                        {t.monitor.tabDeliverables}
-                      </button>
+
+                      {/* 2. Primary inspect button: PrismTraj */}
                       {onOpenInPrismTraj && (
                         <button
                           type="button"
@@ -406,22 +545,29 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
                               tab: 'trace',
                             });
                           }}
-                          className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md border border-indigo-200 dark:border-indigo-800 bg-indigo-50/80 dark:bg-indigo-950/50 hover:bg-indigo-100 disabled:opacity-50 text-indigo-700 dark:text-indigo-300 text-[11.5px] font-semibold cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-indigo-200 dark:border-indigo-800 bg-indigo-50/80 dark:bg-indigo-950/50 hover:bg-indigo-100 disabled:opacity-50 text-indigo-700 dark:text-indigo-300 text-[11.5px] font-semibold cursor-pointer"
                         >
                           <ExternalLink className="w-3 h-3" />
                           {t.prismTraj.btnShort}
                         </button>
                       )}
+
+                      {/* 3. Overflow menu for secondary navigation & destructive actions */}
                       <button
                         type="button"
-                        title={t.monitor.btnJumpAnalytics}
+                        aria-haspopup="menu"
+                        aria-expanded={openMenu?.trialId === tr.id}
                         onClick={(e) => {
                           e.stopPropagation();
-                          onInspectTrial(job.id, tr.id);
+                          toggleRowMenu(tr.id, e.currentTarget);
                         }}
-                        className="p-1.5 rounded-md border border-[var(--pb-border)] bg-[var(--pb-surface)] hover:border-blue-500 text-[var(--pb-text-muted)] hover:text-blue-600 cursor-pointer"
+                        className={`p-1.5 rounded-md border transition cursor-pointer ${
+                          openMenu?.trialId === tr.id
+                            ? 'border-blue-500 bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400'
+                            : 'border-[var(--pb-border)] bg-[var(--pb-surface)] hover:border-blue-500 text-[var(--pb-text-muted)] hover:text-[var(--pb-text)]'
+                        }`}
                       >
-                        <ArrowUpRight className="w-3.5 h-3.5" />
+                        <MoreHorizontal className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   </td>
@@ -431,6 +577,87 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
           </tbody>
         </table>
       </div>
+
+      {/* Fixed-position row overflow menu (never clipped by overflow-x-auto) */}
+      {openMenu &&
+        (() => {
+          const activeTrial = sortedTrials.find((item) => item.id === openMenu.trialId);
+          if (!activeTrial) return null;
+          const activeDisp = getTrialDisplayStatus(activeTrial);
+          const isStoppable =
+            activeDisp === 'running' ||
+            activeDisp === 'pending' ||
+            activeDisp === 'paused' ||
+            activeDisp === 'grading';
+
+          return (
+            <div
+              role="menu"
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                top: openMenu.top,
+                right: openMenu.right,
+                transform: openMenu.openUp ? 'translateY(-100%)' : undefined,
+              }}
+              className="fixed z-50 min-w-[172px] rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] shadow-xl py-1 text-[12px]"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpenMenu(null);
+                  onOpenLiveTrace(activeTrial.id);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-blue-700 dark:text-blue-300 hover:bg-[var(--pb-surface-2)] cursor-pointer"
+              >
+                <Radio className="w-3.5 h-3.5 shrink-0" />
+                <span>{t.monitor.btnLiveTrace}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpenMenu(null);
+                  onToggleDrawer(activeTrial.id);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-[var(--pb-text)] hover:bg-[var(--pb-surface-2)] cursor-pointer"
+              >
+                <Package className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                <span>{t.monitor.tabDeliverables}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpenMenu(null);
+                  onInspectTrial(job.id, activeTrial.id);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-[var(--pb-text)] hover:bg-[var(--pb-surface-2)] cursor-pointer"
+              >
+                <ArrowUpRight className="w-3.5 h-3.5 text-[var(--pb-text-muted)] shrink-0" />
+                <span>{t.monitor.btnJumpAnalytics}</span>
+              </button>
+              {isStoppable && (
+                <>
+                  <div className="my-1 border-t border-[var(--pb-border)]" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={stoppingTrialId === activeTrial.id}
+                    onClick={() => {
+                      setOpenMenu(null);
+                      onStopTrial(activeTrial.id);
+                    }}
+                    className="w-full px-3 py-1.5 flex items-center gap-2 text-left text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-50 font-semibold cursor-pointer"
+                  >
+                    <StopCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{t.monitor.btnStopTrial}</span>
+                  </button>
+                </>
+              )}
+            </div>
+          );
+        })()}
     </div>
   );
 };

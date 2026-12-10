@@ -3,11 +3,13 @@ package tooldock
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/prismbench/prismbench/internal/domain"
 	"github.com/prismbench/prismbench/internal/runtime/docker"
@@ -18,6 +20,10 @@ const (
 	ModeNone           = "none"
 	ModeSharedPool     = "shared_pool"
 	ModeEphemeralStack = "ephemeral_stack"
+
+	LazyModeAuto   = "auto"
+	LazyModeAlways = "always"
+	LazyModeOff    = "off"
 
 	DefaultToolBusPath = "/opt/tool-shims/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 )
@@ -108,6 +114,20 @@ type PrepareOptions struct {
 	// Labels lists Docker labels attached to every ToolDock pod service
 	// (e.g. prismbench.managed=true, prismbench.trial=<trialID>).
 	Labels map[string]string
+	// LazyMode optionally overrides ToolDock transparent cold-start behavior (Tier 3):
+	// "" or "auto" (default): honor tooldock.yaml (Tier 1) + toolset spec overrides (Tier 2);
+	// "always": force all selected pods to cold-start lazily via tooldock-broker;
+	// "off": disable lazy cold-start & broker and start all selected pods eagerly.
+	LazyMode string
+	// IdleTimeoutSec optionally overrides the idle auto-stop timeout (seconds) for lazy pods (Tier 3; > 0 overrides).
+	IdleTimeoutSec int
+}
+
+type lazyOverrides struct {
+	mode           string
+	lazyPods       []string
+	eagerPods      []string
+	idleTimeoutSec int
 }
 
 // Prepare inspects stacked toolset assets and prepares ToolDock mounts + env for the trial.
@@ -144,6 +164,9 @@ func (m *Manager) PrepareWithOptions(
 	var stackYAMLPath string
 	var mergedPods []string
 	var mergedLayers []string
+	var mergedLazyPods []string
+	var mergedEagerPods []string
+	var tier2IdleTimeoutSec int
 
 	for _, asset := range toolsetAssets {
 		if asset == nil || asset.Spec == nil {
@@ -159,6 +182,26 @@ func (m *Manager) PrepareWithOptions(
 		mergedPods = mergeUnique(mergedPods, getStringSlice(asset.Spec, "pods"))
 		mergedLayers = mergeUnique(mergedLayers, getStringSlice(asset.Spec, "layers"))
 		mergedLayers = mergeUnique(mergedLayers, getStringSlice(asset.Spec, "python_layers"))
+		mergedLazyPods = mergeUnique(mergedLazyPods, getStringSlice(asset.Spec, "lazy_pods"))
+		mergedEagerPods = mergeUnique(mergedEagerPods, getStringSlice(asset.Spec, "eager_pods"))
+		if sec := getInt(asset.Spec, "idle_timeout_sec"); sec > tier2IdleTimeoutSec {
+			tier2IdleTimeoutSec = sec
+		}
+	}
+
+	lazyMode, err := normalizeLazyMode(opts.LazyMode)
+	if err != nil {
+		return nil, err
+	}
+	effectiveIdleTimeout := tier2IdleTimeoutSec
+	if opts.IdleTimeoutSec > 0 {
+		effectiveIdleTimeout = opts.IdleTimeoutSec
+	}
+	overrides := lazyOverrides{
+		mode:           lazyMode,
+		lazyPods:       mergedLazyPods,
+		eagerPods:      mergedEagerPods,
+		idleTimeoutSec: effectiveIdleTimeout,
 	}
 
 	// Mode 1: Shared Pool Attach Mode (when `spec.project` is provided without ephemeral `tooldock_yaml`)
@@ -171,7 +214,7 @@ func (m *Manager) PrepareWithOptions(
 		stackYAMLPath = m.defaultStackPath
 	}
 	if stackYAMLPath != "" {
-		return m.prepareEphemeralStack(ctx, trialID, trialDir, stackYAMLPath, mergedPods, mergedLayers, opts)
+		return m.prepareEphemeralStack(ctx, trialID, trialDir, stackYAMLPath, mergedPods, mergedLayers, overrides, opts)
 	}
 
 	// Metadata-only starter toolset adapter (e.g. cyber-basic.yaml without live stack binding)
@@ -223,6 +266,7 @@ func (m *Manager) prepareEphemeralStack(
 	stackYAMLPath string,
 	pods []string,
 	layers []string,
+	overrides lazyOverrides,
 	opts PrepareOptions,
 ) (*Attachment, error) {
 	bin, err := m.resolveToolDockBin()
@@ -248,10 +292,10 @@ func (m *Manager) prepareEphemeralStack(
 	projectName := fmt.Sprintf("prism-%s-td", sanitizeName(trialID))
 	trialWorkspace := filepath.Join(absTrialDir, "workspace")
 
-	// Rewrite only `project` and `workspace.host_path` into a trial-scoped copy so concurrent
-	// trials get isolated Docker volumes and matching /workspace mounts. All layer DAG
-	// composition, diamond deduplication, and host pod placement are delegated natively to ToolDock.
-	rewritten, err := rewriteTrialStackYAML(rawStack, projectName, trialWorkspace)
+	// Rewrite `project`, `workspace.host_path`, and Tier-2/Tier-3 lazy/idle overrides into a
+	// trial-scoped copy so concurrent trials get isolated Docker volumes and matching /workspace mounts.
+	// All layer DAG composition, diamond deduplication, and host pod placement are delegated natively to ToolDock.
+	rewritten, err := rewriteTrialStackYAML(rawStack, projectName, trialWorkspace, overrides)
 	if err != nil {
 		return nil, fmt.Errorf("prepare trial tooldock stack: %w", err)
 	}
@@ -270,16 +314,24 @@ func (m *Manager) prepareEphemeralStack(
 	if len(layers) > 0 {
 		renderArgs = append(renderArgs, "--layers", strings.Join(layers, ","))
 	}
-	renderArgs = append(renderArgs, "--no-harness")
+	renderArgs = append(renderArgs, "--scope-broker", "--no-harness")
 
 	if _, stderr, err := m.runner.Run(ctx, bin, renderArgs...); err != nil {
 		return nil, fmt.Errorf("tooldock render failed: %w (%s)", err, strings.TrimSpace(stderr))
 	}
 
+	// Patch broker.json (when lazy pods are enabled) so broker-spawned lazy pods inherit the
+	// exact same NetDock proxy env, CA cert mount, internal networks, trace logs, and labels as eager pods.
+	brokerConfigPath := filepath.Join(tdOutDir, "configs", "broker.json")
+	brokerActive, err := patchBrokerConfig(brokerConfigPath, opts)
+	if err != nil {
+		return nil, fmt.Errorf("patch tooldock broker sandbox: %w", err)
+	}
+
 	composePath := filepath.Join(tdOutDir, "docker-compose.generated.yml")
 	var releaseSubnet func()
 	if info, statErr := os.Stat(composePath); statErr == nil && !info.IsDir() {
-		const maxAttempts = 8
+		const maxAttempts = 64
 		pool := m.docker.SubnetPool()
 		var collidedReleases []func()
 		releaseCollided := func() {
@@ -323,6 +375,13 @@ func (m *Manager) prepareEphemeralStack(
 		}
 	}
 
+	if brokerActive {
+		if err := m.waitForBrokerReady(ctx, projectName); err != nil {
+			_ = m.cleanupEphemeralStack(context.Background(), composePath, projectName, true, releaseSubnet)
+			return nil, fmt.Errorf("wait for tooldock-broker ready: %w", err)
+		}
+	}
+
 	mounts := []docker.Mount{
 		{HostPath: projectName + "-toolbus-bus", ContainerPath: "/run/toolbus", ReadOnly: true},
 		{HostPath: projectName + "-toolbus-shims", ContainerPath: "/opt/tool-shims/bin", ReadOnly: true},
@@ -343,11 +402,7 @@ func (m *Manager) prepareEphemeralStack(
 	}
 
 	cleanup := func(cleanCtx context.Context) error {
-		err := m.docker.ComposeDown(cleanCtx, composePath, true)
-		if releaseSubnet != nil {
-			releaseSubnet()
-		}
-		return err
+		return m.cleanupEphemeralStack(cleanCtx, composePath, projectName, brokerActive, releaseSubnet)
 	}
 
 	return &Attachment{
@@ -421,7 +476,74 @@ func (m *Manager) resolvePath(p string) string {
 	return joined
 }
 
-func rewriteTrialStackYAML(raw []byte, projectName, workspaceHostPath string) ([]byte, error) {
+func (m *Manager) cleanupEphemeralStack(
+	cleanCtx context.Context,
+	composePath string,
+	projectName string,
+	brokerActive bool,
+	releaseSubnet func(),
+) error {
+	err := m.docker.ComposeDown(cleanCtx, composePath, true)
+	if brokerActive {
+		// Defense-in-depth: sweep any broker-managed dynamic containers that survived
+		// (e.g. if tooldock-broker crashed or was SIGKILLed before ComposeDown).
+		if survivors, listErr := m.docker.ListContainersByLabel(cleanCtx, map[string]string{
+			"tooldock.managed": "true",
+			"tooldock.project": projectName,
+		}); listErr == nil && len(survivors) > 0 {
+			for _, cid := range survivors {
+				_ = m.docker.RemoveContainer(cleanCtx, cid, true)
+			}
+			// Re-run compose down -v so networks & volumes blocked by orphan endpoints are removed too.
+			err = m.docker.ComposeDown(cleanCtx, composePath, true)
+		}
+	}
+	if releaseSubnet != nil {
+		releaseSubnet()
+	}
+	return err
+}
+
+func (m *Manager) waitForBrokerReady(ctx context.Context, projectName string) error {
+	containers, err := m.docker.ListContainersByLabel(ctx, map[string]string{
+		"com.docker.compose.project": projectName,
+		"com.docker.compose.service": "tooldock-broker",
+	})
+	if err != nil || len(containers) == 0 {
+		return nil
+	}
+	brokerName := containers[0]
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		logs, logErr := m.docker.Logs(ctx, brokerName)
+		if logErr == nil && strings.Contains(logs, "tool-broker: ready on ") {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out waiting for %s to become ready (logs: %s)", brokerName, strings.TrimSpace(logs))
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func normalizeLazyMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", LazyModeAuto:
+		return LazyModeAuto, nil
+	case LazyModeAlways:
+		return LazyModeAlways, nil
+	case LazyModeOff:
+		return LazyModeOff, nil
+	default:
+		return "", fmt.Errorf("invalid tooldock lazy_mode %q (expected auto, always, or off)", raw)
+	}
+}
+
+func rewriteTrialStackYAML(raw []byte, projectName, workspaceHostPath string, ov lazyOverrides) ([]byte, error) {
 	doc := map[string]any{}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		return nil, err
@@ -436,7 +558,215 @@ func rewriteTrialStackYAML(raw []byte, projectName, workspaceHostPath string) ([
 		ws["mount_path"] = "/workspace"
 	}
 	doc["workspace"] = ws
+
+	ensureBrokerMap := func() map[string]any {
+		tb, ok := doc["toolbus"].(map[string]any)
+		if !ok || tb == nil {
+			tb = map[string]any{}
+			doc["toolbus"] = tb
+		}
+		br, ok := tb["broker"].(map[string]any)
+		if !ok || br == nil {
+			br = map[string]any{}
+			tb["broker"] = br
+		}
+		return br
+	}
+
+	podsMap, _ := doc["pods"].(map[string]any)
+
+	switch ov.mode {
+	case LazyModeOff:
+		if tb, ok := doc["toolbus"].(map[string]any); ok && tb != nil {
+			if br, ok := tb["broker"].(map[string]any); ok && br != nil {
+				br["enabled"] = false
+				br["lazy"] = false
+				tb["broker"] = br
+			}
+		}
+		for podName, rawPod := range podsMap {
+			if pm, ok := rawPod.(map[string]any); ok && pm != nil {
+				pm["lazy"] = false
+				podsMap[podName] = pm
+			}
+		}
+	case LazyModeAlways:
+		br := ensureBrokerMap()
+		br["enabled"] = true
+		br["lazy"] = true
+		br["cleanup_on_exit"] = true
+		if ov.idleTimeoutSec > 0 {
+			br["idle_timeout_sec"] = ov.idleTimeoutSec
+		}
+		for podName, rawPod := range podsMap {
+			if pm, ok := rawPod.(map[string]any); ok && pm != nil {
+				pm["lazy"] = true
+				if ov.idleTimeoutSec > 0 {
+					pm["idle_timeout_sec"] = ov.idleTimeoutSec
+				}
+				podsMap[podName] = pm
+			}
+		}
+	default: // LazyModeAuto (Tier 1 + Tier 2 overrides)
+		if len(ov.lazyPods) > 0 {
+			br := ensureBrokerMap()
+			br["enabled"] = true
+			br["cleanup_on_exit"] = true
+			for _, p := range ov.lazyPods {
+				if rawPod, exists := podsMap[p]; exists {
+					if pm, ok := rawPod.(map[string]any); ok && pm != nil {
+						pm["lazy"] = true
+						podsMap[p] = pm
+					}
+				}
+			}
+		}
+		for _, p := range ov.eagerPods {
+			if rawPod, exists := podsMap[p]; exists {
+				if pm, ok := rawPod.(map[string]any); ok && pm != nil {
+					pm["lazy"] = false
+					podsMap[p] = pm
+				}
+			}
+		}
+		if ov.idleTimeoutSec > 0 {
+			if tb, ok := doc["toolbus"].(map[string]any); ok && tb != nil {
+				if br, ok := tb["broker"].(map[string]any); ok && br != nil {
+					br["idle_timeout_sec"] = ov.idleTimeoutSec
+					tb["broker"] = br
+				}
+			}
+			for podName, rawPod := range podsMap {
+				if pm, ok := rawPod.(map[string]any); ok && pm != nil {
+					if _, hasTimeout := pm["idle_timeout_sec"]; hasTimeout || pm["lazy"] == true {
+						pm["idle_timeout_sec"] = ov.idleTimeoutSec
+						podsMap[podName] = pm
+					}
+				}
+			}
+		}
+	}
+
 	return yaml.Marshal(doc)
+}
+
+// patchBrokerConfig patches a ToolDock-rendered configs/broker.json in place so that
+// dynamically spawned lazy pods inherit the exact same sandbox isolation as eager compose pods:
+//   - ExtraNetworks (trial internal net with NetDock proxy + benchmark target nets)
+//   - Env (HTTP_PROXY/HTTPS_PROXY/NO_PROXY/SSL_CERT_FILE/TOOLBUS_TRACE_FILE/TOOLBUS_TRIAL_ID)
+//   - Mounts (NetDock CA cert :ro, trial /logs)
+//   - Labels (prismbench.managed=true, prismbench.job, prismbench.trial)
+//   - CleanupOnExit=true so `docker compose down` tears down all dynamic pods cleanly.
+//
+// Returns (false, nil) when brokerConfigPath does not exist (no lazy pods in stack).
+func patchBrokerConfig(brokerConfigPath string, opts PrepareOptions) (bool, error) {
+	raw, err := os.ReadFile(brokerConfigPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read broker config %q: %w", brokerConfigPath, err)
+	}
+	doc := map[string]any{}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return false, fmt.Errorf("parse broker config %q: %w", brokerConfigPath, err)
+	}
+	doc["cleanup_on_exit"] = true
+
+	extNets := mergeUnique(nil, opts.ExternalNetworks)
+	if pods, ok := doc["pods"].(map[string]any); ok && pods != nil {
+		for podName, rawPod := range pods {
+			pod, ok := rawPod.(map[string]any)
+			if !ok || pod == nil {
+				continue
+			}
+
+			if len(extNets) > 0 {
+				var existingNets []string
+				if rawNets, ok := pod["extra_networks"].([]any); ok {
+					for _, item := range rawNets {
+						if s, ok := item.(string); ok {
+							existingNets = append(existingNets, s)
+						}
+					}
+				}
+				pod["extra_networks"] = mergeUnique(existingNets, extNets)
+			}
+
+			if len(opts.Labels) > 0 {
+				lblMap := map[string]string{}
+				if existing, ok := pod["labels"].(map[string]any); ok {
+					for k, v := range existing {
+						lblMap[k] = fmt.Sprint(v)
+					}
+				}
+				for k, v := range opts.Labels {
+					lblMap[k] = v
+				}
+				pod["labels"] = lblMap
+			}
+
+			if len(opts.PodEnv) > 0 {
+				envMap := map[string]string{}
+				if existing, ok := pod["env"].(map[string]any); ok {
+					for k, v := range existing {
+						envMap[k] = fmt.Sprint(v)
+					}
+				}
+				for k, v := range opts.PodEnv {
+					envMap[k] = v
+				}
+				pod["env"] = envMap
+			}
+
+			if len(opts.PodMounts) > 0 {
+				var mounts []any
+				if existing, ok := pod["mounts"].([]any); ok {
+					mounts = append(mounts, existing...)
+				}
+				seenTarget := map[string]bool{}
+				for _, m := range mounts {
+					if mm, ok := m.(map[string]any); ok {
+						if tgt, ok := mm["target"].(string); ok {
+							seenTarget[tgt] = true
+						}
+					}
+				}
+				for _, m := range opts.PodMounts {
+					if m.HostPath == "" || m.ContainerPath == "" || seenTarget[m.ContainerPath] {
+						continue
+					}
+					seenTarget[m.ContainerPath] = true
+					mType := m.Type
+					if mType == "" {
+						mType = "bind"
+					}
+					entry := map[string]any{
+						"type":   mType,
+						"source": m.HostPath,
+						"target": m.ContainerPath,
+					}
+					if m.ReadOnly {
+						entry["read_only"] = true
+					}
+					mounts = append(mounts, entry)
+				}
+				pod["mounts"] = mounts
+			}
+
+			pods[podName] = pod
+		}
+		doc["pods"] = pods
+	}
+
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return false, fmt.Errorf("marshal broker config %q: %w", brokerConfigPath, err)
+	}
+	if err := os.WriteFile(brokerConfigPath, out, 0o644); err != nil {
+		return false, fmt.Errorf("write broker config %q: %w", brokerConfigPath, err)
+	}
+	return true, nil
 }
 
 // injectComposeDefaultSubnet merges a compact /28 IPAM subnet into `networks.default`
@@ -493,33 +823,11 @@ func patchGeneratedCompose(composePath, subnet string, opts PrepareOptions) erro
 	// Patch pod services with external networks, proxy/CA/trace env, and CA/logs mounts.
 	if services, ok := doc["services"].(map[string]any); ok && services != nil {
 		for svcName, rawSvc := range services {
-			if svcName == "tool-broker" {
-				continue
-			}
 			svc, ok := rawSvc.(map[string]any)
 			if !ok || svc == nil {
 				continue
 			}
-
-			if len(extNets) > 0 {
-				var svcNets []string
-				switch existing := svc["networks"].(type) {
-				case []any:
-					for _, item := range existing {
-						if s, ok := item.(string); ok {
-							svcNets = append(svcNets, s)
-						}
-					}
-				case []string:
-					svcNets = append(svcNets, existing...)
-				case map[string]any:
-					for k := range existing {
-						svcNets = append(svcNets, k)
-					}
-				}
-				svcNets = mergeUnique(append([]string{"default"}, svcNets...), extNets)
-				svc["networks"] = svcNets
-			}
+			isBroker := svcName == "tooldock-broker" || svcName == "tool-broker"
 
 			if len(opts.Labels) > 0 {
 				lblMap := map[string]string{}
@@ -547,6 +855,31 @@ func patchGeneratedCompose(composePath, subnet string, opts PrepareOptions) erro
 					lblMap[k] = v
 				}
 				svc["labels"] = lblMap
+			}
+
+			if isBroker {
+				services[svcName] = svc
+				continue
+			}
+
+			if len(extNets) > 0 {
+				var svcNets []string
+				switch existing := svc["networks"].(type) {
+				case []any:
+					for _, item := range existing {
+						if s, ok := item.(string); ok {
+							svcNets = append(svcNets, s)
+						}
+					}
+				case []string:
+					svcNets = append(svcNets, existing...)
+				case map[string]any:
+					for k := range existing {
+						svcNets = append(svcNets, k)
+					}
+				}
+				svcNets = mergeUnique(append([]string{"default"}, svcNets...), extNets)
+				svc["networks"] = svcNets
 			}
 
 			if len(opts.PodEnv) > 0 {
@@ -632,6 +965,23 @@ func getString(m map[string]any, key string) string {
 		return strings.TrimSpace(s)
 	}
 	return ""
+}
+
+func getInt(m map[string]any, key string) int {
+	raw, ok := m[key]
+	if !ok || raw == nil {
+		return 0
+	}
+	switch v := raw.(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	default:
+		return 0
+	}
 }
 
 func getStringSlice(m map[string]any, key string) []string {

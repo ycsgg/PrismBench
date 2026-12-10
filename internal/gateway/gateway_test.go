@@ -2253,3 +2253,128 @@ func TestColdSwapCumulativeBudgetEnforcement(t *testing.T) {
 		}
 	})
 }
+
+func TestAnthropicContextLengthErrorNormalization(t *testing.T) {
+	const rawDpskErr = `dpsk-modelhub: upstream returned an error response: This model's maximum context length is 1048576 tokens. However, you requested 1048588 tokens (1017703 in the messages, 30885 in the completion). Please reduce the length of the messages or completion. (HTTP 400, upstream_response_error)`
+
+	mockOpenAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if stream, _ := body["stream"].(bool); stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			payload, _ := json.Marshal(map[string]any{
+				"error": map[string]any{
+					"message": rawDpskErr,
+					"type":    "invalid_request_error",
+				},
+			})
+			fmt.Fprintf(w, "data: %s\n\n", payload)
+			return
+		}
+		if msgs, _ := body["messages"].([]any); len(msgs) > 0 {
+			if m0, _ := msgs[0].(map[string]any); m0["content"] == "rate-limit" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"message": "Rate limit reached: too many tokens per minute"},
+				})
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]any{
+				"message": rawDpskErr,
+				"type":    "invalid_request_error",
+			},
+		})
+	}))
+	defer mockOpenAI.Close()
+
+	tracePath := filepath.Join(t.TempDir(), "ctx_err_trace.jsonl")
+	gw, err := NewServer(&Config{
+		DefaultTrialID: "tr_ctx_err",
+		TracePath:      tracePath,
+		Upstream:       UpstreamConfig{Protocol: ProtocolOpenAIChat, BaseURL: mockOpenAI.URL},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer gw.Close()
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+
+	// 1. Non-streaming HTTP 400 -> normalized Anthropic invalid_request_error with "prompt is too long: 1048588 tokens > 1048576 maximum (...)"
+	resp := postJSON(t, srv.URL+"/v1/messages", `{"model":"slot/primary","max_tokens":32000,"messages":[{"role":"user","content":"overflow"}]}`, nil)
+	rawBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400, got %d: %s", resp.StatusCode, string(rawBody))
+	}
+	var errEnv struct {
+		Type  string `json:"type"`
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rawBody, &errEnv); err != nil {
+		t.Fatalf("decode error envelope: %v (%s)", err, string(rawBody))
+	}
+	if errEnv.Error.Type != "invalid_request_error" {
+		t.Fatalf("expected invalid_request_error, got %q", errEnv.Error.Type)
+	}
+	if !strings.HasPrefix(errEnv.Error.Message, "prompt is too long: 1048588 tokens > 1048576 maximum (") {
+		t.Fatalf("unexpected normalized HTTP 400 message: %q", errEnv.Error.Message)
+	}
+
+	// 2. Streaming SSE EvError -> normalized Anthropic SSE error event with invalid_request_error & "prompt is too long: ..."
+	respS := postJSON(t, srv.URL+"/v1/messages", `{"model":"slot/primary","max_tokens":32000,"stream":true,"messages":[{"role":"user","content":"overflow"}]}`, nil)
+	sseBody, _ := io.ReadAll(respS.Body)
+	respS.Body.Close()
+	var sseErrEnv struct {
+		Type  string `json:"type"`
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	foundSSEErr := false
+	for _, line := range strings.Split(string(sseBody), "\n") {
+		if strings.HasPrefix(line, "data: ") && strings.Contains(line, `"type":"error"`) {
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &sseErrEnv); err != nil {
+				t.Fatalf("decode SSE error event: %v (%s)", err, line)
+			}
+			foundSSEErr = true
+		}
+	}
+	if !foundSSEErr || sseErrEnv.Error.Type != "invalid_request_error" ||
+		!strings.HasPrefix(sseErrEnv.Error.Message, "prompt is too long: 1048588 tokens > 1048576 maximum (") {
+		t.Fatalf("expected normalized Anthropic SSE error event, got found=%v env=%+v raw:\n%s", foundSSEErr, sseErrEnv, string(sseBody))
+	}
+
+	// 3. 429 rate-limit error must NOT be misclassified as prompt is too long.
+	respRL := postJSON(t, srv.URL+"/v1/messages", `{"model":"slot/primary","max_tokens":100,"messages":[{"role":"user","content":"rate-limit"}]}`, nil)
+	rlBody, _ := io.ReadAll(respRL.Body)
+	respRL.Body.Close()
+	if respRL.StatusCode != http.StatusTooManyRequests || strings.Contains(strings.ToLower(string(rlBody)), "prompt is too long") {
+		t.Fatalf("429 should stay rate_limit_error without prompt-is-too-long prefix, got %d: %s", respRL.StatusCode, string(rlBody))
+	}
+
+	// 4. Already Anthropic-native phrasing is not double-prefixed.
+	aType, aMsg := normalizeAnthropicError(http.StatusBadRequest, "", "prompt is too long: 210000 tokens > 200000 maximum")
+	if aType != "invalid_request_error" || aMsg != "prompt is too long: 210000 tokens > 200000 maximum" {
+		t.Fatalf("unexpected double normalization: type=%q msg=%q", aType, aMsg)
+	}
+
+	// 5. Trace records still preserve the original raw upstream error for forensics.
+	recs := readTraceRecords(t, tracePath)
+	if len(recs) != 3 {
+		t.Fatalf("expected 3 trace records, got %d", len(recs))
+	}
+	if recs[0].Error != rawDpskErr || recs[1].Error != rawDpskErr {
+		t.Fatalf("expected raw upstream error preserved in trace, got rec0=%q rec1=%q", recs[0].Error, recs[1].Error)
+	}
+}

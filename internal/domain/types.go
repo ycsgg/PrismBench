@@ -23,14 +23,15 @@ func InferClientProtocol(hint string) string {
 // Asset.Kind is intentionally an open string so future dimensions can be introduced
 // without schema migrations or breaking existing manifests.
 const (
-	AssetKindModel      = "model"
-	AssetKindHarness    = "harness"
-	AssetKindPrompt     = "prompt"
-	AssetKindContext    = "context"
-	AssetKindToolset    = "toolset"
-	AssetKindMCP        = "mcp"
-	AssetKindNetProfile = "net_profile"
-	AssetKindBenchmark  = "benchmark"
+	AssetKindModel         = "model"
+	AssetKindHarness       = "harness"
+	AssetKindHarnessPreset = "harness_preset"
+	AssetKindPrompt        = "prompt"
+	AssetKindContext       = "context"
+	AssetKindToolset       = "toolset"
+	AssetKindMCP           = "mcp"
+	AssetKindNetProfile    = "net_profile"
+	AssetKindBenchmark     = "benchmark"
 )
 
 // CanonicalAxisOrder defines the preferred ordering for the 7 core docks when
@@ -211,26 +212,36 @@ func (r ResourceLimits) IsZero() bool {
 	return r.MemoryMB <= 0 && r.CPUs <= 0 && r.PidsLimit <= 0
 }
 
+// Workspace retention policy constants controlling post-terminal cleanup of trial
+// workspace/ and harness-state/ directories.
+const (
+	WorkspaceRetentionCompact          = "compact"
+	WorkspaceRetentionDeliverablesOnly = "deliverables_only"
+	WorkspaceRetentionKeepAll          = "keep_all"
+)
+
 // ExperimentSpec represents a declarative experiment.yaml ablation matrix.
 // Supports both v0.1 (`matrix`) and v0.2 (`sweep` + `compose`) schemas.
 // Axes are open maps so new orthogonal dimensions require zero code changes.
 type ExperimentSpec struct {
-	Version     string                 `json:"version,omitempty" yaml:"version,omitempty"`
-	Name        string                 `json:"name" yaml:"name"`
-	Description string                 `json:"description,omitempty" yaml:"description,omitempty"`
-	Repeats     int                    `json:"repeats,omitempty" yaml:"repeats,omitempty"`
-	Concurrency *int                   `json:"concurrency,omitempty" yaml:"concurrency,omitempty"`
-	Budget      BudgetPolicy           `json:"budget,omitempty" yaml:"budget,omitempty"`
-	TrialBudget *BudgetPolicy          `json:"trial_budget,omitempty" yaml:"trial_budget,omitempty"`
-	JobBudget   JobBudgetPolicy        `json:"job_budget,omitempty" yaml:"job_budget,omitempty"`
-	Resources   ResourceLimits         `json:"resources,omitempty" yaml:"resources,omitempty"`
-	Preemption  PreemptionPolicy       `json:"preemption,omitempty" yaml:"preemption,omitempty"`
-	Matrix      map[string][]string    `json:"matrix,omitempty" yaml:"matrix,omitempty"`
-	Sweep       map[string][]string    `json:"sweep,omitempty" yaml:"sweep,omitempty"`
-	Compose     map[string]ComposeAxis `json:"compose,omitempty" yaml:"compose,omitempty"`
-	ModelSlots  map[string][]string    `json:"model_slots,omitempty" yaml:"model_slots,omitempty"`
-	Exclude     []map[string]string    `json:"exclude,omitempty" yaml:"exclude,omitempty"`
-	Extra       map[string]any         `json:"extra,omitempty" yaml:",inline"`
+	Version            string                 `json:"version,omitempty" yaml:"version,omitempty"`
+	Name               string                 `json:"name" yaml:"name"`
+	Description        string                 `json:"description,omitempty" yaml:"description,omitempty"`
+	Repeats            int                    `json:"repeats,omitempty" yaml:"repeats,omitempty"`
+	Concurrency        *int                   `json:"concurrency,omitempty" yaml:"concurrency,omitempty"`
+	Budget             BudgetPolicy           `json:"budget,omitempty" yaml:"budget,omitempty"`
+	TrialBudget        *BudgetPolicy          `json:"trial_budget,omitempty" yaml:"trial_budget,omitempty"`
+	JobBudget          JobBudgetPolicy        `json:"job_budget,omitempty" yaml:"job_budget,omitempty"`
+	Resources          ResourceLimits         `json:"resources,omitempty" yaml:"resources,omitempty"`
+	Preemption         PreemptionPolicy       `json:"preemption,omitempty" yaml:"preemption,omitempty"`
+	WorkspaceRetention string                 `json:"workspace_retention,omitempty" yaml:"workspace_retention,omitempty"`
+	Matrix             map[string][]string           `json:"matrix,omitempty" yaml:"matrix,omitempty"`
+	Sweep              map[string][]string           `json:"sweep,omitempty" yaml:"sweep,omitempty"`
+	Compose            map[string]ComposeAxis        `json:"compose,omitempty" yaml:"compose,omitempty"`
+	ModelSlots         map[string][]string           `json:"model_slots,omitempty" yaml:"model_slots,omitempty"`
+	HarnessParams      map[string]map[string][]any   `json:"harness_params,omitempty" yaml:"harness_params,omitempty"`
+	Exclude            []map[string]string           `json:"exclude,omitempty" yaml:"exclude,omitempty"`
+	Extra              map[string]any                `json:"extra,omitempty" yaml:",inline"`
 }
 
 // HasAxes reports whether the experiment defines at least one matrix, sweep, compose, or model_slots axis.
@@ -259,6 +270,7 @@ type TrialLock struct {
 	Axes            map[string]string   `json:"axes"`
 	Mounted         map[string][]string `json:"mounted,omitempty"`
 	ModelSlots      map[string]string   `json:"model_slots,omitempty"`
+	HarnessParams   map[string]any      `json:"harness_params,omitempty" yaml:"harness_params,omitempty"`
 	ResolvedDigests map[string]string   `json:"resolved_digests"`
 	Budget          BudgetPolicy        `json:"budget"`
 	Resources       ResourceLimits      `json:"resources,omitempty"`
@@ -279,11 +291,13 @@ type ManifestLock struct {
 	JobBudget           JobBudgetPolicy                   `json:"job_budget,omitempty"`
 	Resources           ResourceLimits                    `json:"resources,omitempty"`
 	Preemption          PreemptionPolicy                  `json:"preemption,omitempty"`
+	WorkspaceRetention  string                            `json:"workspace_retention,omitempty"`
 	AxesOrder           []string                          `json:"axes_order"`
 	Matrix              map[string][]string               `json:"matrix,omitempty"`
 	Sweep               map[string][]string               `json:"sweep,omitempty"`
 	Compose             map[string]ComposeAxis            `json:"compose,omitempty"`
 	ModelSlots          map[string][]string               `json:"model_slots,omitempty"`
+	HarnessParams       map[string]map[string][]any       `json:"harness_params,omitempty" yaml:"harness_params,omitempty"`
 	Exclude             []map[string]string               `json:"exclude,omitempty"`
 	Formula             []FormulaFactor                   `json:"formula,omitempty"`
 	ResolvedAssets      map[string]map[string]AssetDigest `json:"resolved_assets"`

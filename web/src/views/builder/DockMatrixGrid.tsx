@@ -22,6 +22,7 @@ export interface DockMatrixGridProps {
   selectedNets: AssetEnvelope[];
   selectedHarnesses: AssetEnvelope[];
   selectedBenchmarks: AssetEnvelope[];
+  isPureDirectLLM: boolean;
   bySlotActive: boolean;
   declaredModelSlots: HarnessModelSlot[];
   hasFilteredEgress: boolean;
@@ -36,6 +37,7 @@ export const DockMatrixGrid: React.FC<DockMatrixGridProps> = ({
   selectedNets,
   selectedHarnesses,
   selectedBenchmarks,
+  isPureDirectLLM,
   bySlotActive,
   declaredModelSlots,
   hasFilteredEgress,
@@ -105,14 +107,20 @@ export const DockMatrixGrid: React.FC<DockMatrixGridProps> = ({
               stackedPrefix={t.builder.stackedPrefix}
               onPick={() => onPickDock('model')}
             />
-            <NetworkAssemblySlot
-              assets={selectedNets}
-              hasFilteredEgress={hasFilteredEgress}
-              netModules={effectiveNetModules}
-              emptyText={`${t.builder.selectPrompt} ${dockLabel('net_profile')}`}
-              stackedPrefix={t.builder.stackedPrefix}
-              onPick={() => onPickDock('net_profile')}
-            />
+            <div className={isPureDirectLLM ? 'opacity-50 relative' : ''}>
+              <NetworkAssemblySlot
+                assets={isPureDirectLLM ? [] : selectedNets}
+                hasFilteredEgress={isPureDirectLLM ? false : hasFilteredEgress}
+                netModules={effectiveNetModules}
+                emptyText={
+                  isPureDirectLLM
+                    ? t.builder.noHarnessUnusedBadge
+                    : `${t.builder.selectPrompt} ${dockLabel('net_profile')}`
+                }
+                stackedPrefix={t.builder.stackedPrefix}
+                onPick={() => onPickDock('net_profile')}
+              />
+            </div>
           </div>
         </div>
 
@@ -129,13 +137,13 @@ export const DockMatrixGrid: React.FC<DockMatrixGridProps> = ({
               {t.builder.deck2Title}
             </span>
             <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-white dark:bg-slate-900 text-[var(--pb-text-muted)] border border-[var(--pb-border)]">
-              {t.builder.deck2Tag}
+              {isPureDirectLLM ? t.builder.directLlmBadge : t.builder.deck2Tag}
             </span>
           </div>
 
-          <ExclusiveAssemblySlot
-            kind="harness"
+          <HarnessAssemblySlot
             assets={selectedHarnesses}
+            harnessParams={config.harness_params}
             emptyText={`${t.builder.selectPrompt} ${dockLabel('harness')}`}
             stackedPrefix={t.builder.stackedPrefix}
             onPick={() => onPickDock('harness')}
@@ -174,18 +182,30 @@ export const DockMatrixGrid: React.FC<DockMatrixGridProps> = ({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <ComposableAssemblySlot
-              kind="toolset"
-              cfg={config.compose.toolset}
-              catalog={catalog.toolset}
-              onPick={() => onPickDock('toolset')}
-            />
-            <ComposableAssemblySlot
-              kind="mcp"
-              cfg={config.compose.mcp}
-              catalog={catalog.mcp}
-              onPick={() => onPickDock('mcp')}
-            />
+            <div className={isPureDirectLLM ? 'opacity-50' : ''}>
+              <ComposableAssemblySlot
+                kind="toolset"
+                cfg={
+                  isPureDirectLLM
+                    ? { mode: 'mount_ablate', mount: [], ablate: [], variants: [] }
+                    : config.compose.toolset
+                }
+                catalog={catalog.toolset}
+                onPick={() => onPickDock('toolset')}
+              />
+            </div>
+            <div className={isPureDirectLLM ? 'opacity-50' : ''}>
+              <ComposableAssemblySlot
+                kind="mcp"
+                cfg={
+                  isPureDirectLLM
+                    ? { mode: 'mount_ablate', mount: [], ablate: [], variants: [] }
+                    : config.compose.mcp
+                }
+                catalog={catalog.mcp}
+                onPick={() => onPickDock('mcp')}
+              />
+            </div>
           </div>
           <ExclusiveAssemblySlot
             kind="benchmark"
@@ -392,6 +412,84 @@ const NetworkAssemblySlot: React.FC<{
                 </span>
               );
             })}
+          </div>
+        ) : undefined
+      }
+    />
+  );
+};
+
+const HarnessAssemblySlot: React.FC<{
+  assets: AssetEnvelope[];
+  harnessParams?: ExperimentConfig['harness_params'];
+  emptyText: string;
+  stackedPrefix: string;
+  onPick: () => void;
+}> = ({ assets, harnessParams, emptyText, stackedPrefix, onPick }) => {
+  if (assets.length === 0) {
+    return (
+      <button
+        onClick={onPick}
+        className="w-full rounded-lg border border-dashed border-rose-300 dark:border-rose-700 bg-rose-50/50 dark:bg-rose-950/25 p-3.5 text-center text-[13px] font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-50 transition cursor-pointer"
+      >
+        + {emptyText}
+      </button>
+    );
+  }
+
+  const primary = assets[0];
+  const allIds = assets.map((a) => a.id).join(', ');
+  const paramSummaries: Array<{ label: string; isSweep: boolean }> = [];
+  let totalFactor = 0;
+
+  for (const h of assets) {
+    const pMap = harnessParams?.[h.id];
+    const entries = pMap
+      ? Object.entries(pMap).filter(([, vals]) => Array.isArray(vals) && vals.length > 0)
+      : [];
+    const hFactor = entries.reduce((prod, [, vals]) => prod * vals.length, 1);
+    totalFactor += hFactor;
+    for (const [k, vals] of entries) {
+      const prefix = assets.length > 1 ? `${h.id}.` : '';
+      paramSummaries.push({
+        label: `${prefix}${k}=${vals.map(String).join(',')}`,
+        isSweep: vals.length > 1,
+      });
+    }
+  }
+
+  return (
+    <ContainerBlock
+      kind="harness"
+      id={primary.id}
+      name={primary.name}
+      subtitle={assets.length > 1 ? `${stackedPrefix}: ${allIds}` : primary.id}
+      sha256={primary.sha256}
+      variant="deck-slot"
+      stackCount={assets.length}
+      countLabel={totalFactor > assets.length ? `×${totalFactor}` : undefined}
+      locked
+      onClick={onPick}
+      footerSlot={
+        paramSummaries.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-1 font-mono text-[10.5px]">
+            {paramSummaries.slice(0, 6).map((item) => (
+              <span
+                key={item.label}
+                className={`px-1.5 py-0.5 rounded border ${
+                  item.isSweep
+                    ? 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 font-semibold'
+                    : 'border-teal-200 dark:border-teal-800 bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-300'
+                }`}
+              >
+                {item.label}
+              </span>
+            ))}
+            {paramSummaries.length > 6 && (
+              <span className="text-[var(--pb-text-muted)]">
+                +{paramSummaries.length - 6}
+              </span>
+            )}
           </div>
         ) : undefined
       }

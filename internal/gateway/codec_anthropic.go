@@ -892,11 +892,12 @@ func (e *anthropicStreamEncoder) Emit(ev Event) {
 		}
 	case EvError:
 		e.closeBlock()
+		errType, errMsg := normalizeAnthropicError(0, "api_error", ev.Text)
 		e.w.WriteEvent("error", map[string]any{
 			"type": "error",
 			"error": map[string]any{
-				"type":    "api_error",
-				"message": ev.Text,
+				"type":    errType,
+				"message": errMsg,
 			},
 		})
 	}

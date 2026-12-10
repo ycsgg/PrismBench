@@ -7,6 +7,8 @@ spec:
   exposure_mode: cli
   tooldock_yaml: "deploy/tooldock/tooldock.yaml"
   pods: ["sage"]
+  # Inherits Tier-1 lazy defaults from deploy/tooldock/tooldock.yaml (sage=lazy 180s).
+  # Optional Tier-2 overrides: lazy_pods, eager_pods, idle_timeout_sec.
   shared_stateless_tools:
     - sage
     - sage-python

@@ -9,6 +9,7 @@ import (
 
 	"github.com/prismbench/prismbench/internal/domain"
 	"github.com/prismbench/prismbench/internal/execution"
+	"github.com/prismbench/prismbench/internal/runtime"
 	"github.com/prismbench/prismbench/internal/telemetry"
 )
 
@@ -348,6 +349,19 @@ func (s *Scheduler) runSingleTrial(
 					Rationale: res.Reward.VerifierOutput,
 				})
 			}
+		}
+	}
+
+	// Post-terminal workspace/ & harness-state/ retention cleanup.
+	// Runs ONLY for terminal states (completed, failed, cancelled) AFTER grading & deliverable
+	// extraction have completed — NEVER on paused / cold-swapped trials (which returned early above).
+	if s.artifacts != nil && (finalSnap.Status == domain.StatusCompleted || finalSnap.Status == domain.StatusFailed || finalSnap.Status == domain.StatusCancelled) {
+		trialDir := finalSnap.ArtifactDir
+		if trialDir == "" {
+			trialDir = s.artifacts.TrialDir(job.ID, finalSnap.ID)
+		}
+		if trialDir != "" {
+			_, _ = runtime.PruneTrialArtifacts(trialDir, runtime.ResolveWorkspaceRetentionPolicy(job))
 		}
 	}
 

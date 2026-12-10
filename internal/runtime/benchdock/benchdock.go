@@ -26,14 +26,27 @@ const (
 	BenchPodModeInjectHarness = "inject_harness"
 )
 
+// NoHarnessConfig captures optional `[no_harness]` settings in prism.toml for Direct LLM execution.
+type NoHarnessConfig struct {
+	OutputMode      string   // "raw" (default) | "code_block" | "multi_file"
+	OutputPath      string   // default from [[deliverables.items]][0].path or "output.md"
+	CodeLang        string   // preferred fenced block language when OutputMode == "code_block"
+	IncludeFiles    []string // optional relative text files under environment/workspace/ to inline into prompt
+	SystemPrompt    string   // optional task-level system prompt prefix
+	Temperature     *float64 // optional sampling temperature override
+	MaxOutputTokens int      // optional max output tokens override
+}
+
 // TaskHandle holds parsed Harbor metadata, resolved paths, and image tag for a benchmark task.
 type TaskHandle struct {
-	Task            *domain.HarborTask
-	TaskDir         string
-	ImageTag        string
-	HasDockerfile   bool
-	HasTestsScript  bool
-	HasSolveScript  bool
+	Task              *domain.HarborTask
+	TaskDir           string
+	ImageTag          string
+	HasDockerfile     bool
+	HasTestsScript    bool
+	HasSolveScript    bool
+	SupportsNoHarness bool
+	NoHarness         NoHarnessConfig
 	VerifierTimeout time.Duration
 	SolveTimeout    time.Duration
 	BenchPodMode    string // "external" (Mode A default) | "inject_harness" (Mode B)
@@ -152,6 +165,8 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 	var agentNetworks []string
 	readyTimeoutSec := 0
 	statefulTarget := false
+	supportsNoHarness := false
+	var noHarnessCfg NoHarnessConfig
 	var taskRes domain.ResourceLimits
 	if ht.PrismConfig != nil {
 		if rt, ok := ht.PrismConfig["runtime"].(map[string]any); ok {
@@ -160,6 +175,9 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 			}
 			if st, ok := rt["stateful_target"].(bool); ok && st {
 				statefulTarget = true
+			}
+			if snh, ok := rt["supports_no_harness"].(bool); ok && snh {
+				supportsNoHarness = true
 			}
 			if modeStr, ok := rt["mode"].(string); ok && strings.EqualFold(strings.TrimSpace(modeStr), BenchPodModeInjectHarness) {
 				benchPodMode = BenchPodModeInjectHarness
@@ -199,6 +217,28 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 				readyTimeoutSec = rtSec
 			}
 		}
+		if nh, ok := ht.PrismConfig["no_harness"].(map[string]any); ok {
+			if v, ok := nh["output_mode"].(string); ok {
+				noHarnessCfg.OutputMode = strings.ToLower(strings.TrimSpace(v))
+			}
+			if v, ok := nh["output_path"].(string); ok {
+				noHarnessCfg.OutputPath = strings.TrimSpace(v)
+			}
+			if v, ok := nh["code_lang"].(string); ok {
+				noHarnessCfg.CodeLang = strings.ToLower(strings.TrimSpace(v))
+			}
+			noHarnessCfg.IncludeFiles = toStringSlice(nh["include_files"])
+			if v, ok := nh["system_prompt"].(string); ok {
+				noHarnessCfg.SystemPrompt = strings.TrimSpace(v)
+			}
+			if rawTemp, exists := nh["temperature"]; exists && rawTemp != nil {
+				tf := toFloat(rawTemp)
+				noHarnessCfg.Temperature = &tf
+			}
+			if mt := toInt(nh["max_output_tokens"]); mt > 0 {
+				noHarnessCfg.MaxOutputTokens = mt
+			}
+		}
 	}
 
 	composeFile, err := findComposeFile(absDir, composeFileRel)
@@ -211,11 +251,13 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 	solveScriptPath := filepath.Join(absDir, "solution", "solve.sh")
 
 	return &TaskHandle{
-		Task:            ht,
-		TaskDir:         absDir,
-		HasDockerfile:   fileExists(dockerfilePath),
-		HasTestsScript:  fileExists(testsScriptPath),
-		HasSolveScript:  fileExists(solveScriptPath),
+		Task:              ht,
+		TaskDir:           absDir,
+		HasDockerfile:     fileExists(dockerfilePath),
+		HasTestsScript:    fileExists(testsScriptPath),
+		HasSolveScript:    fileExists(solveScriptPath),
+		SupportsNoHarness: supportsNoHarness,
+		NoHarness:         noHarnessCfg,
 		VerifierTimeout: verifierTimeout,
 		SolveTimeout:    solveTimeout,
 		BenchPodMode:    benchPodMode,

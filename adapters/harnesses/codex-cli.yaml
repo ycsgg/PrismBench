@@ -63,24 +63,77 @@ spec:
   invoke_cmd:
     - "/bin/sh"
     - "-c"
-    - "printf '%s' \"$1\" > /tmp/.prism_inst && exec 0</tmp/.prism_inst && rm -f /tmp/.prism_inst && exec codex exec --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox -"
+    - "printf '%s' \"$1\" > /tmp/.prism_inst && exec 0</tmp/.prism_inst && rm -f /tmp/.prism_inst && exec codex exec --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox {{harness_args}} -"
     - "--"
     - "{{instruction}}"
   layer_invoke_cmd:
     - "/bin/sh"
     - "-c"
-    - "printf '%s' \"$1\" > /tmp/.prism_inst && exec 0</tmp/.prism_inst && rm -f /tmp/.prism_inst && exec /opt/prism-harness/bin/codex exec --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox -"
+    - "printf '%s' \"$1\" > /tmp/.prism_inst && exec 0</tmp/.prism_inst && rm -f /tmp/.prism_inst && exec /opt/prism-harness/bin/codex exec --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox {{harness_args}} -"
     - "--"
     - "{{instruction}}"
   resume_cmd:
     - "/bin/sh"
     - "-c"
-    - "printf '%s' \"$1\" > /tmp/.prism_inst && exec 0</tmp/.prism_inst && rm -f /tmp/.prism_inst && exec codex exec resume --last --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox -"
+    - "printf '%s' \"$1\" > /tmp/.prism_inst && exec 0</tmp/.prism_inst && rm -f /tmp/.prism_inst && exec codex exec resume --last --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox {{harness_args}} -"
     - "--"
     - "{{resume_prompt}}"
   layer_resume_cmd:
     - "/bin/sh"
     - "-c"
-    - "printf '%s' \"$1\" > /tmp/.prism_inst && exec 0</tmp/.prism_inst && rm -f /tmp/.prism_inst && exec /opt/prism-harness/bin/codex exec resume --last --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox -"
+    - "printf '%s' \"$1\" > /tmp/.prism_inst && exec 0</tmp/.prism_inst && rm -f /tmp/.prism_inst && exec /opt/prism-harness/bin/codex exec resume --last --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox {{harness_args}} -"
     - "--"
     - "{{resume_prompt}}"
+  params:
+    auto_compact_limit:
+      label: "Auto-Compact Token Limit"
+      description: "Override Codex CLI model_auto_compact_token_limit (0 = model default)"
+      type: int
+      default: 0
+      min: 0
+      max: 1000000
+      omit_when_zero: true
+      cli_args: ["-c", "model_auto_compact_token_limit={{value}}"]
+    reasoning_effort:
+      label: "Reasoning Effort"
+      description: "Override Codex CLI model_reasoning_effort (empty = model default)"
+      type: enum
+      default: ""
+      omit_when_empty: true
+      options:
+        - value: ""
+          label: "Default"
+        - value: "low"
+          label: "Low"
+        - value: "medium"
+          label: "Medium"
+        - value: "high"
+          label: "High"
+        - value: "xhigh"
+          label: "Extra High"
+      cli_args: ["-c", "model_reasoning_effort=\"{{value}}\""]
+    multi_agent:
+      label: "Multi-Agent"
+      description: "Allow Codex CLI multi-agent feature"
+      type: bool
+      default: true
+      when_false:
+        cli_args: ["-c", "features.multi_agent=false"]
+  presets:
+    - id: default
+      name: "Default"
+      description: "Codex CLI default runtime parameters"
+      params:
+        auto_compact_limit: 0
+        reasoning_effort: ""
+        multi_agent: true
+    - id: compact-200k
+      name: "Compact 200k"
+      description: "Trigger Codex auto-compaction at 200k tokens"
+      params:
+        auto_compact_limit: 200000
+    - id: single-agent
+      name: "Single Agent"
+      description: "Disable Codex multi-agent subagents"
+      params:
+        multi_agent: false

@@ -5,8 +5,10 @@ import type {
   BenchmarkGroupInput,
   DockKind,
   ExperimentConfig,
+  HarnessPresetAsset,
   ModelAssetPayload,
 } from '../types/prism';
+import type { SaveHarnessPresetPayload } from '../utils/apiClient';
 import { BenchmarkGroupModal } from '../components/BenchmarkGroupModal';
 import { ModelEditorModal } from '../components/ModelEditorModal';
 import { NumericInput } from '../components/NumericInput';
@@ -16,6 +18,7 @@ import { FormulaActionBar } from './builder/FormulaActionBar';
 import { AssetPickerDrawer } from './builder/AssetPickerDrawer';
 import { ExcludeRulesPanel } from './builder/ExcludeRulesPanel';
 import { ExecutionPolicyPanel } from './builder/ExecutionPolicyPanel';
+import { HarnessParamsPanel } from './builder/HarnessParamsPanel';
 import { DockMatrixGrid } from './builder/DockMatrixGrid';
 import { YamlLockPreview } from './builder/YamlLockPreview';
 
@@ -30,6 +33,9 @@ interface BuilderViewProps {
   onSaveBenchmarkGroup: (payload: BenchmarkGroupInput, editingId?: string) => Promise<void>;
   onDeleteBenchmarkGroup: (id: string) => Promise<void>;
   onSaveModelAsset: (payload: ModelAssetPayload, editingId?: string) => Promise<void>;
+  harnessPresets: HarnessPresetAsset[];
+  onSaveHarnessPreset: (payload: SaveHarnessPresetPayload) => Promise<HarnessPresetAsset>;
+  onDeleteHarnessPreset: (id: string) => Promise<void>;
 }
 
 export const BuilderView: React.FC<BuilderViewProps> = ({
@@ -43,6 +49,9 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
   onSaveBenchmarkGroup,
   onDeleteBenchmarkGroup,
   onSaveModelAsset,
+  harnessPresets,
+  onSaveHarnessPreset,
+  onDeleteHarnessPreset,
 }) => {
   const { t } = useI18n();
   const [groupModalOpen, setGroupModalOpen] = useState(false);
@@ -63,6 +72,7 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
       <FormulaActionBar
         config={config}
         lock={builder.lock}
+        compileError={builder.compileError}
         submitting={submitting}
         submitError={submitError}
         onSelectDock={builder.setPickerDock}
@@ -166,10 +176,29 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
             }}
             onOpenAddModel={() => setModelModalOpen(true)}
             hasFilteredEgress={builder.hasFilteredEgress}
+            hasDirectLLMHarness={builder.hasDirectLLMHarness}
+            isPureDirectLLM={builder.isPureDirectLLM}
+            onlyNoHarnessBenchmarks={builder.onlyNoHarnessBenchmarks}
+            noHarnessCompatibleCount={builder.noHarnessCompatibleCount}
+            onToggleOnlyNoHarness={() =>
+              builder.setOnlyNoHarnessBenchmarks((prev) => !prev)
+            }
             effectiveNetModules={builder.effectiveNetModules}
             onToggleNetModule={builder.toggleBuilderNetModule}
             onSetNetEngine={builder.setModuleEngine}
             onUpdateNetModules={builder.updateNetModules}
+          />
+
+          {/* Harness Parameters & Presets Ablation Panel (auto-appears when selected harness declares spec.params) */}
+          <HarnessParamsPanel
+            selectedHarnesses={builder.selectedHarnesses}
+            harnessParams={config.harness_params ?? {}}
+            customPresets={harnessPresets}
+            onSetParamValues={builder.setHarnessParamValues}
+            onApplyPreset={builder.applyHarnessPreset}
+            onResetHarness={builder.resetHarnessParams}
+            onSavePreset={onSaveHarnessPreset}
+            onDeletePreset={onDeleteHarnessPreset}
           />
 
           {/* Exclude Rules & 4-Tier Execution Policy */}
@@ -197,6 +226,7 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
             selectedNets={builder.selectedNets}
             selectedHarnesses={builder.selectedHarnesses}
             selectedBenchmarks={builder.selectedBenchmarks}
+            isPureDirectLLM={builder.isPureDirectLLM}
             bySlotActive={builder.bySlotActive}
             declaredModelSlots={builder.declaredModelSlots}
             hasFilteredEgress={builder.hasFilteredEgress}

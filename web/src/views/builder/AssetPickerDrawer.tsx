@@ -27,6 +27,7 @@ import {
   type NetSwitches,
 } from '../../types/prism';
 import { DOCK_META, DOCK_ORDER } from '../../data/dockMeta';
+import { benchmarkSupportsNoHarness, isDirectLLMHarness } from '../../utils/apiClient';
 import { ContainerBlock, type SelectionState } from '../../components/ContainerBlock';
 import { useI18n } from '../../i18n';
 import { ComposableDockPanel, ComposableModeSwitch } from './ComposableDockPanel';
@@ -77,6 +78,11 @@ export interface AssetPickerDrawerProps {
   onEditGroup: (grp: BenchmarkGroup) => void;
   onOpenAddModel: () => void;
   hasFilteredEgress: boolean;
+  hasDirectLLMHarness: boolean;
+  isPureDirectLLM: boolean;
+  onlyNoHarnessBenchmarks: boolean;
+  noHarnessCompatibleCount: number;
+  onToggleOnlyNoHarness: () => void;
   effectiveNetModules: NetModulesConfig;
   onToggleNetModule: (sw: keyof NetSwitches) => void;
   onSetNetEngine: (
@@ -126,6 +132,11 @@ export const AssetPickerDrawer: React.FC<AssetPickerDrawerProps> = ({
   onEditGroup,
   onOpenAddModel,
   hasFilteredEgress,
+  hasDirectLLMHarness,
+  isPureDirectLLM,
+  onlyNoHarnessBenchmarks,
+  noHarnessCompatibleCount,
+  onToggleOnlyNoHarness,
   effectiveNetModules,
   onToggleNetModule,
   onSetNetEngine,
@@ -492,19 +503,35 @@ export const AssetPickerDrawer: React.FC<AssetPickerDrawerProps> = ({
             )}
 
             {/* Tag Filter Chips */}
-            {pickerTagCounts.length > 0 && (
+            {(pickerTagCounts.length > 0 || pickerDock === 'benchmark') && (
               <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[var(--pb-border)]">
-                <button
-                  type="button"
-                  onClick={() => onSelectTag(null)}
-                  className={`px-2 py-0.5 rounded font-mono text-[11px] border transition cursor-pointer ${
-                    pickerTag === null
-                      ? 'bg-blue-600 border-blue-600 text-white font-semibold'
-                      : 'bg-[var(--pb-surface)] border-[var(--pb-border)] text-[var(--pb-text-muted)] hover:border-slate-400'
-                  }`}
-                >
-                  {t.builder.allTags}
-                </button>
+                {pickerDock === 'benchmark' && (
+                  <button
+                    type="button"
+                    onClick={onToggleOnlyNoHarness}
+                    className={`px-2 py-0.5 rounded font-mono text-[11px] border transition cursor-pointer ${
+                      onlyNoHarnessBenchmarks
+                        ? 'bg-teal-600 border-teal-600 text-white font-semibold'
+                        : 'bg-teal-50/70 dark:bg-teal-950/40 border-teal-300 dark:border-teal-800 text-teal-700 dark:text-teal-300 hover:border-teal-500'
+                    }`}
+                  >
+                    {t.builder.noHarnessOnlyFilter}{' '}
+                    <span className="opacity-80">{noHarnessCompatibleCount}</span>
+                  </button>
+                )}
+                {pickerTagCounts.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectTag(null)}
+                    className={`px-2 py-0.5 rounded font-mono text-[11px] border transition cursor-pointer ${
+                      pickerTag === null
+                        ? 'bg-blue-600 border-blue-600 text-white font-semibold'
+                        : 'bg-[var(--pb-surface)] border-[var(--pb-border)] text-[var(--pb-text-muted)] hover:border-slate-400'
+                    }`}
+                  >
+                    {t.builder.allTags}
+                  </button>
+                )}
                 {pickerTagCounts.slice(0, 14).map(({ tag, count }) => {
                   const active = pickerTag === tag;
                   return (
@@ -525,6 +552,13 @@ export const AssetPickerDrawer: React.FC<AssetPickerDrawerProps> = ({
               </div>
             )}
           </div>
+
+          {isPureDirectLLM &&
+            (pickerDock === 'toolset' || pickerDock === 'mcp' || pickerDock === 'net_profile') && (
+              <div className="rounded-lg border border-teal-300 dark:border-teal-800 bg-teal-50/70 dark:bg-teal-950/40 px-3 py-2 text-[12px] text-teal-800 dark:text-teal-300">
+                {t.builder.noHarnessPickerNotice}
+              </div>
+            )}
 
           {/* Picker Body: Compact 2-Col Split OR Bounded Card Grid */}
           {filteredPickerAssets.length === 0 ? (
@@ -587,6 +621,26 @@ export const AssetPickerDrawer: React.FC<AssetPickerDrawerProps> = ({
                         <span className="text-[12.5px] font-semibold text-[var(--pb-text)] truncate min-w-0 flex-1">
                           {asset.name}
                         </span>
+                        {pickerDock === 'harness' && isDirectLLMHarness(asset) && (
+                          <span className="px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-teal-50 dark:bg-teal-950/60 border border-teal-300 dark:border-teal-800 text-teal-700 dark:text-teal-300 shrink-0">
+                            {t.builder.directLlmBadge}
+                          </span>
+                        )}
+                        {pickerDock === 'benchmark' && benchmarkSupportsNoHarness(asset) && (
+                          <span className="px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-teal-50 dark:bg-teal-950/60 border border-teal-300 dark:border-teal-800 text-teal-700 dark:text-teal-300 shrink-0">
+                            {t.builder.noHarnessTag}
+                          </span>
+                        )}
+                        {pickerDock === 'benchmark' &&
+                          hasDirectLLMHarness &&
+                          !benchmarkSupportsNoHarness(asset) && (
+                            <span
+                              title={t.builder.noHarnessUnsupportedHint}
+                              className="px-1.5 py-0.5 rounded font-mono text-[10px] bg-slate-100 dark:bg-slate-800 text-slate-500 border border-slate-200 dark:border-slate-700 shrink-0"
+                            >
+                              Container
+                            </span>
+                          )}
                         <span className="font-mono text-[10.5px] text-[var(--pb-text-muted)] truncate max-w-[165px] shrink-0">
                           {asset.id}
                         </span>

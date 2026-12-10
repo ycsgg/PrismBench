@@ -105,7 +105,7 @@ func (s *Server) registerRoutes() {
 	// Health
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 
-	// Assets (7 docks + MCP + archive upload)
+	// Assets (7 docks + MCP + archive upload + harness presets)
 	s.mux.HandleFunc("GET /api/v1/assets", s.handleListAssets)
 	s.mux.HandleFunc("POST /api/v1/assets", s.handleCreateAsset)
 	s.mux.HandleFunc("POST /api/v1/assets/sync", s.handleSyncAssets)
@@ -113,6 +113,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/assets/{kind}/{id}", s.handleGetAsset)
 	s.mux.HandleFunc("PUT /api/v1/assets/{kind}/{id}", s.handleUpdateAsset)
 	s.mux.HandleFunc("DELETE /api/v1/assets/{kind}/{id}", s.handleDeleteAsset)
+	s.mux.HandleFunc("POST /api/v1/harness-presets", s.handleCreateHarnessPreset)
+	s.mux.HandleFunc("DELETE /api/v1/harness-presets/{id}", s.handleDeleteHarnessPreset)
 
 	// Web-editable Model Gateway Management (CRUD + Discovery + Protocol Probe)
 	s.mux.HandleFunc("GET /api/v1/models", s.handleListModels)
@@ -478,6 +480,16 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 	trials := make([]domain.Trial, 0, len(manifest.Trials))
 	for i, tl := range manifest.Trials {
 		trialID := fmt.Sprintf("tr_%s_%03d", jobShort, i+1)
+		var trialExtra map[string]any
+		if len(tl.HarnessParams) > 0 {
+			hpCopy := make(map[string]any, len(tl.HarnessParams))
+			for k, v := range tl.HarnessParams {
+				hpCopy[k] = v
+			}
+			trialExtra = map[string]any{
+				"harness_params": hpCopy,
+			}
+		}
 		trials = append(trials, domain.Trial{
 			ID:              trialID,
 			JobID:           jobID,
@@ -492,6 +504,7 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 			Budget:          tl.Budget,
 			Resources:       tl.Resources,
 			ArtifactDir:     s.artifacts.TrialDir(jobID, trialID),
+			Extra:           trialExtra,
 		})
 	}
 

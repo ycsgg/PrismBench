@@ -8,6 +8,8 @@ spec:
   tooldock_yaml: "deploy/tooldock/tooldock.yaml"
   pods: ["browser", "misc"]
   layers: ["pkg-misc-py"]
+  # Inherits Tier-1 lazy defaults from deploy/tooldock/tooldock.yaml (browser=lazy 180s, misc=eager).
+  # Optional Tier-2 overrides: lazy_pods, eager_pods, idle_timeout_sec.
   exclusive_stateful_tools:
     - browser-cdp
     - browser-dump

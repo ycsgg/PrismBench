@@ -290,6 +290,7 @@ func (s *Scheduler) PauseJob(ctx context.Context, jobID string) (*domain.Job, er
 }
 
 // ResumeJob resumes a paused job, returning paused trials to the front of the dispatch queue.
+// Supports both in-memory paused jobs and durable cold-swapped paused jobs surviving a prismd restart.
 func (s *Scheduler) ResumeJob(ctx context.Context, jobID string) (*domain.Job, error) {
 	s.mu.Lock()
 	jState := s.jobStates[jobID]
@@ -299,7 +300,51 @@ func (s *Scheduler) ResumeJob(ctx context.Context, jobID string) (*domain.Job, e
 		if err != nil || job == nil {
 			return job, err
 		}
-		return nil, fmt.Errorf("job %q: %w", jobID, ErrJobNotActive)
+		if job.Status != domain.StatusPaused {
+			return nil, fmt.Errorf("job %q: %w", jobID, ErrJobNotActive)
+		}
+		trials, err := s.store.ListTrialsByJob(ctx, jobID)
+		if err != nil {
+			return nil, err
+		}
+		var pausedTrials, pendingTrials []domain.Trial
+		for _, tr := range trials {
+			switch tr.Status {
+			case domain.StatusPaused:
+				pausedTrials = append(pausedTrials, tr)
+			case domain.StatusPending:
+				pendingTrials = append(pendingTrials, tr)
+			}
+		}
+		resumable := make([]domain.Trial, 0, len(pausedTrials)+len(pendingTrials))
+		resumable = append(resumable, pausedTrials...)
+		resumable = append(resumable, pendingTrials...)
+		if len(resumable) == 0 {
+			refreshed, rErr := s.store.RecalculateJobSummary(ctx, jobID)
+			if rErr != nil || refreshed == nil {
+				refreshed = job
+			}
+			now := time.Now().UTC()
+			refreshed.FinishedAt = &now
+			if refreshed.FailedTrials > 0 && refreshed.FailedTrials == refreshed.TotalTrials {
+				refreshed.Status = domain.StatusFailed
+			} else {
+				refreshed.Status = domain.StatusCompleted
+			}
+			_ = s.store.UpdateJob(ctx, refreshed)
+			s.bus.Publish(jobID, "job.updated", *refreshed)
+			return refreshed, nil
+		}
+		updated, changed, err := s.store.SetJobStatusIfIn(ctx, jobID, domain.StatusRunning, domain.StatusPaused)
+		if err != nil {
+			return nil, err
+		}
+		if !changed || updated == nil {
+			return updated, nil
+		}
+		s.bus.Publish(jobID, "job.updated", *updated)
+		s.Enqueue(updated, resumable)
+		return updated, nil
 	}
 
 	jState.mu.Lock()
@@ -386,6 +431,9 @@ func (s *Scheduler) ResumeTrial(ctx context.Context, trialID string) (*domain.Tr
 	jState := s.jobStates[trial.JobID]
 	s.mu.Unlock()
 	if jState == nil {
+		if job, jErr := s.store.GetJob(ctx, trial.JobID); jErr == nil && job != nil && job.Status == domain.StatusPaused {
+			return nil, fmt.Errorf("job %q: %w; resume the job first", trial.JobID, ErrJobPaused)
+		}
 		return nil, fmt.Errorf("job %q for trial %q: %w", trial.JobID, trialID, ErrJobNotActive)
 	}
 
@@ -534,6 +582,16 @@ func (s *Scheduler) RetryTrial(ctx context.Context, trialID string) (*domain.Job
 	}
 	refreshed.Error = ""
 	refreshed.FinishedAt = nil
+	if job.Status == domain.StatusPaused {
+		// Parent job is durably paused (e.g. across prismd restart): leave reset trial pending
+		// until the user explicitly calls ResumeJob.
+		refreshed.Status = domain.StatusPaused
+		if err := s.store.UpdateJob(ctx, refreshed); err != nil {
+			return nil, nil, err
+		}
+		s.bus.Publish(job.ID, "job.updated", *refreshed)
+		return refreshed, resetTrial, nil
+	}
 	refreshed.Status = domain.StatusRunning
 	if err := s.store.UpdateJob(ctx, refreshed); err != nil {
 		return nil, nil, err
@@ -573,6 +631,18 @@ func (s *Scheduler) CancelJob(ctx context.Context, jobID string) (*domain.Job, e
 		return job, err
 	}
 	if job.Status == domain.StatusPending || job.Status == domain.StatusRunning || job.Status == domain.StatusPaused {
+		if !active && jState == nil {
+			if trials, tErr := s.store.ListTrialsByJob(ctx, jobID); tErr == nil {
+				for i := range trials {
+					if trials[i].Status == domain.StatusPaused || trials[i].Status == domain.StatusPending {
+						s.markTrialCancelled(ctx, jobID, &trials[i])
+					}
+				}
+			}
+			if refreshed, rErr := s.store.RecalculateJobSummary(ctx, jobID); rErr == nil && refreshed != nil {
+				job = refreshed
+			}
+		}
 		now := time.Now().UTC()
 		job.Status = domain.StatusCancelled
 		job.FinishedAt = &now

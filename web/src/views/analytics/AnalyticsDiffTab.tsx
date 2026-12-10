@@ -15,6 +15,7 @@ import {
   type OpenPrismTrajPayload,
 } from '../../utils/apiClient';
 import {
+  formatAxisLabel,
   formatTracePreviewText,
   formatTrialOptionLabel,
   orderedAxisKeys,
@@ -159,7 +160,9 @@ export const AnalyticsDiffTab: React.FC<AnalyticsDiffTabProps> = ({
                         key={k}
                         className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-[var(--pb-surface)] border border-[var(--pb-border-strong)] font-mono text-[11.5px]"
                       >
-                        <span className="text-[var(--pb-text-muted)]">{k}:</span>
+                        <span className="text-[var(--pb-text-muted)]">
+                          {formatAxisLabel(k, { withPrefix: true })}:
+                        </span>
                         <span className="font-semibold text-blue-700 dark:text-blue-400">
                           {effectiveDiffA.axes?.[k] || '—'}
                         </span>
@@ -183,7 +186,7 @@ export const AnalyticsDiffTab: React.FC<AnalyticsDiffTabProps> = ({
                       <React.Fragment key={k}>
                         {idx > 0 && <span>·</span>}
                         <span>
-                          {k}={effectiveDiffA.axes?.[k] || '—'}
+                          {formatAxisLabel(k)}={effectiveDiffA.axes?.[k] || '—'}
                         </span>
                       </React.Fragment>
                     ))}
@@ -311,8 +314,8 @@ export const AnalyticsDiffTab: React.FC<AnalyticsDiffTabProps> = ({
                     </span>
                   </div>
                   <div className="mt-1.5 font-mono text-[11.5px] text-[var(--pb-text-secondary)]">
-                    {Object.entries(trial.axes ?? {})
-                      .map(([k, v]) => `${k}=${v}`)
+                    {orderedAxisKeys([trial])
+                      .map((k) => `${formatAxisLabel(k)}=${trial.axes?.[k]}`)
                       .join(' · ')}
                   </div>
                   <div className="mt-1.5 flex flex-wrap gap-2.5 font-mono text-[12px] text-[var(--pb-text-muted)] tabular-nums">

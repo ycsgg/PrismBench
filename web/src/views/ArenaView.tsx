@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { ListOrdered, RefreshCw, Scale, Trophy } from 'lucide-react';
+import { CheckCircle2, ListOrdered, RefreshCw, Scale, Trophy } from 'lucide-react';
 import type {
   ArenaLeaderboard,
   ArenaNextResponse,
@@ -30,6 +30,7 @@ interface ArenaViewProps {
   trials: Trial[];
   modelAssets: AssetEnvelope[];
   onSelectJob: (jobId: string) => void;
+  onComparisonSubmitted?: (jobId: string) => void;
 }
 
 export const ArenaView: React.FC<ArenaViewProps> = ({
@@ -38,6 +39,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
   trials,
   modelAssets,
   onSelectJob,
+  onComparisonSubmitted,
 }) => {
   const { t } = useI18n();
   const job = jobs.find((j) => j.id === selectedJobId) ?? jobs[0] ?? null;
@@ -45,6 +47,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
   const [tab, setTab] = useState<ArenaTab>('pairwise');
   const [taskFilter, setTaskFilter] = useState<string>('');
   const [showInstruction, setShowInstruction] = useState(false);
+  const [allowRepeatRounds, setAllowRepeatRounds] = useState(false);
 
   const [nextRound, setNextRound] = useState<ArenaNextResponse | null>(null);
   const [loadingRound, setLoadingRound] = useState(false);
@@ -131,6 +134,10 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
   }, [job?.id]);
 
   useEffect(() => {
+    setAllowRepeatRounds(false);
+  }, [tab, job?.id, taskFilter]);
+
+  useEffect(() => {
     if (tab === 'pairwise' || tab === 'ranking') {
       void loadNextRound();
     } else {
@@ -176,13 +183,14 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
         );
         setRevealed(resp.revealed);
         setLastOutcome(winner);
+        onComparisonSubmitted?.(job.id);
       } catch (err) {
         setRoundError(err instanceof Error ? err.message : 'Vote failed');
       } finally {
         setSubmittingVote(false);
       }
     },
-    [job, nextRound, submittingVote, revealed, rationale]
+    [job, nextRound, submittingVote, revealed, rationale, onComparisonSubmitted]
   );
 
   const moveRank = (blindId: string, delta: -1 | 1) => {
@@ -235,6 +243,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
       );
       setRevealed(resp.revealed);
       setLastOutcome('ranking');
+      onComparisonSubmitted?.(job.id);
     } catch (err) {
       setRoundError(err instanceof Error ? err.message : 'Ranking submit failed');
     } finally {
@@ -348,42 +357,98 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
         </div>
       )}
 
-      {tab === 'pairwise' && (
-        <BlindMatchupPanel
-          loadingRound={loadingRound}
-          nextRound={nextRound}
-          isCurrentRoundPendingEval={isCurrentRoundPendingEval}
-          showInstruction={showInstruction}
-          onToggleInstruction={() => setShowInstruction((v) => !v)}
-          revealed={revealed}
-          lastOutcome={lastOutcome}
-          rationale={rationale}
-          onChangeRationale={setRationale}
-          submittingVote={submittingVote}
-          onVote={handlePairwiseVote}
-          onNextRound={() => void loadNextRound()}
-        />
-      )}
+      {(() => {
+        const allPairsDone =
+          (tab === 'pairwise' || tab === 'ranking') &&
+          !loadingRound &&
+          !revealed &&
+          !allowRepeatRounds &&
+          nextRound !== null &&
+          nextRound.remaining_pairs === 0 &&
+          (nextRound.total_comparisons ?? 0) > 0;
 
-      {tab === 'ranking' && (
-        <RankingMatchupPanel
-          loadingRound={loadingRound}
-          nextRound={nextRound}
-          rankOrder={rankOrder}
-          isCurrentRoundPendingEval={isCurrentRoundPendingEval}
-          showInstruction={showInstruction}
-          onToggleInstruction={() => setShowInstruction((v) => !v)}
-          revealed={revealed}
-          lastOutcome={lastOutcome}
-          rationale={rationale}
-          onChangeRationale={setRationale}
-          submittingVote={submittingVote}
-          onMoveRank={moveRank}
-          onSetExactRank={setExactRank}
-          onSubmitRanking={handleSubmitRanking}
-          onNextRound={() => void loadNextRound()}
-        />
-      )}
+        if (allPairsDone && nextRound) {
+          return (
+            <div className="surface-card rounded-xl p-10 text-center space-y-4">
+              <div className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400">
+                <CheckCircle2 className="w-6 h-6" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-[16px] font-bold text-[var(--pb-text)]">
+                  {t.arena.allPairsCompletedTitle}
+                </h3>
+                <p className="text-[13px] text-[var(--pb-text-muted)]">
+                  {t.arena.allPairsCompletedDesc.replace(
+                    '{count}',
+                    String(nextRound.total_comparisons ?? 0)
+                  )}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setTab('leaderboard')}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[13px] font-semibold cursor-pointer"
+                >
+                  <Trophy className="w-4 h-4" />
+                  {t.arena.btnViewLeaderboard}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAllowRepeatRounds(true)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-blue-500 text-[13px] font-semibold text-[var(--pb-text)] cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  {t.arena.btnExtraRound}
+                </button>
+              </div>
+            </div>
+          );
+        }
+
+        if (tab === 'pairwise') {
+          return (
+            <BlindMatchupPanel
+              loadingRound={loadingRound}
+              nextRound={nextRound}
+              isCurrentRoundPendingEval={isCurrentRoundPendingEval}
+              showInstruction={showInstruction}
+              onToggleInstruction={() => setShowInstruction((v) => !v)}
+              revealed={revealed}
+              lastOutcome={lastOutcome}
+              rationale={rationale}
+              onChangeRationale={setRationale}
+              submittingVote={submittingVote}
+              onVote={handlePairwiseVote}
+              onNextRound={() => void loadNextRound()}
+            />
+          );
+        }
+
+        if (tab === 'ranking') {
+          return (
+            <RankingMatchupPanel
+              loadingRound={loadingRound}
+              nextRound={nextRound}
+              rankOrder={rankOrder}
+              isCurrentRoundPendingEval={isCurrentRoundPendingEval}
+              showInstruction={showInstruction}
+              onToggleInstruction={() => setShowInstruction((v) => !v)}
+              revealed={revealed}
+              lastOutcome={lastOutcome}
+              rationale={rationale}
+              onChangeRationale={setRationale}
+              submittingVote={submittingVote}
+              onMoveRank={moveRank}
+              onSetExactRank={setExactRank}
+              onSubmitRanking={handleSubmitRanking}
+              onNextRound={() => void loadNextRound()}
+            />
+          );
+        }
+
+        return null;
+      })()}
 
       {tab === 'leaderboard' && (
         <ArenaLeaderboardPanel

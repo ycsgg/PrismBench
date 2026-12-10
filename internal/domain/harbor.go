@@ -121,6 +121,106 @@ func LoadHarborTask(dir string) (*HarborTask, error) {
 	return task, nil
 }
 
+// SupportsNoHarness reports whether this Harbor task explicitly opts into
+// No Harness (Direct LLM) evaluation via `[runtime] supports_no_harness = true` in prism.toml.
+func (t *HarborTask) SupportsNoHarness() bool {
+	if t == nil || t.PrismConfig == nil {
+		return false
+	}
+	if rt, ok := t.PrismConfig["runtime"].(map[string]any); ok {
+		if b, ok := rt["supports_no_harness"].(bool); ok && b {
+			return true
+		}
+	}
+	return false
+}
+
+// HarnessIsDirectLLM reports whether a declarative harness asset uses direct_llm (no-harness) execution.
+func HarnessIsDirectLLM(h *Asset) bool {
+	if h == nil || h.Spec == nil {
+		return false
+	}
+	mode, _ := h.Spec["execution_mode"].(string)
+	return strings.EqualFold(strings.TrimSpace(mode), "direct_llm")
+}
+
+// BenchmarkSupportsNoHarness reports whether a benchmark asset declares `[runtime] supports_no_harness = true`.
+func BenchmarkSupportsNoHarness(bench *Asset) bool {
+	if bench == nil || bench.Spec == nil {
+		return false
+	}
+	if b, ok := bench.Spec["supports_no_harness"].(bool); ok {
+		return b
+	}
+	prismTOML, ok := bench.Spec["prism_toml"].(map[string]any)
+	if !ok || prismTOML == nil {
+		return false
+	}
+	if rt, ok := prismTOML["runtime"].(map[string]any); ok {
+		if b, ok := rt["supports_no_harness"].(bool); ok && b {
+			return true
+		}
+	}
+	return false
+}
+
+// BenchmarkContainerRuntimeRequirement returns (true, reason) when a benchmark requires
+// container/target orchestration (compose, target_cmd, or rootfs injection) incompatible with no-harness.
+func BenchmarkContainerRuntimeRequirement(bench *Asset) (bool, string) {
+	if bench == nil || bench.Spec == nil {
+		return false, ""
+	}
+	prismTOML, ok := bench.Spec["prism_toml"].(map[string]any)
+	if !ok || prismTOML == nil {
+		return false, ""
+	}
+	if rt, ok := prismTOML["runtime"].(map[string]any); ok {
+		if nr, ok := rt["needs_rootfs"].(bool); ok && nr {
+			return true, "runtime.needs_rootfs = true"
+		}
+		if mode, ok := rt["mode"].(string); ok && strings.EqualFold(strings.TrimSpace(mode), "inject_harness") {
+			return true, "runtime.mode = inject_harness"
+		}
+	}
+	if bp, ok := prismTOML["benchpod"].(map[string]any); ok {
+		if mode, ok := bp["mode"].(string); ok && strings.EqualFold(strings.TrimSpace(mode), "inject_harness") {
+			return true, "benchpod.mode = inject_harness"
+		}
+		if cf, ok := bp["compose_file"].(string); ok && strings.TrimSpace(cf) != "" {
+			return true, "benchpod.compose_file"
+		}
+		if tc, ok := bp["target_cmd"].([]any); ok && len(tc) > 0 {
+			return true, "benchpod.target_cmd"
+		}
+		if tc, ok := bp["target_cmd"].([]string); ok && len(tc) > 0 {
+			return true, "benchpod.target_cmd"
+		}
+	}
+	if files, ok := bench.Spec["files"].([]any); ok {
+		for _, raw := range files {
+			if s, ok := raw.(string); ok && isComposeRelPath(s) {
+				return true, s
+			}
+		}
+	} else if files, ok := bench.Spec["files"].([]string); ok {
+		for _, s := range files {
+			if isComposeRelPath(s) {
+				return true, s
+			}
+		}
+	}
+	return false, ""
+}
+
+func isComposeRelPath(rel string) bool {
+	switch strings.ToLower(strings.TrimSpace(rel)) {
+	case "environment/docker-compose.yaml", "environment/docker-compose.yml", "environment/compose.yaml", "environment/compose.yml":
+		return true
+	default:
+		return false
+	}
+}
+
 // ToAsset converts a HarborTask into a generic PrismBench Asset of kind "benchmark".
 func (t *HarborTask) ToAsset(relSourcePath string) *Asset {
 	spec := map[string]any{
@@ -131,6 +231,7 @@ func (t *HarborTask) ToAsset(relSourcePath string) *Asset {
 		"has_environment":     t.HasEnvironment,
 		"has_tests":           t.HasTests,
 		"has_oracle_solution": t.HasOracleSolution,
+		"supports_no_harness": t.SupportsNoHarness(),
 		"files":               t.Files,
 	}
 	if len(t.PrismConfig) > 0 {

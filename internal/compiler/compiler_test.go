@@ -798,6 +798,101 @@ func TestCompileRootfsCompatibilityWarning(t *testing.T) {
 	}
 }
 
+func TestCompileDirectLLMCompatibilityRules(t *testing.T) {
+	baseResolver := func() *MapResolver {
+		return &MapResolver{
+			Assets: map[string]map[string]*domain.Asset{
+				domain.AssetKindModel: {
+					"m1": {ID: "m1", Kind: domain.AssetKindModel, SHA256: "sha_m1"},
+				},
+				domain.AssetKindHarness: {
+					"no-harness": {
+						ID: "no-harness", Kind: domain.AssetKindHarness, SHA256: "sha_nh",
+						Spec: map[string]any{"execution_mode": "direct_llm"},
+					},
+					"claude-code": {
+						ID: "claude-code", Kind: domain.AssetKindHarness, SHA256: "sha_cc",
+						Spec: map[string]any{"image": "prismbench/harness-claude-code:v0"},
+					},
+				},
+				domain.AssetKindToolset: {
+					"pwntools": {ID: "pwntools", Kind: domain.AssetKindToolset, SHA256: "sha_pwn"},
+				},
+				domain.AssetKindBenchmark: {
+					"creative-story": {
+						ID: "creative-story", Kind: domain.AssetKindBenchmark, SHA256: "sha_story",
+						Spec: map[string]any{
+							"supports_no_harness": true,
+							"prism_toml": map[string]any{
+								"runtime": map[string]any{"supports_no_harness": true},
+							},
+						},
+					},
+					"ctf-pwn": {
+						ID: "ctf-pwn", Kind: domain.AssetKindBenchmark, SHA256: "sha_ctf",
+						Spec: map[string]any{},
+					},
+					"bad-compose-optin": {
+						ID: "bad-compose-optin", Kind: domain.AssetKindBenchmark, SHA256: "sha_bad",
+						Spec: map[string]any{
+							"supports_no_harness": true,
+							"files":               []string{"task.toml", "environment/docker-compose.yaml"},
+							"prism_toml": map[string]any{
+								"runtime": map[string]any{"supports_no_harness": true},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	// 1. Rejects benchmark without supports_no_harness = true
+	_, err := Compile(context.Background(), &domain.ExperimentSpec{
+		Version: "0.2",
+		Name:    "reject-unsupported",
+		Sweep:   map[string][]string{"model": {"m1"}, "harness": {"no-harness"}, "benchmark": {"ctf-pwn"}},
+	}, baseResolver(), CompileOptions{Strict: true})
+	if err == nil || !containsSubstr(err.Error(), "supports_no_harness") {
+		t.Fatalf("expected supports_no_harness error, got %v", err)
+	}
+
+	// 2. Rejects benchmark that opts in but requires docker-compose
+	_, err = Compile(context.Background(), &domain.ExperimentSpec{
+		Version: "0.2",
+		Name:    "reject-compose",
+		Sweep:   map[string][]string{"model": {"m1"}, "harness": {"no-harness"}, "benchmark": {"bad-compose-optin"}},
+	}, baseResolver(), CompileOptions{Strict: true})
+	if err == nil || !containsSubstr(err.Error(), "requires container runtime") {
+		t.Fatalf("expected container runtime conflict error, got %v", err)
+	}
+
+	// 3. Succeeds cleanly for opted-in benchmark, and warns (not errors) on mixed ablation with mounted toolset
+	res, err := Compile(context.Background(), &domain.ExperimentSpec{
+		Version: "0.2",
+		Name:    "mixed-ablation",
+		Sweep:   map[string][]string{"model": {"m1"}, "harness": {"no-harness", "claude-code"}, "benchmark": {"creative-story"}},
+		Compose: map[string]domain.ComposeAxis{
+			"toolset": {Mount: []string{"pwntools"}},
+		},
+	}, baseResolver(), CompileOptions{Strict: true})
+	if err != nil {
+		t.Fatalf("expected mixed ablation compile to succeed, got %v", err)
+	}
+	if res.TrialCount != 2 {
+		t.Fatalf("expected 2 trials, got %d", res.TrialCount)
+	}
+	foundToolWarn := false
+	for _, w := range res.Warnings {
+		if containsSubstr(w, "direct_llm") && containsSubstr(w, "toolsets") {
+			foundToolWarn = true
+		}
+	}
+	if !foundToolWarn {
+		t.Fatalf("expected direct_llm toolset ignore warning, got %v", res.Warnings)
+	}
+}
+
 func containsSubstr(s, sub string) bool {
 	for i := 0; i+len(sub) <= len(s); i++ {
 		if s[i:i+len(sub)] == sub {
@@ -805,4 +900,232 @@ func containsSubstr(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+func TestCompileHarnessParamsScopedCartesianAndValidation(t *testing.T) {
+	resolver := &MapResolver{
+		Assets: map[string]map[string]*domain.Asset{
+			domain.AssetKindModel: {
+				"claude-sonnet": {ID: "claude-sonnet", Kind: domain.AssetKindModel, Name: "Claude Sonnet", SHA256: "sha_m1"},
+			},
+			domain.AssetKindHarness: {
+				"claude-code": {
+					ID: "claude-code", Kind: domain.AssetKindHarness, Name: "Claude Code", SHA256: "sha_cc",
+					Spec: map[string]any{
+						"image": "prismbench/harness-claude-code:v0",
+						"params": map[string]any{
+							"auto_compact_window": map[string]any{"type": "int", "default": 0, "min": 0, "max": 1000000},
+							"subagents":           map[string]any{"type": "bool", "default": true},
+							"effort": map[string]any{
+								"type": "enum", "default": "high",
+								"options": []map[string]any{
+									{"value": "low"}, {"value": "medium"}, {"value": "high"},
+								},
+							},
+						},
+					},
+				},
+				"codex-cli": {
+					ID: "codex-cli", Kind: domain.AssetKindHarness, Name: "Codex CLI", SHA256: "sha_cx",
+					Spec: map[string]any{
+						"image": "prismbench/harness-codex-cli:v0",
+						"params": map[string]any{
+							"auto_compact_limit": map[string]any{"type": "int", "default": 0, "min": 0, "max": 1000000},
+						},
+					},
+				},
+			},
+			domain.AssetKindBenchmark: {
+				"task-1": {ID: "task-1", Kind: domain.AssetKindBenchmark, Name: "Task 1", SHA256: "sha_b1"},
+			},
+		},
+	}
+
+	// 1. Multi-harness scoped ablation: claude-code (2x2 = 4 combos) + codex-cli (1 combo) = 5 total, NOT 8!
+	yamlDoc := `
+version: "0.2"
+name: "scoped-harness-params"
+repeats: 1
+sweep:
+  model: ["claude-sonnet"]
+  harness: ["claude-code", "codex-cli"]
+  benchmark: ["task-1"]
+harness_params:
+  claude-code:
+    auto_compact_window: [200000, 1000000, 200000]
+    subagents: [true, false]
+`
+	spec, err := ParseExperimentYAML([]byte(yamlDoc))
+	if err != nil {
+		t.Fatalf("ParseExperimentYAML: %v", err)
+	}
+	res, err := Compile(context.Background(), spec, resolver, CompileOptions{Strict: true})
+	if err != nil {
+		t.Fatalf("Compile scoped harness_params: %v", err)
+	}
+	if res.TrialCount != 5 || len(res.Manifest.Trials) != 5 {
+		t.Fatalf("expected 5 trials (4 claude-code + 1 codex-cli, NOT 8), got trial_count=%d len=%d", res.TrialCount, len(res.Manifest.Trials))
+	}
+
+	// Verify Formula factor for harness equals 5 so formula product == 5.
+	formulaProduct := 1
+	harnessFactor := 0
+	for _, f := range res.Formula {
+		formulaProduct *= f.Factor
+		if f.Axis == domain.AssetKindHarness {
+			harnessFactor = f.Factor
+		}
+	}
+	if harnessFactor != 5 || formulaProduct != 5 {
+		t.Fatalf("expected harness factor=5 and product=5, got harness=%d product=%d formula=%+v", harnessFactor, formulaProduct, res.Formula)
+	}
+
+	ccCount := 0
+	cxCount := 0
+	groupKeys := map[string]bool{}
+	for _, tr := range res.Manifest.Trials {
+		groupKeys[tr.GroupKey] = true
+		switch tr.Axes[domain.AssetKindHarness] {
+		case "claude-code":
+			ccCount++
+			if _, ok := tr.HarnessParams["auto_compact_window"].(int); !ok {
+				t.Fatalf("expected typed int auto_compact_window, got %T (%v)", tr.HarnessParams["auto_compact_window"], tr.HarnessParams["auto_compact_window"])
+			}
+			if _, ok := tr.HarnessParams["subagents"].(bool); !ok {
+				t.Fatalf("expected typed bool subagents, got %T (%v)", tr.HarnessParams["subagents"], tr.HarnessParams["subagents"])
+			}
+			if tr.Axes["harness_param.auto_compact_window"] == "" || tr.Axes["harness_param.subagents"] == "" {
+				t.Fatalf("expected harness_param.* axes populated on claude-code trial, got %+v", tr.Axes)
+			}
+			if _, leakedDigest := tr.ResolvedDigests["harness_param.subagents"]; leakedDigest {
+				t.Fatalf("virtual harness_param.* axis must not pollute ResolvedDigests: %+v", tr.ResolvedDigests)
+			}
+		case "codex-cli":
+			cxCount++
+			if len(tr.HarnessParams) != 0 {
+				t.Fatalf("codex-cli trial must NOT have claude-code HarnessParams: %+v", tr.HarnessParams)
+			}
+			if _, has := tr.Axes["harness_param.auto_compact_window"]; has {
+				t.Fatalf("codex-cli trial must NOT have claude-code harness_param.* axis: %+v", tr.Axes)
+			}
+			if containsSubstr(tr.GroupKey, "harness_param.") {
+				t.Fatalf("codex-cli GroupKey must NOT contain claude-code params: %q", tr.GroupKey)
+			}
+		}
+	}
+	if ccCount != 4 || cxCount != 1 || len(groupKeys) != 5 {
+		t.Fatalf("unexpected counts: cc=%d cx=%d uniqueGroups=%d", ccCount, cxCount, len(groupKeys))
+	}
+
+	// 2. Exclude rule targeting harness_param.* works cleanly.
+	spec.Exclude = []map[string]string{
+		{"harness": "claude-code", "harness_param.subagents": "false"},
+	}
+	resExcl, err := Compile(context.Background(), spec, resolver, CompileOptions{Strict: true})
+	if err != nil {
+		t.Fatalf("Compile with exclude: %v", err)
+	}
+	if resExcl.TrialCount != 3 {
+		t.Fatalf("expected 3 trials after excluding subagents=false (2 claude + 1 codex), got %d", resExcl.TrialCount)
+	}
+
+	// 3. ParseExperimentJSON normalizes scalar values to 1-element slice and does NOT leak harness_params into Extra.
+	jsonDoc := `{
+		"name": "json-scalar-hp",
+		"sweep": {"model": ["claude-sonnet"], "harness": ["claude-code"], "benchmark": ["task-1"]},
+		"harness_params": {"claude-code": {"auto_compact_window": 256000, "subagents": false}}
+	}`
+	specJSON, err := ParseExperimentJSON([]byte(jsonDoc))
+	if err != nil {
+		t.Fatalf("ParseExperimentJSON: %v", err)
+	}
+	if specJSON.Extra != nil && specJSON.Extra["harness_params"] != nil {
+		t.Fatalf("harness_params must not leak into spec.Extra: %#v", specJSON.Extra)
+	}
+	resJSON, err := Compile(context.Background(), specJSON, resolver, CompileOptions{Strict: true})
+	if err != nil {
+		t.Fatalf("Compile json scalar harness_params: %v", err)
+	}
+	if resJSON.TrialCount != 1 || resJSON.Manifest.Trials[0].HarnessParams["auto_compact_window"] != 256000 || resJSON.Manifest.Trials[0].HarnessParams["subagents"] != false {
+		t.Fatalf("unexpected json scalar trial: %+v", resJSON.Manifest.Trials)
+	}
+
+	// 4. Validation errors on out-of-range int, invalid enum, invalid bool; warning on undeclared param.
+	badSpecs := []struct {
+		name string
+		hp   map[string]map[string][]any
+	}{
+		{"int above max", map[string]map[string][]any{"claude-code": {"auto_compact_window": {2000000}}}},
+		{"int wrong type", map[string]map[string][]any{"claude-code": {"auto_compact_window": {"200k"}}}},
+		{"invalid enum", map[string]map[string][]any{"claude-code": {"effort": {"ultra"}}}},
+		{"invalid bool", map[string]map[string][]any{"claude-code": {"subagents": {"yes"}}}},
+	}
+	for _, tc := range badSpecs {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Compile(context.Background(), &domain.ExperimentSpec{
+				Name:          tc.name,
+				Sweep:         map[string][]string{"model": {"claude-sonnet"}, "harness": {"claude-code"}, "benchmark": {"task-1"}},
+				HarnessParams: tc.hp,
+			}, resolver, CompileOptions{Strict: true})
+			if err == nil {
+				t.Fatalf("expected compile error for %s", tc.name)
+			}
+		})
+	}
+
+	resWarn, err := Compile(context.Background(), &domain.ExperimentSpec{
+		Name:          "undeclared-param-warn",
+		Sweep:         map[string][]string{"model": {"claude-sonnet"}, "harness": {"claude-code"}, "benchmark": {"task-1"}},
+		HarnessParams: map[string]map[string][]any{"claude-code": {"mystery_flag": {"on"}}},
+	}, resolver, CompileOptions{Strict: true})
+	if err != nil {
+		t.Fatalf("expected undeclared param to warn rather than fail, got: %v", err)
+	}
+	foundUndeclaredWarn := false
+	for _, w := range resWarn.Warnings {
+		if containsSubstr(w, "mystery_flag") {
+			foundUndeclaredWarn = true
+		}
+	}
+	if !foundUndeclaredWarn {
+		t.Fatalf("expected warning for undeclared param mystery_flag, got %v", resWarn.Warnings)
+	}
+}
+
+func TestCompileEmptyHarnessParamsPreservesExactLockDigest(t *testing.T) {
+	fixedTime := func() time.Time { return time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC) }
+	resolver := &MapResolver{
+		Assets: map[string]map[string]*domain.Asset{
+			domain.AssetKindModel:     {"m1": {ID: "m1", Kind: domain.AssetKindModel, SHA256: "sha_m1"}},
+			domain.AssetKindHarness:   {"claude-code": {ID: "claude-code", Kind: domain.AssetKindHarness, SHA256: "sha_cc"}},
+			domain.AssetKindBenchmark: {"t1": {ID: "t1", Kind: domain.AssetKindBenchmark, SHA256: "sha_t1"}},
+		},
+	}
+
+	specNil := &domain.ExperimentSpec{
+		Name:  "compat-digest",
+		Sweep: map[string][]string{"model": {"m1"}, "harness": {"claude-code"}, "benchmark": {"t1"}},
+	}
+	specEmpty := &domain.ExperimentSpec{
+		Name:          "compat-digest",
+		Sweep:         map[string][]string{"model": {"m1"}, "harness": {"claude-code"}, "benchmark": {"t1"}},
+		HarnessParams: map[string]map[string][]any{},
+	}
+	r1, err := Compile(context.Background(), specNil, resolver, CompileOptions{Now: fixedTime, Strict: true})
+	if err != nil {
+		t.Fatalf("Compile nil: %v", err)
+	}
+	r2, err := Compile(context.Background(), specEmpty, resolver, CompileOptions{Now: fixedTime, Strict: true})
+	if err != nil {
+		t.Fatalf("Compile empty: %v", err)
+	}
+	if r1.Manifest.LockDigest != r2.Manifest.LockDigest {
+		t.Fatalf("expected identical lock digests for nil vs empty harness_params: %s vs %s", r1.Manifest.LockDigest, r2.Manifest.LockDigest)
+	}
+	if r1.Manifest.HarnessParams != nil || r2.Manifest.HarnessParams != nil {
+		t.Fatalf("expected Manifest.HarnessParams omitted when empty")
+	}
+	if r1.Manifest.Trials[0].HarnessParams != nil {
+		t.Fatalf("expected TrialLock.HarnessParams omitted when empty")
+	}
 }

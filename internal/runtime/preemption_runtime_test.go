@@ -312,10 +312,20 @@ func TestDockerTrialRunnerColdSwapAndResumeHint(t *testing.T) {
 	if !sawResumeStateful {
 		t.Fatalf("expected slice 2 resume_cmd with stateful [System Note], cmds=%v", mockExec.recorded())
 	}
-	// 4. Gateway budget YAML for slice 2 must seed initial_turns: 3 (preserving max_turns: 10 for exact total cap)!
-	gwYAML, _ := os.ReadFile(filepath.Join(trialDir, "configs", "gateway.yaml"))
+	// 4. Gateway budget YAML for slice 2 must seed initial_turns: 3 (preserving max_turns: 10 for exact total cap)
+	// and be mounted via its dedicated directory (`/etc/gateway:ro`) to avoid single-file bind-mount size caching!
+	gwYAML, _ := os.ReadFile(filepath.Join(trialDir, "configs", "gateway", "config.yaml"))
 	if !strings.Contains(string(gwYAML), "initial_turns: 3") || !strings.Contains(string(gwYAML), "max_turns: 10") {
-		t.Fatalf("expected initial_turns: 3 and max_turns: 10 in gateway.yaml, got:\n%s", string(gwYAML))
+		t.Fatalf("expected initial_turns: 3 and max_turns: 10 in gateway/config.yaml, got:\n%s", string(gwYAML))
+	}
+	sawDirMount := false
+	for _, c := range mockExec.recorded() {
+		if strings.Contains(c, filepath.Join("configs", "gateway")+":/etc/gateway:ro") {
+			sawDirMount = true
+		}
+	}
+	if !sawDirMount {
+		t.Fatalf("expected model-gateway to use directory mount configs/gateway:/etc/gateway:ro, cmds=%v", mockExec.recorded())
 	}
 }
 

@@ -55,9 +55,9 @@ type trialSession struct {
 	absNetCacheDir  string
 
 	// Sidecar configs & env
-	gwCfg        *gateway.Config
-	gwConfigPath string
-	gwSecretEnv  []string
+	gwCfg       *gateway.Config
+	gwConfigDir string
+	gwSecretEnv []string
 	ndCfg        *netdock.Config
 	ndSecretEnv  []string
 	netEnabled   bool
@@ -292,13 +292,20 @@ func (s *trialSession) prepareWorkspaceAndConfigs(ctx context.Context) error {
 		gwCfg.Budget.WallTimeoutSec = 0
 	}
 
-	s.gwConfigPath = filepath.Join(s.configsDir, "gateway.yaml")
+	// Write gateway config into a dedicated isolated subdirectory and mount that directory
+	// (`/etc/gateway:ro`) rather than a single-file bind mount. Single-file bind mounts under
+	// VirtioFS/OrbStack cache the slice-1 file size on the host mount path and truncate larger
+	// slice-2 configs (which grow on cold-resume with initial_* budget fields).
+	s.gwConfigDir = filepath.Join(s.configsDir, "gateway")
+	if err := os.MkdirAll(s.gwConfigDir, 0o755); err != nil {
+		return fmt.Errorf("mkdir gateway config dir: %w", err)
+	}
 	gwYAML, err := yaml.Marshal(gwCfg)
 	if err != nil {
-		return fmt.Errorf("marshal gateway.yaml: %w", err)
+		return fmt.Errorf("marshal gateway config: %w", err)
 	}
-	if err := os.WriteFile(s.gwConfigPath, gwYAML, 0o644); err != nil {
-		return fmt.Errorf("write gateway.yaml: %w", err)
+	if err := writeFileAtomic(filepath.Join(s.gwConfigDir, "config.yaml"), gwYAML, 0o644); err != nil {
+		return fmt.Errorf("write gateway config: %w", err)
 	}
 	s.gwCfg = gwCfg
 	s.gwSecretEnv = gwSecretEnv
@@ -364,7 +371,7 @@ func (s *trialSession) startSidecars(ctx context.Context) error {
 		Labels:       gwLabels,
 		Env:          s.gwSecretEnv,
 		Mounts: []docker.Mount{
-			{HostPath: s.gwConfigPath, ContainerPath: "/etc/gateway/config.yaml", ReadOnly: true},
+			{HostPath: s.gwConfigDir, ContainerPath: "/etc/gateway", ReadOnly: true},
 			{HostPath: s.logsDir, ContainerPath: "/logs", ReadOnly: false},
 		},
 		Cmd: []string{"--config", "/etc/gateway/config.yaml"},
@@ -378,6 +385,14 @@ func (s *trialSession) startSidecars(ctx context.Context) error {
 	}
 	gwHostAddr, err := s.runner.docker.Port(ctx, s.gwName, "8080/tcp")
 	if err != nil {
+		gwLogs, _ := s.runner.docker.Logs(context.Background(), s.gwName)
+		_ = os.WriteFile(filepath.Join(s.logsDir, "gateway.log"), []byte(gwLogs), 0o644)
+		if snippet := strings.TrimSpace(gwLogs); snippet != "" {
+			if len(snippet) > 512 {
+				snippet = snippet[len(snippet)-512:]
+			}
+			return fmt.Errorf("lookup model-gateway port: %w (gateway logs: %s)", err, snippet)
+		}
 		return fmt.Errorf("lookup model-gateway port: %w", err)
 	}
 	readyCtx, readyCancel := context.WithTimeout(ctx, s.runner.sidecarReadyTimeout)
@@ -410,13 +425,16 @@ func (s *trialSession) startSidecars(ctx context.Context) error {
 	}
 	s.ndCfg.TargetHosts = targetHosts
 
-	ndConfigPath := filepath.Join(s.configsDir, "netdock.yaml")
+	ndConfigDir := filepath.Join(s.configsDir, "netdock")
+	if err := os.MkdirAll(ndConfigDir, 0o755); err != nil {
+		return fmt.Errorf("mkdir netdock config dir: %w", err)
+	}
 	ndYAML, err := yaml.Marshal(s.ndCfg)
 	if err != nil {
-		return fmt.Errorf("marshal netdock.yaml: %w", err)
+		return fmt.Errorf("marshal netdock config: %w", err)
 	}
-	if err := os.WriteFile(ndConfigPath, ndYAML, 0o644); err != nil {
-		return fmt.Errorf("write netdock.yaml: %w", err)
+	if err := writeFileAtomic(filepath.Join(ndConfigDir, "config.yaml"), ndYAML, 0o644); err != nil {
+		return fmt.Errorf("write netdock config: %w", err)
 	}
 
 	ndLabels := cloneLabels(s.labels, "prismbench.role", "netdock-proxy")
@@ -428,7 +446,7 @@ func (s *trialSession) startSidecars(ctx context.Context) error {
 		Labels:       ndLabels,
 		Env:          s.ndSecretEnv,
 		Mounts: []docker.Mount{
-			{HostPath: ndConfigPath, ContainerPath: "/etc/netdock/config.yaml", ReadOnly: true},
+			{HostPath: ndConfigDir, ContainerPath: "/etc/netdock", ReadOnly: true},
 			{HostPath: s.logsDir, ContainerPath: "/logs", ReadOnly: false},
 			{HostPath: s.caDir, ContainerPath: "/ca", ReadOnly: false},
 			{HostPath: s.absNetCacheDir, ContainerPath: "/cache", ReadOnly: false},
@@ -453,6 +471,14 @@ func (s *trialSession) startSidecars(ctx context.Context) error {
 	}
 	ndHostAddr, err := s.runner.docker.Port(ctx, s.ndName, "8081/tcp")
 	if err != nil {
+		ndLogs, _ := s.runner.docker.Logs(context.Background(), s.ndName)
+		_ = os.WriteFile(filepath.Join(s.logsDir, "netdock.log"), []byte(ndLogs), 0o644)
+		if snippet := strings.TrimSpace(ndLogs); snippet != "" {
+			if len(snippet) > 512 {
+				snippet = snippet[len(snippet)-512:]
+			}
+			return fmt.Errorf("lookup netdock-proxy port: %w (netdock logs: %s)", err, snippet)
+		}
 		return fmt.Errorf("lookup netdock-proxy port: %w", err)
 	}
 	ndReadyCtx, ndReadyCancel := context.WithTimeout(ctx, s.runner.sidecarReadyTimeout)
@@ -1035,4 +1061,37 @@ func buildColdResumePrompt(statefulTarget, hasTarget bool, resumeCount int) stri
 			"All files and edits in /workspace were preserved. Please continue your task from where you left off.",
 		sliceNum,
 	)
+}
+
+// writeFileAtomic writes data to a temporary file in the target directory, syncs and closes it,
+// then atomically renames it into place so containers never observe partially written configs.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

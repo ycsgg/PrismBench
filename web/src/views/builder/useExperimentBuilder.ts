@@ -75,8 +75,16 @@ export function useExperimentBuilder({
   const yamlText = useMemo(() => serializeExperimentYaml(config, catalog), [config, catalog]);
   const fallbackLock = useMemo(() => compileExperimentMatrix(config, catalog), [config, catalog]);
 
+  const metadataComplete =
+    config.name.trim().length > 0 &&
+    config.repeats !== null &&
+    config.repeats >= 1 &&
+    config.concurrency !== null &&
+    config.concurrency >= 0;
+
   // Authoritative debounced server compilation (POST /api/v1/experiments/compile)
-  // with graceful offline fallback to local lightweight preview.
+  // runs only when required metadata is complete; explicit Compile step also invokes
+  // server compilation directly before allowing launch.
   const {
     lock,
     compiling: compileLoading,
@@ -85,7 +93,7 @@ export function useExperimentBuilder({
   } = useDebouncedCompile({
     yamlText,
     fallbackLock,
-    enabled: fallbackLock.trial_count > 0,
+    enabled: metadataComplete && fallbackLock.trial_count > 0,
     delayMs: 300,
   });
 
@@ -518,6 +526,7 @@ export function useExperimentBuilder({
     declaredModelSlots,
     bySlotActive,
     yamlText,
+    fallbackLock,
     lock,
     compileLoading,
     compileError,

@@ -111,3 +111,118 @@ export const NumericInput: React.FC<NumericInputProps> = ({
     </div>
   );
 };
+
+interface RequiredNumericInputProps {
+  value: number | null;
+  onChange: (value: number | null) => void;
+  min?: number;
+  max?: number;
+  zeroMeansUnlimited?: boolean;
+  unlimitedLabel?: string;
+  placeholder?: string;
+  invalid?: boolean;
+  inputRef?: React.Ref<HTMLInputElement>;
+  className?: string;
+  ariaLabel?: string;
+}
+
+/**
+ * Numeric input for required integer fields that intentionally start empty (`null`)
+ * and stay empty on blur rather than silently filling a default value.
+ */
+export const RequiredNumericInput: React.FC<RequiredNumericInputProps> = ({
+  value,
+  onChange,
+  min = 0,
+  max,
+  zeroMeansUnlimited = false,
+  unlimitedLabel = 'Unlimited',
+  placeholder,
+  invalid = false,
+  inputRef,
+  className = '',
+  ariaLabel,
+}) => {
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState<string>(() => (value === null ? '' : String(value)));
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(value === null ? '' : String(value));
+    }
+  }, [value, focused]);
+
+  const clampValue = (num: number): number => {
+    let next = Math.trunc(num);
+    if (next < min) next = min;
+    if (max !== undefined && next > max) next = max;
+    return next;
+  };
+
+  const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const raw = e.target.value;
+    if (!/^\d*$/.test(raw)) return;
+
+    setDraft(raw);
+    if (raw === '') {
+      onChange(null);
+      return;
+    }
+
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isNaN(parsed)) return;
+
+    if (parsed >= min && (max === undefined || parsed <= max)) {
+      onChange(parsed);
+    } else if (parsed < min) {
+      onChange(null);
+    }
+  };
+
+  const handleBlur = () => {
+    setFocused(false);
+    const trimmed = draft.trim();
+    if (trimmed === '') {
+      setDraft('');
+      if (value !== null) onChange(null);
+      return;
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    if (Number.isNaN(parsed)) {
+      setDraft(value === null ? '' : String(value));
+      return;
+    }
+    const normalized = clampValue(parsed);
+    setDraft(String(normalized));
+    if (normalized !== value) onChange(normalized);
+  };
+
+  const showUnlimitedPill =
+    zeroMeansUnlimited && value === 0 && draft.trim() === '0';
+
+  return (
+    <div className="relative flex items-center">
+      <input
+        ref={inputRef}
+        type="text"
+        inputMode="numeric"
+        aria-label={ariaLabel}
+        value={draft}
+        placeholder={placeholder}
+        onFocus={() => setFocused(true)}
+        onBlur={handleBlur}
+        onChange={handleChange}
+        className={`w-full rounded-md border bg-[var(--pb-surface-2)] font-mono text-[13px] tabular-nums text-[var(--pb-text)] focus:outline-none ${
+          invalid
+            ? 'border-rose-500 dark:border-rose-500 focus:border-rose-600'
+            : 'border-[var(--pb-border-strong)] focus:border-blue-600'
+        } ${showUnlimitedPill ? 'pl-2.5 pr-16' : 'px-2.5'} py-1.5 ${className}`}
+      />
+      {showUnlimitedPill && (
+        <span className="pointer-events-none absolute right-2 px-1.5 py-0.5 rounded text-[10.5px] font-semibold bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 leading-none">
+          {unlimitedLabel}
+        </span>
+      )}
+    </div>
+  );
+};

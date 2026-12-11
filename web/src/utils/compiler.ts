@@ -288,10 +288,10 @@ export function serializeExperimentYaml(
 
   const payload: Record<string, unknown> = {
     version: config.version,
-    name: config.name,
+    name: config.name.trim(),
     ...(config.description ? { description: config.description } : {}),
-    repeats: config.repeats,
-    concurrency: config.concurrency,
+    ...(config.repeats !== null ? { repeats: config.repeats } : {}),
+    ...(config.concurrency !== null ? { concurrency: config.concurrency } : {}),
     budget: trialBudgetBlock,
     trial_budget: trialBudgetBlock,
     ...(Object.keys(jobBudgetBlock).length > 0 ? { job_budget: jobBudgetBlock } : {}),
@@ -518,7 +518,7 @@ export function compileExperimentMatrix(
     for (const id of ids) recordDigest(kind, id);
   }
 
-  const repeats = Math.max(1, config.repeats);
+  const repeats = Math.max(1, config.repeats ?? 1);
   const cartesianTotal =
     formulaFactors.reduce((prod, f) => prod * f.factor, 1) * repeats;
 
@@ -760,3 +760,41 @@ function buildPreviewTrials(params: {
 }
 
 export const compileExperiment = compileExperimentMatrix;
+
+export interface BuilderRequiredValidation {
+  valid: boolean;
+  nameMissing: boolean;
+  repeatsMissing: boolean;
+  concurrencyMissing: boolean;
+  matrixEmpty: boolean;
+}
+
+/**
+ * Validates that the user has explicitly filled required experiment metadata
+ * (name, repeats >= 1, concurrency >= 0) and selected a non-empty matrix before
+ * compiling or launching an experiment.
+ */
+export function validateBuilderRequiredFields(
+  config: ExperimentConfig,
+  trialCount: number
+): BuilderRequiredValidation {
+  const nameMissing = config.name.trim().length === 0;
+  const repeatsMissing =
+    config.repeats === null ||
+    !Number.isFinite(config.repeats) ||
+    !Number.isInteger(config.repeats) ||
+    config.repeats < 1;
+  const concurrencyMissing =
+    config.concurrency === null ||
+    !Number.isFinite(config.concurrency) ||
+    !Number.isInteger(config.concurrency) ||
+    config.concurrency < 0;
+  const matrixEmpty = trialCount <= 0;
+  return {
+    valid: !nameMissing && !repeatsMissing && !concurrencyMissing && !matrixEmpty,
+    nameMissing,
+    repeatsMissing,
+    concurrencyMissing,
+    matrixEmpty,
+  };
+}

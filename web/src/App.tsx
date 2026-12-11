@@ -6,6 +6,7 @@ import {
   PrismTrajUnavailableError,
   type OpenPrismTrajPayload,
 } from './utils/apiClient';
+import { buildUrlFromState, parseUrlState } from './utils/urlRouter';
 import { useJobEvents } from './hooks/useJobEvents';
 import { useWorkspaceData } from './hooks/useWorkspaceData';
 import { useI18n } from './i18n';
@@ -29,20 +30,50 @@ interface PrismTrajNotice {
 
 export const App: React.FC = () => {
   const { t } = useI18n();
-  const [theme, setTheme] = useState<ThemeMode>('light');
-  const [activeView, setActiveView] = useState<NavView>('overview');
+  const initialUrl = useMemo(
+    () =>
+      typeof window !== 'undefined'
+        ? parseUrlState(window.location.pathname, window.location.search)
+        : { view: 'overview' as NavView },
+    []
+  );
 
-  const [catalogDock, setCatalogDock] = useState<DockKind>('model');
+  const [theme, setTheme] = useState<ThemeMode>('light');
+  const [activeView, setActiveView] = useState<NavView>(initialUrl.view);
+
+  const [catalogDock, setCatalogDock] = useState<DockKind>(initialUrl.catalogDock ?? 'model');
   const [catalogUploadOpen, setCatalogUploadOpen] = useState(false);
   const [importJobModalOpen, setImportJobModalOpen] = useState(false);
   const [catalogSyncing, setCatalogSyncing] = useState(false);
   const [catalogSyncNotice, setCatalogSyncNotice] = useState<string | null>(null);
 
-  const [monitorJobId, setMonitorJobId] = useState<string | null>(null);
-  const [analyticsJobId, setAnalyticsJobId] = useState<string | null>(null);
-  const [analyticsJobIds, setAnalyticsJobIds] = useState<string[]>([]);
-  const [analyticsSubTab, setAnalyticsSubTab] = useState<AnalyticsSubTab>('matrix');
-  const [selectedTrialId, setSelectedTrialId] = useState<string | null>(null);
+  const [monitorJobId, setMonitorJobId] = useState<string | null>(
+    initialUrl.monitorJobId ?? null
+  );
+  const [analyticsJobId, setAnalyticsJobId] = useState<string | null>(
+    initialUrl.analyticsJobIds?.[0] ?? initialUrl.arenaJobId ?? null
+  );
+  const [analyticsJobIds, setAnalyticsJobIds] = useState<string[]>(
+    initialUrl.analyticsJobIds ?? (initialUrl.arenaJobId ? [initialUrl.arenaJobId] : [])
+  );
+  const [analyticsSubTab, setAnalyticsSubTab] = useState<AnalyticsSubTab>(
+    initialUrl.analyticsSubTab ?? 'matrix'
+  );
+  const [selectedTrialId, setSelectedTrialId] = useState<string | null>(
+    initialUrl.selectedTrialId ?? null
+  );
+
+  const pushNextUrlRef = useRef(false);
+  const isPoppingHistoryRef = useRef(false);
+
+  const navigateToView = useCallback((nextView: NavView) => {
+    setActiveView((prev) => {
+      if (prev !== nextView) {
+        pushNextUrlRef.current = true;
+      }
+      return nextView;
+    });
+  }, []);
 
   const [openingPrismTrajKey, setOpeningPrismTrajKey] = useState<string | null>(null);
   const [prismTrajNotice, setPrismTrajNotice] = useState<PrismTrajNotice | null>(null);
@@ -73,12 +104,78 @@ export const App: React.FC = () => {
   const activeAnalyticsJobId = analyticsJobId ?? workspace.jobs[0]?.id ?? null;
 
   const activeAnalyticsJobIds = useMemo(() => {
+    if (workspace.jobs.length === 0) {
+      if (analyticsJobIds.length > 0) return analyticsJobIds;
+      return analyticsJobId ? [analyticsJobId] : [];
+    }
     const validIds = new Set(workspace.jobs.map((j) => j.id));
     const filtered = analyticsJobIds.filter((id) => validIds.has(id));
     if (filtered.length > 0) return filtered;
     if (activeAnalyticsJobId) return [activeAnalyticsJobId];
     return [];
-  }, [analyticsJobIds, workspace.jobs, activeAnalyticsJobId]);
+  }, [analyticsJobIds, workspace.jobs, analyticsJobId, activeAnalyticsJobId]);
+
+  // Sync browser URL with active view & key view state (push on view switches, replace on in-view updates)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (isPoppingHistoryRef.current) {
+      isPoppingHistoryRef.current = false;
+      return;
+    }
+    const nextUrl = buildUrlFromState({
+      view: activeView,
+      catalogDock,
+      monitorJobId: workspace.jobs.length > 0 ? activeMonitorJobId : monitorJobId,
+      analyticsJobIds: workspace.jobs.length > 0 ? activeAnalyticsJobIds : analyticsJobIds,
+      analyticsSubTab,
+      selectedTrialId,
+      arenaJobId: workspace.jobs.length > 0 ? activeAnalyticsJobId : analyticsJobId,
+    });
+    const currentUrl = window.location.pathname + window.location.search;
+    if (currentUrl !== nextUrl) {
+      if (pushNextUrlRef.current) {
+        window.history.pushState(null, '', nextUrl);
+      } else {
+        window.history.replaceState(null, '', nextUrl);
+      }
+    }
+    pushNextUrlRef.current = false;
+  }, [
+    activeView,
+    catalogDock,
+    monitorJobId,
+    activeMonitorJobId,
+    analyticsJobIds,
+    activeAnalyticsJobIds,
+    analyticsJobId,
+    activeAnalyticsJobId,
+    analyticsSubTab,
+    selectedTrialId,
+    workspace.jobs.length,
+  ]);
+
+  // Support browser Back / Forward navigation seamlessly
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePopState = () => {
+      const parsed = parseUrlState(window.location.pathname, window.location.search);
+      isPoppingHistoryRef.current = true;
+      setActiveView(parsed.view);
+      if (parsed.catalogDock) setCatalogDock(parsed.catalogDock);
+      if (parsed.monitorJobId !== undefined) setMonitorJobId(parsed.monitorJobId);
+      if (parsed.analyticsJobIds && parsed.analyticsJobIds.length > 0) {
+        setAnalyticsJobIds(parsed.analyticsJobIds);
+        setAnalyticsJobId(parsed.analyticsJobIds[0]);
+      } else if (parsed.arenaJobId) {
+        setAnalyticsJobId(parsed.arenaJobId);
+        setAnalyticsJobIds([parsed.arenaJobId]);
+      }
+      if (parsed.analyticsSubTab) setAnalyticsSubTab(parsed.analyticsSubTab);
+      if (parsed.selectedTrialId !== undefined) setSelectedTrialId(parsed.selectedTrialId);
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
   const activeAnalyticsJobIdsKey = activeAnalyticsJobIds.join(',');
 
@@ -180,10 +277,10 @@ export const App: React.FC = () => {
       if (created) {
         setMonitorJobId(created.id);
         clearLiveEvents();
-        setActiveView('monitor');
+        navigateToView('monitor');
       }
     },
-    [workspace.handleLaunchJob, clearLiveEvents]
+    [workspace.handleLaunchJob, clearLiveEvents, navigateToView]
   );
 
   const handleTopBarSyncAssets = useCallback(async () => {
@@ -260,7 +357,7 @@ export const App: React.FC = () => {
     <div className="min-h-screen flex bg-[var(--pb-bg)] text-[var(--pb-text)]">
       <Sidebar
         activeView={activeView}
-        onNavigate={setActiveView}
+        onNavigate={navigateToView}
         runningTrialsCount={runningTrialsCount}
         totalAssetsCount={totalAssetsCount}
       />
@@ -271,7 +368,7 @@ export const App: React.FC = () => {
           theme={theme}
           onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
           runningTrialsCount={runningTrialsCount}
-          onNavigate={setActiveView}
+          onNavigate={navigateToView}
           catalogActions={{
             activeDock: catalogDock,
             onOpenUpload: () => setCatalogUploadOpen(true),
@@ -361,22 +458,22 @@ export const App: React.FC = () => {
               catalog={workspace.catalog}
               loading={workspace.loadingData}
               onRefresh={() => void workspace.refreshAll()}
-              onNavigate={setActiveView}
+              onNavigate={navigateToView}
               onOpenJobInMonitor={(jobId) => {
                 handleSelectMonitorJob(jobId);
-                setActiveView('monitor');
+                navigateToView('monitor');
               }}
               onOpenJobInAnalytics={(jobId) => {
                 handleSelectAnalyticsJob(jobId);
                 setAnalyticsSubTab('matrix');
-                setActiveView('analytics');
+                navigateToView('analytics');
               }}
               onOpenInPrismTraj={(jobId, opts) => void handleOpenInPrismTraj(jobId, opts)}
               openingPrismTraj={openingPrismTrajKey !== null}
               onOpenImportJob={() => setImportJobModalOpen(true)}
               onSelectDockInCatalog={(kind) => {
                 setCatalogDock(kind);
-                setActiveView('catalog');
+                navigateToView('catalog');
               }}
             />
           )}
@@ -444,7 +541,7 @@ export const App: React.FC = () => {
                 handleSelectAnalyticsJob(jobId);
                 setSelectedTrialId(trialId);
                 setAnalyticsSubTab('trace');
-                setActiveView('analytics');
+                navigateToView('analytics');
               }}
               onOpenInPrismTraj={(jobId, opts) => void handleOpenInPrismTraj(jobId, opts)}
               openingPrismTraj={openingPrismTrajKey !== null}
@@ -494,7 +591,7 @@ export const App: React.FC = () => {
         onOpenImportedInAnalytics={(jobId) => {
           handleSelectAnalyticsJob(jobId);
           setAnalyticsSubTab('matrix');
-          setActiveView('analytics');
+          navigateToView('analytics');
         }}
       />
     </div>

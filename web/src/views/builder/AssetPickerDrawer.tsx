@@ -567,7 +567,7 @@ export const AssetPickerDrawer: React.FC<AssetPickerDrawerProps> = ({
             </div>
           ) : effectivePickerViewMode === 'compact' ? (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
-              <div className="lg:col-span-7 max-h-[440px] overflow-y-auto rounded-xl border border-[var(--pb-border)] bg-[var(--pb-surface)] p-1.5 space-y-1">
+              <div className="lg:col-span-7 max-h-[520px] overflow-y-auto rounded-xl border border-[var(--pb-border)] bg-[var(--pb-surface)] p-1.5 space-y-1">
                 {filteredPickerAssets.map((asset) => {
                   const dockMeta = DOCK_META[pickerDock];
                   const isFocused = focusedPickerAsset?.id === asset.id;
@@ -671,7 +671,7 @@ export const AssetPickerDrawer: React.FC<AssetPickerDrawerProps> = ({
                 })}
               </div>
 
-              <div className="lg:col-span-5 max-h-[440px] overflow-y-auto rounded-xl border border-[var(--pb-border)] bg-[var(--pb-surface-2)] p-3.5">
+              <div className="lg:col-span-5 max-h-[520px] overflow-y-auto rounded-xl border border-[var(--pb-border)] bg-[var(--pb-surface-2)] p-3.5">
                 <PickerAssetDetailPane
                   asset={focusedPickerAsset}
                   dock={pickerDock}
@@ -697,7 +697,7 @@ export const AssetPickerDrawer: React.FC<AssetPickerDrawerProps> = ({
               </div>
             </div>
           ) : (
-            <div className="max-h-[460px] overflow-y-auto pr-1 grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="max-h-[540px] overflow-y-auto pr-1 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
               {filteredPickerAssets.map((asset) => {
                 if (!isComposableDock(pickerDock)) {
                   const isSelected = config.sweep[pickerDock].includes(asset.id);

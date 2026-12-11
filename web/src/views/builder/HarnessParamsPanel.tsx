@@ -476,7 +476,7 @@ export const HarnessParamsPanel: React.FC<HarnessParamsPanelProps> = ({
           </div>
 
           {/* Parameter Controls Grid */}
-          <div className="grid grid-cols-1 gap-2.5">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
             {Object.entries(activeParamSpecs).map(([paramKey, spec]) => (
               <ParamControlRow
                 key={`${activeHarness.id}:${paramKey}`}

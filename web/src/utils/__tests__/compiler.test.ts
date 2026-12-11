@@ -8,7 +8,9 @@ import {
   inferExperimentCurrency,
   isBySlotActive,
   serializeExperimentYaml,
+  validateBuilderRequiredFields,
 } from '../compiler';
+import { makeInitialBuilderConfig } from '../builderDefaults';
 import { mergeRemoteCompileIntoLock } from '../../hooks/useDebouncedCompile';
 import type { RemoteCompileResult } from '../apiClient';
 
@@ -620,5 +622,43 @@ describe('harness_params scoped ablation expansion & YAML serialization', () => 
     expect(merged.trials).toHaveLength(1);
     expect(merged.trials[0].harness_params).toEqual({ auto_compact_window: 100000 });
     expect(merged.trials[0].axes['harness_param.auto_compact_window']).toBe('100000');
+  });
+
+  it('leaves name, repeats, and concurrency blank by default and enforces explicit input', () => {
+    const catalog = makeCatalog();
+    const initial = makeInitialBuilderConfig(catalog);
+    expect(initial.name).toBe('');
+    expect(initial.repeats).toBeNull();
+    expect(initial.concurrency).toBeNull();
+
+    const emptyCheck = validateBuilderRequiredFields(initial, 1);
+    expect(emptyCheck).toEqual({
+      valid: false,
+      nameMissing: true,
+      repeatsMissing: true,
+      concurrencyMissing: true,
+      matrixEmpty: false,
+    });
+
+    // Concurrency = 0 (unlimited) is explicitly valid once entered
+    const validZeroConc = validateBuilderRequiredFields(
+      { ...initial, name: '  actf-run-1  ', repeats: 1, concurrency: 0 },
+      4
+    );
+    expect(validZeroConc).toEqual({
+      valid: true,
+      nameMissing: false,
+      repeatsMissing: false,
+      concurrencyMissing: false,
+      matrixEmpty: false,
+    });
+
+    // Matrix empty blocks compilation even when metadata is filled
+    const emptyMatrix = validateBuilderRequiredFields(
+      { ...initial, name: 'actf-run-1', repeats: 2, concurrency: 4 },
+      0
+    );
+    expect(emptyMatrix.valid).toBe(false);
+    expect(emptyMatrix.matrixEmpty).toBe(true);
   });
 });

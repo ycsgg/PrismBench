@@ -33,10 +33,10 @@ export function makeInitialBuilderConfig(
 
   return {
     version: '0.2',
-    name: 'prism-experiment',
+    name: '',
     description: '',
-    repeats: 1,
-    concurrency: 4,
+    repeats: null,
+    concurrency: null,
     budget: {
       max_turns: 0,
       max_tokens: 0,

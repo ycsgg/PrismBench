@@ -1,5 +1,5 @@
 import React from 'react';
-import { AlertTriangle, Rocket } from 'lucide-react';
+import { AlertTriangle, FileCheck2, Loader2 } from 'lucide-react';
 import type { DockKind, ExperimentConfig, FormulaFactor, ManifestLock } from '../../types/prism';
 import { DOCK_META } from '../../data/dockMeta';
 import { formatNativeCost } from '../../utils/apiClient';
@@ -8,21 +8,23 @@ import { useI18n } from '../../i18n';
 export interface FormulaActionBarProps {
   config: ExperimentConfig;
   lock: ManifestLock;
+  compiling?: boolean;
+  validationMessage?: string | null;
   compileError?: string | null;
-  submitting: boolean;
-  submitError: string | null;
+  submitError?: string | null;
   onSelectDock: (dock: DockKind) => void;
-  onLaunch: () => void;
+  onCompile: () => void;
 }
 
 export const FormulaActionBar: React.FC<FormulaActionBarProps> = ({
   config,
   lock,
-  compileError,
-  submitting,
-  submitError,
+  compiling = false,
+  validationMessage = null,
+  compileError = null,
+  submitError = null,
   onSelectDock,
-  onLaunch,
+  onCompile,
 }) => {
   const { t, dockShort } = useI18n();
   const isCostUnlimited =
@@ -99,7 +101,7 @@ export const FormulaActionBar: React.FC<FormulaActionBarProps> = ({
             );
           })}
 
-          {config.repeats > 1 && (
+          {(config.repeats ?? 0) > 1 && (
             <>
               <span className="font-mono text-[var(--pb-text-muted)] font-bold">×</span>
               <span className="px-2 py-0.5 rounded-md font-mono text-[11.5px] bg-[var(--pb-surface-2)] border border-[var(--pb-border)] text-[var(--pb-text-secondary)]">
@@ -136,20 +138,25 @@ export const FormulaActionBar: React.FC<FormulaActionBarProps> = ({
           </div>
 
           <button
-            disabled={lock.trial_count === 0 || Boolean(compileError) || submitting}
-            onClick={onLaunch}
+            type="button"
+            disabled={compiling}
+            onClick={onCompile}
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white text-[13px] font-semibold transition cursor-pointer"
           >
-            <Rocket className="w-4 h-4" />
-            {submitting ? t.builder.submitting : t.builder.btnCompileLaunch}
+            {compiling ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <FileCheck2 className="w-4 h-4" />
+            )}
+            {compiling ? t.builder.compilingBtn : t.builder.btnCompile}
           </button>
         </div>
       </div>
 
-      {(submitError || compileError) && (
+      {(validationMessage || submitError || compileError) && (
         <div className="rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 px-3.5 py-2.5 text-[12.5px] text-rose-700 dark:text-rose-300 flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 shrink-0" />
-          <span>{submitError || compileError}</span>
+          <span>{validationMessage || submitError || compileError}</span>
         </div>
       )}
     </div>

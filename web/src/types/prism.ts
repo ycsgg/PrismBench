@@ -167,8 +167,8 @@ export interface ExperimentConfig {
   version: string;
   name: string;
   description: string;
-  repeats: number;
-  concurrency: number;
+  repeats: number | null;
+  concurrency: number | null;
   budget: BudgetConfig;
   job_budget: JobBudgetConfig;
   resources?: ContainerResourceLimits;

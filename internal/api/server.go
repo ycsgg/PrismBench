@@ -29,6 +29,7 @@ type ServerConfig struct {
 	Version         string
 	WebDistDir      string
 	WorkspaceDir    string
+	DataDir         string
 	Store           *store.Store
 	Artifacts       *store.ArtifactStore
 	Scheduler       *Scheduler
@@ -58,6 +59,7 @@ type Server struct {
 	prismTrajClient    *http.Client
 	liveSync           *liveMetadataSyncer
 	assistant          *assistantManager
+	analyticsSandbox   *AnalyticsSandbox
 	oracleRunner       OracleRunnerFunc
 	mux                *http.ServeMux
 }
@@ -88,6 +90,7 @@ func NewServer(cfg ServerConfig) *Server {
 		prismTrajClient:    cfg.PrismTrajHTTPClient,
 		liveSync:           newLiveMetadataSyncer(cfg.Store, cfg.Artifacts),
 		assistant:          newAssistantManager(),
+		analyticsSandbox:   newAnalyticsSandbox(cfg.Store, cfg.DataDir),
 		oracleRunner:       cfg.OracleRunner,
 		mux:                http.NewServeMux(),
 	}
@@ -106,6 +109,13 @@ func (s *Server) LeaseManager() *LeaseManager {
 // Handler returns the root http.Handler wrapped with CORS headers.
 func (s *Server) Handler() http.Handler {
 	return withCORS(s.mux)
+}
+
+// Close releases background server resources such as the lazy analytics sandbox container.
+func (s *Server) Close() {
+	if s.analyticsSandbox != nil {
+		s.analyticsSandbox.Close()
+	}
 }
 
 func (s *Server) registerRoutes() {

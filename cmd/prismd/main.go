@@ -114,6 +114,7 @@ func main() {
 		Version:            version,
 		WebDistDir:         *webDist,
 		WorkspaceDir:       *workspace,
+		DataDir:            *dataDir,
 		Store:              st,
 		Artifacts:          art,
 		Scheduler:          scheduler,
@@ -150,6 +151,7 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(ctx)
+	srv.Close()
 	scheduler.Wait()
 	managedTraj.Stop()
 	log.Printf("prismd stopped cleanly")

@@ -29,6 +29,7 @@ type assistantToolResult struct {
 	ApproxTokens  int            `json:"approx_tokens"`
 	DurationMS    int64          `json:"duration_ms"`
 	DraftCard     map[string]any `json:"draft_card,omitempty"`
+	ChartCard     map[string]any `json:"chart_card,omitempty"`
 	ActionReceipt map[string]any `json:"action_receipt,omitempty"`
 }
 
@@ -72,7 +73,7 @@ func errToolResult(msg string) assistantToolResult {
 }
 
 func (s *Server) buildAssistantTools() []assistantToolSpec {
-	return []assistantToolSpec{
+	base := []assistantToolSpec{
 		// --- 1. Assets & Benchmark Groups (Read-Only) ---
 		{
 			Name:        "list_assets",
@@ -536,6 +537,7 @@ func (s *Server) buildAssistantTools() []assistantToolSpec {
 			Handler: s.toolPrismTrajFunnel,
 		},
 	}
+	return append(base, s.buildAdvancedAnalyticsTools()...)
 }
 
 // --- PrismBench Control-Plane Tool Handlers ---

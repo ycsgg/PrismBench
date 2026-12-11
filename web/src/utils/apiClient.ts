@@ -5,6 +5,7 @@ import type {
   AssetEnvelope,
   AssetsSyncResponse,
   AssetUploadResponse,
+  AssistantChartCard,
   AssistantDraftCard,
   AssistantMessage,
   AssistantSession,
@@ -426,6 +427,7 @@ export interface AssistantStreamEvent {
   summary?: string;
   result_preview?: string;
   draft_card?: AssistantDraftCard;
+  chart_card?: AssistantChartCard;
   action_receipt?: Record<string, unknown>;
   approval_id?: string;
   impact?: string;

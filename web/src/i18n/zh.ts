@@ -856,9 +856,10 @@ export const zh = {
       inspectTitle: '巡检异常与卡死试验',
       inspectDesc: '排查运行中或失败的实验，定位是否有死循环、超时或环境报错',
       inspectPrompt: '帮我巡检最近实验的运行状态，重点排查有没有卡住、超时或报错的试验，并分析原因。',
-      compareTitle: '跨实验对比与失败归因',
-      compareDesc: '联合 PrismTraj 轨迹深潜与 Shell 命令分布，总结模型/框架短板',
-      comparePrompt: '请对当前挂载的实验做横向对比分析（通过率、费用、耗时），并抽查未通过试验的轨迹找出主要失败原因。',
+      compareTitle: '自定义数据分析与图表',
+      compareDesc: '在只读 Python 沙箱中按任意复杂筛选条件计算统计指标，并生成交互式图表',
+      comparePrompt:
+        '请用 Python 分析沙箱对比当前挂载的实验：先看全量交集上的通过率、单题成本与帕累托散点图，再筛选「所有组都通过的题目交集」公平对比平均费用、轮次和耗时分位数，并绘制分组柱状图。',
       draftTitle: '辅助编排新实验草案',
       draftDesc: '按你的测评目标校验资产并生成实验草案，一键载入实验编排手动启动',
       draftPrompt: '请先查看当前资产库里有哪些模型、Harness 和题组，然后帮我设计一个对比消融实验草案。',
@@ -888,6 +889,12 @@ export const zh = {
     approvalTimeoutBadge: '确认已超时',
     btnOpenAiAnalysis: 'AI 分析',
     deleteSessionTitle: '删除会话',
+    chartTableBtn: '数据表',
+    chartChartBtn: '图表',
+    chartExportSvg: '导出 SVG',
+    chartExportPng: '导出 PNG',
+    chartParetoBadge: '帕累托最优',
+    chartParetoFrontier: '帕累托前沿',
   },
 };
 

@@ -36,12 +36,14 @@ func newTestServer(t *testing.T, stepDelay time.Duration) (*Server, *Scheduler, 
 	sched := NewScheduler(st, art, bus, NewDryRunRunner(stepDelay))
 	srv := NewServer(ServerConfig{
 		Version:   "test",
+		DataDir:   dir,
 		Store:     st,
 		Artifacts: art,
 		Scheduler: sched,
 		Bus:       bus,
 	})
 	cleanup := func() {
+		srv.Close()
 		sched.Wait()
 		_ = st.Close()
 	}

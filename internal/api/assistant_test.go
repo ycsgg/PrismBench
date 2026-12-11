@@ -4,10 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -134,7 +138,11 @@ func TestAssistantSessionCRUDAndToolLoopWithDraftAndApproval(t *testing.T) {
 
 	// 1. List tools
 	toolsRR := doReq(h, http.MethodGet, "/api/v1/assistant/tools", nil, "")
-	if toolsRR.Code != http.StatusOK || !strings.Contains(toolsRR.Body.String(), "traj_get_trial_digest") || !strings.Contains(toolsRR.Body.String(), "draft_experiment") {
+	if toolsRR.Code != http.StatusOK ||
+		!strings.Contains(toolsRR.Body.String(), "traj_get_trial_digest") ||
+		!strings.Contains(toolsRR.Body.String(), "draft_experiment") ||
+		!strings.Contains(toolsRR.Body.String(), "run_analysis_python") ||
+		!strings.Contains(toolsRR.Body.String(), "render_chart") {
 		t.Fatalf("unexpected tools response (%d): %s", toolsRR.Code, toolsRR.Body.String())
 	}
 
@@ -275,4 +283,284 @@ func TestAssistantPrismTrajBridgeAutoMountAndCall(t *testing.T) {
 	if !res.OK || !strings.Contains(res.Text, "digest ok") {
 		t.Fatalf("expected bridged PrismTraj digest OK, got ok=%v text=%s", res.OK, res.Text)
 	}
+}
+
+func TestAssistantAnalyticsSandboxSnapshotAndRenderChart(t *testing.T) {
+	srv, _, cleanup := newTestServer(t, 0)
+	defer cleanup()
+	ctx := context.Background()
+
+	// Seed a model with a secret api_key to verify the sandbox snapshot NEVER leaks secrets
+	const secretKey = "sk-super-secret-do-not-leak-999"
+	if err := srv.store.UpsertAsset(ctx, &domain.Asset{
+		ID:   "m_secret",
+		Kind: domain.AssetKindModel,
+		Name: "Secret Model",
+		Spec: map[string]any{"api_key": secretKey, "base_url": "https://example.invalid"},
+	}); err != nil {
+		t.Fatalf("UpsertAsset(model): %v", err)
+	}
+
+	benchAssets := []*domain.Asset{
+		{ID: "task_common_both", Kind: domain.AssetKindBenchmark, Name: "Common Both", Tags: []string{"crypto", "suite"}, Spec: map[string]any{}},
+		{ID: "task_common_div", Kind: domain.AssetKindBenchmark, Name: "Common Divergent", Tags: []string{"web", "suite"}, Spec: map[string]any{}},
+	}
+	for _, a := range benchAssets {
+		if err := srv.store.UpsertAsset(ctx, a); err != nil {
+			t.Fatalf("UpsertAsset(%s): %v", a.ID, err)
+		}
+	}
+
+	now := time.Now().UTC()
+	seedAggregateJob(t, srv, &domain.Job{
+		ID: "job_sb_a", Name: "Exp A", Status: domain.StatusCompleted, CreatedAt: now,
+	}, []domain.Trial{
+		{
+			ID: "tr_sb_a1", JobID: "job_sb_a", Status: domain.StatusCompleted,
+			Axes: map[string]string{
+				domain.AssetKindBenchmark: "task_common_both",
+				domain.AssetKindModel:     "model_a",
+				domain.AssetKindHarness:   "h1",
+				domain.AssetKindToolset:   "pwn+crypto",
+			},
+			Reward:     &domain.Reward{Passed: true, Score: 1},
+			CostNative: 0.20, Currency: "USD", Turns: 4, ToolCalls: 6, InputTokens: 1000, OutputTokens: 200, CachedTokens: 500, DurationMS: 60_000,
+		},
+		{
+			ID: "tr_sb_a2", JobID: "job_sb_a", Status: domain.StatusCompleted,
+			Axes: map[string]string{
+				domain.AssetKindBenchmark: "task_common_div",
+				domain.AssetKindModel:     "model_a",
+				domain.AssetKindHarness:   "h1",
+				domain.AssetKindToolset:   "crypto+pwn",
+			},
+			Reward:     &domain.Reward{Passed: true, Score: 1},
+			CostNative: 0.80, Currency: "USD", Turns: 16, ToolCalls: 20, InputTokens: 4000, OutputTokens: 800, CachedTokens: 1000, DurationMS: 300_000,
+		},
+	})
+
+	// 1. Verify sanitized snapshot export
+	dbPath, err := srv.analyticsSandbox.RefreshSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("RefreshSnapshot: %v", err)
+	}
+	rawBytes, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatalf("read snapshot db: %v", err)
+	}
+	if bytes.Contains(rawBytes, []byte(secretKey)) {
+		t.Fatalf("SECURITY VIOLATION: snapshot analytics.db leaked model api_key!")
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(dbPath), "prism.py")); err != nil {
+		t.Fatalf("expected prism.py helper next to analytics.db: %v", err)
+	}
+
+	snapDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open snapshot db: %v", err)
+	}
+	defer snapDB.Close()
+
+	var toolsetA, toolsetB, tagsCSV string
+	var passedInt int
+	var cost float64
+	if err := snapDB.QueryRow(`SELECT toolset, benchmark_tags_csv, passed, cost FROM trials WHERE id = 'tr_sb_a1'`).Scan(&toolsetA, &tagsCSV, &passedInt, &cost); err != nil {
+		t.Fatalf("query tr_sb_a1: %v", err)
+	}
+	if err := snapDB.QueryRow(`SELECT toolset FROM trials WHERE id = 'tr_sb_a2'`).Scan(&toolsetB); err != nil {
+		t.Fatalf("query tr_sb_a2: %v", err)
+	}
+	if toolsetA != "crypto+pwn" || toolsetB != "crypto+pwn" {
+		t.Fatalf("expected canonicalized toolset 'crypto+pwn', got %q and %q", toolsetA, toolsetB)
+	}
+	if tagsCSV != "crypto,suite" || passedInt != 1 || cost != 0.20 {
+		t.Fatalf("unexpected flattened trial row: tags=%q passed=%d cost=%v", tagsCSV, passedInt, cost)
+	}
+
+	// 2. Verify run_analysis_python tool handling via mock runner (OK + non-zero exit)
+	srv.analyticsSandbox.execOverride = func(_ context.Context, snapDir, code string, jobIDs []string, _ time.Duration) (sandboxExecOutput, error) {
+		if strings.Contains(code, "raise ValueError") {
+			return sandboxExecOutput{ExitCode: 1, Stderr: "ValueError: bad filter", DurationMS: 12}, nil
+		}
+		return sandboxExecOutput{ExitCode: 0, Stdout: `{"ok": true, "rows": 2}`, DurationMS: 25, ColdStart: false}, nil
+	}
+
+	okArgs, _ := json.Marshal(map[string]any{"code": "import prism\nprint('ok')", "job_ids": []string{"job_sb_a"}})
+	okRes := srv.toolRunAnalysisPython(ctx, okArgs)
+	if !okRes.OK || !strings.Contains(okRes.Text, `\"rows\": 2`) {
+		t.Fatalf("expected run_analysis_python OK, got ok=%v text=%s", okRes.OK, okRes.Text)
+	}
+
+	errArgs, _ := json.Marshal(map[string]any{"code": "raise ValueError('bad filter')"})
+	errRes := srv.toolRunAnalysisPython(ctx, errArgs)
+	if errRes.OK || !strings.Contains(errRes.Text, "bad filter") {
+		t.Fatalf("expected run_analysis_python error with stderr, got ok=%v text=%s", errRes.OK, errRes.Text)
+	}
+
+	// 3. render_chart validation: valid bar, scatter, heatmap, pie + invalid specs
+	validCharts := []map[string]any{
+		{
+			"chart_type": "bar",
+			"title":      "Mutually Passed Avg Cost",
+			"unit":       "$",
+			"categories": []string{"model_a", "model_b"},
+			"series":     []map[string]any{{"name": "Avg Cost", "values": []float64{0.2, 0.5}}},
+		},
+		{
+			"chart_type":           "scatter",
+			"title":                "Cost vs Pass Rate Pareto",
+			"show_pareto_frontier": true,
+			"points": []map[string]any{
+				{"label": "model_a", "x": 0.2, "y": 100, "pareto": true},
+				{"label": "model_b", "x": 0.5, "y": 100, "pareto": false},
+			},
+		},
+		{
+			"chart_type": "heatmap",
+			"title":      "Task Outcome Matrix",
+			"rows":       []string{"task_common_both"},
+			"columns":    []string{"model_a", "model_b"},
+			"cells": []map[string]any{
+				{"row": "task_common_both", "col": "model_a", "value": 4, "status": "pass"},
+				{"row": "task_common_both", "col": "model_b", "value": 10, "status": "pass"},
+			},
+		},
+		{
+			"chart_type": "pie",
+			"title":      "Outcome Breakdown",
+			"slices":     []map[string]any{{"name": "passed", "value": 2}, {"name": "wall_timeout", "value": 1}},
+		},
+	}
+	for _, spec := range validCharts {
+		b, _ := json.Marshal(spec)
+		r := srv.toolRenderChart(ctx, b)
+		if !r.OK || r.ChartCard == nil {
+			t.Fatalf("expected valid %v chart to succeed, got ok=%v text=%s", spec["chart_type"], r.OK, r.Text)
+		}
+	}
+
+	invalidCharts := []map[string]any{
+		{"chart_type": "bar", "title": "", "categories": []string{"a"}, "series": []map[string]any{{"name": "s", "values": []float64{1}}}},
+		{"chart_type": "bar", "title": "Mismatch", "categories": []string{"a", "b"}, "series": []map[string]any{{"name": "s", "values": []float64{1}}}},
+		{"chart_type": "scatter", "title": "Empty", "points": []any{}},
+		{"chart_type": "unknown", "title": "Bad"},
+	}
+	for _, spec := range invalidCharts {
+		b, _ := json.Marshal(spec)
+		r := srv.toolRenderChart(ctx, b)
+		if r.OK {
+			t.Fatalf("expected invalid chart %+v to fail, but got OK", spec)
+		}
+	}
+}
+
+func TestAssistantAnalyticsSandboxRealDocker(t *testing.T) {
+	if exec.Command("docker", "image", "inspect", DefaultAnalyticsSandboxImage).Run() != nil {
+		t.Skipf("skipping real Docker sandbox test: %s not reachable/built", DefaultAnalyticsSandboxImage)
+	}
+
+	srv, _, cleanup := newTestServer(t, 0)
+	defer cleanup()
+	ctx := context.Background()
+
+	now := time.Now().UTC()
+	seedAggregateJob(t, srv, &domain.Job{
+		ID: "job_dk_a", Name: "Exp A", Status: domain.StatusCompleted, CreatedAt: now,
+	}, []domain.Trial{
+		{
+			ID: "tr_dk_a1", JobID: "job_dk_a", Status: domain.StatusCompleted,
+			Axes:       map[string]string{domain.AssetKindBenchmark: "t_shared", domain.AssetKindModel: "model_a", domain.AssetKindHarness: "h1"},
+			Reward:     &domain.Reward{Passed: true, Score: 1},
+			CostNative: 0.20, Currency: "USD", Turns: 4, DurationMS: 60_000,
+		},
+		{
+			ID: "tr_dk_a2", JobID: "job_dk_a", Status: domain.StatusCompleted,
+			Axes:       map[string]string{domain.AssetKindBenchmark: "t_only_a_pass", domain.AssetKindModel: "model_a", domain.AssetKindHarness: "h1"},
+			Reward:     &domain.Reward{Passed: true, Score: 1},
+			CostNative: 0.90, Currency: "USD", Turns: 20, DurationMS: 300_000,
+		},
+	})
+	seedAggregateJob(t, srv, &domain.Job{
+		ID: "job_dk_b", Name: "Exp B", Status: domain.StatusCompleted, CreatedAt: now,
+	}, []domain.Trial{
+		{
+			ID: "tr_dk_b1", JobID: "job_dk_b", Status: domain.StatusCompleted,
+			Axes:       map[string]string{domain.AssetKindBenchmark: "t_shared", domain.AssetKindModel: "model_b", domain.AssetKindHarness: "h1"},
+			Reward:     &domain.Reward{Passed: true, Score: 1},
+			CostNative: 0.50, Currency: "USD", Turns: 10, DurationMS: 180_000,
+		},
+		{
+			ID: "tr_dk_b2", JobID: "job_dk_b", Status: domain.StatusCompleted,
+			Axes:       map[string]string{domain.AssetKindBenchmark: "t_only_a_pass", domain.AssetKindModel: "model_b", domain.AssetKindHarness: "h1"},
+			Reward:     &domain.Reward{Passed: false, Score: 0},
+			CostNative: 1.20, Currency: "USD", Turns: 25, DurationMS: 420_000,
+		},
+	})
+
+	// 1. Cold start: dynamic cohort filter written in Python using pandas + scipy
+	script := `
+import json, prism, pandas as pd, numpy as np
+from scipy import stats
+
+df = prism.load_trials(prism.PINNED_JOB_IDS)
+# Dynamically find tasks passed by EVERY model in the dataset
+models = sorted(df['model'].unique())
+passed_pivot = df.pivot_table(index='benchmark', columns='model', values='passed', aggfunc='any', fill_value=False)
+both_passed = passed_pivot[passed_pivot.all(axis=1)].index.tolist()
+sub = df[df['benchmark'].isin(both_passed)]
+agg = sub.groupby('model').agg(avg_cost=('cost', 'mean'), avg_turns=('turns', 'mean')).round(4).to_dict(orient='index')
+print(json.dumps({"both_passed": both_passed, "agg": agg, "scipy_ok": hasattr(stats, "ttest_ind")}))
+`
+	out1, err := srv.analyticsSandbox.RunPython(ctx, script, []string{"job_dk_a", "job_dk_b"}, 20*time.Second)
+	if err != nil {
+		t.Fatalf("RunPython cold start failed: %v", err)
+	}
+	if out1.ExitCode != 0 || !out1.ColdStart {
+		t.Fatalf("expected cold start exit 0, got exit=%d cold=%v stderr=%s", out1.ExitCode, out1.ColdStart, out1.Stderr)
+	}
+	var parsed struct {
+		BothPassed []string                      `json:"both_passed"`
+		Agg        map[string]map[string]float64 `json:"agg"`
+		ScipyOK    bool                          `json:"scipy_ok"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out1.Stdout)), &parsed); err != nil {
+		t.Fatalf("decode stdout %q: %v", out1.Stdout, err)
+	}
+	if len(parsed.BothPassed) != 1 || parsed.BothPassed[0] != "t_shared" || !parsed.ScipyOK {
+		t.Fatalf("unexpected cohort result: %+v", parsed)
+	}
+	if parsed.Agg["model_a"]["avg_cost"] != 0.2 || parsed.Agg["model_b"]["avg_cost"] != 0.5 {
+		t.Fatalf("unexpected filtered metrics: %+v", parsed.Agg)
+	}
+
+	// 2. Warm reuse + read-only & no-network security enforcement
+	secScript := `
+import json, socket
+ro_blocked = False
+try:
+    with open('/data/evil.txt', 'w') as f:
+        f.write('bad')
+except OSError:
+    ro_blocked = True
+
+net_blocked = False
+try:
+    s = socket.create_connection(('1.1.1.1', 80), timeout=1)
+    s.close()
+except OSError:
+    net_blocked = True
+
+print(json.dumps({"ro_blocked": ro_blocked, "net_blocked": net_blocked}))
+`
+	out2, err := srv.analyticsSandbox.RunPython(ctx, secScript, nil, 10*time.Second)
+	if err != nil || out2.ExitCode != 0 {
+		t.Fatalf("warm security probe failed: err=%v exit=%d stderr=%s", err, out2.ExitCode, out2.Stderr)
+	}
+	if out2.ColdStart {
+		t.Fatalf("expected second call to reuse warm persistent container, but got cold_start=true")
+	}
+	if !strings.Contains(out2.Stdout, `"ro_blocked": true`) || !strings.Contains(out2.Stdout, `"net_blocked": true`) {
+		t.Fatalf("SECURITY FAILURE in sandbox: %s", out2.Stdout)
+	}
+	t.Logf("Real Docker analytics sandbox verified! cold=%dms warm=%dms", out1.DurationMS, out2.DurationMS)
 }

@@ -388,6 +388,50 @@ export interface AssistantDraftCard {
   builder_config: Partial<ExperimentConfig>;
 }
 
+export interface AssistantChartSeries {
+  name: string;
+  values: Array<number | null>;
+}
+
+export interface AssistantChartPoint {
+  label: string;
+  group?: string;
+  x: number;
+  y: number;
+  size?: number;
+  pareto?: boolean;
+}
+
+export interface AssistantHeatmapCell {
+  row: string;
+  col: string;
+  value: number | null;
+  label?: string;
+  status?: 'pass' | 'fail' | 'error' | 'na' | string;
+}
+
+export interface AssistantPieSlice {
+  name: string;
+  value: number;
+}
+
+export interface AssistantChartCard {
+  chart_type: 'bar' | 'stacked_bar' | 'line' | 'scatter' | 'radar' | 'heatmap' | 'pie';
+  title: string;
+  subtitle?: string;
+  x_label?: string;
+  y_label?: string;
+  unit?: string;
+  categories?: string[];
+  series?: AssistantChartSeries[];
+  points?: AssistantChartPoint[];
+  show_pareto_frontier?: boolean;
+  rows?: string[];
+  columns?: string[];
+  cells?: AssistantHeatmapCell[];
+  slices?: AssistantPieSlice[];
+}
+
 export interface AssistantApprovalInfo {
   approval_id: string;
   status: 'pending' | 'approved' | 'rejected' | 'timeout';
@@ -414,6 +458,7 @@ export interface AssistantMessage {
     duration_ms?: number;
     approx_tokens?: number;
     draft_card?: AssistantDraftCard;
+    chart_card?: AssistantChartCard;
     action_receipt?: Record<string, unknown>;
     approval?: AssistantApprovalInfo;
   };

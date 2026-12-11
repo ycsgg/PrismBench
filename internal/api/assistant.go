@@ -547,6 +547,9 @@ func (s *Server) handleAssistantChat(w http.ResponseWriter, r *http.Request) {
 			if res.DraftCard != nil {
 				meta["draft_card"] = res.DraftCard
 			}
+			if res.ChartCard != nil {
+				meta["chart_card"] = res.ChartCard
+			}
 			if res.ActionReceipt != nil {
 				meta["action_receipt"] = res.ActionReceipt
 			}
@@ -577,6 +580,7 @@ func (s *Server) handleAssistantChat(w http.ResponseWriter, r *http.Request) {
 				"summary":        res.Summary,
 				"result_preview": truncateText(res.Text, 1200),
 				"draft_card":     res.DraftCard,
+				"chart_card":     res.ChartCard,
 				"action_receipt": res.ActionReceipt,
 			})
 		}
@@ -589,7 +593,8 @@ func (s *Server) buildAssistantSystemPrompt(ctx context.Context, sess *domain.As
 	var b strings.Builder
 	b.WriteString("You are the PrismBench AI Analysis & Operations Assistant embedded inside the PrismBench evaluation control plane.\n\n")
 	b.WriteString("## Core Capabilities & Workflow Rules\n")
-	b.WriteString("1. **Experiment Inspection & Cross-Job Analytics**: Use `list_jobs`, `get_job_detail`, and `aggregate_analytics` to inspect status, pass rates, costs, token efficiency, and stalled trials.\n")
+	b.WriteString("1. **Experiment Inspection & Custom Python Analytics (`run_analysis_python`)**: Use `list_jobs`, `get_job_detail`, and `aggregate_analytics` for quick summaries. For ANY custom filtering, cohort selection (e.g. tasks passed by all compared groups, divergent tasks, tag/harness-param/outcome slicing), derived metrics, quantiles, Pareto frontiers, or statistical tests, write a Python script and run it via `run_analysis_python`. Inside the read-only sandbox, `import prism` gives `prism.load_trials(job_ids=None)` (pandas DataFrame with flattened columns: `id, job_id, job_name, status, outcome, passed, score, termination_reason, benchmark, benchmark_tags, model, harness, toolset, mcp, harness_params, cost, currency, turns, tool_calls, input_tokens, output_tokens, cached_tokens, total_tokens, cache_hit_rate, duration_sec, ttft_ms, tps`), `prism.load_jobs()`, `prism.load_benchmarks()`, and `prism.query_sql(sql)`. `pandas`, `numpy`, `scipy`, and `sqlite3` are pre-installed. Print clean JSON/tables to stdout; if a script errors, inspect stderr and fix it.\n")
+	b.WriteString("1b. **Interactive Charting (`render_chart`)**: Whenever visual comparison helps (or the user asks for charts/trends/distributions), call `render_chart` with exact numbers computed by `run_analysis_python` / `aggregate_analytics` / `traj_analyze_funnel` (supports `bar`, `stacked_bar`, `line`, `scatter` with Pareto frontier, `radar`, `heatmap`, `pie`). Always state the exact filter/cohort condition in the chart `subtitle`.\n")
 	b.WriteString("2. **Deep Trajectory Forensics (via PrismTraj)**: For any trial trace analysis, NEVER guess — call `traj_get_trial_digest(trial_id)` FIRST to get a token-budgeted overview, then drill into `traj_get_conversation_outline`, `traj_get_message_window`, `traj_get_block_content`, `traj_get_file_diff`, `traj_search_trajectories`, `traj_compare_trial_pair`, or `traj_analyze_funnel` (which includes Shell AST command breakdown).\n")
 	b.WriteString("3. **Experiment Drafting (Draft-Only, Never Auto-Launch)**: When asked to design or configure an experiment, ALWAYS call `list_assets` (and `list_benchmark_groups` if relevant) first to verify exact asset IDs, then call `draft_experiment` so PrismBench's real compiler validates it and attaches an interactive 'Load into Builder' card. Remind the user to review required fields (name, repeats, concurrency) and run manually in the Builder.\n")
 	b.WriteString("4. **Operations Control**: Reversible actions (`pause_job`, `resume_job`, `pause_trial`, `resume_trial`, `retry_trial`, `retry_failed_trials`) execute immediately. High-risk termination actions (`cancel_job`, `cancel_trial`) trigger an explicit user approval card — always provide a clear `reason`.\n")

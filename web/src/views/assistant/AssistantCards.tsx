@@ -10,8 +10,12 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react';
-import type { AssistantDraftCard } from '../../types/prism';
+import type {
+  AssistantChartCard as AssistantChartCardSpec,
+  AssistantDraftCard,
+} from '../../types/prism';
 import { useI18n } from '../../i18n';
+import { AssistantChartCard } from './AssistantChartCard';
 
 export interface ToolStepViewModel {
   callId: string;
@@ -26,6 +30,7 @@ export interface ToolStepViewModel {
   durationMs?: number;
   approxTokens?: number;
   draftCard?: AssistantDraftCard;
+  chartCard?: AssistantChartCardSpec;
   approval?: {
     approvalId: string;
     impact: string;
@@ -98,30 +103,96 @@ export const ToolStepRow: React.FC<{
           )}
         </button>
 
-        {expanded && (
-          <div className="px-3 py-2.5 border-t border-[var(--pb-border)] bg-[var(--pb-surface)] space-y-2 text-[11.5px] font-mono">
-            {(step.argumentsRaw || step.argsPreview) && (
-              <div>
-                <div className="text-[10.5px] font-sans font-semibold text-[var(--pb-text-muted)] mb-1">
-                  {t.assistant.toolArgsLabel}
+        {expanded && (() => {
+          let pythonCode: string | null = null;
+          let pythonStdout: string | null = null;
+          let pythonStderr: string | null = null;
+          if (step.name === 'run_analysis_python') {
+            try {
+              const parsedArgs = JSON.parse(step.argumentsRaw || '') as { code?: unknown };
+              if (typeof parsedArgs.code === 'string' && parsedArgs.code.trim()) {
+                pythonCode = parsedArgs.code;
+              }
+            } catch {
+              // fallback to raw preview
+            }
+            try {
+              const parsedRes = JSON.parse(step.resultPreview || '') as {
+                stdout?: unknown;
+                stderr?: unknown;
+              };
+              if (typeof parsedRes.stdout === 'string' && parsedRes.stdout.trim()) {
+                pythonStdout = parsedRes.stdout;
+              }
+              if (typeof parsedRes.stderr === 'string' && parsedRes.stderr.trim()) {
+                pythonStderr = parsedRes.stderr;
+              }
+            } catch {
+              // fallback to raw preview
+            }
+          }
+
+          return (
+            <div className="px-3 py-2.5 border-t border-[var(--pb-border)] bg-[var(--pb-surface)] space-y-2 text-[11.5px] font-mono">
+              {pythonCode ? (
+                <div>
+                  <div className="text-[10.5px] font-sans font-semibold text-[var(--pb-text-muted)] mb-1">
+                    Python
+                  </div>
+                  <pre className="p-2.5 rounded bg-[var(--pb-code-bg)] text-[var(--pb-code-text)] overflow-x-auto max-h-64 whitespace-pre">
+                    {pythonCode}
+                  </pre>
                 </div>
-                <pre className="p-2 rounded bg-[var(--pb-surface-2)] text-[var(--pb-text-secondary)] overflow-x-auto max-h-40 whitespace-pre-wrap break-all">
-                  {step.argumentsRaw || step.argsPreview}
-                </pre>
-              </div>
-            )}
-            {step.resultPreview && (
-              <div>
-                <div className="text-[10.5px] font-sans font-semibold text-[var(--pb-text-muted)] mb-1">
-                  {t.assistant.toolResultLabel}
+              ) : (
+                (step.argumentsRaw || step.argsPreview) && (
+                  <div>
+                    <div className="text-[10.5px] font-sans font-semibold text-[var(--pb-text-muted)] mb-1">
+                      {t.assistant.toolArgsLabel}
+                    </div>
+                    <pre className="p-2 rounded bg-[var(--pb-surface-2)] text-[var(--pb-text-secondary)] overflow-x-auto max-h-40 whitespace-pre-wrap break-all">
+                      {step.argumentsRaw || step.argsPreview}
+                    </pre>
+                  </div>
+                )
+              )}
+              {pythonStdout || pythonStderr ? (
+                <div className="space-y-2">
+                  {pythonStdout && (
+                    <div>
+                      <div className="text-[10.5px] font-sans font-semibold text-[var(--pb-text-muted)] mb-1">
+                        stdout
+                      </div>
+                      <pre className="p-2 rounded bg-[var(--pb-surface-2)] text-[var(--pb-text-secondary)] overflow-x-auto max-h-56 whitespace-pre-wrap break-all">
+                        {pythonStdout}
+                      </pre>
+                    </div>
+                  )}
+                  {pythonStderr && (
+                    <div>
+                      <div className="text-[10.5px] font-sans font-semibold text-rose-600 dark:text-rose-400 mb-1">
+                        stderr
+                      </div>
+                      <pre className="p-2 rounded bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 overflow-x-auto max-h-44 whitespace-pre-wrap break-all">
+                        {pythonStderr}
+                      </pre>
+                    </div>
+                  )}
                 </div>
-                <pre className="p-2 rounded bg-[var(--pb-surface-2)] text-[var(--pb-text-secondary)] overflow-x-auto max-h-56 whitespace-pre-wrap break-all">
-                  {step.resultPreview}
-                </pre>
-              </div>
-            )}
-          </div>
-        )}
+              ) : (
+                step.resultPreview && (
+                  <div>
+                    <div className="text-[10.5px] font-sans font-semibold text-[var(--pb-text-muted)] mb-1">
+                      {t.assistant.toolResultLabel}
+                    </div>
+                    <pre className="p-2 rounded bg-[var(--pb-surface-2)] text-[var(--pb-text-secondary)] overflow-x-auto max-h-56 whitespace-pre-wrap break-all">
+                      {step.resultPreview}
+                    </pre>
+                  </div>
+                )
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {step.approval && onResolveApproval && (
@@ -138,6 +209,8 @@ export const ToolStepRow: React.FC<{
       {step.draftCard && onLoadDraft && (
         <DraftExperimentCard draft={step.draftCard} onLoadDraft={onLoadDraft} />
       )}
+
+      {step.chartCard && <AssistantChartCard chart={step.chartCard} />}
     </div>
   );
 };

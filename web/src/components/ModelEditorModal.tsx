@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Cpu,
   KeyRound,
+  Lock,
   RefreshCw,
   Search,
   Trash2,
@@ -45,6 +46,27 @@ const PROTOCOL_OPTIONS: Array<{ id: ModelProtocol; label: string }> = [
   { id: 'anthropic_messages', label: 'Anthropic Messages' },
 ];
 
+const DEFAULT_STRIP_TOOL_PRESETS = [
+  'web_search*',
+  'web_fetch*',
+  'code_interpreter*',
+  'file_search*',
+  'computer_use*',
+  'google_search*',
+  'url_context*',
+];
+
+function parseStripPatterns(text: string): string[] {
+  return Array.from(
+    new Set(
+      text
+        .split(/[\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
+}
+
 interface ModelEditorState {
   // Endpoint & Auth
   baseUrl: string;
@@ -72,6 +94,7 @@ interface ModelEditorState {
   tagsText: string;
   maxConcurrency: number;
   maxOutputTokens: number;
+  stripServerToolsText: string;
   // Native Pricing
   pricingOpen: boolean;
   currency: string;
@@ -140,6 +163,7 @@ function createInitialModelState(editingModel?: AssetEnvelope | null): ModelEdit
     tagsText: '',
     maxConcurrency: 0,
     maxOutputTokens: 0,
+    stripServerToolsText: '',
     pricingOpen: false,
     currency: 'USD',
     perTokens: 1_000_000,
@@ -177,6 +201,7 @@ function createInitialModelState(editingModel?: AssetEnvelope | null): ModelEdit
     tagsText: (editingModel.tags ?? []).join(', '),
     maxConcurrency: asNumber(spec.max_concurrency, 0),
     maxOutputTokens: asNumber(spec.max_output_tokens, 0),
+    stripServerToolsText: asStringArray(spec.strip_server_tools).join(', '),
     pricingOpen: Boolean(pricing),
     currency: pricing?.currency || 'USD',
     perTokens: pricing?.per_tokens || 1_000_000,
@@ -327,6 +352,8 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
       .map((s) => s.trim())
       .filter(Boolean);
 
+    const stripServerTools = parseStripPatterns(state.stripServerToolsText);
+
     const hasPricing =
       state.priceInput > 0 ||
       state.priceOutput > 0 ||
@@ -363,6 +390,7 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
             : {}),
         max_concurrency: Math.max(0, Math.trunc(state.maxConcurrency)),
         max_output_tokens: Math.max(0, Math.trunc(state.maxOutputTokens)),
+        ...(stripServerTools.length > 0 ? { strip_server_tools: stripServerTools } : {}),
         ...(hasPricing
           ? {
               pricing: {
@@ -818,7 +846,6 @@ const IdentityConcurrencySection: React.FC<{
           </label>
           <NumericInput
             min={0}
-            max={512}
             value={state.maxConcurrency}
             zeroMeansUnlimited
             unlimitedLabel={t.builder.unlimitedBadge}
@@ -846,6 +873,75 @@ const IdentityConcurrencySection: React.FC<{
             {t.modelEditor.maxOutputTokensHint}
           </p>
         </div>
+      </div>
+
+      {/* Model Gateway Stripped Cloud/Server Tools */}
+      <div className="space-y-2 pt-1">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <label className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[var(--pb-text-secondary)]">
+            <Lock className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+            <span>{t.modelEditor.stripToolsLabel}</span>
+          </label>
+          <div className="flex items-center gap-2 text-[11px]">
+            <button
+              type="button"
+              onClick={() => {
+                const cur = parseStripPatterns(state.stripServerToolsText);
+                const merged = Array.from(new Set([...cur, ...DEFAULT_STRIP_TOOL_PRESETS]));
+                onPatch({ stripServerToolsText: merged.join(', ') });
+              }}
+              className="text-indigo-600 dark:text-indigo-400 hover:underline font-semibold cursor-pointer"
+            >
+              {t.modelEditor.stripToolsSelectAll}
+            </button>
+            {state.stripServerToolsText.trim() && (
+              <button
+                type="button"
+                onClick={() => onPatch({ stripServerToolsText: '' })}
+                className="text-[var(--pb-text-muted)] hover:text-rose-600 hover:underline cursor-pointer"
+              >
+                {t.modelEditor.stripToolsClear}
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap gap-1.5">
+          {DEFAULT_STRIP_TOOL_PRESETS.map((preset) => {
+            const current = parseStripPatterns(state.stripServerToolsText);
+            const active = current.includes(preset);
+            return (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => {
+                  const next = active
+                    ? current.filter((p) => p !== preset)
+                    : [...current, preset];
+                  onPatch({ stripServerToolsText: next.join(', ') });
+                }}
+                className={`px-2 py-0.5 rounded-md border font-mono text-[11px] transition cursor-pointer ${
+                  active
+                    ? 'bg-indigo-600 border-indigo-600 text-white font-semibold'
+                    : 'bg-[var(--pb-surface-2)] border-[var(--pb-border)] text-[var(--pb-text-secondary)] hover:border-indigo-400'
+                }`}
+              >
+                {preset}
+              </button>
+            );
+          })}
+        </div>
+
+        <input
+          type="text"
+          value={state.stripServerToolsText}
+          onChange={(e) => onPatch({ stripServerToolsText: e.target.value })}
+          placeholder={t.modelEditor.stripToolsPlaceholder}
+          className="w-full px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px] text-[var(--pb-text)] focus:outline-none focus:border-indigo-600"
+        />
+        <p className="text-[11px] text-[var(--pb-text-muted)] leading-relaxed">
+          {t.modelEditor.stripToolsHint}
+        </p>
       </div>
     </div>
   );

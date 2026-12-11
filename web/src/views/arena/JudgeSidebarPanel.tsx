@@ -203,7 +203,6 @@ export const JudgeSidebarPanel: React.FC<JudgeSidebarPanelProps> = ({
                       <div className="w-20">
                         <NumericInput
                           min={1}
-                          max={200}
                           value={judgeMaxPairs}
                           onChange={setJudgeMaxPairs}
                         />

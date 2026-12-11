@@ -366,7 +366,6 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                     <RequiredNumericInput
                       inputRef={repeatsInputRef}
                       min={1}
-                      max={50}
                       value={config.repeats}
                       placeholder={t.builder.repeatsPlaceholder}
                       invalid={attemptedCompile && validation.repeatsMissing}
@@ -391,7 +390,6 @@ export const BuilderView: React.FC<BuilderViewProps> = ({
                     <RequiredNumericInput
                       inputRef={concurrencyInputRef}
                       min={0}
-                      max={256}
                       value={config.concurrency}
                       placeholder={t.builder.concurrencyPlaceholder}
                       zeroMeansUnlimited

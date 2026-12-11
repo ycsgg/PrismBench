@@ -18,7 +18,6 @@ import (
 
 const (
 	defaultJudgeConcurrency = 3
-	maxJudgeConcurrency     = 16
 	defaultJudgeMaxPairs    = 10
 )
 
@@ -200,9 +199,6 @@ func normalizeJudgeConcurrency(requested, total int) int {
 	c := requested
 	if c <= 0 {
 		c = defaultJudgeConcurrency
-	}
-	if c > maxJudgeConcurrency {
-		c = maxJudgeConcurrency
 	}
 	if total > 0 && c > total {
 		c = total

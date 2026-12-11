@@ -533,7 +533,7 @@ func (s *Server) streamAnthropicTurn(
 
 	maxTok := ep.MaxOutputTokens
 	if maxTok <= 0 {
-		maxTok = 8192
+		maxTok = 16384
 	}
 	reqPayload := map[string]any{
 		"model":      ep.UpstreamModel,

@@ -728,6 +728,7 @@ export interface ModelAssetPayload {
     max_concurrency: number;
     max_output_tokens?: number;
     reasoning_effort?: string;
+    strip_server_tools?: string[];
     pricing?: ModelPricing;
     capabilities?: {
       supported_protocols?: string[];

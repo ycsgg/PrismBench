@@ -24,7 +24,6 @@ spec:
       type: int
       default: 0
       min: 0
-      max: 128000
       omit_when_zero: true
     reasoning_effort:
       label: "Reasoning Effort"

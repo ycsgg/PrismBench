@@ -313,6 +313,15 @@ func (s *trialSession) prepareWorkspaceAndConfigs(ctx context.Context) error {
 }
 
 func (s *trialSession) startTargetNetworkAndBenchDock(ctx context.Context) error {
+	// Defensively reap any stale containers/networks left from an interrupted prior slice
+	// or ungraceful restart so cold-resume and trial retries are always idempotent.
+	if s.trial != nil && strings.TrimSpace(s.trial.ID) != "" {
+		reapCtx, reapCancel := context.WithTimeout(ctx, 15*time.Second)
+		_, _ = s.runner.docker.ReapManaged(reapCtx, map[string]string{"prismbench.trial": s.trial.ID})
+		_ = s.runner.docker.RemoveNetwork(reapCtx, s.netName)
+		reapCancel()
+	}
+
 	// Create internal:true trial network (kernel-level zero external route).
 	if err := s.runner.docker.CreateInternalNetwork(ctx, s.netName, s.labels); err != nil {
 		return err

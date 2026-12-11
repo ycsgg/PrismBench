@@ -1,26 +1,31 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeftRight,
   BarChart3,
   Info,
   LineChart as LineChartIcon,
   PieChart as PieChartIcon,
 } from 'lucide-react';
-import type { Job, Trial } from '../../types/prism';
+import type { AblationReport, Job, Trial } from '../../types/prism';
 import { useI18n } from '../../i18n';
 import {
   ADDITIVE_METRICS,
   buildChartDataset,
   buildPieDataset,
+  type BuiltinChartMetricId,
   CHART_METRIC_IDS,
   type ChartBucketStats,
   type ChartDataset,
   type ChartMetricId,
   type ChartType,
   computeNiceTicks,
+  discoverDynamicMetrics,
+  extractDynamicMetricName,
   formatMetricValue,
   getAvailableChartAxes,
   getVaryingAxisKeys,
+  isDynamicChartMetric,
   OUTCOME_STATUS_AXIS,
   pickDefaultChartConfig,
   type PieDataset,
@@ -32,6 +37,7 @@ import { AxisMultiPicker } from './AxisMultiPicker';
 export interface AnalysisChartPanelProps {
   job: Job;
   trials: Trial[];
+  ablationReport?: AblationReport | null;
   datasetKey?: string;
 }
 
@@ -91,13 +97,22 @@ function useContainerWidth(ref: React.RefObject<HTMLDivElement | null>, fallback
 export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({
   job,
   trials,
+  ablationReport,
   datasetKey,
 }) => {
   const { t, locale } = useI18n();
   const [chartType, setChartType] = useState<ChartType>('bar');
 
+  const dynamicMetrics = useMemo(
+    () => discoverDynamicMetrics(trials, ablationReport),
+    [trials, ablationReport]
+  );
+
   const effectiveDatasetKey = datasetKey ?? job.id;
-  const initialDefaults = useMemo(() => pickDefaultChartConfig(trials, 'bar'), [trials]);
+  const initialDefaults = useMemo(
+    () => pickDefaultChartConfig(trials, 'bar', ablationReport),
+    [trials, ablationReport]
+  );
   const [xAxes, setXAxes] = useState<string[]>(initialDefaults.xAxes);
   const [seriesAxes, setSeriesAxes] = useState<string[]>(initialDefaults.seriesAxes);
   const [metric, setMetric] = useState<ChartMetricId>(initialDefaults.metric);
@@ -108,20 +123,20 @@ export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({
   useEffect(() => {
     if (prevJobIdRef.current !== effectiveDatasetKey) {
       prevJobIdRef.current = effectiveDatasetKey;
-      const nextDefaults = pickDefaultChartConfig(trials, chartType);
+      const nextDefaults = pickDefaultChartConfig(trials, chartType, ablationReport);
       setXAxes(nextDefaults.xAxes);
       setSeriesAxes(nextDefaults.seriesAxes);
       setMetric(nextDefaults.metric);
       setHiddenSeries(new Set());
     }
-  }, [effectiveDatasetKey, trials, chartType]);
+  }, [effectiveDatasetKey, trials, chartType, ablationReport]);
 
   // Also initialize smart defaults when trials first populate for a job
   const hadTrialsRef = useRef<boolean>(trials.length > 0);
   useEffect(() => {
     if (!hadTrialsRef.current && trials.length > 0) {
       hadTrialsRef.current = true;
-      const nextDefaults = pickDefaultChartConfig(trials, chartType);
+      const nextDefaults = pickDefaultChartConfig(trials, chartType, ablationReport);
       setXAxes(nextDefaults.xAxes);
       setSeriesAxes(nextDefaults.seriesAxes);
       setMetric(nextDefaults.metric);
@@ -129,7 +144,31 @@ export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({
     } else if (trials.length === 0) {
       hadTrialsRef.current = false;
     }
-  }, [trials, chartType]);
+  }, [trials, chartType, ablationReport]);
+
+  const activeDynamicMetric = useMemo(
+    () =>
+      isDynamicChartMetric(metric)
+        ? dynamicMetrics.find((m) => m.id === metric) ?? null
+        : null,
+    [metric, dynamicMetrics]
+  );
+
+  const getMetricDisplayLabel = (mId: ChartMetricId): string => {
+    if (isDynamicChartMetric(mId)) {
+      const meta = dynamicMetrics.find((m) => m.id === mId);
+      const baseName = meta?.name ?? extractDynamicMetricName(mId);
+      const unitSuffix = meta?.unit && !meta.incompatibleUnits ? ` (${meta.unit})` : '';
+      const dirSuffix =
+        meta?.direction === 'higher'
+          ? ' ↑'
+          : meta?.direction === 'lower'
+            ? ' ↓'
+            : '';
+      return `${baseName}${unitSuffix}${dirSuffix}`;
+    }
+    return t.analytics.chart.metrics[mId as BuiltinChartMetricId] ?? mId;
+  };
 
   const availableXAxes = useMemo(
     () => getAvailableChartAxes(trials, chartType),
@@ -245,9 +284,12 @@ export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({
         xAxis: effectiveXAxes,
         seriesAxis: effectiveSeriesAxes,
         metric,
+        ablationReport,
+        metricUnit: activeDynamicMetric?.unit,
+        metricDirection: activeDynamicMetric?.direction,
         fallbackCurrency: job.currency,
         baselineLabel: t.analytics.baselineConfigLabel,
-        singleSeriesLabel: t.analytics.chart.metrics[metric],
+        singleSeriesLabel: getMetricDisplayLabel(metric),
         statusLabels: t.monitor.statuses,
         locale,
       }),
@@ -256,11 +298,14 @@ export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({
       effectiveXAxes,
       effectiveSeriesAxes,
       metric,
+      ablationReport,
+      activeDynamicMetric,
       job.currency,
       t.analytics.baselineConfigLabel,
       t.analytics.chart.metrics,
       t.monitor.statuses,
       locale,
+      dynamicMetrics,
     ]
   );
 
@@ -270,6 +315,8 @@ export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({
         trials,
         categoryAxis: effectiveXAxes,
         metric,
+        ablationReport,
+        metricUnit: activeDynamicMetric?.unit,
         fallbackCurrency: job.currency,
         baselineLabel: t.analytics.baselineConfigLabel,
         statusLabels: t.monitor.statuses,
@@ -279,6 +326,8 @@ export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({
       trials,
       effectiveXAxes,
       metric,
+      ablationReport,
+      activeDynamicMetric,
       job.currency,
       t.analytics.baselineConfigLabel,
       t.monitor.statuses,
@@ -364,11 +413,22 @@ export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({
             onChange={(e) => setMetric(e.target.value as ChartMetricId)}
             className="px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] text-[12px] font-medium text-[var(--pb-text)] cursor-pointer"
           >
-            {CHART_METRIC_IDS.map((mId) => (
-              <option key={mId} value={mId}>
-                {t.analytics.chart.metrics[mId]}
-              </option>
-            ))}
+            {dynamicMetrics.length > 0 && (
+              <optgroup label={t.analytics.chart.dynamicMetricsGroup}>
+                {dynamicMetrics.map((dm) => (
+                  <option key={dm.id} value={dm.id}>
+                    {getMetricDisplayLabel(dm.id)}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            <optgroup label={t.analytics.chart.builtinMetricsGroup}>
+              {CHART_METRIC_IDS.map((mId) => (
+                <option key={mId} value={mId}>
+                  {t.analytics.chart.metrics[mId]}
+                </option>
+              ))}
+            </optgroup>
           </select>
         </label>
 
@@ -404,13 +464,24 @@ export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({
         )}
       </div>
 
+      {(activeDynamicMetric?.incompatibleUnits ||
+        activeDynamicMetric?.incompatibleDirections) && (
+        <div className="flex items-center gap-2 text-[12px] px-3 py-2 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>{t.analytics.incompatibleUnitsWarn}</span>
+        </div>
+      )}
+
       {/* Empty State */}
       {trials.length === 0 ? (
         <div className="py-14 text-center text-[13px] text-[var(--pb-text-muted)] rounded-lg bg-[var(--pb-surface-2)] border border-dashed border-[var(--pb-border)]">
           {t.analytics.chart.emptyData}
         </div>
       ) : chartType === 'pie' ? (
-        <PieChartRenderer dataset={pieDataset} />
+        <PieChartRenderer
+          dataset={pieDataset}
+          metricLabel={getMetricDisplayLabel(pieDataset.metric)}
+        />
       ) : chartType === 'bar' ? (
         <BarChartRenderer
           dataset={cartesianDataset}
@@ -566,9 +637,12 @@ const BarChartRenderer: React.FC<CartesianChartProps> = ({
   const yTickLabels = useMemo(
     () =>
       ticks.map((v) =>
-        formatMetricValue(dataset.metric, v, dataset.currency, { compact: true })
+        formatMetricValue(dataset.metric, v, dataset.currency, {
+          compact: true,
+          unit: dataset.metricUnit,
+        })
       ),
-    [ticks, dataset.metric, dataset.currency]
+    [ticks, dataset.metric, dataset.currency, dataset.metricUnit]
   );
   const maxYTickChars = yTickLabels.reduce((mx, s) => Math.max(mx, s.length), 3);
 
@@ -747,6 +821,7 @@ const BarChartRenderer: React.FC<CartesianChartProps> = ({
                           >
                             {formatMetricValue(dataset.metric, pt.value, dataset.currency, {
                               compact: true,
+                              unit: dataset.metricUnit,
                             })}
                           </text>
                         )}
@@ -825,7 +900,9 @@ const BarChartRenderer: React.FC<CartesianChartProps> = ({
                       {pt && pt.hasData ? (
                         <>
                           <span className="font-semibold text-[var(--pb-text)]">
-                            {formatMetricValue(dataset.metric, pt.value, dataset.currency)}
+                            {formatMetricValue(dataset.metric, pt.value, dataset.currency, {
+                              unit: dataset.metricUnit,
+                            })}
                           </span>
                           <BucketMetaText metric={dataset.metric} stats={pt} />
                         </>
@@ -903,9 +980,12 @@ const LineChartRenderer: React.FC<CartesianChartProps> = ({
   const yTickLabels = useMemo(
     () =>
       ticks.map((v) =>
-        formatMetricValue(dataset.metric, v, dataset.currency, { compact: true })
+        formatMetricValue(dataset.metric, v, dataset.currency, {
+          compact: true,
+          unit: dataset.metricUnit,
+        })
       ),
-    [ticks, dataset.metric, dataset.currency]
+    [ticks, dataset.metric, dataset.currency, dataset.metricUnit]
   );
   const maxYTickChars = yTickLabels.reduce((mx, s) => Math.max(mx, s.length), 3);
 
@@ -1193,7 +1273,9 @@ const LineChartRenderer: React.FC<CartesianChartProps> = ({
                       {pt && pt.hasData ? (
                         <>
                           <span className="font-semibold text-[var(--pb-text)]">
-                            {formatMetricValue(dataset.metric, pt.value, dataset.currency)}
+                            {formatMetricValue(dataset.metric, pt.value, dataset.currency, {
+                              unit: dataset.metricUnit,
+                            })}
                           </span>
                           <BucketMetaText metric={dataset.metric} stats={pt} />
                         </>
@@ -1226,16 +1308,17 @@ const LineChartRenderer: React.FC<CartesianChartProps> = ({
 
 interface PieChartRendererProps {
   dataset: PieDataset;
+  metricLabel: string;
 }
 
-const PieChartRenderer: React.FC<PieChartRendererProps> = ({ dataset }) => {
+const PieChartRenderer: React.FC<PieChartRendererProps> = ({ dataset, metricLabel }) => {
   const { t } = useI18n();
   const svgWrapRef = useRef<HTMLDivElement | null>(null);
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
   const [tooltipPos, setTooltipPos] = useState<{ x: number; y: number } | null>(null);
 
   const nonZeroSlices = useMemo(
-    () => dataset.slices.filter((s) => s.value > 0),
+    () => dataset.slices.filter((s) => s.value !== 0),
     [dataset.slices]
   );
 
@@ -1278,7 +1361,7 @@ const PieChartRenderer: React.FC<PieChartRendererProps> = ({ dataset }) => {
         dataset.metric,
         dataset.isAdditiveMetric ? dataset.totalValue : dataset.averageValue,
         dataset.currency,
-        { compact: true }
+        { compact: true, unit: dataset.metricUnit }
       );
 
   const centerSubLabel = hoveredSlice
@@ -1288,7 +1371,10 @@ const PieChartRenderer: React.FC<PieChartRendererProps> = ({ dataset }) => {
       : t.analytics.chart.pieAvgLabel;
 
   const centerFootLabel = hoveredSlice
-    ? formatMetricValue(dataset.metric, hoveredSlice.value, dataset.currency, { compact: true })
+    ? formatMetricValue(dataset.metric, hoveredSlice.value, dataset.currency, {
+        compact: true,
+        unit: dataset.metricUnit,
+      })
     : `n=${dataset.totalTrials}`;
 
   return (
@@ -1425,10 +1511,12 @@ const PieChartRenderer: React.FC<PieChartRendererProps> = ({ dataset }) => {
               <div className="space-y-0.5 font-mono tabular-nums text-[11.5px]">
                 <div className="flex items-center justify-between gap-4">
                   <span className="text-[var(--pb-text-muted)] font-sans">
-                    {t.analytics.chart.metrics[dataset.metric]}
+                    {metricLabel}
                   </span>
                   <span className="font-semibold text-[var(--pb-text)]">
-                    {formatMetricValue(dataset.metric, hoveredSlice.value, dataset.currency)}
+                    {formatMetricValue(dataset.metric, hoveredSlice.value, dataset.currency, {
+                      unit: dataset.metricUnit,
+                    })}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-4">
@@ -1458,7 +1546,7 @@ const PieChartRenderer: React.FC<PieChartRendererProps> = ({ dataset }) => {
 
         {/* Right-Hand Legend Table */}
         <div className="flex-1 min-w-[220px] w-full max-w-[460px]">
-          {dataset.totalValue <= 0 && (
+          {dataset.slices.every((s) => s.value === 0) && (
             <div className="mb-2 text-[12px] text-[var(--pb-text-muted)]">
               {t.analytics.chart.allZeroData}
             </div>
@@ -1489,7 +1577,9 @@ const PieChartRenderer: React.FC<PieChartRendererProps> = ({ dataset }) => {
                   </div>
                   <div className="flex items-center gap-3 shrink-0 font-mono tabular-nums">
                     <span className="font-semibold text-[var(--pb-text)]">
-                      {formatMetricValue(dataset.metric, slice.value, dataset.currency)}
+                      {formatMetricValue(dataset.metric, slice.value, dataset.currency, {
+                        unit: dataset.metricUnit,
+                      })}
                     </span>
                     <span className="w-[46px] text-right text-[11.5px] text-[var(--pb-text-muted)]">
                       {(slice.share * 100).toFixed(1)}%

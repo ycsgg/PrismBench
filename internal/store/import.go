@@ -79,14 +79,14 @@ func (s *Store) ImportJobBundle(ctx context.Context, bundle *ImportedJobBundle) 
 	_, err = tx.ExecContext(ctx, `
 INSERT INTO jobs (
 	id, name, description, status, mode, manifest_digest, experiment_yaml, manifest_json,
-	total_trials, completed_trials, passed_trials, failed_trials,
+	total_trials, completed_trials, passed_trials, failed_trials, evaluated_trials, binary_trials,
 	total_cost_native, currency, total_cost_usd, total_input_tokens, total_output_tokens,
 	created_at, started_at, finished_at, error, extra_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
 		job.ID, job.Name, job.Description, job.Status, job.Mode, job.ManifestDigest, job.ExperimentYAML,
 		mustJSON(job.Manifest, "{}"),
-		job.TotalTrials, job.CompletedTrials, job.PassedTrials, job.FailedTrials,
+		job.TotalTrials, job.CompletedTrials, job.PassedTrials, job.FailedTrials, job.EvaluatedTrials, job.BinaryTrials,
 		job.TotalCostNative, job.Currency, job.TotalCostUSD, job.TotalInputTokens, job.TotalOutputTokens,
 		job.CreatedAt.UTC().Format(time.RFC3339Nano),
 		formatNullableTime(job.StartedAt), formatNullableTime(job.FinishedAt),
@@ -166,11 +166,11 @@ func insertObservationTx(ctx context.Context, tx *sql.Tx, o *domain.Observation)
 	}
 	_, err := tx.ExecContext(ctx, `
 INSERT INTO observations (
-	id, trial_id, job_id, source, judge_id, passed, score, metrics_json, rationale, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	id, trial_id, job_id, source, judge_id, evaluator_id, input_scope, passed, score, metrics_json, milestones_json, rationale, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
-		o.ID, o.TrialID, o.JobID, o.Source, o.JudgeID, passed, score,
-		mustJSON(o.Metrics, "{}"), o.Rationale, o.CreatedAt.UTC().Format(time.RFC3339Nano),
+		o.ID, o.TrialID, o.JobID, o.Source, o.JudgeID, o.EvaluatorID, o.InputScope, passed, score,
+		mustJSON(o.Metrics, "{}"), mustJSON(o.Milestones, "[]"), o.Rationale, o.CreatedAt.UTC().Format(time.RFC3339Nano),
 	)
 	return err
 }

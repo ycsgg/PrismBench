@@ -537,6 +537,7 @@ func (s *Server) buildAssistantTools() []assistantToolSpec {
 			Handler: s.toolPrismTrajFunnel,
 		},
 	}
+	base = append(base, s.buildAssetFileTools()...)
 	return append(base, s.buildAdvancedAnalyticsTools()...)
 }
 
@@ -634,20 +635,23 @@ func (s *Server) toolGetAsset(ctx context.Context, raw json.RawMessage) assistan
 	if a == nil {
 		return errToolResult(fmt.Sprintf("asset %s/%s not found", args.Kind, args.ID))
 	}
-	// Redact api_key if present in model spec
+	// Recursively redact api_key fields (e.g. model spec or net_profile reviewer_llm).
 	sanitized := *a
 	if a.Spec != nil {
-		cp := make(map[string]any, len(a.Spec))
-		for k, v := range a.Spec {
-			if strings.EqualFold(k, "api_key") {
-				cp[k] = "***"
-			} else {
-				cp[k] = v
-			}
+		if cp, ok := sanitizeSpecRecursive(a.Spec).(map[string]any); ok {
+			sanitized.Spec = cp
 		}
-		sanitized.Spec = cp
 	}
-	return okToolResult(sanitized, fmt.Sprintf("%s/%s", a.Kind, a.ID))
+	payload := map[string]any{
+		"asset": sanitized,
+	}
+	if root, rerr := s.resolveAssetBackingRoot(a); rerr == nil && root != nil {
+		payload["backing_files_available"] = true
+		payload["backing_root_type"] = root.RootType
+	} else {
+		payload["backing_files_available"] = false
+	}
+	return okToolResult(payload, fmt.Sprintf("%s/%s", a.Kind, a.ID))
 }
 
 func (s *Server) toolListBenchmarkGroups(ctx context.Context, _ json.RawMessage) assistantToolResult {
@@ -685,6 +689,8 @@ func (s *Server) toolListJobs(ctx context.Context, raw json.RawMessage) assistan
 		Status          string  `json:"status"`
 		TotalTrials     int     `json:"total_trials"`
 		CompletedTrials int     `json:"completed_trials"`
+		EvaluatedTrials int     `json:"evaluated_trials,omitempty"`
+		BinaryTrials    int     `json:"binary_trials,omitempty"`
 		PassedTrials    int     `json:"passed_trials"`
 		FailedTrials    int     `json:"failed_trials"`
 		PassRatePct     float64 `json:"pass_rate_pct"`
@@ -700,7 +706,9 @@ func (s *Server) toolListJobs(ctx context.Context, raw json.RawMessage) assistan
 			continue
 		}
 		pr := 0.0
-		if j.CompletedTrials > 0 {
+		if j.BinaryTrials > 0 {
+			pr = math.Round((float64(j.PassedTrials)/float64(j.BinaryTrials))*1000) / 10
+		} else if j.EvaluatedTrials == 0 && j.CompletedTrials > 0 && j.PassedTrials > 0 {
 			pr = math.Round((float64(j.PassedTrials)/float64(j.CompletedTrials))*1000) / 10
 		}
 		cost := j.TotalCostNative
@@ -714,6 +722,8 @@ func (s *Server) toolListJobs(ctx context.Context, raw json.RawMessage) assistan
 			Status:          j.Status,
 			TotalTrials:     j.TotalTrials,
 			CompletedTrials: j.CompletedTrials,
+			EvaluatedTrials: j.EvaluatedTrials,
+			BinaryTrials:    j.BinaryTrials,
 			PassedTrials:    j.PassedTrials,
 			FailedTrials:    j.FailedTrials,
 			PassRatePct:     pr,
@@ -793,10 +803,11 @@ func (s *Server) toolGetJobDetail(ctx context.Context, raw json.RawMessage) assi
 			row.CostNative = tr.CostUSD
 		}
 		if tr.Reward != nil {
-			p := tr.Reward.Passed
-			sc := tr.Reward.Score
-			row.Passed = &p
-			row.Score = &sc
+			row.Passed = tr.Reward.PassedState()
+			if !strings.EqualFold(strings.TrimSpace(tr.Reward.Status), "pending_evaluation") {
+				sc := tr.Reward.Score
+				row.Score = &sc
+			}
 			row.RewardStatus = tr.Reward.Status
 		}
 		// For running or failed trials, surface recent trace file mtime and harness.log tail
@@ -833,6 +844,8 @@ func (s *Server) toolGetJobDetail(ctx context.Context, raw json.RawMessage) assi
 			"status":           job.Status,
 			"total_trials":     job.TotalTrials,
 			"completed_trials": job.CompletedTrials,
+			"evaluated_trials": job.EvaluatedTrials,
+			"binary_trials":    job.BinaryTrials,
 			"passed_trials":    job.PassedTrials,
 			"failed_trials":    job.FailedTrials,
 			"total_cost":       job.TotalCostNative,
@@ -951,7 +964,21 @@ func (s *Server) toolAggregateAnalytics(ctx context.Context, raw json.RawMessage
 
 	axesOrder := buildMergedAxesOrder(allJobs, allManifests, merged)
 	synthJob := buildSyntheticAggregateJob(allJobs, allManifests, axesOrder)
-	report := analytics.ComputeAblation(synthJob, filtered, nil, dedupeTrimmedStrings(args.GroupBy))
+	filteredSet := make(map[string]bool, len(filtered))
+	for _, tr := range filtered {
+		filteredSet[tr.ID] = true
+	}
+	var comparisons []domain.Comparison
+	for _, item := range loaded {
+		if cmps, err := s.store.ListComparisonsByJob(ctx, item.job.ID); err == nil {
+			for _, c := range cmps {
+				if comparisonInTrialSet(c, filteredSet) {
+					comparisons = append(comparisons, c)
+				}
+			}
+		}
+	}
+	report := analytics.ComputeAblation(synthJob, filtered, comparisons, dedupeTrimmedStrings(args.GroupBy))
 
 	return okToolResult(map[string]any{
 		"job_ids":           jobIDs,
@@ -959,6 +986,7 @@ func (s *Server) toolAggregateAnalytics(ctx context.Context, raw json.RawMessage
 		"union_benchmarks":  len(unionSet),
 		"common_benchmarks": len(commonSet),
 		"total_trials":      len(filtered),
+		"overall":           report.Overall,
 		"groups":            report.Groups,
 	}, fmt.Sprintf("%d groups across %d trials (%s)", len(report.Groups), len(filtered), align))
 }

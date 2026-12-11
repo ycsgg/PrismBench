@@ -24,6 +24,7 @@ type TrialRunResult struct {
 	Deliverables         []domain.Deliverable
 	ModeBCheckpointImage string
 	TerminationReason    string
+	ActiveSlices         []domain.TimeInterval
 }
 
 // TrialRunner is the pluggable execution seam between the Control Plane (internal/api)

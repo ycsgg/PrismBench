@@ -244,10 +244,126 @@ export interface ManifestLock {
   warnings: string[];
 }
 
+export type MetricKind = 'bool' | 'number' | 'category' | 'text';
+export type MetricDirection = 'higher' | 'lower' | 'none';
+
+export interface MetricValue {
+  kind: MetricKind | string;
+  bool?: boolean;
+  number?: number;
+  text?: string;
+  unit?: string;
+  direction?: MetricDirection | string;
+  baseline?: number;
+  min?: number;
+  max?: number;
+  is_gate?: boolean;
+  evaluator_id?: string;
+}
+
+export interface MilestoneResult {
+  id: string;
+  label?: string;
+  group?: string;
+  order?: number;
+  achieved: boolean;
+  value?: number;
+  max_value?: number;
+  achieved_at?: string;
+  achieved_at_ms?: number;
+  detail?: string;
+}
+
+export interface TimeInterval {
+  start: string;
+  end?: string;
+}
+
+export interface EvalMetricSpec {
+  name?: string;
+  kind?: MetricKind | string;
+  label?: string;
+  unit?: string;
+  direction?: MetricDirection | string;
+  baseline?: number;
+  min?: number;
+  max?: number;
+  is_gate?: boolean;
+  pass_threshold?: number;
+  aggregation?: 'mean' | 'median' | 'geomean' | 'sum' | string;
+  fail_penalty?: number;
+  categories?: string[];
+}
+
+export interface EvaluatorSpec {
+  id: string;
+  type: 'script' | 'llm_judge' | 'human' | 'arena' | string;
+  trigger?: 'auto' | 'manual' | string;
+  inputs?: string[];
+  model_asset_id?: string;
+  rubric?: string;
+  dimensions?: EvalMetricSpec[];
+}
+
+export interface EvaluationSpec {
+  primary_metric?: string;
+  primary_evaluator?: string;
+  aggregations?: string[];
+  metrics?: Record<string, EvalMetricSpec>;
+  evaluators?: EvaluatorSpec[];
+}
+
+export interface MetricAgg {
+  name: string;
+  kind: MetricKind | string;
+  n: number;
+  valid_n: number;
+  unit?: string;
+  direction?: MetricDirection | string;
+  incompatible_units?: boolean;
+  incompatible_directions?: boolean;
+  pass_rate?: number;
+  pass_at_k?: Record<string, number>;
+  pass_power_k?: Record<string, number>;
+  mean?: number;
+  median?: number;
+  geomean?: number;
+  min?: number;
+  max?: number;
+  std?: number;
+  best_at_k?: Record<string, number>;
+  penalized_mean?: number;
+  gate_pass_rate?: number;
+  counts?: Record<string, number>;
+  mode?: string;
+}
+
+export interface MilestoneAgg {
+  id: string;
+  label?: string;
+  group?: string;
+  order?: number;
+  total_n: number;
+  achieved_n: number;
+  achieve_rate: number;
+  mean_value?: number;
+  max_value?: number;
+  median_achieved_at_ms?: number;
+}
+
+export interface MilestoneTimePoint {
+  elapsed_ms: number;
+  mean_achieved: number;
+  mean_value: number;
+}
+
 export interface Reward {
   passed: boolean;
   score: number;
-  status?: string;
+  status?: 'pass' | 'fail' | 'evaluated' | 'pending_evaluation' | 'timeout' | string;
+  primary_metric?: string;
+  metrics?: Record<string, MetricValue>;
+  milestones?: MilestoneResult[];
   breakdown?: Record<string, number>;
   verifier_output?: string;
   graded_at?: string;
@@ -260,6 +376,7 @@ export type DisplayTrialStatus =
   | 'paused'
   | 'grading'
   | 'pending_evaluation'
+  | 'evaluated'
   | 'passed'
   | 'failed'
   | 'error'
@@ -275,6 +392,7 @@ export interface TrialRuntimeState {
   mode_b_checkpoint_image?: string;
   auto_retry_count?: number;
   termination_reason?: string;
+  active_slices?: TimeInterval[];
 }
 
 export interface Trial {
@@ -323,6 +441,8 @@ export interface Job {
   completed_trials: number;
   passed_trials: number;
   failed_trials: number;
+  evaluated_trials?: number;
+  binary_trials?: number;
   total_cost_native?: number;
   currency?: string;
   total_cost_usd: number;
@@ -570,14 +690,33 @@ export interface Deliverable {
 export interface Observation {
   id: string;
   trial_id: string;
+  job_id?: string;
   source: 'script' | 'llm' | 'human' | string;
-  grader?: string;
-  score: number;
-  passed: boolean;
-  status?: string;
+  judge_id?: string;
+  evaluator_id?: string;
+  input_scope?: string;
+  passed?: boolean | null;
+  score?: number | null;
+  metrics?: Record<string, MetricValue>;
+  milestones?: MilestoneResult[];
   rationale?: string;
-  breakdown?: Record<string, number>;
   created_at?: string;
+  grader?: string;
+  status?: string;
+  breakdown?: Record<string, number>;
+}
+
+export interface TrajectoryDigestResponse {
+  trial_id?: string;
+  source?: string;
+  digest?: string;
+  summary?: string;
+  markdown?: string;
+  text?: string;
+  turns?: number;
+  tool_calls?: number;
+  net_requests?: number;
+  error?: string;
 }
 
 export interface ArenaCandidate {
@@ -769,6 +908,9 @@ export interface StartRubricJudgePayload {
   judge_model_id: string;
   task_id?: string;
   trial_ids?: string[];
+  evaluator_id?: string;
+  inputs?: string[];
+  dimensions?: EvalMetricSpec[];
   rubric?: string;
   skip_existing?: boolean;
   concurrency?: number;
@@ -833,25 +975,66 @@ export interface AssetUploadResponse {
 export interface AblationGroup {
   group_key: string;
   axes: Record<string, string>;
-  trials: number;
-  passed: number;
+  total_trials: number;
+  completed_trials: number;
+  passed_trials: number;
+  evaluated_trials?: number;
+  binary_trials?: number;
   pass_rate: number;
   repeats?: number;
   unique_tasks?: number;
-  pass_at_k?: number;
-  pass_rate_std_dev?: number;
-  duration_std_dev_ms?: number;
+  pass_at_k?: number | null;
+  pass_rate_std_dev?: number | null;
+  avg_score: number;
+  avg_cost_native: number;
   cost_std_dev_native?: number;
+  total_cost_native: number;
+  currency?: string;
+  avg_cost_usd?: number;
+  total_cost_usd?: number;
+  avg_input_tokens: number;
+  avg_output_tokens: number;
+  avg_turns: number;
+  avg_duration_ms: number;
+  duration_std_dev_ms?: number;
+  avg_ttft_ms?: number;
+  avg_tps?: number;
+  avg_tool_calls: number;
+  avg_net_requests: number;
+  elo?: number | null;
+  win_rate?: number | null;
+  arena_matches?: number;
+  metric_aggs?: Record<string, MetricAgg>;
+  milestone_aggs?: MilestoneAgg[];
+  milestone_curve?: MilestoneTimePoint[];
+  extra?: Record<string, unknown>;
 }
 
 export interface AblationSummary {
   total_trials: number;
+  completed_trials: number;
   passed_trials: number;
+  evaluated_trials?: number;
+  binary_trials?: number;
   pass_rate: number;
   repeats?: number;
-  unique_tasks?: number;
-  pass_at_k?: number;
-  pass_rate_std_dev?: number;
-  duration_std_dev_ms?: number;
-  cost_std_dev_native?: number;
+  pass_at_k?: number | null;
+  pass_rate_std_dev?: number | null;
+  total_cost_native: number;
+  currency?: string;
+  total_cost_usd?: number;
+  total_tokens: number;
+  avg_turns: number;
+  metric_aggs?: Record<string, MetricAgg>;
+  milestone_aggs?: MilestoneAgg[];
+  milestone_curve?: MilestoneTimePoint[];
+}
+
+export interface AblationReport {
+  job_id: string;
+  job_name: string;
+  status: string;
+  axes_order?: string[];
+  groups: AblationGroup[];
+  overall: AblationSummary;
 }

@@ -638,6 +638,7 @@ export const App: React.FC = () => {
               onRetryFailed={workspace.handleRetryFailedTrials}
               onDeleteJob={workspace.handleDeleteJob}
               liveTraceEvents={liveTraceEvents}
+              benchmarkAssets={workspace.catalog.benchmark}
               onInspectTrial={(jobId, trialId) => {
                 handleSelectAnalyticsJob(jobId);
                 setSelectedTrialId(trialId);
@@ -676,6 +677,7 @@ export const App: React.FC = () => {
               selectedJobId={activeAnalyticsJobId}
               trials={activeAnalyticsJobId ? workspace.trialsByJobId[activeAnalyticsJobId] ?? [] : []}
               modelAssets={workspace.catalog.model}
+              benchmarkAssets={workspace.catalog.benchmark}
               onSelectJob={setAnalyticsJobId}
               onComparisonSubmitted={(jid) => {
                 void workspace.loadJobDetail(jid);

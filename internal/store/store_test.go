@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -317,7 +318,7 @@ INSERT INTO trials (id, job_id, status, extra_json) VALUES (
 	if err != nil || gotTyped == nil || gotTyped.Runtime == nil {
 		t.Fatalf("GetTrial typed: tr=%+v err=%v", gotTyped, err)
 	}
-	if *gotTyped.Runtime != *typedTrial.Runtime {
+	if !reflect.DeepEqual(*gotTyped.Runtime, *typedTrial.Runtime) {
 		t.Fatalf("typed Runtime roundtrip mismatch:\ngot:  %+v\nwant: %+v", *gotTyped.Runtime, *typedTrial.Runtime)
 	}
 	if _, polluted := gotTyped.Extra["pause_count"]; polluted {

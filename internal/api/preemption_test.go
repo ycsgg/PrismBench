@@ -203,6 +203,10 @@ func setupPreemptionTestServer(t *testing.T, runner execution.TrialRunner) (*Ser
 		Scheduler:    sched,
 		WorkspaceDir: dir,
 	})
+	t.Cleanup(func() {
+		sched.Wait()
+		srv.Close()
+	})
 	return srv, st, sched
 }
 

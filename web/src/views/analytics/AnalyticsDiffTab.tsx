@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Download,
   ExternalLink,
+  Gauge,
   GitCompare,
   XCircle,
 } from 'lucide-react';
@@ -18,6 +19,7 @@ import {
   formatAxisLabel,
   formatTracePreviewText,
   formatTrialOptionLabel,
+  getTrialPrimaryMetricChip,
   orderedAxisKeys,
 } from '../../utils/trialFormat';
 import { useTrialTraces } from '../../hooks';
@@ -226,15 +228,25 @@ export const AnalyticsDiffTab: React.FC<AnalyticsDiffTabProps> = ({
                           className={`font-sans text-[11px] font-semibold px-1.5 py-0.5 rounded ${
                             disp === 'passed'
                               ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
-                              : disp === 'pending_evaluation'
-                                ? 'bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300'
-                                : disp === 'error'
-                                  ? 'bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300'
-                                  : 'bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300'
+                              : disp === 'evaluated'
+                                ? 'bg-teal-100 dark:bg-teal-950 text-teal-700 dark:text-teal-300'
+                                : disp === 'pending_evaluation'
+                                  ? 'bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300'
+                                  : disp === 'error'
+                                    ? 'bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300'
+                                    : 'bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300'
                           }`}
                         >
                           {t.monitor.statuses[disp]}
                         </span>
+                        {(() => {
+                          const chip = getTrialPrimaryMetricChip(tr);
+                          return chip ? (
+                            <span className="font-mono text-[11px] font-semibold px-1.5 py-0.5 rounded bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800">
+                              {chip.text}
+                            </span>
+                          ) : null;
+                        })()}
                       </div>
                       <div className="flex items-center gap-2 text-[var(--pb-text-secondary)]">
                         <span>
@@ -300,15 +312,19 @@ export const AnalyticsDiffTab: React.FC<AnalyticsDiffTabProps> = ({
                       className={`inline-flex items-center gap-1 text-[11.5px] font-semibold px-2.5 py-0.5 rounded border ${
                         disp === 'passed'
                           ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                          : disp === 'pending_evaluation'
-                            ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800'
-                            : disp === 'error'
-                              ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
-                              : 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                          : disp === 'evaluated'
+                            ? 'bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 border-teal-200 dark:border-teal-800'
+                            : disp === 'pending_evaluation'
+                              ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800'
+                              : disp === 'error'
+                                ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                                : 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
                       }`}
                     >
                       {disp === 'passed' ? (
                         <CheckCircle2 className="w-3.5 h-3.5" />
+                      ) : disp === 'evaluated' ? (
+                        <Gauge className="w-3.5 h-3.5" />
                       ) : disp === 'error' ? (
                         <AlertTriangle className="w-3.5 h-3.5" />
                       ) : (

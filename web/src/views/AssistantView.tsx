@@ -642,7 +642,9 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                       {j.name}
                     </span>
                     <span className="font-mono text-[10.5px] text-[var(--pb-text-muted)] shrink-0">
-                      {j.passed_trials}/{j.total_trials}
+                      {(j.binary_trials ?? 0) === 0 && (j.evaluated_trials ?? 0) > 0
+                        ? `${j.evaluated_trials}/${j.total_trials}`
+                        : `${j.passed_trials}/${j.total_trials}`}
                     </span>
                   </label>
                 );

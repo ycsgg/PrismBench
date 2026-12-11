@@ -29,6 +29,7 @@ interface ArenaViewProps {
   selectedJobId: string | null;
   trials: Trial[];
   modelAssets: AssetEnvelope[];
+  benchmarkAssets?: AssetEnvelope[];
   onSelectJob: (jobId: string) => void;
   onComparisonSubmitted?: (jobId: string) => void;
 }
@@ -38,6 +39,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
   selectedJobId,
   trials,
   modelAssets,
+  benchmarkAssets = [],
   onSelectJob,
   onComparisonSubmitted,
 }) => {
@@ -347,8 +349,13 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
       <JudgeSidebarPanel
         jobId={job.id}
         taskFilter={taskFilter}
+        trials={trials}
         modelAssets={modelAssets}
-        onJudgeRunCompleted={() => void loadLeaderboardData()}
+        benchmarkAssets={benchmarkAssets}
+        onJudgeRunCompleted={() => {
+          void loadLeaderboardData();
+          onComparisonSubmitted?.(job.id);
+        }}
       />
 
       {roundError && tab !== 'leaderboard' && (

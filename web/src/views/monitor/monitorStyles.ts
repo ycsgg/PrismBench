@@ -7,6 +7,11 @@ export const STATUS_STYLE: Record<DisplayTrialStatus, { badge: string; bar: stri
       'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800',
     bar: 'bg-emerald-600',
   },
+  evaluated: {
+    badge:
+      'bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 border-teal-200 dark:border-teal-800',
+    bar: 'bg-teal-500',
+  },
   running: {
     badge:
       'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800',

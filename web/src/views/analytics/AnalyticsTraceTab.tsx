@@ -8,7 +8,11 @@ import {
   getTrialDisplayStatus,
   type OpenPrismTrajPayload,
 } from '../../utils/apiClient';
-import { formatTrialOptionLabel } from '../../utils/trialFormat';
+import {
+  formatMetricValueDisplay,
+  formatTrialOptionLabel,
+  getTrialPrimaryMetricChip,
+} from '../../utils/trialFormat';
 import { useTrialTraces } from '../../hooks';
 import { SpanInspector, TraceStreamList } from '../../components/trace';
 import { DeliverablePreview } from '../../components/DeliverablePreview';
@@ -142,10 +146,28 @@ export const AnalyticsTraceTab: React.FC<AnalyticsTraceTabProps> = ({
           <div className="text-[11.5px] text-[var(--pb-text-muted)]">
             {t.analytics.metricOutcome}
           </div>
-          <div className="font-bold mt-1">
-            {t.monitor.statuses[getTrialDisplayStatus(activeTrial)]} (
-            {activeTrial.reward ? `score=${activeTrial.reward.score}` : activeTrial.status})
-          </div>
+          {(() => {
+            const disp = getTrialDisplayStatus(activeTrial);
+            const chip = getTrialPrimaryMetricChip(activeTrial);
+            return (
+              <div className="font-bold mt-1 flex flex-wrap items-center gap-1.5">
+                <span>{t.monitor.statuses[disp]}</span>
+                {chip ? (
+                  <span className="font-mono text-[11.5px] font-semibold px-1.5 py-0.5 rounded bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800">
+                    {chip.text}
+                  </span>
+                ) : activeTrial.reward && Number.isFinite(activeTrial.reward.score) ? (
+                  <span className="font-mono text-[12px] font-normal text-[var(--pb-text-muted)]">
+                    (score={activeTrial.reward.score})
+                  </span>
+                ) : (
+                  <span className="font-mono text-[12px] font-normal text-[var(--pb-text-muted)]">
+                    ({activeTrial.status})
+                  </span>
+                )}
+              </div>
+            );
+          })()}
         </div>
         <div className="surface-card rounded-xl p-3.5">
           <div className="text-[11.5px] text-[var(--pb-text-muted)]">
@@ -188,6 +210,28 @@ export const AnalyticsTraceTab: React.FC<AnalyticsTraceTabProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Trial Metrics Strip (when structured metrics exist) */}
+      {activeTrial.reward?.metrics && Object.keys(activeTrial.reward.metrics).length > 0 && (
+        <div className="surface-card rounded-xl px-4 py-3 flex flex-wrap items-center gap-2 text-[12px]">
+          <span className="font-semibold text-[var(--pb-text-muted)] mr-1">
+            {t.monitor.metricsCardTitle}:
+          </span>
+          {Object.entries(activeTrial.reward.metrics).map(([k, mv]) => (
+            <span
+              key={k}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-mono text-[11.5px] border ${
+                k === activeTrial.reward?.primary_metric
+                  ? 'bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-300 border-teal-200 dark:border-teal-800 font-semibold'
+                  : 'bg-[var(--pb-surface-2)] text-[var(--pb-text)] border-[var(--pb-border)]'
+              }`}
+            >
+              <span className="text-[var(--pb-text-muted)]">{k}=</span>
+              <span>{formatMetricValueDisplay(mv)}</span>
+            </span>
+          ))}
+        </div>
+      )}
 
       {/* Unified Shared 3-Stream Timeline Flamegraph + Span Inspector */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">

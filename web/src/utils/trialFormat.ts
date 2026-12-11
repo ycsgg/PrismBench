@@ -1,4 +1,4 @@
-import type { Trial } from '../types/prism';
+import type { MetricValue, MilestoneResult, Trial } from '../types/prism';
 import { formatNativeCost, getTrialDisplayStatus } from './apiClient';
 
 export const HARNESS_PARAM_AXIS_PREFIX = 'harness_param.';
@@ -166,18 +166,25 @@ export function formatTrialOptionLabel(
     .filter((v): v is string => Boolean(v));
 
   const disp = getTrialDisplayStatus(tr);
+  const primaryChip = disp === 'evaluated' ? getTrialPrimaryMetricChip(tr) : null;
   const statusMark =
     disp === 'passed'
       ? '✓'
-      : disp === 'pending_evaluation'
-        ? locale === 'zh'
-          ? '◔ 待测评'
-          : '◔ Pending Eval'
-        : disp === 'error'
-          ? '!'
-          : disp === 'failed' || disp === 'cancelled'
-            ? '✗'
-            : '⋯';
+      : disp === 'evaluated'
+        ? primaryChip
+          ? `◈ ${primaryChip.text}`
+          : locale === 'zh'
+            ? '◈ 已评测'
+            : '◈ Evaluated'
+        : disp === 'pending_evaluation'
+          ? locale === 'zh'
+            ? '◔ 待测评'
+            : '◔ Pending Eval'
+          : disp === 'error'
+            ? '!'
+            : disp === 'failed' || disp === 'cancelled'
+              ? '✗'
+              : '⋯';
 
   const turnsStr = `${tr.turns ?? 0}${locale === 'zh' ? '轮' : 't'}`;
   const costStr = formatNativeCost(
@@ -199,4 +206,184 @@ export function formatTracePreviewText(v: unknown): string {
   } catch {
     return String(v);
   }
+}
+
+export function formatNumericWithUnit(
+  value: number,
+  unit?: string,
+  opts?: { compact?: boolean }
+): string {
+  if (!Number.isFinite(value)) return '—';
+  const u = (unit ?? '').trim();
+  const abs = Math.abs(value);
+  let numStr: string;
+  if (Number.isInteger(value) && abs < 1_000_000) {
+    numStr = String(value);
+  } else if (abs >= 1000) {
+    numStr = opts?.compact ? value.toFixed(0) : value.toFixed(1);
+  } else if (abs >= 10) {
+    numStr = opts?.compact ? value.toFixed(1) : value.toFixed(2).replace(/\.?0+$/, '');
+  } else if (abs >= 1) {
+    numStr = value.toFixed(2).replace(/\.?0+$/, '');
+  } else if (abs === 0) {
+    numStr = '0';
+  } else {
+    numStr = value.toPrecision(3).replace(/\.?0+$/, '');
+  }
+  if (!u) return numStr;
+  if (u === '%' || u === 'x' || u === '×') return `${numStr}${u}`;
+  if (u === 'ms' || u === 's' || u === 'us' || u === 'ns') return `${numStr}${u}`;
+  return `${numStr} ${u}`;
+}
+
+export function formatMetricValueDisplay(
+  mv: MetricValue | undefined | null,
+  opts?: { compact?: boolean }
+): string {
+  if (!mv) return '—';
+  const kind = (mv.kind || '').toLowerCase();
+  if (kind === 'bool' || (kind === '' && mv.bool !== undefined)) {
+    return mv.bool ? 'true' : 'false';
+  }
+  if (kind === 'number' || (kind === '' && mv.number !== undefined)) {
+    if (typeof mv.number !== 'number' || !Number.isFinite(mv.number)) return '—';
+    return formatNumericWithUnit(mv.number, mv.unit, opts);
+  }
+  if (mv.text !== undefined && mv.text !== '') {
+    return mv.text;
+  }
+  return '—';
+}
+
+export function formatActiveElapsedMs(ms: number | undefined | null): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) return '—';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const totalSec = ms / 1000;
+  if (totalSec < 60) return `${totalSec.toFixed(1)}s`;
+  const mins = Math.floor(totalSec / 60);
+  const remSec = Math.round(totalSec % 60);
+  if (mins < 60) {
+    return remSec === 60 ? `${mins + 1}m 0s` : `${mins}m ${remSec}s`;
+  }
+  const hrs = Math.floor(mins / 60);
+  const remMin = mins % 60;
+  return `${hrs}h ${remMin}m`;
+}
+
+export function formatMilestoneSummary(milestones: MilestoneResult[] | undefined | null): string {
+  if (!milestones || milestones.length === 0) return '';
+  const total = milestones.length;
+  const achieved = milestones.filter((m) => m.achieved).length;
+  const hasValues = milestones.some((m) => typeof m.value === 'number' || typeof m.max_value === 'number');
+  if (hasValues) {
+    const sumVal = milestones.reduce((s, m) => s + (m.achieved && typeof m.value === 'number' ? m.value : 0), 0);
+    const rounded = Number.isInteger(sumVal) ? String(sumVal) : sumVal.toFixed(1).replace(/\.0$/, '');
+    return `${achieved}/${total} · ${rounded} pts`;
+  }
+  return `${achieved}/${total}`;
+}
+
+export interface PrimaryMetricChip {
+  text: string;
+  metricName?: string;
+  gateFailed?: boolean;
+}
+
+export function getTrialPrimaryMetricChip(trial: Trial): PrimaryMetricChip | null {
+  const reward = trial.reward;
+  if (!reward || reward.status === 'pending_evaluation') return null;
+
+  const metrics = reward.metrics ?? {};
+  const metricEntries = Object.entries(metrics);
+  const gateFailed = metricEntries.some(([, mv]) => mv.is_gate && mv.bool === false);
+
+  const primaryName = reward.primary_metric;
+  const primaryVal = primaryName ? metrics[primaryName] : undefined;
+  const milestoneSummary = formatMilestoneSummary(reward.milestones);
+
+  if (primaryVal && (primaryVal.kind === 'number' || primaryVal.number !== undefined)) {
+    const valStr = formatMetricValueDisplay(primaryVal, { compact: true });
+    if (reward.milestones && reward.milestones.length > 0) {
+      const achieved = reward.milestones.filter((m) => m.achieved).length;
+      return {
+        text: `${achieved}/${reward.milestones.length} · ${valStr}`,
+        metricName: primaryName,
+        gateFailed,
+      };
+    }
+    return { text: valStr, metricName: primaryName, gateFailed };
+  }
+
+  if (primaryVal && (primaryVal.kind === 'category' || primaryVal.kind === 'text') && primaryVal.text) {
+    return { text: primaryVal.text, metricName: primaryName, gateFailed };
+  }
+
+  if (milestoneSummary) {
+    return { text: milestoneSummary, metricName: 'milestones', gateFailed };
+  }
+
+  // Look for first non-gate numeric metric
+  const firstNumeric = metricEntries.find(
+    ([, mv]) => !mv.is_gate && (mv.kind === 'number' || mv.number !== undefined)
+  );
+  if (firstNumeric) {
+    return {
+      text: formatMetricValueDisplay(firstNumeric[1], { compact: true }),
+      metricName: firstNumeric[0],
+      gateFailed,
+    };
+  }
+
+  // Look for first categorical metric
+  const firstCat = metricEntries.find(([, mv]) => mv.kind === 'category' && mv.text);
+  if (firstCat) {
+    return { text: firstCat[1].text!, metricName: firstCat[0], gateFailed };
+  }
+
+  if (reward.status === 'evaluated' && typeof reward.score === 'number' && Number.isFinite(reward.score)) {
+    return { text: formatNumericWithUnit(reward.score, undefined, { compact: true }), gateFailed };
+  }
+
+  return null;
+}
+
+export function buildTrialEvalTooltip(trial: Trial): string {
+  const lines: string[] = [];
+  if (trial.axes?.job) {
+    lines.push(`${trial.axes.job} · ${trial.id}`);
+  } else {
+    lines.push(trial.id);
+  }
+  const reward = trial.reward;
+  if (!reward) return lines.join('\n');
+
+  const metrics = reward.metrics ?? {};
+  const entries = Object.entries(metrics);
+  if (entries.length > 0) {
+    for (const [k, mv] of entries) {
+      const val = formatMetricValueDisplay(mv);
+      const gateTag = mv.is_gate ? ' [gate]' : '';
+      const primaryTag = reward.primary_metric === k ? ' ★' : '';
+      lines.push(`${k}: ${val}${gateTag}${primaryTag}`);
+    }
+  }
+  if (reward.milestones && reward.milestones.length > 0) {
+    lines.push(`milestones: ${formatMilestoneSummary(reward.milestones)}`);
+    for (const ms of reward.milestones.slice(0, 8)) {
+      const mark = ms.achieved ? '✓' : '○';
+      const label = ms.label || ms.id;
+      const valStr =
+        typeof ms.value === 'number'
+          ? ms.max_value != null
+            ? ` (${ms.value}/${ms.max_value})`
+            : ` (${ms.value})`
+          : '';
+      const timeStr = ms.achieved_at_ms != null ? ` @ ${formatActiveElapsedMs(ms.achieved_at_ms)}` : '';
+      lines.push(`  ${mark} ${label}${valStr}${timeStr}`);
+    }
+    if (reward.milestones.length > 8) {
+      lines.push(`  … +${reward.milestones.length - 8} more`);
+    }
+  }
+  return lines.join('\n');
 }

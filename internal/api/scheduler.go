@@ -14,14 +14,19 @@ import (
 	"github.com/prismbench/prismbench/internal/store"
 )
 
+// AutoJudgeHook is an optional callback invoked asynchronously after a Trial completes
+// when the benchmark's EvaluationSpec declares auto-triggered LLM judge evaluators.
+type AutoJudgeHook func(job *domain.Job, trial *domain.Trial, evalSpec *domain.EvaluationSpec)
+
 // Scheduler coordinates concurrent Trial execution, round-robin time-slicing,
 // cooperative cold-swap / hot-freeze pause-resume, cancellation, persistence, and SSE broadcasting.
 type Scheduler struct {
-	store     *store.Store
-	artifacts *store.ArtifactStore
-	bus       *EventBus
-	runners   map[string]execution.TrialRunner
-	defaultOp string
+	store         *store.Store
+	artifacts     *store.ArtifactStore
+	bus           *EventBus
+	runners       map[string]execution.TrialRunner
+	defaultOp     string
+	autoJudgeHook AutoJudgeHook
 
 	mu           sync.Mutex
 	cancels      map[string]context.CancelFunc
@@ -112,6 +117,14 @@ func (s *Scheduler) RegisterRunner(mode string, runner execution.TrialRunner) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.runners[mode] = runner
+}
+
+// SetAutoJudgeHook registers an optional asynchronous hook invoked when a completed trial's
+// benchmark EvaluationSpec declares auto-triggered llm_judge evaluators.
+func (s *Scheduler) SetAutoJudgeHook(fn AutoJudgeHook) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.autoJudgeHook = fn
 }
 
 // Enqueue launches asynchronous execution of job's trials.
@@ -725,6 +738,17 @@ func cloneTrialSnapshot(tr *domain.Trial) domain.Trial {
 	snap := *tr
 	if tr.Runtime != nil {
 		rtCopy := *tr.Runtime
+		if len(tr.Runtime.ActiveSlices) > 0 {
+			rtCopy.ActiveSlices = make([]domain.TimeInterval, len(tr.Runtime.ActiveSlices))
+			for i, sl := range tr.Runtime.ActiveSlices {
+				slCopy := sl
+				if sl.End != nil {
+					endCopy := *sl.End
+					slCopy.End = &endCopy
+				}
+				rtCopy.ActiveSlices[i] = slCopy
+			}
+		}
 		snap.Runtime = &rtCopy
 	}
 	if tr.Extra != nil {

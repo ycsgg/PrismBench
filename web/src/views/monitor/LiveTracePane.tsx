@@ -1,7 +1,11 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { ExternalLink, RefreshCw } from 'lucide-react';
-import type { Job, TraceEvent, Trial } from '../../types/prism';
-import { getTrialDisplayStatus, type OpenPrismTrajPayload } from '../../utils/apiClient';
+import type { AssetEnvelope, Job, TraceEvent, Trial } from '../../types/prism';
+import {
+  getBenchmarkEvaluationSpec,
+  getTrialDisplayStatus,
+  type OpenPrismTrajPayload,
+} from '../../utils/apiClient';
 import { formatTrialOptionLabel } from '../../utils/trialFormat';
 import { useTrialTraces } from '../../hooks';
 import { TraceStreamList } from '../../components/trace';
@@ -18,9 +22,11 @@ export interface LiveTracePaneProps {
   jobCurrency: string;
   nowMs: number;
   liveTraceEvents: TraceEvent[];
+  benchmarkAssets?: AssetEnvelope[];
   openingPrismTraj?: boolean;
   onSelectTraceTrial: (trialId: string) => void;
   onInspectTrial: (jobId: string, trialId: string) => void;
+  onRefreshJob?: () => void;
   onOpenInPrismTraj?: (jobId: string, opts?: OpenPrismTrajPayload) => void;
 }
 
@@ -31,14 +37,25 @@ export const LiveTracePane: React.FC<LiveTracePaneProps> = ({
   jobCurrency,
   nowMs,
   liveTraceEvents,
+  benchmarkAssets = [],
   openingPrismTraj,
   onSelectTraceTrial,
   onInspectTrial,
+  onRefreshJob,
   onOpenInPrismTraj,
 }) => {
   const { t, locale } = useI18n();
   const [autoScroll, setAutoScroll] = useState(true);
-  const detail = useMonitorTrialDetail(traceTrial);
+  const traceEvalSpec = useMemo(() => {
+    const benchId = traceTrial?.axes?.benchmark;
+    if (!benchId) return null;
+    const asset = benchmarkAssets.find((a) => a.id === benchId);
+    return getBenchmarkEvaluationSpec(asset);
+  }, [traceTrial?.axes?.benchmark, benchmarkAssets]);
+  const detail = useMonitorTrialDetail(traceTrial, {
+    evaluationSpec: traceEvalSpec,
+    onObservationCreated: onRefreshJob,
+  });
 
   const isTraceTrialActive =
     traceTrial != null &&
@@ -174,14 +191,20 @@ export const LiveTracePane: React.FC<LiveTracePaneProps> = ({
           deliverables={detail.deliverables}
           observations={detail.observations}
           loading={detail.loading}
-          humanScore={detail.humanScore}
-          humanPassed={detail.humanPassed}
+          humanScoreText={detail.humanScoreText}
+          humanVerdict={detail.humanVerdict}
           humanRationale={detail.humanRationale}
+          selectedEvaluatorId={detail.selectedEvaluatorId}
+          availableHumanEvaluators={detail.availableHumanEvaluators}
+          activeDimensions={detail.activeDimensions}
+          dimensionValues={detail.dimensionValues}
           submittingObs={detail.submittingObs}
           obsError={detail.obsError}
-          onChangeScore={detail.setHumanScore}
-          onChangePassed={detail.setHumanPassed}
+          onChangeScoreText={detail.setHumanScoreText}
+          onChangeVerdict={detail.setHumanVerdict}
           onChangeRationale={detail.setHumanRationale}
+          onChangeEvaluatorId={detail.setSelectedEvaluatorId}
+          onChangeDimensionValue={detail.setDimensionValue}
           onSubmit={detail.handleSubmitObservation}
           onJumpAnalytics={() => onInspectTrial(job.id, traceTrial.id)}
         />

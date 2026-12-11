@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -236,6 +237,10 @@ func (s *Scheduler) runSingleTrial(
 			if res.NetRequests > trial.NetRequests {
 				trial.NetRequests = res.NetRequests
 			}
+			if len(res.ActiveSlices) > 0 {
+				rt := trial.EnsureRuntime()
+				rt.ActiveSlices = append(rt.ActiveSlices, res.ActiveSlices...)
+			}
 		}
 		reason := execution.PauseReasonTimeSlice
 		if ctrl != nil && ctrl.PauseReason() != "" {
@@ -273,6 +278,10 @@ func (s *Scheduler) runSingleTrial(
 		}
 		if res.TerminationReason != "" {
 			trial.EnsureRuntime().TerminationReason = res.TerminationReason
+		}
+		if len(res.ActiveSlices) > 0 {
+			rt := trial.EnsureRuntime()
+			rt.ActiveSlices = append(rt.ActiveSlices, res.ActiveSlices...)
 		}
 		if res.Turns > 0 || trial.Turns == 0 {
 			trial.Turns = res.Turns
@@ -346,7 +355,6 @@ func (s *Scheduler) runSingleTrial(
 	liveMu.Unlock()
 
 	if finalSnap.Status == domain.StatusCompleted && res != nil {
-		_ = s.artifacts.WriteReward(job.ID, finalSnap.ID, res.Reward)
 		for i := range res.Deliverables {
 			dlv := res.Deliverables[i]
 			if dlv.TrialID == "" {
@@ -357,19 +365,45 @@ func (s *Scheduler) runSingleTrial(
 			}
 			_ = s.store.CreateDeliverable(bg, &dlv)
 		}
-		if res.Reward != nil && res.Reward.Status != "pending_evaluation" && res.Reward.Extra != nil {
-			if grader, _ := res.Reward.Extra["grader"].(string); grader == "harbor_isolated" {
-				passed := res.Reward.Passed
+		if res.Reward != nil && res.Reward.Status != "pending_evaluation" {
+			grader := ""
+			mode := ""
+			if res.Reward.Extra != nil {
+				grader, _ = res.Reward.Extra["grader"].(string)
+				mode, _ = res.Reward.Extra["mode"].(string)
+			}
+			if grader == "harbor_isolated" || grader == "dry_run" || mode == "dry_run" || len(res.Reward.Metrics) > 0 || len(res.Reward.Milestones) > 0 || res.Reward.HasPassFail() {
+				judgeID := "harbor-test-sh"
+				if grader == "dry_run" || mode == "dry_run" {
+					judgeID = "dry-run"
+				} else if grader == "" {
+					judgeID = "runtime-check"
+				}
+				var obsMetrics map[string]domain.MetricValue
+				if len(res.Reward.Metrics) > 0 {
+					obsMetrics = make(map[string]domain.MetricValue, len(res.Reward.Metrics))
+					for k, mv := range res.Reward.Metrics {
+						obsMetrics[k] = mv
+					}
+				} else if len(res.Reward.Breakdown) > 0 {
+					obsMetrics = make(map[string]domain.MetricValue, len(res.Reward.Breakdown))
+					for k, v := range res.Reward.Breakdown {
+						obsMetrics[k] = domain.NumberMetric(v)
+					}
+				}
 				score := res.Reward.Score
 				_ = s.store.CreateObservation(bg, &domain.Observation{
-					TrialID:   finalSnap.ID,
-					JobID:     job.ID,
-					Source:    "script",
-					JudgeID:   "harbor-test-sh",
-					Passed:    &passed,
-					Score:     &score,
-					Metrics:   res.Reward.Breakdown,
-					Rationale: res.Reward.VerifierOutput,
+					TrialID:     finalSnap.ID,
+					JobID:       job.ID,
+					Source:      "script",
+					JudgeID:     judgeID,
+					EvaluatorID: "harbor_script",
+					InputScope:  "environment",
+					Passed:      res.Reward.PassedState(),
+					Score:       &score,
+					Metrics:     obsMetrics,
+					Milestones:  res.Reward.Milestones,
+					Rationale:   res.Reward.VerifierOutput,
 				})
 			}
 		}
@@ -389,6 +423,36 @@ func (s *Scheduler) runSingleTrial(
 	}
 
 	_ = s.store.UpdateTrial(bg, &finalSnap)
+
+	if finalSnap.Status == domain.StatusCompleted {
+		recomputed, updatedJob, rErr := s.recomputeTrialReward(bg, job.ID, finalSnap.ID)
+		if rErr == nil && recomputed != nil {
+			finalSnap = *recomputed
+			if updatedJob != nil && onSummary != nil {
+				onSummary(updatedJob)
+			}
+		} else {
+			if res != nil && s.artifacts != nil {
+				_ = s.artifacts.WriteReward(job.ID, finalSnap.ID, res.Reward)
+			}
+			s.bus.Publish(job.ID, "trial.updated", finalSnap)
+			if updatedJob, err := s.store.RecalculateJobSummary(bg, job.ID); err == nil && updatedJob != nil {
+				s.bus.Publish(job.ID, "job.updated", *updatedJob)
+				if onSummary != nil {
+					onSummary(updatedJob)
+				}
+			}
+		}
+		var evalSpec *domain.EvaluationSpec
+		if benchID := finalSnap.Axes[domain.AssetKindBenchmark]; benchID != "" {
+			if bench, bErr := s.store.GetAsset(bg, domain.AssetKindBenchmark, benchID); bErr == nil && bench != nil {
+				evalSpec = domain.BenchmarkEvaluationSpec(bench)
+			}
+		}
+		s.dispatchAutoJudges(job, &finalSnap, evalSpec)
+		return false
+	}
+
 	s.bus.Publish(job.ID, "trial.updated", finalSnap)
 
 	if updatedJob, err := s.store.RecalculateJobSummary(bg, job.ID); err == nil && updatedJob != nil {
@@ -398,6 +462,34 @@ func (s *Scheduler) runSingleTrial(
 		}
 	}
 	return false
+}
+
+// dispatchAutoJudges asynchronously triggers any auto-configured llm_judge evaluators
+// declared in evalSpec when an AutoJudgeHook is registered on the Scheduler.
+func (s *Scheduler) dispatchAutoJudges(job *domain.Job, trial *domain.Trial, evalSpec *domain.EvaluationSpec) {
+	if s == nil || job == nil || trial == nil || evalSpec == nil || len(evalSpec.Evaluators) == 0 {
+		return
+	}
+	hasAutoLLM := false
+	for _, ev := range evalSpec.Evaluators {
+		if strings.EqualFold(ev.Type, "llm_judge") && strings.EqualFold(ev.Trigger, "auto") {
+			hasAutoLLM = true
+			break
+		}
+	}
+	if !hasAutoLLM {
+		return
+	}
+	s.mu.Lock()
+	hook := s.autoJudgeHook
+	s.mu.Unlock()
+	if hook == nil {
+		return
+	}
+	jobCopy := *job
+	trialCopy := cloneTrialSnapshot(trial)
+	specCopy := *evalSpec
+	go hook(&jobCopy, &trialCopy, &specCopy)
 }
 
 func mergeLiveCurrency(existing, next string) string {

@@ -396,10 +396,11 @@ func syncJobMetadataToDisk(jobDir string, b *jobExportBundle) error {
 	return nil
 }
 
-// syncLiveJobProgressToDisk updates ONLY job.json and trials.jsonl on disk (never touching
-// manifest.lock.json, observations.jsonl, comparisons.jsonl, or deliverables.jsonl) so
-// PrismTraj's live directory watcher always takes its O(changed trials) fast incremental path.
-func syncLiveJobProgressToDisk(jobDir string, job *domain.Job, trials []domain.Trial) error {
+// syncLiveJobProgressToDisk updates job.json, trials.jsonl, and (when observations exist
+// or have changed on disk) observations.jsonl using writeFileAtomicIfChanged, so PrismTraj's
+// live directory watcher keeps its O(changed trials) incremental path during normal progress
+// while also picking up post-hoc observation/reward updates immediately.
+func syncLiveJobProgressToDisk(jobDir string, job *domain.Job, trials []domain.Trial, observations []domain.Observation) error {
 	if job == nil || strings.TrimSpace(jobDir) == "" {
 		return nil
 	}
@@ -417,6 +418,15 @@ func syncLiveJobProgressToDisk(jobDir string, job *domain.Job, trials []domain.T
 	if trialsBytes, err := marshalJSONLines(trials); err == nil {
 		if err := writeFileAtomicIfChanged(filepath.Join(jobDir, "trials.jsonl"), trialsBytes); err != nil {
 			return err
+		}
+	}
+	obsPath := filepath.Join(jobDir, "observations.jsonl")
+	_, obsExistsErr := os.Stat(obsPath)
+	if len(observations) > 0 || obsExistsErr == nil {
+		if obsBytes, err := marshalJSONLines(observations); err == nil {
+			if err := writeFileAtomicIfChanged(obsPath, obsBytes); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -457,16 +467,34 @@ type liveMetadataSyncer struct {
 	artifacts *store.ArtifactStore
 	debounce  time.Duration
 
-	mu   sync.Mutex
-	jobs map[string]*liveJobSyncState
+	mu          sync.Mutex
+	flushMu     sync.Mutex
+	closed      bool
+	wg          sync.WaitGroup
+	jobs        map[string]*liveJobSyncState
+	deletedJobs map[string]bool
 }
 
 type liveJobSyncState struct {
-	timer         *time.Timer
-	lastJobStatus string
-	trialStatuses map[string]string
-	trialGraded   map[string]bool
-	deleted       bool
+	timer          *time.Timer
+	lastJobStatus  string
+	trialStatuses  map[string]string
+	trialRewardSig map[string]string
+	deleted        bool
+}
+
+func trialRewardSignature(r *domain.Reward) string {
+	if r == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s|%t|%.6f|%d|%d|%d",
+		strings.ToLower(strings.TrimSpace(r.Status)),
+		r.Passed,
+		r.Score,
+		r.GradedAt.UnixNano(),
+		len(r.Metrics),
+		len(r.Milestones),
+	)
 }
 
 func newLiveMetadataSyncer(st *store.Store, art *store.ArtifactStore) *liveMetadataSyncer {
@@ -474,11 +502,30 @@ func newLiveMetadataSyncer(st *store.Store, art *store.ArtifactStore) *liveMetad
 		return nil
 	}
 	return &liveMetadataSyncer{
-		store:     st,
-		artifacts: art,
-		debounce:  1500 * time.Millisecond,
-		jobs:      make(map[string]*liveJobSyncState),
+		store:       st,
+		artifacts:   art,
+		debounce:    1500 * time.Millisecond,
+		jobs:        make(map[string]*liveJobSyncState),
+		deletedJobs: make(map[string]bool),
 	}
+}
+
+func (l *liveMetadataSyncer) Close() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.closed = true
+	for jobID, st := range l.jobs {
+		st.deleted = true
+		if st.timer != nil {
+			st.timer.Stop()
+			st.timer = nil
+		}
+		delete(l.jobs, jobID)
+	}
+	l.mu.Unlock()
+	l.wg.Wait()
 }
 
 func (l *liveMetadataSyncer) CancelJob(jobID string) {
@@ -486,6 +533,10 @@ func (l *liveMetadataSyncer) CancelJob(jobID string) {
 		return
 	}
 	l.mu.Lock()
+	if l.deletedJobs == nil {
+		l.deletedJobs = make(map[string]bool)
+	}
+	l.deletedJobs[jobID] = true
 	if st, ok := l.jobs[jobID]; ok {
 		st.deleted = true
 		if st.timer != nil {
@@ -495,27 +546,36 @@ func (l *liveMetadataSyncer) CancelJob(jobID string) {
 		delete(l.jobs, jobID)
 	}
 	l.mu.Unlock()
+	// Wait for any in-flight disk flush to finish before the caller removes the job directory.
+	l.flushMu.Lock()
+	l.flushMu.Unlock()
 }
 
 func (l *liveMetadataSyncer) HandleEvent(ev SSEEvent) {
 	if l == nil || strings.TrimSpace(ev.JobID) == "" {
 		return
 	}
-	if ev.Type != "job.updated" && ev.Type != "trial.updated" {
+	if ev.Type != "job.updated" && ev.Type != "trial.updated" && ev.Type != "observation.created" {
 		return
 	}
 
 	immediate := false
 	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return
+	}
 	st := l.jobs[ev.JobID]
 	if st == nil {
 		st = &liveJobSyncState{
-			trialStatuses: make(map[string]string),
-			trialGraded:   make(map[string]bool),
+			trialStatuses:  make(map[string]string),
+			trialRewardSig: make(map[string]string),
 		}
 		l.jobs[ev.JobID] = st
 	}
 	switch ev.Type {
+	case "observation.created":
+		immediate = true
 	case "job.updated":
 		var jStatus string
 		switch v := ev.Data.(type) {
@@ -543,11 +603,11 @@ func (l *liveMetadataSyncer) HandleEvent(ev SSEEvent) {
 		}
 		if ok && tr.ID != "" {
 			prevSt, seen := st.trialStatuses[tr.ID]
-			graded := tr.Reward != nil
-			prevGraded := st.trialGraded[tr.ID]
-			if !seen || prevSt != tr.Status || (graded && !prevGraded) {
+			rewardSig := trialRewardSignature(tr.Reward)
+			prevRewardSig := st.trialRewardSig[tr.ID]
+			if !seen || prevSt != tr.Status || rewardSig != prevRewardSig {
 				st.trialStatuses[tr.ID] = tr.Status
-				st.trialGraded[tr.ID] = graded
+				st.trialRewardSig[tr.ID] = rewardSig
 				immediate = true
 			}
 		}
@@ -558,8 +618,12 @@ func (l *liveMetadataSyncer) HandleEvent(ev SSEEvent) {
 			st.timer.Stop()
 			st.timer = nil
 		}
+		l.wg.Add(1)
 		l.mu.Unlock()
-		go l.flush(ev.JobID)
+		go func(jobID string) {
+			defer l.wg.Done()
+			l.flush(jobID)
+		}(ev.JobID)
 		return
 	}
 
@@ -571,6 +635,10 @@ func (l *liveMetadataSyncer) HandleEvent(ev SSEEvent) {
 		}
 		st.timer = time.AfterFunc(delay, func() {
 			l.mu.Lock()
+			if l.closed {
+				l.mu.Unlock()
+				return
+			}
 			if cur, exists := l.jobs[jobID]; exists {
 				cur.timer = nil
 				if cur.deleted {
@@ -578,7 +646,9 @@ func (l *liveMetadataSyncer) HandleEvent(ev SSEEvent) {
 					return
 				}
 			}
+			l.wg.Add(1)
 			l.mu.Unlock()
+			defer l.wg.Done()
 			l.flush(jobID)
 		})
 	}
@@ -600,16 +670,25 @@ func (l *liveMetadataSyncer) flush(jobID string) {
 	if err != nil {
 		return
 	}
+	observations, _ := l.store.ListObservationsByJob(ctx, jobID)
 
-	// Re-check deletion state right before touching disk so deleted jobs never recreate dirs.
+	// Serialize disk writes with CancelJob/Close and re-check deletion state right before touching disk.
+	l.flushMu.Lock()
 	l.mu.Lock()
-	if st, ok := l.jobs[jobID]; ok && st.deleted {
-		l.mu.Unlock()
-		return
+	skip := l.closed || l.deletedJobs[jobID]
+	if !skip {
+		if st, ok := l.jobs[jobID]; ok && st.deleted {
+			skip = true
+		}
 	}
 	l.mu.Unlock()
-
-	_ = syncLiveJobProgressToDisk(l.artifacts.JobDir(jobID), job, trials)
+	if !skip {
+		_ = syncLiveJobProgressToDisk(l.artifacts.JobDir(jobID), job, trials, observations)
+	}
+	l.flushMu.Unlock()
+	if skip {
+		return
+	}
 
 	if !isActivePrismTrajStatus(job.Status) {
 		allTerminal := true

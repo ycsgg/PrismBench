@@ -113,6 +113,9 @@ func (s *Server) Handler() http.Handler {
 
 // Close releases background server resources such as the lazy analytics sandbox container.
 func (s *Server) Close() {
+	if s.liveSync != nil {
+		s.liveSync.Close()
+	}
 	if s.analyticsSandbox != nil {
 		s.analyticsSandbox.Close()
 	}
@@ -657,14 +660,15 @@ func (s *Server) handleJobEvents(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleJobAblation(w http.ResponseWriter, r *http.Request) {
 	jobID := r.PathValue("id")
-	var groupBy []string
-	if raw := strings.TrimSpace(r.URL.Query().Get("group_by")); raw != "" {
+	var rawGroupBy []string
+	for _, raw := range r.URL.Query()["group_by"] {
 		for _, part := range strings.Split(raw, ",") {
 			if p := strings.TrimSpace(part); p != "" {
-				groupBy = append(groupBy, p)
+				rawGroupBy = append(rawGroupBy, p)
 			}
 		}
 	}
+	groupBy := dedupeTrimmedStrings(rawGroupBy)
 
 	job, err := s.store.GetJob(r.Context(), jobID)
 	if err != nil {
@@ -683,10 +687,7 @@ func (s *Server) handleJobAblation(w http.ResponseWriter, r *http.Request) {
 	if len(trials) > 0 {
 		s.backfillTrialLatencyMetrics(r.Context(), jobID, trials)
 	}
-	var comparisons []domain.Comparison
-	if len(groupBy) == 0 {
-		comparisons, _ = s.store.ListComparisonsByJob(r.Context(), jobID)
-	}
+	comparisons, _ := s.store.ListComparisonsByJob(r.Context(), jobID)
 	report := analytics.ComputeAblation(job, trials, comparisons, groupBy)
 	writeJSON(w, http.StatusOK, report)
 }

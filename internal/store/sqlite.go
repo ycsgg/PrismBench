@@ -100,6 +100,8 @@ CREATE TABLE IF NOT EXISTS jobs (
 	completed_trials    INTEGER NOT NULL DEFAULT 0,
 	passed_trials       INTEGER NOT NULL DEFAULT 0,
 	failed_trials       INTEGER NOT NULL DEFAULT 0,
+	evaluated_trials    INTEGER NOT NULL DEFAULT 0,
+	binary_trials       INTEGER NOT NULL DEFAULT 0,
 	total_cost_native   REAL NOT NULL DEFAULT 0,
 	currency            TEXT NOT NULL DEFAULT '',
 	total_cost_usd      REAL NOT NULL DEFAULT 0,
@@ -171,16 +173,19 @@ CREATE INDEX IF NOT EXISTS idx_deliverables_trial_id ON deliverables(trial_id);
 CREATE INDEX IF NOT EXISTS idx_deliverables_job_id ON deliverables(job_id);
 
 CREATE TABLE IF NOT EXISTS observations (
-	id           TEXT PRIMARY KEY,
-	trial_id     TEXT NOT NULL,
-	job_id       TEXT NOT NULL,
-	source       TEXT NOT NULL DEFAULT 'script',
-	judge_id     TEXT NOT NULL DEFAULT '',
-	passed       INTEGER,
-	score        REAL,
-	metrics_json TEXT NOT NULL DEFAULT '{}',
-	rationale    TEXT NOT NULL DEFAULT '',
-	created_at   TEXT NOT NULL,
+	id              TEXT PRIMARY KEY,
+	trial_id        TEXT NOT NULL,
+	job_id          TEXT NOT NULL,
+	source          TEXT NOT NULL DEFAULT 'script',
+	judge_id        TEXT NOT NULL DEFAULT '',
+	evaluator_id    TEXT NOT NULL DEFAULT '',
+	input_scope     TEXT NOT NULL DEFAULT '',
+	passed          INTEGER,
+	score           REAL,
+	metrics_json    TEXT NOT NULL DEFAULT '{}',
+	milestones_json TEXT NOT NULL DEFAULT '[]',
+	rationale       TEXT NOT NULL DEFAULT '',
+	created_at      TEXT NOT NULL,
 	FOREIGN KEY (trial_id) REFERENCES trials(id) ON DELETE CASCADE,
 	FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
 );
@@ -282,6 +287,24 @@ CREATE INDEX IF NOT EXISTS idx_assistant_messages_session_seq ON assistant_messa
 			version: 2,
 			apply: func(db *sql.DB) error {
 				return ensureColumn(db, "trials", "runtime_json", "TEXT NOT NULL DEFAULT '{}'")
+			},
+		},
+		{
+			version: 3,
+			apply: func(db *sql.DB) error {
+				cols := [][3]string{
+					{"observations", "evaluator_id", "TEXT NOT NULL DEFAULT ''"},
+					{"observations", "input_scope", "TEXT NOT NULL DEFAULT ''"},
+					{"observations", "milestones_json", "TEXT NOT NULL DEFAULT '[]'"},
+					{"jobs", "evaluated_trials", "INTEGER NOT NULL DEFAULT 0"},
+					{"jobs", "binary_trials", "INTEGER NOT NULL DEFAULT 0"},
+				}
+				for _, c := range cols {
+					if err := ensureColumn(db, c[0], c[1], c[2]); err != nil {
+						return err
+					}
+				}
+				return nil
 			},
 		},
 	}
@@ -463,14 +486,14 @@ func (s *Store) CreateJob(ctx context.Context, job *domain.Job, trials []domain.
 	_, err = tx.ExecContext(ctx, `
 INSERT INTO jobs (
 	id, name, description, status, mode, manifest_digest, experiment_yaml, manifest_json,
-	total_trials, completed_trials, passed_trials, failed_trials,
+	total_trials, completed_trials, passed_trials, failed_trials, evaluated_trials, binary_trials,
 	total_cost_native, currency, total_cost_usd, total_input_tokens, total_output_tokens,
 	created_at, started_at, finished_at, error, extra_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
 		job.ID, job.Name, job.Description, job.Status, job.Mode, job.ManifestDigest, job.ExperimentYAML,
 		mustJSON(job.Manifest, "{}"),
-		job.TotalTrials, job.CompletedTrials, job.PassedTrials, job.FailedTrials,
+		job.TotalTrials, job.CompletedTrials, job.PassedTrials, job.FailedTrials, job.EvaluatedTrials, job.BinaryTrials,
 		job.TotalCostNative, job.Currency, job.TotalCostUSD, job.TotalInputTokens, job.TotalOutputTokens,
 		job.CreatedAt.UTC().Format(time.RFC3339Nano),
 		formatNullableTime(job.StartedAt), formatNullableTime(job.FinishedAt),
@@ -528,6 +551,8 @@ UPDATE jobs SET
 	completed_trials    = ?,
 	passed_trials       = ?,
 	failed_trials       = ?,
+	evaluated_trials    = ?,
+	binary_trials       = ?,
 	total_cost_native   = ?,
 	currency            = ?,
 	total_cost_usd      = ?,
@@ -540,6 +565,7 @@ UPDATE jobs SET
 WHERE id = ?
 `,
 		job.Status, job.TotalTrials, job.CompletedTrials, job.PassedTrials, job.FailedTrials,
+		job.EvaluatedTrials, job.BinaryTrials,
 		job.TotalCostNative, job.Currency, job.TotalCostUSD, job.TotalInputTokens, job.TotalOutputTokens,
 		formatNullableTime(job.StartedAt), formatNullableTime(job.FinishedAt),
 		job.Error, mustJSON(job.Extra, "{}"), job.ID,
@@ -550,7 +576,7 @@ WHERE id = ?
 func (s *Store) GetJob(ctx context.Context, id string) (*domain.Job, error) {
 	row := s.db.QueryRowContext(ctx, `
 SELECT id, name, description, status, mode, manifest_digest, experiment_yaml, manifest_json,
-	total_trials, completed_trials, passed_trials, failed_trials,
+	total_trials, completed_trials, passed_trials, failed_trials, evaluated_trials, binary_trials,
 	total_cost_native, currency, total_cost_usd, total_input_tokens, total_output_tokens,
 	created_at, started_at, finished_at, error, extra_json
 FROM jobs WHERE id = ?
@@ -565,7 +591,7 @@ FROM jobs WHERE id = ?
 func (s *Store) ListJobs(ctx context.Context) ([]domain.Job, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id, name, description, status, mode, manifest_digest, experiment_yaml, manifest_json,
-	total_trials, completed_trials, passed_trials, failed_trials,
+	total_trials, completed_trials, passed_trials, failed_trials, evaluated_trials, binary_trials,
 	total_cost_native, currency, total_cost_usd, total_input_tokens, total_output_tokens,
 	created_at, started_at, finished_at, error, extra_json
 FROM jobs ORDER BY created_at DESC
@@ -703,6 +729,37 @@ func (s *Store) ResetTrialForRetry(ctx context.Context, trialID string) (*domain
 	if _, err := tx.ExecContext(ctx, `DELETE FROM observations WHERE trial_id = ?`, trialID); err != nil {
 		return nil, fmt.Errorf("clear observations for trial %q: %w", trialID, err)
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM comparisons WHERE trial_a_id = ? OR trial_b_id = ?`, trialID, trialID); err != nil {
+		return nil, fmt.Errorf("clear comparisons for trial %q: %w", trialID, err)
+	}
+	// Also clear any ranking comparisons whose ranking_json references this trial.
+	rankRows, rErr := tx.QueryContext(ctx, `SELECT id, ranking_json FROM comparisons WHERE mode = 'ranking' AND ranking_json LIKE ?`, "%"+trialID+"%")
+	if rErr != nil {
+		return nil, fmt.Errorf("query ranking comparisons for trial %q: %w", trialID, rErr)
+	}
+	var staleRankIDs []string
+	for rankRows.Next() {
+		var cmpID, rankingJSON string
+		if sErr := rankRows.Scan(&cmpID, &rankingJSON); sErr != nil {
+			_ = rankRows.Close()
+			return nil, fmt.Errorf("scan ranking comparison for trial %q: %w", trialID, sErr)
+		}
+		var ids []string
+		if json.Unmarshal([]byte(rankingJSON), &ids) == nil {
+			for _, id := range ids {
+				if id == trialID {
+					staleRankIDs = append(staleRankIDs, cmpID)
+					break
+				}
+			}
+		}
+	}
+	_ = rankRows.Close()
+	for _, cmpID := range staleRankIDs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM comparisons WHERE id = ?`, cmpID); err != nil {
+			return nil, fmt.Errorf("clear ranking comparison %q for trial %q: %w", cmpID, trialID, err)
+		}
+	}
 
 	// Read existing extra_json so we clear runtime preemption keys while preserving static user keys.
 	var rawExtra sql.NullString
@@ -829,15 +886,23 @@ func (s *Store) RecalculateJobSummary(ctx context.Context, jobID string) (*domai
 	if err != nil {
 		return nil, err
 	}
-	var completed, passed, failed, inTok, outTok int
+	var completed, passed, failed, evaluated, binary, inTok, outTok int
 	var totalCostNative, totalCostUSD float64
 	jobCurrency := ""
 	for _, tr := range trials {
 		switch tr.Status {
 		case domain.StatusCompleted:
 			completed++
-			if tr.Reward != nil && tr.Reward.Passed {
-				passed++
+			if tr.Reward != nil {
+				if ps := tr.Reward.PassedState(); ps != nil {
+					binary++
+					evaluated++
+					if *ps {
+						passed++
+					}
+				} else if strings.EqualFold(strings.TrimSpace(tr.Reward.Status), "evaluated") {
+					evaluated++
+				}
 			}
 		case domain.StatusFailed:
 			completed++
@@ -858,6 +923,8 @@ func (s *Store) RecalculateJobSummary(ctx context.Context, jobID string) (*domai
 	job.CompletedTrials = completed
 	job.PassedTrials = passed
 	job.FailedTrials = failed
+	job.EvaluatedTrials = evaluated
+	job.BinaryTrials = binary
 	job.TotalCostNative = round4(totalCostNative)
 	job.Currency = jobCurrency
 	job.TotalCostUSD = round4(totalCostUSD)
@@ -1029,7 +1096,7 @@ func scanJob(r rowScanner) (*domain.Job, error) {
 	if err := r.Scan(
 		&j.ID, &j.Name, &j.Description, &j.Status, &j.Mode, &j.ManifestDigest,
 		&j.ExperimentYAML, &manifestJSON,
-		&j.TotalTrials, &j.CompletedTrials, &j.PassedTrials, &j.FailedTrials,
+		&j.TotalTrials, &j.CompletedTrials, &j.PassedTrials, &j.FailedTrials, &j.EvaluatedTrials, &j.BinaryTrials,
 		&j.TotalCostNative, &j.Currency, &j.TotalCostUSD, &j.TotalInputTokens, &j.TotalOutputTokens,
 		&createdAt, &startedAt, &finishedAt, &j.Error, &extraJSON,
 	); err != nil {

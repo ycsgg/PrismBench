@@ -70,6 +70,8 @@ type GradeOptions struct {
 	VerifierDir   string
 	Labels        map[string]string
 	Resources     domain.ResourceLimits
+	EvalSpec      *domain.EvaluationSpec
+	ActiveSlices  []domain.TimeInterval
 }
 
 // OracleResult summarizes an end-to-end Harbor Oracle (`solution/solve.sh` + Isolated Grader) check.
@@ -481,7 +483,11 @@ func (m *Manager) Grade(ctx context.Context, handle *TaskHandle, opts GradeOptio
 		return nil, fmt.Errorf("isolated grader wait failed: %w", waitErr)
 	}
 
-	reward := ParseReward(absVer, exitCode, graderLogs)
+	evalSpec := opts.EvalSpec
+	if evalSpec == nil && handle.Task != nil {
+		evalSpec = handle.Task.EvaluationSpec()
+	}
+	reward := ParseRewardWithSpec(absVer, exitCode, graderLogs, evalSpec, opts.ActiveSlices)
 	return reward, nil
 }
 
@@ -695,7 +701,7 @@ func (m *Manager) RunOracle(ctx context.Context, taskDir string) (*OracleResult,
 		TaskID:        handle.Task.ID,
 		TaskDir:       handle.TaskDir,
 		ImageTag:      imageTag,
-		Passed:        reward.Passed,
+		Passed:        reward.Passed || reward.Status == "evaluated",
 		Score:         reward.Score,
 		SolveExitCode: solveExit,
 		SolveOutput:   strings.TrimSpace(solveLogs),
@@ -707,6 +713,19 @@ func (m *Manager) RunOracle(ctx context.Context, taskDir string) (*OracleResult,
 // ParseReward reads `/logs/verifier/reward.json` (preferred) or `/logs/verifier/reward.txt`
 // (Harbor numeric reward), falling back cleanly to the verifier script's exit code.
 func ParseReward(verifierDir string, exitCode int, logs string) *domain.Reward {
+	return ParseRewardWithSpec(verifierDir, exitCode, logs, nil, nil)
+}
+
+// ParseRewardWithSpec reads `/logs/verifier/reward.json` (v1 or v2 with metrics & milestones)
+// or `/logs/verifier/reward.txt`, applies optional EvaluationSpec metadata/gates/thresholds,
+// projects milestone wall-clock timestamps across ActiveSlices, and falls back to exit code.
+func ParseRewardWithSpec(
+	verifierDir string,
+	exitCode int,
+	logs string,
+	evalSpec *domain.EvaluationSpec,
+	activeSlices []domain.TimeInterval,
+) *domain.Reward {
 	now := time.Now().UTC()
 	trimmedLogs := strings.TrimSpace(logs)
 	if len(trimmedLogs) > 8192 {
@@ -719,20 +738,199 @@ func ParseReward(verifierDir string, exitCode int, logs string) *domain.Reward {
 		var rawMap map[string]any
 		var rw domain.Reward
 		if json.Unmarshal(raw, &rw) == nil && json.Unmarshal(raw, &rawMap) == nil {
-			if _, hasPassed := rawMap["passed"]; !hasPassed {
-				// Support Harbor reward.json files that only emit {"reward": 1.0} or {"score": 1.0}
+			_, hasPassed := rawMap["passed"]
+			_, hasScore := rawMap["score"]
+			_, hasReward := rawMap["reward"]
+			_, hasStatus := rawMap["status"]
+
+			if !hasScore {
 				if rVal, ok := rawMap["reward"].(float64); ok && rw.Score == 0 {
 					rw.Score = rVal
 				}
-				rw.Passed = rw.Score >= 1.0
 			}
-			if rw.Status == "" {
-				if rw.Passed {
-					rw.Status = "pass"
-				} else {
-					rw.Status = "fail"
+
+			// Project wall-clock milestone timestamps into active elapsed milliseconds.
+			if len(rw.Milestones) > 0 {
+				domain.ProjectMilestoneTimestamps(rw.Milestones, activeSlices)
+			}
+
+			// Apply evalSpec metadata defaults & evaluator tag to parsed metrics.
+			if len(rw.Metrics) > 0 {
+				enriched := make(map[string]domain.MetricValue, len(rw.Metrics))
+				for k, mv := range rw.Metrics {
+					if mv.EvaluatorID == "" {
+						mv.EvaluatorID = "harbor_script"
+					}
+					if evalSpec != nil && len(evalSpec.Metrics) > 0 {
+						if ms, ok := evalSpec.Metrics[k]; ok {
+							mv = domain.ApplyMetricSpecDefaults(mv, &ms)
+						}
+					} else {
+						mv = domain.ApplyMetricSpecDefaults(mv, nil)
+					}
+					enriched[k] = mv
+				}
+				rw.Metrics = enriched
+			}
+
+			// Determine primary metric.
+			if strings.TrimSpace(rw.PrimaryMetric) == "" {
+				if evalSpec != nil && strings.TrimSpace(evalSpec.PrimaryMetric) != "" {
+					rw.PrimaryMetric = strings.TrimSpace(evalSpec.PrimaryMetric)
+				} else if len(rw.Metrics) > 0 {
+					keys := make([]string, 0, len(rw.Metrics))
+					for k := range rw.Metrics {
+						keys = append(keys, k)
+					}
+					sort.Strings(keys)
+					for _, k := range keys {
+						mv := rw.Metrics[k]
+						if !mv.IsGate && mv.Number != nil {
+							rw.PrimaryMetric = k
+							break
+						}
+					}
 				}
 			}
+
+			// Populate Breakdown for legacy compatibility from numeric metrics.
+			if len(rw.Metrics) > 0 {
+				if rw.Breakdown == nil {
+					rw.Breakdown = map[string]float64{}
+				}
+				for k, mv := range rw.Metrics {
+					if mv.Number != nil {
+						if _, exists := rw.Breakdown[k]; !exists {
+							rw.Breakdown[k] = *mv.Number
+						}
+					}
+				}
+				if len(rw.Breakdown) == 0 {
+					rw.Breakdown = nil
+				}
+			}
+
+			hasStructured := len(rw.Metrics) > 0 || len(rw.Milestones) > 0
+
+			if hasStatus && strings.TrimSpace(rw.Status) != "" {
+				rw.Status = strings.ToLower(strings.TrimSpace(rw.Status))
+				if !hasPassed {
+					rw.Passed = rw.Status == "pass"
+				}
+			} else if !hasPassed && hasStructured {
+				gateKeys := map[string]bool{}
+				for k, mv := range rw.Metrics {
+					if mv.IsGate {
+						gateKeys[k] = true
+					}
+				}
+				if evalSpec != nil {
+					for k, ms := range evalSpec.Metrics {
+						if ms.IsGate {
+							gateKeys[k] = true
+						}
+					}
+				}
+				hasGates := len(gateKeys) > 0
+				gateValid := true
+				for gk := range gateKeys {
+					mv, ok := rw.Metrics[gk]
+					if !ok || mv.Bool == nil || !*mv.Bool {
+						gateValid = false
+						break
+					}
+				}
+
+				switch {
+				case hasGates && !gateValid:
+					rw.Status = "fail"
+					rw.Passed = false
+				case evalSpec != nil && rw.PrimaryMetric != "" && evalSpec.Metrics[rw.PrimaryMetric].PassThreshold != nil && rw.Metrics[rw.PrimaryMetric].Number != nil:
+					ms := evalSpec.Metrics[rw.PrimaryMetric]
+					mv := rw.Metrics[rw.PrimaryMetric]
+					dir := mv.Direction
+					if dir == "" {
+						dir = ms.Direction
+					}
+					if strings.EqualFold(dir, "lower") {
+						rw.Passed = *mv.Number <= *ms.PassThreshold
+					} else {
+						rw.Passed = *mv.Number >= *ms.PassThreshold
+					}
+					if rw.Passed {
+						rw.Status = "pass"
+					} else {
+						rw.Status = "fail"
+					}
+				default:
+					hasNonGate := len(rw.Milestones) > 0
+					for _, mv := range rw.Metrics {
+						if !mv.IsGate {
+							hasNonGate = true
+							break
+						}
+					}
+					if !hasNonGate && hasGates && gateValid {
+						rw.Status = "pass"
+						rw.Passed = true
+					} else {
+						rw.Status = "evaluated"
+						rw.Passed = false
+					}
+				}
+			} else {
+				if !hasPassed {
+					rw.Passed = rw.Score >= 1.0
+				}
+				if rw.Status == "" {
+					if rw.Passed {
+						rw.Status = "pass"
+					} else {
+						rw.Status = "fail"
+					}
+				}
+			}
+
+			// Enforce derived compat mirror Passed == (Status == "pass") for canonical statuses.
+			switch rw.Status {
+			case "pass":
+				rw.Passed = true
+			case "fail", "evaluated", "pending_evaluation", "timeout":
+				rw.Passed = false
+			}
+
+			// Derive Score when not explicitly provided in reward.json.
+			if !hasScore && !hasReward {
+				if rw.PrimaryMetric != "" {
+					if mv, ok := rw.Metrics[rw.PrimaryMetric]; ok && mv.Number != nil {
+						rw.Score = *mv.Number
+					}
+				}
+				if rw.Score == 0 && len(rw.Milestones) > 0 {
+					valSum := 0.0
+					anyVal := false
+					achievedCnt := 0
+					for _, m := range rw.Milestones {
+						if m.Value != nil {
+							anyVal = true
+							if m.Achieved {
+								valSum += *m.Value
+							}
+						}
+						if m.Achieved {
+							achievedCnt++
+						}
+					}
+					if anyVal {
+						rw.Score = valSum
+					} else {
+						rw.Score = float64(achievedCnt) / float64(len(rw.Milestones))
+					}
+				} else if rw.Score == 0 && rw.Status == "pass" {
+					rw.Score = 1.0
+				}
+			}
+
 			if rw.VerifierOutput == "" {
 				rw.VerifierOutput = trimmedLogs
 			}
@@ -752,6 +950,27 @@ func ParseReward(verifierDir string, exitCode int, logs string) *domain.Reward {
 	if raw, err := os.ReadFile(txtPath); err == nil {
 		txt := strings.TrimSpace(string(raw))
 		if score, perr := strconv.ParseFloat(txt, 64); perr == nil {
+			if evalSpec != nil && isNonBinaryNumericSpec(evalSpec) {
+				pm := strings.TrimSpace(evalSpec.PrimaryMetric)
+				ms := evalSpec.Metrics[pm]
+				mv := domain.ApplyMetricSpecDefaults(domain.NumberMetric(score), &ms)
+				mv.EvaluatorID = "harbor_script"
+				return &domain.Reward{
+					Passed:         false,
+					Score:          score,
+					Status:         "evaluated",
+					PrimaryMetric:  pm,
+					Metrics:        map[string]domain.MetricValue{pm: mv},
+					Breakdown:      map[string]float64{pm: score},
+					VerifierOutput: trimmedLogs,
+					GradedAt:       now,
+					Extra: map[string]any{
+						"grader":    "harbor_isolated",
+						"source":    "reward.txt",
+						"exit_code": exitCode,
+					},
+				}
+			}
 			passed := score >= 1.0
 			status := "fail"
 			if passed {
@@ -795,6 +1014,22 @@ func ParseReward(verifierDir string, exitCode int, logs string) *domain.Reward {
 			"exit_code": exitCode,
 		},
 	}
+}
+
+func isNonBinaryNumericSpec(evalSpec *domain.EvaluationSpec) bool {
+	if evalSpec == nil || strings.TrimSpace(evalSpec.PrimaryMetric) == "" {
+		return false
+	}
+	for _, ms := range evalSpec.Metrics {
+		if ms.IsGate {
+			return false
+		}
+	}
+	ms, ok := evalSpec.Metrics[strings.TrimSpace(evalSpec.PrimaryMetric)]
+	if !ok {
+		return false
+	}
+	return ms.Kind == "number" && ms.PassThreshold == nil
 }
 
 func hashDir(root string) (string, error) {

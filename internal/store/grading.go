@@ -112,18 +112,18 @@ func (s *Store) CreateObservation(ctx context.Context, o *domain.Observation) er
 	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO observations (
-	id, trial_id, job_id, source, judge_id, passed, score, metrics_json, rationale, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	id, trial_id, job_id, source, judge_id, evaluator_id, input_scope, passed, score, metrics_json, milestones_json, rationale, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
-		o.ID, o.TrialID, o.JobID, o.Source, o.JudgeID, passed, score,
-		mustJSON(o.Metrics, "{}"), o.Rationale, o.CreatedAt.UTC().Format(time.RFC3339Nano),
+		o.ID, o.TrialID, o.JobID, o.Source, o.JudgeID, o.EvaluatorID, o.InputScope, passed, score,
+		mustJSON(o.Metrics, "{}"), mustJSON(o.Milestones, "[]"), o.Rationale, o.CreatedAt.UTC().Format(time.RFC3339Nano),
 	)
 	return err
 }
 
 func (s *Store) ListObservationsByTrial(ctx context.Context, trialID string) ([]domain.Observation, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, trial_id, job_id, source, judge_id, passed, score, metrics_json, rationale, created_at
+SELECT id, trial_id, job_id, source, judge_id, evaluator_id, input_scope, passed, score, metrics_json, milestones_json, rationale, created_at
 FROM observations WHERE trial_id = ? ORDER BY created_at ASC, id ASC
 `, trialID)
 	if err != nil {
@@ -135,7 +135,7 @@ FROM observations WHERE trial_id = ? ORDER BY created_at ASC, id ASC
 
 func (s *Store) ListObservationsByJob(ctx context.Context, jobID string) ([]domain.Observation, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, trial_id, job_id, source, judge_id, passed, score, metrics_json, rationale, created_at
+SELECT id, trial_id, job_id, source, judge_id, evaluator_id, input_scope, passed, score, metrics_json, milestones_json, rationale, created_at
 FROM observations WHERE job_id = ? ORDER BY trial_id ASC, created_at ASC, id ASC
 `, jobID)
 	if err != nil {
@@ -151,10 +151,10 @@ func scanObservations(rows *sql.Rows) ([]domain.Observation, error) {
 		var o domain.Observation
 		var passed sql.NullInt64
 		var score sql.NullFloat64
-		var metricsJSON, createdAt string
+		var metricsJSON, milestonesJSON, createdAt string
 		if err := rows.Scan(
-			&o.ID, &o.TrialID, &o.JobID, &o.Source, &o.JudgeID,
-			&passed, &score, &metricsJSON, &o.Rationale, &createdAt,
+			&o.ID, &o.TrialID, &o.JobID, &o.Source, &o.JudgeID, &o.EvaluatorID, &o.InputScope,
+			&passed, &score, &metricsJSON, &milestonesJSON, &o.Rationale, &createdAt,
 		); err != nil {
 			return nil, err
 		}
@@ -169,6 +169,10 @@ func scanObservations(rows *sql.Rows) ([]domain.Observation, error) {
 		_ = json.Unmarshal([]byte(metricsJSON), &o.Metrics)
 		if len(o.Metrics) == 0 {
 			o.Metrics = nil
+		}
+		_ = json.Unmarshal([]byte(milestonesJSON), &o.Milestones)
+		if len(o.Milestones) == 0 {
+			o.Milestones = nil
 		}
 		if t, err := time.Parse(time.RFC3339Nano, createdAt); err == nil {
 			o.CreatedAt = t
@@ -240,4 +244,27 @@ FROM comparisons WHERE job_id = ? ORDER BY created_at ASC, id ASC
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// CountComparisonsForTrial returns the total number of pairwise and ranking Arena comparisons
+// in jobID that include trialID.
+func (s *Store) CountComparisonsForTrial(ctx context.Context, jobID, trialID string) (int, error) {
+	comparisons, err := s.ListComparisonsByJob(ctx, jobID)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, c := range comparisons {
+		if c.Mode == "ranking" {
+			for _, id := range c.Ranking {
+				if id == trialID {
+					count++
+					break
+				}
+			}
+		} else if c.TrialAID == trialID || c.TrialBID == trialID {
+			count++
+		}
+	}
+	return count, nil
 }

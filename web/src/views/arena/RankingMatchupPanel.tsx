@@ -1,9 +1,8 @@
 import React from 'react';
 import { ArrowDown, ArrowUp } from 'lucide-react';
 import type { ArenaNextResponse, RevealedCandidate } from '../../types/prism';
-import { DeliverablePreview } from '../../components/DeliverablePreview';
 import { useI18n } from '../../i18n';
-import { ArenaTaskHeader, RevealedBanner } from './arenaShared';
+import { ArenaCandidateContentTabs, ArenaTaskHeader, RevealedBanner } from './arenaShared';
 
 export interface RankingMatchupPanelProps {
   loadingRound: boolean;
@@ -128,7 +127,7 @@ export const RankingMatchupPanel: React.FC<RankingMatchupPanelProps> = ({
               )}
             </div>
 
-            <DeliverablePreview deliverables={cand.deliverables} heightClass="h-[340px]" />
+            <ArenaCandidateContentTabs candidate={cand} heightClass="h-[340px]" />
           </div>
         ))}
       </div>

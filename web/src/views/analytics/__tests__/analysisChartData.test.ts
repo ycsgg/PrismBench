@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import type { Trial } from '../../../types/prism';
+import type { AblationReport, Trial } from '../../../types/prism';
+import { getTrialPrimaryMetricChip } from '../../../utils/trialFormat';
+import { extractPrimaryMetricAggValue } from '../AblationTable';
 import {
   buildChartDataset,
   buildPieDataset,
   computeBucketStats,
   computeNiceTicks,
+  discoverDynamicMetrics,
   formatCompactTokens,
   formatMetricValue,
   getAvailableChartAxes,
@@ -590,6 +593,198 @@ describe('analysisChartData', () => {
         'chromium-misc+crypto-libs+pwntools+reverse+sage+web-pentest'
       );
       expect(ds.categories[1].label).toBe('minimal');
+    });
+  });
+
+  describe('universal evaluation model: dynamic metrics, backend report, negative pie values & primary chips', () => {
+    const optTrials: Trial[] = [
+      makeTrial({
+        id: 'opt-1',
+        axes: { model: 'model-a', benchmark: 'matmul' },
+        reward: {
+          passed: false,
+          score: 76.7,
+          status: 'evaluated',
+          primary_metric: 'speedup',
+          metrics: {
+            correct: { kind: 'bool', bool: true, is_gate: true },
+            speedup: { kind: 'number', number: 76.7, unit: 'x', direction: 'higher', baseline: 1 },
+            delta_score: { kind: 'number', number: -2.5, unit: 'pts', direction: 'higher' },
+          },
+        },
+      }),
+      makeTrial({
+        id: 'opt-2',
+        axes: { model: 'model-b', benchmark: 'matmul' },
+        reward: {
+          passed: false,
+          score: 12.4,
+          status: 'evaluated',
+          primary_metric: 'speedup',
+          metrics: {
+            correct: { kind: 'bool', bool: true, is_gate: true },
+            speedup: { kind: 'number', number: 12.4, unit: 'x', direction: 'higher', baseline: 1 },
+            delta_score: { kind: 'number', number: 5.0, unit: 'pts', direction: 'higher' },
+          },
+          milestones: [
+            { id: 'm1', label: 'Flag 1', achieved: true, value: 200, max_value: 200, achieved_at_ms: 15000 },
+            { id: 'm2', label: 'Flag 2', achieved: true, value: 400, max_value: 400, achieved_at_ms: 45000 },
+            { id: 'm3', label: 'Flag 3', achieved: false, value: 0, max_value: 400 },
+          ],
+        },
+      }),
+    ];
+
+    const backendReport: AblationReport = {
+      job_id: 'job_opt',
+      job_name: 'Optimization Run',
+      status: 'completed',
+      groups: [
+        {
+          group_key: 'model=model-a',
+          axes: { model: 'model-a' },
+          total_trials: 1,
+          completed_trials: 1,
+          passed_trials: 0,
+          evaluated_trials: 1,
+          binary_trials: 0,
+          pass_rate: 0,
+          avg_score: 76.7,
+          avg_cost_native: 0.2,
+          total_cost_native: 0.2,
+          avg_input_tokens: 1000,
+          avg_output_tokens: 500,
+          avg_turns: 8,
+          avg_duration_ms: 30000,
+          avg_tool_calls: 4,
+          avg_net_requests: 0,
+          elo: 1540,
+          win_rate: 0.75,
+          arena_matches: 4,
+          metric_aggs: {
+            speedup: {
+              name: 'speedup',
+              kind: 'number',
+              n: 1,
+              valid_n: 1,
+              unit: 'x',
+              direction: 'higher',
+              mean: 76.7,
+              geomean: 76.7,
+              gate_pass_rate: 1,
+            },
+          },
+        },
+        {
+          group_key: 'model=model-b',
+          axes: { model: 'model-b' },
+          total_trials: 1,
+          completed_trials: 1,
+          passed_trials: 0,
+          evaluated_trials: 1,
+          binary_trials: 0,
+          pass_rate: 0,
+          avg_score: 12.4,
+          avg_cost_native: 0.2,
+          total_cost_native: 0.2,
+          avg_input_tokens: 1000,
+          avg_output_tokens: 500,
+          avg_turns: 8,
+          avg_duration_ms: 30000,
+          avg_tool_calls: 4,
+          avg_net_requests: 0,
+          elo: 1460,
+          win_rate: 0.25,
+          arena_matches: 4,
+          metric_aggs: {
+            speedup: {
+              name: 'speedup',
+              kind: 'number',
+              n: 1,
+              valid_n: 1,
+              unit: 'x',
+              direction: 'higher',
+              mean: 12.4,
+              geomean: 12.4,
+              gate_pass_rate: 1,
+            },
+          },
+        },
+      ],
+      overall: {
+        total_trials: 2,
+        completed_trials: 2,
+        passed_trials: 0,
+        evaluated_trials: 2,
+        binary_trials: 0,
+        pass_rate: 0,
+        total_cost_native: 0.4,
+        total_tokens: 3000,
+        avg_turns: 8,
+      },
+    };
+
+    it('defaults non-binary evaluated jobs to primary dynamic metric instead of pass_rate', () => {
+      const dyn = discoverDynamicMetrics(optTrials, backendReport);
+      expect(dyn[0].id).toBe('metric:speedup');
+      expect(dyn[0].unit).toBe('x');
+
+      const cfg = pickDefaultChartConfig(optTrials, 'bar', backendReport);
+      expect(cfg.metric).toBe('metric:speedup');
+    });
+
+    it('consumes backend AblationReport metric_aggs and arena_elo without client drift', () => {
+      const speedDs = buildChartDataset({
+        trials: optTrials,
+        xAxis: 'model',
+        seriesAxis: 'none',
+        metric: 'metric:speedup',
+        ablationReport: backendReport,
+      });
+      expect(speedDs.metricUnit).toBe('x');
+      expect(speedDs.series[0].points.map((p) => p.value)).toEqual([76.7, 12.4]);
+      expect(formatMetricValue('metric:speedup', 76.7, 'USD', { unit: 'x', compact: true })).toBe(
+        '76.7x'
+      );
+
+      const eloDs = buildChartDataset({
+        trials: optTrials,
+        xAxis: 'model',
+        seriesAxis: 'none',
+        metric: 'arena_elo',
+        ablationReport: backendReport,
+      });
+      expect(eloDs.series[0].points.map((p) => p.value)).toEqual([1540, 1460]);
+    });
+
+    it('preserves negative signed values in buildPieDataset instead of clamping to 0', () => {
+      const pie = buildPieDataset({
+        trials: optTrials,
+        categoryAxis: 'model',
+        metric: 'metric:delta_score',
+      });
+      expect(pie.hasNegativeValues).toBe(true);
+      expect(pie.slices.map((s) => s.value)).toEqual([-2.5, 5]);
+      // Shares use absolute magnitude so slice angles sum to 1 without silently dropping negatives
+      expect(pie.slices[0].share).toBeCloseTo(2.5 / 7.5, 6);
+      expect(pie.slices[1].share).toBeCloseTo(5.0 / 7.5, 6);
+    });
+
+    it('refuses to average incompatible_units in AblationTable metric extraction', () => {
+      const res = extractPrimaryMetricAggValue({
+        name: 'score',
+        kind: 'number',
+        n: 4,
+        valid_n: 4,
+        mean: 42,
+        incompatible_units: true,
+      });
+      expect(res.value).toBeNull();
+    });
+
+    it('formats primary metric chips for speedup and milestones cleanly', () => {
+      expect(getTrialPrimaryMetricChip(optTrials[0])?.text).toBe('76.7x');
+      expect(getTrialPrimaryMetricChip(optTrials[1])?.text).toBe('2/3 · 12.4x');
     });
   });
 });

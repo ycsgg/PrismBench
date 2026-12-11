@@ -61,6 +61,7 @@ export interface JobHeaderBarProps {
 
 const LEGEND_ORDER: DisplayTrialStatus[] = [
   'passed',
+  'evaluated',
   'pending_evaluation',
   'running',
   'paused',
@@ -73,6 +74,7 @@ const LEGEND_ORDER: DisplayTrialStatus[] = [
 
 const BAR_ORDER: DisplayTrialStatus[] = [
   'passed',
+  'evaluated',
   'pending_evaluation',
   'running',
   'paused',

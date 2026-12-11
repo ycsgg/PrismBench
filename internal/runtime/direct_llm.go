@@ -177,13 +177,15 @@ func (s *trialSession) runDirectLLM(ctx context.Context) (*execution.TrialRunRes
 	_ = tailer.FlushFinal()
 
 	allEvents := readAllTraceEventsFromLogs(s.logsDir, s.trial.ID)
-	durationMS := time.Since(s.startTime).Milliseconds()
+	endUTC := time.Now().UTC()
+	durationMS := endUTC.Sub(s.startTime).Milliseconds()
 	if durationMS <= 0 {
 		durationMS = 1
 	}
 
 	res := &execution.TrialRunResult{
-		DurationMS: durationMS,
+		DurationMS:   durationMS,
+		ActiveSlices: []domain.TimeInterval{{Start: s.startTime.UTC(), End: &endUTC}},
 	}
 	applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents))
 
@@ -245,6 +247,13 @@ func (s *trialSession) runDirectLLM(ctx context.Context) (*execution.TrialRunRes
 	// 8. Grading: objective benchmarks run isolated Docker grader (--network none);
 	// subjective benchmarks complete immediately with zero Docker containers.
 	if s.taskHandle != nil && s.taskHandle.HasTestsScript {
+		var evalSpec *domain.EvaluationSpec
+		if s.taskHandle.Task != nil {
+			evalSpec = s.taskHandle.Task.EvaluationSpec()
+		}
+		if evalSpec == nil {
+			evalSpec = domain.BenchmarkEvaluationSpec(s.benchAsset)
+		}
 		gradeOpts := benchdock.GradeOptions{
 			JobID:        s.job.ID,
 			TrialID:      s.trial.ID,
@@ -253,6 +262,8 @@ func (s *trialSession) runDirectLLM(ctx context.Context) (*execution.TrialRunRes
 			VerifierDir:  s.verifierDir,
 			Labels:       s.labels,
 			Resources:    s.effectiveResources,
+			EvalSpec:     evalSpec,
+			ActiveSlices: res.ActiveSlices,
 		}
 		reward, gradeErr := s.runner.benchdock.Grade(ctx, s.taskHandle, gradeOpts)
 		if gradeErr != nil {

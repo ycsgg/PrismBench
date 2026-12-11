@@ -108,6 +108,7 @@ func newOpsTestServer(t *testing.T, workspaceDir string, runner execution.TrialR
 	})
 	cleanup := func() {
 		sched.Wait()
+		srv.Close()
 		_ = st.Close()
 	}
 	return srv, sched, st, art, cleanup

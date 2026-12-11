@@ -1,34 +1,109 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Bot, ChevronDown, ChevronUp, Play } from 'lucide-react';
-import type { AssetEnvelope, JudgeRun } from '../../types/prism';
-import { listJudgeRuns, startPairwiseJudge, startRubricJudge } from '../../utils/apiClient';
+import type { AssetEnvelope, EvaluatorSpec, JudgeRun, Trial } from '../../types/prism';
+import {
+  getBenchmarkEvaluationSpec,
+  listJudgeRuns,
+  startPairwiseJudge,
+  startRubricJudge,
+} from '../../utils/apiClient';
 import { NumericInput } from '../../components/NumericInput';
 import { useI18n } from '../../i18n';
 
 export interface JudgeSidebarPanelProps {
   jobId: string;
   taskFilter: string;
+  trials?: Trial[];
   modelAssets: AssetEnvelope[];
+  benchmarkAssets?: AssetEnvelope[];
   onJudgeRunCompleted: () => void;
+}
+
+interface DiscoveredEvaluatorOption {
+  key: string;
+  taskId: string;
+  spec: EvaluatorSpec;
 }
 
 export const JudgeSidebarPanel: React.FC<JudgeSidebarPanelProps> = ({
   jobId,
   taskFilter,
+  trials = [],
   modelAssets,
+  benchmarkAssets = [],
   onJudgeRunCompleted,
 }) => {
   const { t } = useI18n();
   const [judgeOpen, setJudgeOpen] = useState(false);
   const [judgeModelId, setJudgeModelId] = useState<string>('');
   const [judgeMode, setJudgeMode] = useState<'rubric' | 'pairwise'>('pairwise');
+  const [selectedEvaluatorKey, setSelectedEvaluatorKey] = useState<string>('');
   const [judgeRubric, setJudgeRubric] = useState('');
+  const [skipExisting, setSkipExisting] = useState<boolean>(true);
   const [judgeMaxPairs, setJudgeMaxPairs] = useState<number>(10);
   const [judgePositionSwap, setJudgePositionSwap] = useState<boolean>(true);
   const [startingJudge, setStartingJudge] = useState(false);
   const [judgeError, setJudgeError] = useState<string | null>(null);
   const [judgeRuns, setJudgeRuns] = useState<JudgeRun[]>([]);
   const prevRunningJudgeCountRef = useRef<number>(0);
+
+  const discoveredEvaluators = useMemo<DiscoveredEvaluatorOption[]>(() => {
+    const taskIds = new Set<string>();
+    if (taskFilter) {
+      taskIds.add(taskFilter);
+    } else {
+      for (const tr of trials) {
+        if (tr.axes?.benchmark) taskIds.add(tr.axes.benchmark);
+      }
+    }
+    const out: DiscoveredEvaluatorOption[] = [];
+    const seen = new Set<string>();
+    for (const tid of taskIds) {
+      const asset = benchmarkAssets.find((a) => a.id === tid);
+      const evalSpec = getBenchmarkEvaluationSpec(asset);
+      if (!evalSpec?.evaluators) continue;
+      for (const ev of evalSpec.evaluators) {
+        if (ev.type !== 'llm_judge' && !ev.rubric && (!ev.dimensions || ev.dimensions.length === 0)) {
+          continue;
+        }
+        const key = `${ev.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ key, taskId: tid, spec: ev });
+      }
+    }
+    return out;
+  }, [trials, taskFilter, benchmarkAssets]);
+
+  const activeEvaluator = useMemo(
+    () => discoveredEvaluators.find((e) => e.key === selectedEvaluatorKey)?.spec ?? null,
+    [discoveredEvaluators, selectedEvaluatorKey]
+  );
+
+  // Reset evaluator selection when job or task filter changes
+  useEffect(() => {
+    if (
+      selectedEvaluatorKey &&
+      !discoveredEvaluators.some((e) => e.key === selectedEvaluatorKey)
+    ) {
+      setSelectedEvaluatorKey('');
+    }
+  }, [discoveredEvaluators, selectedEvaluatorKey]);
+
+  const handleSelectEvaluator = (nextKey: string) => {
+    setSelectedEvaluatorKey(nextKey);
+    const chosen = discoveredEvaluators.find((e) => e.key === nextKey)?.spec;
+    if (!chosen) return;
+    if (chosen.rubric) {
+      setJudgeRubric(chosen.rubric);
+    }
+    if (chosen.model_asset_id && modelAssets.some((m) => m.id === chosen.model_asset_id)) {
+      setJudgeModelId(chosen.model_asset_id);
+    }
+    if (chosen.type === 'llm_judge') {
+      setJudgeMode('rubric');
+    }
+  };
 
   const effectiveJudgeModelId =
     judgeModelId && modelAssets.some((m) => m.id === judgeModelId)
@@ -77,8 +152,17 @@ export const JudgeSidebarPanel: React.FC<JudgeSidebarPanelProps> = ({
           ? await startRubricJudge(jobId, {
               judge_model_id: effectiveJudgeModelId,
               task_id: taskFilter || undefined,
+              evaluator_id: activeEvaluator?.id || undefined,
+              inputs:
+                activeEvaluator?.inputs && activeEvaluator.inputs.length > 0
+                  ? activeEvaluator.inputs
+                  : undefined,
+              dimensions:
+                activeEvaluator?.dimensions && activeEvaluator.dimensions.length > 0
+                  ? activeEvaluator.dimensions
+                  : undefined,
               rubric: judgeRubric.trim() || undefined,
-              skip_existing: false,
+              skip_existing: skipExisting,
             })
           : await startPairwiseJudge(jobId, {
               judge_model_id: effectiveJudgeModelId,
@@ -194,6 +278,50 @@ export const JudgeSidebarPanel: React.FC<JudgeSidebarPanelProps> = ({
                   </button>
                 </div>
 
+                {judgeMode === 'rubric' && discoveredEvaluators.length > 0 && (
+                  <label className="flex items-center gap-1.5">
+                    <span className="font-semibold text-[var(--pb-text-muted)]">
+                      {t.arena.judgeEvaluatorLabel}:
+                    </span>
+                    <select
+                      value={selectedEvaluatorKey}
+                      onChange={(e) => handleSelectEvaluator(e.target.value)}
+                      className="px-2.5 py-1.5 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px] cursor-pointer"
+                    >
+                      <option value="">{t.arena.judgeEvaluatorCustom}</option>
+                      {discoveredEvaluators.map((opt) => {
+                        const inputsTag =
+                          opt.spec.inputs && opt.spec.inputs.length > 0
+                            ? ` [${opt.spec.inputs.join('+')}]`
+                            : '';
+                        const dimTag =
+                          opt.spec.dimensions && opt.spec.dimensions.length > 0
+                            ? ` · ${opt.spec.dimensions.length} dims`
+                            : '';
+                        return (
+                          <option key={opt.key} value={opt.key}>
+                            {opt.spec.id}
+                            {inputsTag}
+                            {dimTag}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
+                )}
+
+                {judgeMode === 'rubric' && (
+                  <label className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--pb-text-secondary)] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={skipExisting}
+                      onChange={(e) => setSkipExisting(e.target.checked)}
+                      className="rounded border-indigo-400 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <span>{t.arena.judgeSkipExisting}</span>
+                  </label>
+                )}
+
                 {judgeMode === 'pairwise' && (
                   <>
                     <label className="flex items-center gap-1.5">
@@ -221,6 +349,24 @@ export const JudgeSidebarPanel: React.FC<JudgeSidebarPanelProps> = ({
                   </>
                 )}
               </div>
+
+              {judgeMode === 'rubric' && activeEvaluator && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] px-3 py-1.5 rounded-lg bg-indigo-50/50 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 text-indigo-800 dark:text-indigo-200 font-mono">
+                  <span className="font-semibold">{activeEvaluator.id}</span>
+                  {activeEvaluator.inputs && activeEvaluator.inputs.length > 0 && (
+                    <span>· inputs: {activeEvaluator.inputs.join(', ')}</span>
+                  )}
+                  {activeEvaluator.dimensions && activeEvaluator.dimensions.length > 0 && (
+                    <span>
+                      · dims:{' '}
+                      {activeEvaluator.dimensions
+                        .map((d) => d.name || d.label)
+                        .filter(Boolean)
+                        .join(', ')}
+                    </span>
+                  )}
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center gap-2.5">
                 <input

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type {
+  AssetEnvelope,
   DisplayTrialStatus,
   Job,
   ModelLeaseStatus,
@@ -7,6 +8,7 @@ import type {
   Trial,
 } from '../types/prism';
 import {
+  getBenchmarkEvaluationSpec,
   getModelLeaseStatus,
   getTrialDisplayStatus,
   type OpenPrismTrajPayload,
@@ -37,6 +39,7 @@ interface MonitorViewProps {
   onRetryFailed: (jobId: string) => Promise<void>;
   onDeleteJob: (jobId: string, force?: boolean) => Promise<void>;
   liveTraceEvents: TraceEvent[];
+  benchmarkAssets?: AssetEnvelope[];
   onInspectTrial: (jobId: string, trialId: string) => void;
   onOpenInPrismTraj?: (jobId: string, opts?: OpenPrismTrajPayload) => void;
   openingPrismTraj?: boolean;
@@ -60,6 +63,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   onRetryFailed,
   onDeleteJob,
   liveTraceEvents,
+  benchmarkAssets = [],
   onInspectTrial,
   onOpenInPrismTraj,
   openingPrismTraj,
@@ -152,7 +156,17 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     );
   }, [trials, traceTrialId]);
 
-  const drawerDetail = useMonitorTrialDetail(subTab === 'trials' ? drawerTrial : null);
+  const drawerEvalSpec = useMemo(() => {
+    const benchId = drawerTrial?.axes?.benchmark;
+    if (!benchId) return null;
+    const asset = benchmarkAssets.find((a) => a.id === benchId);
+    return getBenchmarkEvaluationSpec(asset);
+  }, [drawerTrial?.axes?.benchmark, benchmarkAssets]);
+
+  const drawerDetail = useMonitorTrialDetail(subTab === 'trials' ? drawerTrial : null, {
+    evaluationSpec: drawerEvalSpec,
+    onObservationCreated: onRefreshJob,
+  });
 
   useEffect(() => {
     if (!anyJobRunning) return;
@@ -164,6 +178,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   const counts = useMemo(() => {
     const map: Record<DisplayTrialStatus, number> = {
       passed: 0,
+      evaluated: 0,
       pending_evaluation: 0,
       running: 0,
       paused: 0,
@@ -399,14 +414,20 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
                   deliverables={drawerDetail.deliverables}
                   observations={drawerDetail.observations}
                   loading={drawerDetail.loading}
-                  humanScore={drawerDetail.humanScore}
-                  humanPassed={drawerDetail.humanPassed}
+                  humanScoreText={drawerDetail.humanScoreText}
+                  humanVerdict={drawerDetail.humanVerdict}
                   humanRationale={drawerDetail.humanRationale}
+                  selectedEvaluatorId={drawerDetail.selectedEvaluatorId}
+                  availableHumanEvaluators={drawerDetail.availableHumanEvaluators}
+                  activeDimensions={drawerDetail.activeDimensions}
+                  dimensionValues={drawerDetail.dimensionValues}
                   submittingObs={drawerDetail.submittingObs}
                   obsError={drawerDetail.obsError}
-                  onChangeScore={drawerDetail.setHumanScore}
-                  onChangePassed={drawerDetail.setHumanPassed}
+                  onChangeScoreText={drawerDetail.setHumanScoreText}
+                  onChangeVerdict={drawerDetail.setHumanVerdict}
                   onChangeRationale={drawerDetail.setHumanRationale}
+                  onChangeEvaluatorId={drawerDetail.setSelectedEvaluatorId}
+                  onChangeDimensionValue={drawerDetail.setDimensionValue}
                   onSubmit={drawerDetail.handleSubmitObservation}
                   onJumpAnalytics={() => {
                     const tid = drawerTrial.id;
@@ -430,9 +451,11 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
           jobCurrency={jobCurrency}
           nowMs={nowMs}
           liveTraceEvents={liveTraceEvents}
+          benchmarkAssets={benchmarkAssets}
           openingPrismTraj={openingPrismTraj}
           onSelectTraceTrial={setTraceTrialId}
           onInspectTrial={onInspectTrial}
+          onRefreshJob={onRefreshJob}
           onOpenInPrismTraj={onOpenInPrismTraj}
         />
       )}

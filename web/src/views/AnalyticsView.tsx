@@ -15,10 +15,12 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { ArenaLeaderboardRow, Job, Trial } from '../types/prism';
+import type { AblationReport, ArenaLeaderboardRow, Job, Trial } from '../types/prism';
 import {
   downloadAggregatedAnalytics,
+  fetchAggregatedAnalytics,
   getArenaLeaderboard,
+  getJobAblation,
   type OpenPrismTrajPayload,
 } from '../utils/apiClient';
 import {
@@ -28,6 +30,7 @@ import {
 import { orderedAxisKeys } from '../utils/trialFormat';
 import { useI18n } from '../i18n';
 import { AblationTable } from './analytics/AblationTable';
+import { MilestoneProgressPanel } from './analytics/MilestoneProgressPanel';
 import { TaskOutcomeMatrix } from './analytics/TaskOutcomeMatrix';
 import { AnalyticsTraceTab } from './analytics/AnalyticsTraceTab';
 import { AnalyticsDiffTab } from './analytics/AnalyticsDiffTab';
@@ -106,6 +109,8 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   const [benchmarkAlign, setBenchmarkAlign] = useState<BenchmarkAlignMode>('union');
   const [activeRowAxes, setActiveRowAxes] = useState<string[]>([]);
   const [arenaEntries, setArenaEntries] = useState<ArenaLeaderboardRow[]>([]);
+  const [ablationReport, setAblationReport] = useState<AblationReport | null>(null);
+  const [loadingReport, setLoadingReport] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [exportingAggregate, setExportingAggregate] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -194,6 +199,61 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     document.addEventListener('mousedown', handleOutside);
     return () => document.removeEventListener('mousedown', handleOutside);
   }, [exportMenuOpen]);
+
+  // Single Source of Truth: fetch backend AblationReport for single-job or multi-job aggregate
+  const reportGroupByKey = useMemo(() => {
+    const cleaned = activeRowAxes.filter((ax) => ax && ax !== 'group_key');
+    return cleaned.join(',');
+  }, [activeRowAxes]);
+
+  const trialsSyncKey = useMemo(() => {
+    let completed = 0;
+    let graded = 0;
+    for (const tr of mergedTrials) {
+      if (tr.status === 'completed' || tr.status === 'failed') completed += 1;
+      if (tr.reward) graded += 1;
+    }
+    return `${mergedTrials.length}:${completed}:${graded}`;
+  }, [mergedTrials]);
+
+  useEffect(() => {
+    if (effectiveSelectedJobIds.length === 0) {
+      setAblationReport(null);
+      return;
+    }
+    const controller = new AbortController();
+    let cancelled = false;
+    setLoadingReport(true);
+
+    const groupByList = reportGroupByKey ? reportGroupByKey.split(',') : undefined;
+    const req =
+      effectiveSelectedJobIds.length === 1
+        ? getJobAblation(effectiveSelectedJobIds[0], groupByList, controller.signal)
+        : fetchAggregatedAnalytics(
+            {
+              job_ids: effectiveSelectedJobIds,
+              benchmark_align: benchmarkAlign,
+              ...(groupByList ? { group_by: groupByList } : {}),
+            },
+            controller.signal
+          ).then((res) => res.report);
+
+    req
+      .then((rep) => {
+        if (!cancelled) setAblationReport(rep);
+      })
+      .catch(() => {
+        if (!cancelled) setAblationReport(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingReport(false);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [datasetKey, reportGroupByKey, benchmarkAlign, trialsSyncKey]);
 
   // Keep single-job Arena leaderboard; skip in multi-job mode
   useEffect(() => {
@@ -543,7 +603,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         )}
       </div>
 
-      {/* TAB 1: PIVOT MATRIX & TASK OUTCOME MATRIX */}
+      {/* TAB 1: PIVOT MATRIX, MILESTONES & TASK OUTCOME MATRIX */}
       {subTab === 'matrix' && (
         <div className="space-y-5">
           <AblationTable
@@ -554,13 +614,17 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             availableAxes={availableAxes}
             defaultRowAxis={defaultRowAxis}
             arenaEntries={arenaEntries}
+            ablationReport={ablationReport}
+            loadingReport={loadingReport}
             onChangeRowAxes={setActiveRowAxes}
           />
+          <MilestoneProgressPanel report={ablationReport} trials={mergedTrials} />
           <TaskOutcomeMatrix
             job={job}
             trials={mergedTrials}
             varyingAxes={varyingAxes}
             availableAxes={availableAxes}
+            ablationReport={ablationReport}
             datasetKey={datasetKey}
             onInspectTrialTrace={(trialId) => {
               onSelectTrialId(trialId);

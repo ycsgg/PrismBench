@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -221,6 +222,135 @@ func isComposeRelPath(rel string) bool {
 	}
 }
 
+// EvaluationSpec parses the optional `[evaluation]` section of prism.toml into
+// a structured *EvaluationSpec, returning nil if absent or empty.
+func (t *HarborTask) EvaluationSpec() *EvaluationSpec {
+	if t == nil || t.PrismConfig == nil {
+		return nil
+	}
+	return ParseEvaluationSpec(t.PrismConfig["evaluation"])
+}
+
+// BenchmarkEvaluationSpec extracts the *EvaluationSpec from a stored benchmark Asset
+// (checking `spec["evaluation"]` first and falling back to `spec["prism_toml"]["evaluation"]`).
+func BenchmarkEvaluationSpec(bench *Asset) *EvaluationSpec {
+	if bench == nil || bench.Spec == nil {
+		return nil
+	}
+	if es := ParseEvaluationSpec(bench.Spec["evaluation"]); es != nil {
+		return es
+	}
+	if prismTOML, ok := bench.Spec["prism_toml"].(map[string]any); ok && prismTOML != nil {
+		return ParseEvaluationSpec(prismTOML["evaluation"])
+	}
+	return nil
+}
+
+// ParseEvaluationSpec converts an untyped TOML/JSON evaluation map (or *EvaluationSpec)
+// into a normalized *EvaluationSpec, returning nil when raw is nil or empty.
+func ParseEvaluationSpec(raw any) *EvaluationSpec {
+	if raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case *EvaluationSpec:
+		if v == nil {
+			return nil
+		}
+		cp := *v
+		normalizeEvaluationSpec(&cp)
+		if isEvaluationSpecEmpty(&cp) {
+			return nil
+		}
+		return &cp
+	case EvaluationSpec:
+		cp := v
+		normalizeEvaluationSpec(&cp)
+		if isEvaluationSpecEmpty(&cp) {
+			return nil
+		}
+		return &cp
+	}
+
+	rawBytes, err := json.Marshal(raw)
+	if err != nil || len(rawBytes) == 0 || string(rawBytes) == "null" {
+		return nil
+	}
+	var spec EvaluationSpec
+	if err := json.Unmarshal(rawBytes, &spec); err != nil {
+		return nil
+	}
+	normalizeEvaluationSpec(&spec)
+	if isEvaluationSpecEmpty(&spec) {
+		return nil
+	}
+	return &spec
+}
+
+func normalizeEvaluationSpec(spec *EvaluationSpec) {
+	if spec == nil {
+		return
+	}
+	spec.PrimaryMetric = strings.TrimSpace(spec.PrimaryMetric)
+	spec.PrimaryEvaluator = strings.TrimSpace(spec.PrimaryEvaluator)
+	if len(spec.Aggregations) > 0 {
+		out := make([]string, 0, len(spec.Aggregations))
+		for _, a := range spec.Aggregations {
+			if s := strings.ToLower(strings.TrimSpace(a)); s != "" {
+				out = append(out, s)
+			}
+		}
+		spec.Aggregations = out
+	}
+	if len(spec.Metrics) > 0 {
+		clean := make(map[string]EvalMetricSpec, len(spec.Metrics))
+		for k, m := range spec.Metrics {
+			key := strings.TrimSpace(k)
+			if key == "" {
+				continue
+			}
+			m.Kind = strings.ToLower(strings.TrimSpace(m.Kind))
+			m.Label = strings.TrimSpace(m.Label)
+			m.Unit = strings.TrimSpace(m.Unit)
+			m.Direction = strings.ToLower(strings.TrimSpace(m.Direction))
+			m.Aggregation = strings.ToLower(strings.TrimSpace(m.Aggregation))
+			clean[key] = m
+		}
+		spec.Metrics = clean
+	}
+	for i := range spec.Evaluators {
+		ev := &spec.Evaluators[i]
+		ev.ID = strings.TrimSpace(ev.ID)
+		ev.Type = strings.ToLower(strings.TrimSpace(ev.Type))
+		ev.Trigger = strings.ToLower(strings.TrimSpace(ev.Trigger))
+		ev.ModelAssetID = strings.TrimSpace(ev.ModelAssetID)
+		ev.Rubric = strings.TrimSpace(ev.Rubric)
+		for j := range ev.Inputs {
+			ev.Inputs[j] = strings.ToLower(strings.TrimSpace(ev.Inputs[j]))
+		}
+		for j := range ev.Dimensions {
+			d := &ev.Dimensions[j]
+			d.Name = strings.TrimSpace(d.Name)
+			d.Kind = strings.ToLower(strings.TrimSpace(d.Kind))
+			d.Label = strings.TrimSpace(d.Label)
+			d.Unit = strings.TrimSpace(d.Unit)
+			d.Direction = strings.ToLower(strings.TrimSpace(d.Direction))
+			d.Aggregation = strings.ToLower(strings.TrimSpace(d.Aggregation))
+		}
+	}
+}
+
+func isEvaluationSpecEmpty(spec *EvaluationSpec) bool {
+	if spec == nil {
+		return true
+	}
+	return spec.PrimaryMetric == "" &&
+		spec.PrimaryEvaluator == "" &&
+		len(spec.Aggregations) == 0 &&
+		len(spec.Metrics) == 0 &&
+		len(spec.Evaluators) == 0
+}
+
 // ToAsset converts a HarborTask into a generic PrismBench Asset of kind "benchmark".
 func (t *HarborTask) ToAsset(relSourcePath string) *Asset {
 	spec := map[string]any{
@@ -236,6 +366,9 @@ func (t *HarborTask) ToAsset(relSourcePath string) *Asset {
 	}
 	if len(t.PrismConfig) > 0 {
 		spec["prism_toml"] = t.PrismConfig
+	}
+	if evalSpec := t.EvaluationSpec(); evalSpec != nil {
+		spec["evaluation"] = evalSpec
 	}
 	src := relSourcePath
 	if src == "" {

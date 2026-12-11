@@ -10,7 +10,10 @@ import {
   formatNativeCost,
   getHarnessBuiltInPresets,
   getHarnessParamSpecs,
+  getJobAblation,
   getTrialDisplayStatus,
+  getTrialTrajectoryDigest,
+  createTrialObservation,
   normalizePresetParams,
   openJobInPrismTraj,
   pauseTrial,
@@ -232,6 +235,88 @@ describe('compileExperimentRemote & query encoding', () => {
         reward: { passed: false, score: 0, status: 'pending_evaluation' },
       })
     ).toBe('pending_evaluation');
+    expect(
+      getTrialDisplayStatus({
+        ...base,
+        status: 'completed',
+        reward: {
+          passed: false,
+          score: 76.7,
+          status: 'evaluated',
+          primary_metric: 'speedup',
+          metrics: { speedup: { kind: 'number', number: 76.7, unit: 'x', direction: 'higher' } },
+        },
+      })
+    ).toBe('evaluated');
+  });
+
+  it('fetches job ablation report, trajectory digest, and posts unclamped observations', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        mockJsonResponse(200, {
+          job_id: 'job_1',
+          job_name: 'Opt Bench',
+          status: 'completed',
+          groups: [],
+          overall: {
+            total_trials: 2,
+            completed_trials: 2,
+            passed_trials: 0,
+            evaluated_trials: 2,
+            binary_trials: 0,
+            pass_rate: 0,
+            total_cost_native: 0,
+            total_tokens: 0,
+            avg_turns: 0,
+          },
+        })
+      )
+      .mockResolvedValueOnce(
+        mockJsonResponse(200, {
+          trial_id: 'tr_1',
+          source: 'local',
+          digest: 'Turn 1: ran pytest',
+        })
+      )
+      .mockResolvedValueOnce(
+        mockJsonResponse(201, {
+          id: 'obs_1',
+          trial_id: 'tr_1',
+          source: 'human',
+          evaluator_id: 'style-reviewer',
+          score: null,
+          passed: null,
+          metrics: { overall_craft: { kind: 'number', number: 8.5, unit: 'pts' } },
+        })
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const report = await getJobAblation('job_1', ['harness', 'model']);
+    expect(report.overall.evaluated_trials).toBe(2);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      '/api/v1/jobs/job_1/ablation?group_by=harness%2Cmodel',
+      undefined
+    );
+
+    const digest = await getTrialTrajectoryDigest('tr_1');
+    expect(digest.digest).toBe('Turn 1: ran pytest');
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      '/api/v1/trials/tr_1/trajectory-digest',
+      undefined
+    );
+
+    const obs = await createTrialObservation('tr_1', {
+      source: 'human',
+      evaluator_id: 'style-reviewer',
+      score: null,
+      passed: null,
+      metrics: { overall_craft: { kind: 'number', number: 8.5, unit: 'pts' } },
+    });
+    expect(obs.score).toBeNull();
+    expect(obs.metrics?.overall_craft?.number).toBe(8.5);
   });
 });
 

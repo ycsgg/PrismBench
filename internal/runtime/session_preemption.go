@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prismbench/prismbench/internal/domain"
 	"github.com/prismbench/prismbench/internal/execution"
 )
 
@@ -22,6 +23,7 @@ type sessionWaitResult struct {
 	preemptedColdSwap bool
 	hotFreezeErr      error
 	activeDuration    time.Duration
+	activeSlices      []domain.TimeInterval
 }
 
 func (s *trialSession) startContainerWait(ctx context.Context, rem time.Duration) (context.CancelFunc, <-chan containerWaitOutcome) {
@@ -46,11 +48,28 @@ func (s *trialSession) startContainerWait(ctx context.Context, rem time.Duration
 func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult {
 	wallRemaining := s.wallTimeout
 	var activeDuration time.Duration
+	var activeSlices []domain.TimeInterval
 	waitStart := time.Now()
 	var segmentStart time.Time
+	var sliceStartUTC time.Time
 	clockStarted := s.firstLLMCh == nil
 	if clockStarted {
 		segmentStart = waitStart
+		sliceStartUTC = waitStart.UTC()
+	}
+	closeActiveSlice := func() {
+		if !clockStarted || sliceStartUTC.IsZero() {
+			return
+		}
+		endUTC := time.Now().UTC()
+		if endUTC.Before(sliceStartUTC) {
+			endUTC = sliceStartUTC
+		}
+		activeSlices = append(activeSlices, domain.TimeInterval{
+			Start: sliceStartUTC,
+			End:   &endUTC,
+		})
+		sliceStartUTC = time.Time{}
 	}
 
 	// Do not impose a premature container-wait deadline before the first LLM request begins;
@@ -95,6 +114,7 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 			} else {
 				segmentStart = reqStart
 			}
+			sliceStartUTC = segmentStart.UTC()
 
 		case out := <-waitDone:
 			if wallTimer != nil {
@@ -102,6 +122,7 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 			}
 			if clockStarted {
 				activeDuration += time.Since(segmentStart)
+				closeActiveSlice()
 			}
 			timedOut := false
 			if clockStarted && wallRemaining > 0 && errors.Is(out.err, context.DeadlineExceeded) && ctx.Err() == nil {
@@ -115,11 +136,13 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 				waitErr:        out.err,
 				timedOut:       timedOut,
 				activeDuration: activeDuration,
+				activeSlices:   activeSlices,
 			}
 
 		case <-wallCh:
 			if clockStarted {
 				activeDuration += time.Since(segmentStart)
+				closeActiveSlice()
 			}
 			if waitCancel != nil {
 				waitCancel()
@@ -140,6 +163,7 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 				waitErr:        waitErr,
 				timedOut:       true,
 				activeDuration: activeDuration,
+				activeSlices:   activeSlices,
 			}
 
 		case <-ctx.Done():
@@ -152,11 +176,13 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 			}
 			if clockStarted {
 				activeDuration += time.Since(segmentStart)
+				closeActiveSlice()
 			}
 			return sessionWaitResult{
 				exitCode:       -1,
 				waitErr:        ctx.Err(),
 				activeDuration: activeDuration,
+				activeSlices:   activeSlices,
 			}
 
 		case <-pauseCh:
@@ -168,11 +194,13 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 			case out := <-waitDone:
 				if clockStarted {
 					activeDuration += time.Since(segmentStart)
+					closeActiveSlice()
 				}
 				return sessionWaitResult{
 					exitCode:       out.code,
 					waitErr:        out.err,
 					activeDuration: activeDuration,
+					activeSlices:   activeSlices,
 				}
 			default:
 			}
@@ -180,6 +208,7 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 			if clockStarted {
 				segElapsed := time.Since(segmentStart)
 				activeDuration += segElapsed
+				closeActiveSlice()
 				if wallRemaining > 0 {
 					wallRemaining -= segElapsed
 					if wallRemaining < time.Second {
@@ -197,6 +226,7 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 					waitErr:           waitErr,
 					preemptedColdSwap: true,
 					activeDuration:    activeDuration,
+					activeSlices:      activeSlices,
 				}
 			}
 
@@ -212,10 +242,12 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 					waitErr:        waitErr,
 					hotFreezeErr:   hotFreezeErr,
 					activeDuration: activeDuration,
+					activeSlices:   activeSlices,
 				}
 			}
 			if clockStarted {
 				segmentStart = time.Now()
+				sliceStartUTC = segmentStart.UTC()
 			}
 			waitCancel, waitDone = s.startContainerWait(ctx, 0)
 		}

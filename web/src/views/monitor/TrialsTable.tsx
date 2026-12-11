@@ -9,6 +9,7 @@ import {
   ClipboardCheck,
   Clock,
   ExternalLink,
+  Gauge,
   MoreHorizontal,
   Package,
   Pause,
@@ -25,7 +26,12 @@ import {
   getTrialDisplayStatus,
   type OpenPrismTrajPayload,
 } from '../../utils/apiClient';
-import { extractTrialHarnessParams, formatWallClock } from '../../utils/trialFormat';
+import {
+  buildTrialEvalTooltip,
+  extractTrialHarnessParams,
+  formatWallClock,
+  getTrialPrimaryMetricChip,
+} from '../../utils/trialFormat';
 import { getTrialRuntime } from '../../utils/trialRuntime';
 import { useI18n } from '../../i18n';
 import { getLiveDurationMs, STATUS_STYLE } from './monitorStyles';
@@ -35,6 +41,7 @@ const STATUS_FILTER_OPTIONS = [
   'running',
   'paused',
   'passed',
+  'evaluated',
   'pending_evaluation',
   'failed',
   'error',
@@ -52,8 +59,9 @@ const STATUS_SORT_RANK: Record<DisplayTrialStatus, number> = {
   error: 4,
   failed: 5,
   pending_evaluation: 6,
-  passed: 7,
-  cancelled: 8,
+  evaluated: 7,
+  passed: 8,
+  cancelled: 9,
 };
 
 export interface TrialsTableProps {
@@ -386,26 +394,47 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
                     )}
                   </td>
                   <td className="py-3 px-3.5 whitespace-nowrap">
-                    <span
-                      className={`inline-flex items-center gap-1.5 text-[11.5px] font-semibold px-2.5 py-0.5 rounded-md border ${st.badge}`}
-                    >
-                      {isPulsing ? (
-                        <span className="w-2 h-2 rounded-full bg-current animate-pulse" />
-                      ) : disp === 'paused' ? (
-                        <Pause className="w-3.5 h-3.5" />
-                      ) : disp === 'passed' ? (
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                      ) : disp === 'pending_evaluation' ? (
-                        <ClipboardCheck className="w-3.5 h-3.5" />
-                      ) : disp === 'failed' ? (
-                        <XCircle className="w-3.5 h-3.5" />
-                      ) : disp === 'error' ? (
-                        <AlertTriangle className="w-3.5 h-3.5" />
-                      ) : (
-                        <Clock className="w-3.5 h-3.5" />
-                      )}
-                      {t.monitor.statuses[disp]}
-                    </span>
+                    {(() => {
+                      const primaryChip = getTrialPrimaryMetricChip(tr);
+                      return (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`inline-flex items-center gap-1.5 text-[11.5px] font-semibold px-2.5 py-0.5 rounded-md border ${st.badge}`}
+                          >
+                            {isPulsing ? (
+                              <span className="w-2 h-2 rounded-full bg-current animate-pulse" />
+                            ) : disp === 'paused' ? (
+                              <Pause className="w-3.5 h-3.5" />
+                            ) : disp === 'passed' ? (
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                            ) : disp === 'evaluated' ? (
+                              <Gauge className="w-3.5 h-3.5" />
+                            ) : disp === 'pending_evaluation' ? (
+                              <ClipboardCheck className="w-3.5 h-3.5" />
+                            ) : disp === 'failed' ? (
+                              <XCircle className="w-3.5 h-3.5" />
+                            ) : disp === 'error' ? (
+                              <AlertTriangle className="w-3.5 h-3.5" />
+                            ) : (
+                              <Clock className="w-3.5 h-3.5" />
+                            )}
+                            {t.monitor.statuses[disp]}
+                          </span>
+                          {primaryChip && (
+                            <span
+                              title={buildTrialEvalTooltip(tr)}
+                              className={`font-mono text-[11px] font-semibold px-1.5 py-0.5 rounded border tabular-nums ${
+                                primaryChip.gateFailed
+                                  ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                                  : 'bg-teal-50/80 dark:bg-teal-950/50 text-teal-800 dark:text-teal-300 border-teal-200 dark:border-teal-800'
+                              }`}
+                            >
+                              {primaryChip.text}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
                     {disp === 'failed' &&
                       (rt.termination_reason === 'wall_timeout' ||
                         rt.termination_reason === 'budget_tripped') && (
@@ -517,7 +546,11 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
                             disabled={retryingTrialId === tr.id}
                             onClick={(e) => {
                               e.stopPropagation();
-                              if (disp === 'passed' || disp === 'pending_evaluation') {
+                              if (
+                                disp === 'passed' ||
+                                disp === 'evaluated' ||
+                                disp === 'pending_evaluation'
+                              ) {
                                 setConfirmRetryTrialId(tr.id);
                               } else {
                                 onRetryTrial(tr.id);

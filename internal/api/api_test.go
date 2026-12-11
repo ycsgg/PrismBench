@@ -43,8 +43,8 @@ func newTestServer(t *testing.T, stepDelay time.Duration) (*Server, *Scheduler, 
 		Bus:       bus,
 	})
 	cleanup := func() {
-		srv.Close()
 		sched.Wait()
+		srv.Close()
 		_ = st.Close()
 	}
 	return srv, sched, cleanup
@@ -1053,7 +1053,7 @@ sweep:
 	if err := json.Unmarshal(jsonRec.Body.Bytes(), &snap); err != nil {
 		t.Fatalf("parse exported json: %v", err)
 	}
-	if snap.SchemaVersion != "prismbench.export.v1" || snap.Job == nil || len(snap.Trials) != 2 || len(snap.Observations) != 1 || len(snap.Comparisons) != 1 || len(snap.Deliverables) != 1 {
+	if snap.SchemaVersion != "prismbench.export.v1" || snap.Job == nil || len(snap.Trials) != 2 || len(snap.Observations) != 3 || len(snap.Comparisons) != 1 || len(snap.Deliverables) != 1 {
 		t.Fatalf("unexpected json export snapshot: %+v", snap)
 	}
 }

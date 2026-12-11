@@ -1,5 +1,6 @@
 import { DOCK_ORDER } from '../data/dockMeta';
 import type {
+  AblationReport,
   ArenaLeaderboard,
   ArenaNextResponse,
   AssetEnvelope,
@@ -18,6 +19,7 @@ import type {
   Deliverable,
   DisplayTrialStatus,
   DockKind,
+  EvaluationSpec,
   HarnessModelSlot,
   HarnessParamOption,
   HarnessParamSpec,
@@ -28,6 +30,8 @@ import type {
   ImportJobResponse,
   Job,
   JudgeRun,
+  MetricValue,
+  MilestoneResult,
   ModelAssetPayload,
   ModelDiscoverResponse,
   ModelLeaseStatus,
@@ -42,6 +46,7 @@ import type {
   StartRubricJudgePayload,
   SubmitComparisonResponse,
   TraceEvent,
+  TrajectoryDigestResponse,
   Trial,
 } from '../types/prism';
 
@@ -257,6 +262,8 @@ export interface JobDetailResponse {
     completed_trials: number;
     passed_trials: number;
     failed_trials: number;
+    evaluated_trials?: number;
+    binary_trials?: number;
     pass_rate: number;
     total_cost_native?: number;
     currency?: string;
@@ -273,6 +280,23 @@ export async function fetchJobDetail(jobId: string): Promise<JobDetailResponse> 
     trials: data.trials ?? [],
     summary: data.summary,
   };
+}
+
+export async function getJobAblation(
+  jobId: string,
+  groupBy?: string[],
+  signal?: AbortSignal
+): Promise<AblationReport> {
+  const params = new URLSearchParams();
+  const cleaned = (groupBy ?? []).map((g) => g.trim()).filter(Boolean);
+  if (cleaned.length > 0) {
+    params.set('group_by', cleaned.join(','));
+  }
+  const qs = params.toString();
+  return apiJson<AblationReport>(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/ablation${qs ? `?${qs}` : ''}`,
+    signal ? { signal } : undefined
+  );
 }
 
 export async function createJob(
@@ -541,15 +565,22 @@ export async function getTrialObservations(trialId: string): Promise<Observation
   return data.items ?? [];
 }
 
+export interface CreateTrialObservationPayload {
+  source?: string;
+  grader?: string;
+  evaluator_id?: string;
+  judge_id?: string;
+  input_scope?: string;
+  score?: number | null;
+  passed?: boolean | null;
+  metrics?: Record<string, MetricValue>;
+  milestones?: MilestoneResult[];
+  rationale?: string;
+}
+
 export async function createTrialObservation(
   trialId: string,
-  payload: {
-    source?: string;
-    grader?: string;
-    score: number;
-    passed: boolean;
-    rationale?: string;
-  }
+  payload: CreateTrialObservationPayload
 ): Promise<Observation> {
   const res = await apiJson<Observation | { observation: Observation }>(
     `/api/v1/trials/${encodeURIComponent(trialId)}/observations`,
@@ -561,6 +592,16 @@ export async function createTrialObservation(
   );
   if ('observation' in res && res.observation) return res.observation;
   return res as Observation;
+}
+
+export async function getTrialTrajectoryDigest(
+  trialId: string,
+  signal?: AbortSignal
+): Promise<TrajectoryDigestResponse> {
+  return apiJson<TrajectoryDigestResponse>(
+    `/api/v1/trials/${encodeURIComponent(trialId)}/trajectory-digest`,
+    signal ? { signal } : undefined
+  );
 }
 
 export async function getArenaNext(
@@ -995,16 +1036,18 @@ export interface AggregateAnalyticsResponse {
   common_benchmarks: string[];
   total_trials_before_align: number;
   total_trials_after_align: number;
-  report: Record<string, unknown>;
+  report: AblationReport;
 }
 
 export async function fetchAggregatedAnalytics(
-  payload: AggregateAnalyticsPayload
+  payload: AggregateAnalyticsPayload,
+  signal?: AbortSignal
 ): Promise<AggregateAnalyticsResponse> {
   return apiJson<AggregateAnalyticsResponse>('/api/v1/analytics/aggregate', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...payload, format: 'json' }),
+    signal,
   });
 }
 
@@ -1542,6 +1585,16 @@ export function benchmarkSupportsNoHarness(asset?: AssetEnvelope | null): boolea
   return rt.supports_no_harness === true;
 }
 
+export function getBenchmarkEvaluationSpec(
+  asset?: AssetEnvelope | null
+): EvaluationSpec | null {
+  if (!asset || !asset.spec) return null;
+  const spec = asRecord(asset.spec);
+  const rawEval = spec.evaluation ?? asRecord(spec.prism_toml).evaluation;
+  if (!rawEval || typeof rawEval !== 'object' || Array.isArray(rawEval)) return null;
+  return rawEval as EvaluationSpec;
+}
+
 export function getTrialDisplayStatus(trial: Trial): DisplayTrialStatus {
   if (trial.status === 'pending') return 'pending';
   if (trial.status === 'running') return 'running';
@@ -1553,6 +1606,10 @@ export function getTrialDisplayStatus(trial: Trial): DisplayTrialStatus {
     if (!trial.reward || trial.reward.status === 'pending_evaluation') {
       return 'pending_evaluation';
     }
+    const rewardStatus = (trial.reward.status ?? '').trim().toLowerCase();
+    if (rewardStatus === 'evaluated') return 'evaluated';
+    if (rewardStatus === 'pass') return 'passed';
+    if (rewardStatus === 'fail' || rewardStatus === 'timeout') return 'failed';
     if (trial.reward.passed) return 'passed';
     return 'failed';
   }

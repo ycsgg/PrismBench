@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/csv"
 	"encoding/json"
 	"io"
@@ -188,10 +189,10 @@ func TestAggregateAnalyticsMultiJobUnionAndIntersection(t *testing.T) {
 	if len(unionResp.Report.Groups) != 2 {
 		t.Fatalf("union report groups len = %d, want 2", len(unionResp.Report.Groups))
 	}
-	if unionResp.Report.Groups[0].GroupKey != "harness=claude-code" || unionResp.Report.Groups[0].TotalTrials != 2 || unionResp.Report.Groups[0].PassRate != 0.5 {
+	if unionResp.Report.Groups[0].GroupKey != "harness=claude-code" || unionResp.Report.Groups[0].TotalTrials != 2 || unionResp.Report.Groups[0].EvaluatedTrials != 1 || unionResp.Report.Groups[0].BinaryTrials != 1 || unionResp.Report.Groups[0].PassRate != 1.0 {
 		t.Fatalf("unexpected claude-code group: %+v", unionResp.Report.Groups[0])
 	}
-	if unionResp.Report.Groups[1].GroupKey != "harness=codex" || unionResp.Report.Groups[1].TotalTrials != 2 || unionResp.Report.Groups[1].PassRate != 0.5 {
+	if unionResp.Report.Groups[1].GroupKey != "harness=codex" || unionResp.Report.Groups[1].TotalTrials != 2 || unionResp.Report.Groups[1].EvaluatedTrials != 2 || unionResp.Report.Groups[1].BinaryTrials != 2 || unionResp.Report.Groups[1].PassRate != 0.5 {
 		t.Fatalf("unexpected codex group: %+v", unionResp.Report.Groups[1])
 	}
 
@@ -590,5 +591,242 @@ func TestAggregateAnalyticsZIPExport(t *testing.T) {
 	}
 	if !strings.Contains(entries["trials.jsonl"], `"toolset":"crypto+web"`) {
 		t.Fatalf("expected canonicalized toolset in trials.jsonl, got: %s", entries["trials.jsonl"])
+	}
+}
+
+func TestAggregateMultiJobMetricsMilestonesRankingZIPAndSandbox(t *testing.T) {
+	srv, _, cleanup := newTestServer(t, 0)
+	defer cleanup()
+	h := srv.Handler()
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	f64 := func(v float64) *float64 { return &v }
+	i64 := func(v int64) *int64 { return &v }
+	bPtr := func(v bool) *bool { return &v }
+
+	job1 := &domain.Job{ID: "job_u_1", Name: "Universal 1", Status: domain.StatusCompleted, Mode: "docker", CreatedAt: now}
+	job2 := &domain.Job{ID: "job_u_2", Name: "Universal 2", Status: domain.StatusCompleted, Mode: "docker", CreatedAt: now}
+
+	seedAggregateJob(t, srv, job1, []domain.Trial{
+		{
+			ID: "tr_u_1", JobID: job1.ID, GroupKey: "model=m1|harness=h1", RepeatIndex: 1, Status: domain.StatusCompleted,
+			Axes: map[string]string{"model": "m1", "harness": "h1", "benchmark": "b1"},
+			Reward: &domain.Reward{
+				Status: "evaluated", Score: 2.0,
+				Metrics: map[string]domain.MetricValue{
+					"correct": {Kind: "bool", Bool: bPtr(true), IsGate: true, EvaluatorID: "script"},
+					"speedup": {Kind: "number", Number: f64(2.0), Unit: "x", Direction: "higher", EvaluatorID: "script"},
+				},
+				Milestones: []domain.MilestoneResult{
+					{ID: "m_stage1", Label: "Stage 1", Group: "core", Order: 1, Achieved: true, Value: f64(10), MaxValue: f64(10), AchievedAtMS: i64(1200)},
+				},
+			},
+		},
+		{
+			ID: "tr_u_2", JobID: job1.ID, GroupKey: "model=m2|harness=h1", RepeatIndex: 1, Status: domain.StatusCompleted,
+			Axes: map[string]string{"model": "m2", "harness": "h1", "benchmark": "b1"},
+			Reward: &domain.Reward{
+				Status: "pending_evaluation", Score: 0,
+			},
+		},
+	})
+	seedAggregateJob(t, srv, job2, []domain.Trial{
+		{
+			ID: "tr_u_3", JobID: job2.ID, GroupKey: "model=m1|harness=h1", RepeatIndex: 1, Status: domain.StatusCompleted,
+			Axes: map[string]string{"model": "m1", "harness": "h1", "benchmark": "b1"},
+			Reward: &domain.Reward{
+				Status: "evaluated", Score: 4.0,
+				Metrics: map[string]domain.MetricValue{
+					"correct": {Kind: "bool", Bool: bPtr(true), IsGate: true, EvaluatorID: "script"},
+					"speedup": {Kind: "number", Number: f64(4.0), Unit: "x", Direction: "higher", EvaluatorID: "script"},
+				},
+				Milestones: []domain.MilestoneResult{
+					{ID: "m_stage1", Label: "Stage 1", Group: "core", Order: 1, Achieved: true, Value: f64(10), MaxValue: f64(10), AchievedAtMS: i64(2400)},
+				},
+			},
+		},
+	})
+
+	// Seed a ranking comparison across trials in job1 + observation
+	if err := srv.store.CreateComparison(ctx, &domain.Comparison{
+		ID: "cmp_rank_1", JobID: job1.ID, TaskID: "b1", Mode: "ranking", JudgeKind: "human",
+		Ranking: []string{"tr_u_1", "tr_u_2"}, Rationale: "tr_u_1 faster", CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("CreateComparison: %v", err)
+	}
+	if err := srv.store.CreateObservation(ctx, &domain.Observation{
+		ID: "obs_u_1", TrialID: "tr_u_1", JobID: job1.ID, Source: "llm", EvaluatorID: "behavior-judge",
+		JudgeID: "gpt-judge", InputScope: "trajectory", Score: f64(4.5), Rationale: "clean execution", CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("CreateObservation: %v", err)
+	}
+
+	// 1. Multi-job aggregate JSON with group_by=["model"] -> Arena Elo + MetricAggs + MilestoneAggs populated!
+	aggBody, _ := json.Marshal(map[string]any{
+		"job_ids":  []string{job1.ID, job2.ID},
+		"group_by": []string{"model"},
+	})
+	rec := doReq(h, http.MethodPost, "/api/v1/analytics/aggregate", bytes.NewReader(aggBody), "application/json")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("aggregate status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp aggregateAnalyticsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if resp.ArenaLeaderboard == nil || resp.ArenaLeaderboard.TotalComparisons != 1 {
+		t.Fatalf("expected multi-job ArenaLeaderboard with 1 ranking comparison, got %+v", resp.ArenaLeaderboard)
+	}
+	byModel := map[string]domain.AblationGroup{}
+	for _, g := range resp.Report.Groups {
+		byModel[g.Axes["model"]] = g
+	}
+	m1 := byModel["m1"]
+	if m1.Elo == nil || *m1.Elo <= 1500 || m1.ArenaMatches != 1 {
+		t.Fatalf("expected m1 Elo > 1500 from ranking comparison, got %+v", m1)
+	}
+	if sp, ok := m1.MetricAggs["speedup"]; !ok || sp.Mean == nil || *sp.Mean != 3.0 {
+		t.Fatalf("expected m1 speedup mean=3.0 across 2 jobs, got %+v", m1.MetricAggs)
+	}
+	if len(m1.MilestoneAggs) != 1 || m1.MilestoneAggs[0].ID != "m_stage1" || len(m1.MilestoneCurve) != 2 {
+		t.Fatalf("expected m1 milestone aggs & 2-point curve, got aggs=%+v curve=%+v", m1.MilestoneAggs, m1.MilestoneCurve)
+	}
+
+	// 2. Aggregate CSV includes evaluated_trials, binary_trials, and dynamic metric.* columns
+	csvBody, _ := json.Marshal(map[string]any{
+		"job_ids":  []string{job1.ID, job2.ID},
+		"group_by": []string{"model"},
+		"format":   "csv",
+	})
+	recCSV := doReq(h, http.MethodPost, "/api/v1/analytics/aggregate", bytes.NewReader(csvBody), "application/json")
+	if recCSV.Code != http.StatusOK {
+		t.Fatalf("csv status=%d body=%s", recCSV.Code, recCSV.Body.String())
+	}
+	csvRows, err := csv.NewReader(strings.NewReader(recCSV.Body.String())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse csv: %v", err)
+	}
+	hdr := map[string]int{}
+	for i, c := range csvRows[0] {
+		hdr[c] = i
+	}
+	for _, col := range []string{"evaluated_trials", "binary_trials", "metric.correct", "metric.speedup"} {
+		if _, ok := hdr[col]; !ok {
+			t.Fatalf("expected column %q in aggregate CSV headers %v", col, csvRows[0])
+		}
+	}
+
+	// 3. Aggregate ZIP export MUST include ranking comparison in comparisons.jsonl!
+	zipBody, _ := json.Marshal(map[string]any{
+		"job_ids": []string{job1.ID, job2.ID},
+		"format":  "zip",
+	})
+	recZIP := doReq(h, http.MethodPost, "/api/v1/analytics/aggregate", bytes.NewReader(zipBody), "application/json")
+	if recZIP.Code != http.StatusOK {
+		t.Fatalf("zip status=%d body=%s", recZIP.Code, recZIP.Body.String())
+	}
+	zr, err := zip.NewReader(bytes.NewReader(recZIP.Body.Bytes()), int64(recZIP.Body.Len()))
+	if err != nil {
+		t.Fatalf("open zip: %v", err)
+	}
+	var cmpContent string
+	for _, f := range zr.File {
+		if f.Name == "comparisons.jsonl" {
+			rc, _ := f.Open()
+			raw, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			cmpContent = string(raw)
+		}
+	}
+	if !strings.Contains(cmpContent, `"cmp_rank_1"`) || !strings.Contains(cmpContent, `"ranking"`) {
+		t.Fatalf("expected ranking comparison cmp_rank_1 in comparisons.jsonl, got %q", cmpContent)
+	}
+
+	// 4. GET /api/v1/jobs/:id/ablation supports comma-separated & repeated group_by + Arena Elo
+	recAbl := doReq(h, http.MethodGet, "/api/v1/jobs/"+job1.ID+"/ablation?group_by=harness,model", nil, "")
+	if recAbl.Code != http.StatusOK {
+		t.Fatalf("ablation status=%d body=%s", recAbl.Code, recAbl.Body.String())
+	}
+	var ablRep domain.AblationReport
+	if err := json.Unmarshal(recAbl.Body.Bytes(), &ablRep); err != nil {
+		t.Fatalf("decode ablation: %v", err)
+	}
+	if len(ablRep.Groups) != 2 || ablRep.Groups[0].Elo == nil {
+		t.Fatalf("expected 2 groups with Elo from handleJobAblation, got %+v", ablRep.Groups)
+	}
+
+	// 5. Verify classifyTrialOutcome never marks pending_evaluation / evaluated as failed_grade
+	if got := classifyTrialOutcome(domain.Trial{Status: domain.StatusCompleted, Reward: &domain.Reward{Status: "pending_evaluation"}}); got != "pending_evaluation" {
+		t.Fatalf("classifyTrialOutcome(pending_evaluation) = %q", got)
+	}
+	if got := classifyTrialOutcome(domain.Trial{Status: domain.StatusCompleted, Reward: &domain.Reward{Status: "evaluated", Score: 3.5}}); got != "evaluated" {
+		t.Fatalf("classifyTrialOutcome(evaluated) = %q", got)
+	}
+
+	// 6. Verify sandbox snapshot exports the 4 new normalized tables & nullable trials.passed
+	dbPath, err := srv.analyticsSandbox.RefreshSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("RefreshSnapshot: %v", err)
+	}
+	helperBytes, err := os.ReadFile(filepath.Join(filepath.Dir(dbPath), "prism.py"))
+	if err != nil {
+		t.Fatalf("read prism.py: %v", err)
+	}
+	for _, fn := range []string{"def load_metrics", "def load_milestones", "def load_observations", "def load_comparisons"} {
+		if !strings.Contains(string(helperBytes), fn) {
+			t.Fatalf("expected %q in prism.py", fn)
+		}
+	}
+	snapDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open snapshot db: %v", err)
+	}
+	defer snapDB.Close()
+
+	var passedNull sql.NullInt64
+	var outcomeStr string
+	if err := snapDB.QueryRow(`SELECT passed, outcome FROM trials WHERE id = 'tr_u_2'`).Scan(&passedNull, &outcomeStr); err != nil {
+		t.Fatalf("query tr_u_2: %v", err)
+	}
+	if passedNull.Valid || outcomeStr != "pending_evaluation" {
+		t.Fatalf("expected tr_u_2 passed=NULL outcome=pending_evaluation, got passed=%+v outcome=%q", passedNull, outcomeStr)
+	}
+	if err := snapDB.QueryRow(`SELECT passed, outcome FROM trials WHERE id = 'tr_u_1'`).Scan(&passedNull, &outcomeStr); err != nil {
+		t.Fatalf("query tr_u_1: %v", err)
+	}
+	if passedNull.Valid || outcomeStr != "evaluated" {
+		t.Fatalf("expected tr_u_1 passed=NULL outcome=evaluated, got passed=%+v outcome=%q", passedNull, outcomeStr)
+	}
+
+	var metricCnt, msCnt, obsCnt, cmpCnt int
+	_ = snapDB.QueryRow(`SELECT COUNT(*) FROM trial_metrics WHERE job_id = ?`, job1.ID).Scan(&metricCnt)
+	_ = snapDB.QueryRow(`SELECT COUNT(*) FROM trial_milestones WHERE job_id = ?`, job1.ID).Scan(&msCnt)
+	_ = snapDB.QueryRow(`SELECT COUNT(*) FROM trial_observations WHERE job_id = ?`, job1.ID).Scan(&obsCnt)
+	_ = snapDB.QueryRow(`SELECT COUNT(*) FROM arena_comparisons WHERE job_id = ?`, job1.ID).Scan(&cmpCnt)
+	if metricCnt != 2 || msCnt != 1 || obsCnt != 1 || cmpCnt != 1 {
+		t.Fatalf("unexpected normalized snapshot counts: metrics=%d milestones=%d obs=%d cmps=%d", metricCnt, msCnt, obsCnt, cmpCnt)
+	}
+	// Verify post-hoc liveMetadataSyncer flushes observations.jsonl when an observation exists
+	jobDir := srv.artifacts.JobDir(job1.ID)
+	srv.liveSync.HandleEvent(SSEEvent{
+		JobID: job1.ID,
+		Type:  "trial.updated",
+		Data: domain.Trial{
+			ID: "tr_u_2", JobID: job1.ID, Status: domain.StatusCompleted,
+			Reward: &domain.Reward{Status: "evaluated", Score: 1.5},
+		},
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, rErr := os.ReadFile(filepath.Join(jobDir, "observations.jsonl"))
+		if rErr == nil && strings.Contains(string(raw), `"obs_u_1"`) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	obsDisk, err := os.ReadFile(filepath.Join(jobDir, "observations.jsonl"))
+	if err != nil || !strings.Contains(string(obsDisk), `"obs_u_1"`) {
+		t.Fatalf("expected liveMetadataSyncer to flush observations.jsonl with obs_u_1, err=%v body=%q", err, string(obsDisk))
 	}
 }

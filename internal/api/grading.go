@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/prismbench/prismbench/internal/analytics"
 	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/store"
 )
 
 const previewCSP = "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; connect-src 'none';"
@@ -149,16 +150,88 @@ func (s *Server) handleCreateTrialObservation(w http.ResponseWriter, r *http.Req
 	obs.ID = "obs_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
 	obs.TrialID = trial.ID
 	obs.JobID = trial.JobID
-	if strings.TrimSpace(obs.Source) == "" {
+	obs.Source = strings.ToLower(strings.TrimSpace(obs.Source))
+	if obs.Source == "" {
 		obs.Source = "human"
 	}
+	obs.EvaluatorID = strings.TrimSpace(obs.EvaluatorID)
+	if obs.EvaluatorID == "" {
+		if jid := strings.TrimSpace(obs.JudgeID); jid != "" {
+			obs.EvaluatorID = obs.Source + ":" + jid
+		} else if obs.Source == "human" {
+			obs.EvaluatorID = "human:default"
+		} else {
+			obs.EvaluatorID = obs.Source
+		}
+	}
+	obs.InputScope = strings.ToLower(strings.TrimSpace(obs.InputScope))
 	obs.CreatedAt = time.Now().UTC()
 
 	if err := s.store.CreateObservation(r.Context(), &obs); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	_, _, _ = s.recomputeTrialReward(r.Context(), trial.JobID, trial.ID)
 	writeJSON(w, http.StatusCreated, obs)
+}
+
+// recomputeTrialReward loads the benchmark EvaluationSpec, all Observations, and Arena comparison
+// count for a trial, deterministically materializes Trial.Reward via domain.MaterializeReward,
+// persists Trial.Reward + reward.json, broadcasts SSE trial.updated, and recalculates Job summary.
+func recomputeTrialReward(
+	ctx context.Context,
+	st *store.Store,
+	art *store.ArtifactStore,
+	bus *EventBus,
+	jobID, trialID string,
+) (*domain.Trial, *domain.Job, error) {
+	if st == nil {
+		return nil, nil, nil
+	}
+	trial, err := st.GetTrial(ctx, trialID)
+	if err != nil || trial == nil {
+		return trial, nil, err
+	}
+	var evalSpec *domain.EvaluationSpec
+	if benchID := trial.Axes[domain.AssetKindBenchmark]; benchID != "" {
+		if bench, bErr := st.GetAsset(ctx, domain.AssetKindBenchmark, benchID); bErr == nil && bench != nil {
+			evalSpec = domain.BenchmarkEvaluationSpec(bench)
+		}
+	}
+	observations, err := st.ListObservationsByTrial(ctx, trialID)
+	if err != nil {
+		return nil, nil, err
+	}
+	arenaMatches, err := st.CountComparisonsForTrial(ctx, jobID, trialID)
+	if err != nil {
+		return nil, nil, err
+	}
+	trial.Reward = domain.MaterializeReward(evalSpec, observations, arenaMatches, trial.Reward)
+	if err := st.UpdateTrial(ctx, trial); err != nil {
+		return nil, nil, err
+	}
+	if art != nil && trial.Reward != nil {
+		_ = art.WriteReward(jobID, trial.ID, trial.Reward)
+	}
+	if bus != nil {
+		bus.Publish(jobID, "trial.updated", *trial)
+	}
+	updatedJob, err := st.RecalculateJobSummary(ctx, jobID)
+	if err != nil {
+		return trial, nil, err
+	}
+	if bus != nil && updatedJob != nil {
+		bus.Publish(jobID, "job.updated", *updatedJob)
+	}
+	return trial, updatedJob, nil
+}
+
+func (s *Server) recomputeTrialReward(ctx context.Context, jobID, trialID string) (*domain.Trial, *domain.Job, error) {
+	return recomputeTrialReward(ctx, s.store, s.artifacts, s.bus, jobID, trialID)
+}
+
+func (s *Scheduler) recomputeTrialReward(ctx context.Context, jobID, trialID string) (*domain.Trial, *domain.Job, error) {
+	return recomputeTrialReward(ctx, s.store, s.artifacts, s.bus, jobID, trialID)
 }
 
 func (s *Server) handleListJobComparisons(w http.ResponseWriter, r *http.Request) {
@@ -306,86 +379,28 @@ func (s *Server) applyComparisonToPendingTrials(ctx context.Context, jobID strin
 	if cmp == nil {
 		return
 	}
-	type evalOutcome struct {
-		passed bool
-		score  float64
-		status string
-		label  string
-	}
-	updates := map[string]evalOutcome{}
+	var referencedIDs []string
 	switch cmp.Mode {
 	case "pairwise":
-		switch cmp.Winner {
-		case "a":
-			updates[cmp.TrialAID] = evalOutcome{passed: true, score: 1.0, status: "pass", label: "win"}
-			updates[cmp.TrialBID] = evalOutcome{passed: false, score: 0.0, status: "fail", label: "loss"}
-		case "b":
-			updates[cmp.TrialAID] = evalOutcome{passed: false, score: 0.0, status: "fail", label: "loss"}
-			updates[cmp.TrialBID] = evalOutcome{passed: true, score: 1.0, status: "pass", label: "win"}
-		case "tie":
-			updates[cmp.TrialAID] = evalOutcome{passed: true, score: 0.5, status: "pass", label: "tie"}
-			updates[cmp.TrialBID] = evalOutcome{passed: true, score: 0.5, status: "pass", label: "tie"}
-		case "both_bad":
-			updates[cmp.TrialAID] = evalOutcome{passed: false, score: 0.0, status: "fail", label: "both_bad"}
-			updates[cmp.TrialBID] = evalOutcome{passed: false, score: 0.0, status: "fail", label: "both_bad"}
+		if cmp.TrialAID != "" {
+			referencedIDs = append(referencedIDs, cmp.TrialAID)
+		}
+		if cmp.TrialBID != "" && cmp.TrialBID != cmp.TrialAID {
+			referencedIDs = append(referencedIDs, cmp.TrialBID)
 		}
 	case "ranking":
-		n := len(cmp.Ranking)
-		for idx, tid := range cmp.Ranking {
-			score := 0.0
-			if n > 1 {
-				score = float64(n-1-idx) / float64(n-1)
-			}
-			passed := score >= 0.5
-			status := "fail"
-			if passed {
-				status = "pass"
-			}
-			updates[tid] = evalOutcome{passed: passed, score: score, status: status, label: fmt.Sprintf("rank_%d", idx+1)}
-		}
+		referencedIDs = append(referencedIDs, cmp.Ranking...)
 	}
 
-	now := time.Now().UTC()
-	anyUpdated := false
-	for tid, out := range updates {
+	// Never overwrite Reward.Passed / Reward.Score with last-match-wins Arena verdicts.
+	// Re-materialize each affected completed trial via MaterializeReward so pending_evaluation
+	// trials cleanly transition to Status="evaluated" while preserving any script/human/llm observations.
+	for _, tid := range referencedIDs {
 		tr, ok := trialMap[tid]
 		if !ok || tr.Status != domain.StatusCompleted {
 			continue
 		}
-		// Only transition trials that are still awaiting evaluation (or previously updated by arena comparison);
-		// never overwrite objective auto-graded rewards or explicit rubric human observations.
-		isPending := tr.Reward == nil || tr.Reward.Status == "pending_evaluation"
-		isArenaScored := tr.Reward != nil && tr.Reward.Extra != nil && tr.Reward.Extra["source"] == "arena_comparison"
-		if !isPending && !isArenaScored {
-			continue
-		}
-		extra := map[string]any{}
-		if tr.Reward != nil && tr.Reward.Extra != nil {
-			for k, v := range tr.Reward.Extra {
-				extra[k] = v
-			}
-		}
-		extra["source"] = "arena_comparison"
-		extra["comparison_id"] = cmp.ID
-		extra["arena_outcome"] = out.label
-		tr.Reward = &domain.Reward{
-			Passed:   out.passed,
-			Score:    out.score,
-			Status:   out.status,
-			GradedAt: now,
-			Extra:    extra,
-		}
-		if err := s.store.UpdateTrial(ctx, &tr); err == nil {
-			anyUpdated = true
-			if s.bus != nil {
-				s.bus.Publish(jobID, "trial.updated", tr)
-			}
-		}
-	}
-	if anyUpdated {
-		if updatedJob, err := s.store.RecalculateJobSummary(ctx, jobID); err == nil && updatedJob != nil && s.bus != nil {
-			s.bus.Publish(jobID, "job.updated", *updatedJob)
-		}
+		_, _, _ = s.recomputeTrialReward(ctx, jobID, tid)
 	}
 }
 
@@ -475,8 +490,14 @@ func (s *Server) handleJobArenaNext(w http.ResponseWriter, r *http.Request) {
 	}
 
 	taskIDs := make([]string, 0, len(byTask))
+	evalSpecsByTask := make(map[string]*domain.EvaluationSpec, len(byTask))
 	for tid := range byTask {
 		taskIDs = append(taskIDs, tid)
+		if tid != "" {
+			if bench, bErr := s.store.GetAsset(r.Context(), domain.AssetKindBenchmark, tid); bErr == nil && bench != nil {
+				evalSpecsByTask[tid] = domain.BenchmarkEvaluationSpec(bench)
+			}
+		}
 	}
 	sort.Strings(taskIDs)
 
@@ -491,6 +512,7 @@ func (s *Server) handleJobArenaNext(w http.ResponseWriter, r *http.Request) {
 	remainingUnseen := 0
 	for _, tid := range taskIDs {
 		ts := byTask[tid]
+		evalSpec := evalSpecsByTask[tid]
 		for i := 0; i < len(ts); i++ {
 			for j := i + 1; j < len(ts); j++ {
 				if ts[i].GroupKey == ts[j].GroupKey {
@@ -500,7 +522,7 @@ func (s *Server) handleJobArenaNext(w http.ResponseWriter, r *http.Request) {
 				if c == 0 {
 					remainingUnseen++
 				}
-				nh := trialNeedsHumanEval(ts[i], delivsByTrial[ts[i].ID]) || trialNeedsHumanEval(ts[j], delivsByTrial[ts[j].ID])
+				nh := trialNeedsHumanEval(ts[i], delivsByTrial[ts[i].ID], evalSpec) || trialNeedsHumanEval(ts[j], delivsByTrial[ts[j].ID], evalSpec)
 				allPairs = append(allPairs, candidatePair{taskID: tid, a: ts[i], b: ts[j], count: c, needsHuman: nh})
 			}
 		}
@@ -541,7 +563,7 @@ func (s *Server) handleJobArenaNext(w http.ResponseWriter, r *http.Request) {
 			taskNeedsHuman := false
 			for _, tr := range byGroup {
 				sum += trialCmpCounts[tr.ID]
-				if trialNeedsHumanEval(tr, delivsByTrial[tr.ID]) {
+				if trialNeedsHumanEval(tr, delivsByTrial[tr.ID], evalSpecsByTask[tid]) {
 					taskNeedsHuman = true
 				}
 			}
@@ -697,7 +719,15 @@ func (s *Server) handleJobArenaLeaderboard(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, lb)
 }
 
-func trialNeedsHumanEval(tr domain.Trial, delivs []domain.Deliverable) bool {
+func trialNeedsHumanEval(tr domain.Trial, delivs []domain.Deliverable, evalSpec *domain.EvaluationSpec) bool {
+	if evalSpec != nil {
+		for _, ev := range evalSpec.Evaluators {
+			switch strings.ToLower(strings.TrimSpace(ev.Type)) {
+			case "human", "arena":
+				return true
+			}
+		}
+	}
 	if tr.Reward == nil || tr.Reward.Status == "pending_evaluation" {
 		return true
 	}

@@ -1,8 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { BarChart3, Table2 } from 'lucide-react';
-import type { Job, Trial } from '../../types/prism';
+import type { AblationReport, Job, Trial } from '../../types/prism';
 import { formatNativeCost, getTrialDisplayStatus } from '../../utils/apiClient';
-import { orderedAxisKeys } from '../../utils/trialFormat';
+import {
+  buildTrialEvalTooltip,
+  formatNumericWithUnit,
+  getTrialPrimaryMetricChip,
+  orderedAxisKeys,
+} from '../../utils/trialFormat';
 import { useI18n } from '../../i18n';
 import { AnalysisChartPanel } from './AnalysisChartPanel';
 import {
@@ -18,6 +23,7 @@ export interface TaskOutcomeMatrixProps {
   trials: Trial[];
   varyingAxes: string[];
   availableAxes?: string[];
+  ablationReport?: AblationReport | null;
   onInspectTrialTrace: (trialId: string) => void;
   datasetKey?: string;
 }
@@ -27,6 +33,7 @@ export const TaskOutcomeMatrix: React.FC<TaskOutcomeMatrixProps> = ({
   trials,
   varyingAxes,
   availableAxes,
+  ablationReport,
   onInspectTrialTrace,
   datasetKey,
 }) => {
@@ -222,7 +229,12 @@ export const TaskOutcomeMatrix: React.FC<TaskOutcomeMatrixProps> = ({
       </div>
 
       {viewMode === 'chart' ? (
-        <AnalysisChartPanel job={job} trials={trials} datasetKey={datasetKey} />
+        <AnalysisChartPanel
+          job={job}
+          trials={trials}
+          ablationReport={ablationReport}
+          datasetKey={datasetKey}
+        />
       ) : (
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
@@ -269,31 +281,39 @@ export const TaskOutcomeMatrix: React.FC<TaskOutcomeMatrixProps> = ({
                     if (cellTrials.length === 1) {
                       const cellTrial = cellTrials[0];
                       const disp = getTrialDisplayStatus(cellTrial);
+                      const primaryChip = getTrialPrimaryMetricChip(cellTrial);
                       const cellStyle =
                         disp === 'passed'
                           ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
-                          : disp === 'pending_evaluation'
-                            ? 'bg-sky-50 dark:bg-sky-950/50 border-sky-200 dark:border-sky-800 text-sky-700 dark:text-sky-300'
-                            : disp === 'running' || disp === 'grading'
-                              ? 'bg-blue-50 dark:bg-blue-950/50 border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-300'
-                              : disp === 'error'
-                                ? 'bg-rose-50 dark:bg-rose-950/50 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-300'
-                                : 'bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-300';
+                          : disp === 'evaluated'
+                            ? primaryChip?.gateFailed
+                              ? 'bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-300'
+                              : 'bg-teal-50 dark:bg-teal-950/50 border-teal-200 dark:border-teal-800 text-teal-800 dark:text-teal-300'
+                            : disp === 'pending_evaluation'
+                              ? 'bg-sky-50 dark:bg-sky-950/50 border-sky-200 dark:border-sky-800 text-sky-700 dark:text-sky-300'
+                              : disp === 'running' || disp === 'grading'
+                                ? 'bg-blue-50 dark:bg-blue-950/50 border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-300'
+                                : disp === 'error'
+                                  ? 'bg-rose-50 dark:bg-rose-950/50 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-300'
+                                  : 'bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-300';
 
                       return (
                         <td key={col.key} className="py-2.5 px-2">
                           <button
                             onClick={() => onInspectTrialTrace(cellTrial.id)}
-                            title={
-                              cellTrial.axes?.job
-                                ? `${cellTrial.axes.job} · ${cellTrial.id}`
-                                : cellTrial.id
-                            }
+                            title={buildTrialEvalTooltip(cellTrial)}
                             className={`w-full rounded-lg border px-3 py-2 text-center transition hover:border-blue-500 cursor-pointer ${cellStyle}`}
                           >
-                            <div className="text-[12px] font-bold">
-                              {t.monitor.statuses[disp]}
+                            <div className="text-[12px] font-bold font-mono tabular-nums">
+                              {disp === 'evaluated' && primaryChip
+                                ? primaryChip.text
+                                : t.monitor.statuses[disp]}
                             </div>
+                            {disp !== 'evaluated' && primaryChip && (
+                              <div className="font-mono text-[11px] font-semibold opacity-90 tabular-nums mt-0.5">
+                                {primaryChip.text}
+                              </div>
+                            )}
                             <div className="font-mono text-[11px] opacity-80 tabular-nums mt-0.5">
                               {cellTrial.turns}t ·{' '}
                               {formatNativeCost(
@@ -310,6 +330,7 @@ export const TaskOutcomeMatrix: React.FC<TaskOutcomeMatrixProps> = ({
                     const total = cellTrials.length;
                     let passed = 0;
                     let failed = 0;
+                    let evaluated = 0;
                     let error = 0;
                     let pendingEval = 0;
                     let active = 0;
@@ -320,6 +341,7 @@ export const TaskOutcomeMatrix: React.FC<TaskOutcomeMatrixProps> = ({
                       const st = getTrialDisplayStatus(tr);
                       if (st === 'passed') passed += 1;
                       else if (st === 'failed') failed += 1;
+                      else if (st === 'evaluated') evaluated += 1;
                       else if (st === 'error') error += 1;
                       else if (st === 'pending_evaluation') pendingEval += 1;
                       else if (
@@ -340,9 +362,37 @@ export const TaskOutcomeMatrix: React.FC<TaskOutcomeMatrixProps> = ({
                     const cellCurrency =
                       cellTrials.find((tr) => tr.currency)?.currency ?? job.currency;
 
+                    // Compute pooled primary numeric metric summary when non-binary
+                    let pooledMetricLabel: string | null = null;
+                    if (gradedCount === 0 && evaluated > 0) {
+                      const primaryName = cellTrials.find((tr) => tr.reward?.primary_metric)
+                        ?.reward?.primary_metric;
+                      if (primaryName) {
+                        const vals: number[] = [];
+                        let unit: string | undefined;
+                        for (const tr of cellTrials) {
+                          const mv = tr.reward?.metrics?.[primaryName];
+                          if (mv && typeof mv.number === 'number' && Number.isFinite(mv.number)) {
+                            vals.push(mv.number);
+                            if (!unit && mv.unit) unit = mv.unit;
+                          }
+                        }
+                        if (vals.length > 0) {
+                          const mean = vals.reduce((s, v) => s + v, 0) / vals.length;
+                          pooledMetricLabel = formatNumericWithUnit(mean, unit, { compact: true });
+                        }
+                      }
+                    }
+
                     let badgeText: string;
                     let cellStyle: string;
-                    if (gradedCount === 0 && pendingEval > 0) {
+                    if (gradedCount === 0 && evaluated > 0) {
+                      badgeText = pooledMetricLabel
+                        ? `${pooledMetricLabel} (n=${evaluated})`
+                        : `${evaluated}/${total} ${t.monitor.statuses.evaluated}`;
+                      cellStyle =
+                        'bg-teal-50 dark:bg-teal-950/50 border-teal-200 dark:border-teal-800 text-teal-800 dark:text-teal-300';
+                    } else if (gradedCount === 0 && pendingEval > 0) {
                       badgeText = `${pendingEval}/${total} ${t.monitor.statuses.pending_evaluation}`;
                       cellStyle =
                         'bg-sky-50 dark:bg-sky-950/50 border-sky-200 dark:border-sky-800 text-sky-700 dark:text-sky-300';
@@ -370,9 +420,11 @@ export const TaskOutcomeMatrix: React.FC<TaskOutcomeMatrixProps> = ({
 
                     const tooltipLines = cellTrials.map((tr) => {
                       const st = getTrialDisplayStatus(tr);
+                      const chip = getTrialPrimaryMetricChip(tr);
                       const expPrefix = tr.axes?.job ? `[${tr.axes.job}] ` : '';
                       const rep = tr.repeat_index > 1 ? ` r${tr.repeat_index}` : '';
-                      return `${expPrefix}${tr.id}${rep}: ${t.monitor.statuses[st]} (${tr.turns}t)`;
+                      const metricPart = chip ? ` · ${chip.text}` : '';
+                      return `${expPrefix}${tr.id}${rep}: ${t.monitor.statuses[st]}${metricPart} (${tr.turns}t)`;
                     });
 
                     return (

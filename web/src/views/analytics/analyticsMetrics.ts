@@ -4,6 +4,7 @@ import { getTrialDisplayStatus } from '../../utils/apiClient';
 export interface CellMetrics {
   count: number;
   gradedCount: number;
+  evaluatedCount: number;
   pendingEvalCount: number;
   passRate: number;
   passAtK: number | null;
@@ -75,6 +76,7 @@ export function aggregateTrials(trials: Trial[], repeatK = 1): CellMetrics {
   const n = Math.max(1, trials.length);
   const statuses = trials.map((tr) => getTrialDisplayStatus(tr));
   const gradedCount = statuses.filter((s) => s === 'passed' || s === 'failed').length;
+  const evaluatedCount = statuses.filter((s) => s === 'evaluated').length;
   const pendingEvalCount = statuses.filter((s) => s === 'pending_evaluation').length;
   const passed = statuses.filter((s) => s === 'passed').length;
   const avgCost = trials.reduce((s, tr) => s + (tr.cost_native ?? tr.cost_usd ?? 0), 0) / n;
@@ -150,6 +152,7 @@ export function aggregateTrials(trials: Trial[], repeatK = 1): CellMetrics {
   return {
     count: trials.length,
     gradedCount,
+    evaluatedCount,
     pendingEvalCount,
     passRate: gradedCount > 0 ? (passed / gradedCount) * 100 : 0,
     passAtK,

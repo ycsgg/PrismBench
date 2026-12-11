@@ -346,14 +346,18 @@ func (r *DryRunRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domai
 		verifierOut = "tests/test.sh exited 0; reward=1.0 (simulated dry_run)"
 	}
 
+	endTS := cursor.Add(460 * time.Millisecond)
+	res.ActiveSlices = []domain.TimeInterval{{Start: baseTS, End: &endTS}}
 	res.Reward = &domain.Reward{
 		Passed:         passed,
 		Score:          score,
 		Status:         status,
+		PrimaryMetric:  "functional",
+		Metrics:        map[string]domain.MetricValue{"functional": domain.NumberMetric(score)},
 		Breakdown:      map[string]float64{"functional": score},
 		VerifierOutput: verifierOut,
 		GradedAt:       time.Now().UTC(),
-		Extra:          map[string]any{"mode": "dry_run"},
+		Extra:          map[string]any{"mode": "dry_run", "grader": "dry_run"},
 	}
 	summary := telemetry.AnalyzeTrial(emitted)
 	res.AvgTTFTMS = summary.AvgTTFTMS

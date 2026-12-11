@@ -1,8 +1,15 @@
-import React from 'react';
-import { ArrowRight, Award, ChevronDown, ChevronUp } from 'lucide-react';
-import type { ArenaNextResponse, DockKind, RevealedCandidate } from '../../types/prism';
+import React, { useEffect, useState } from 'react';
+import { Activity, ArrowRight, Award, ChevronDown, ChevronUp, Loader2, Package } from 'lucide-react';
+import type {
+  ArenaCandidate,
+  ArenaNextResponse,
+  DockKind,
+  RevealedCandidate,
+  TrajectoryDigestResponse,
+} from '../../types/prism';
 import { DOCK_META } from '../../data/dockMeta';
-import { formatNativeCost } from '../../utils/apiClient';
+import { formatNativeCost, getTrialTrajectoryDigest } from '../../utils/apiClient';
+import { DeliverablePreview } from '../../components/DeliverablePreview';
 import { extractHarnessParamName, isHarnessParamAxis } from '../../utils/trialFormat';
 import { useI18n } from '../../i18n';
 
@@ -166,6 +173,142 @@ export const ArenaTaskHeader: React.FC<ArenaTaskHeaderProps> = ({
         <pre className="rounded-lg bg-[var(--pb-surface-2)] border border-[var(--pb-border)] p-3.5 font-mono text-[12px] leading-relaxed whitespace-pre-wrap max-h-60 overflow-auto">
           {nextRound.instruction}
         </pre>
+      )}
+    </div>
+  );
+};
+
+export interface ArenaCandidateContentTabsProps {
+  candidate: ArenaCandidate;
+  heightClass?: string;
+}
+
+export const ArenaCandidateContentTabs: React.FC<ArenaCandidateContentTabsProps> = ({
+  candidate,
+  heightClass = 'h-[460px]',
+}) => {
+  const { t } = useI18n();
+  const [activeTab, setActiveTab] = useState<'deliverables' | 'digest'>('deliverables');
+  const [digestData, setDigestData] = useState<TrajectoryDigestResponse | null>(null);
+  const [digestLoading, setDigestLoading] = useState(false);
+  const [digestError, setDigestError] = useState<string | null>(null);
+  const loadedTrialRef = React.useRef<string | null>(null);
+
+  // Reset tab & cached digest when candidate trial changes
+  useEffect(() => {
+    setActiveTab('deliverables');
+    setDigestData(null);
+    setDigestError(null);
+    setDigestLoading(false);
+    loadedTrialRef.current = null;
+  }, [candidate.trial_id]);
+
+  useEffect(() => {
+    if (activeTab !== 'digest' || !candidate.trial_id || loadedTrialRef.current === candidate.trial_id) {
+      return;
+    }
+    const controller = new AbortController();
+    let cancelled = false;
+    setDigestLoading(true);
+    setDigestError(null);
+    getTrialTrajectoryDigest(candidate.trial_id, controller.signal)
+      .then((res) => {
+        if (!cancelled) {
+          loadedTrialRef.current = candidate.trial_id;
+          setDigestData(res);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setDigestError(err instanceof Error ? err.message : t.common.loadError);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setDigestLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [activeTab, candidate.trial_id, t.common.loadError]);
+
+  const digestText =
+    digestData?.digest ||
+    digestData?.markdown ||
+    digestData?.summary ||
+    digestData?.text ||
+    '';
+
+  return (
+    <div className="space-y-2.5">
+      <div className="inline-flex items-center p-0.5 rounded-lg bg-[var(--pb-surface-2)] border border-[var(--pb-border)] text-[11.5px]">
+        <button
+          type="button"
+          onClick={() => setActiveTab('deliverables')}
+          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-semibold transition cursor-pointer ${
+            activeTab === 'deliverables'
+              ? 'bg-blue-600 text-white'
+              : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+          }`}
+        >
+          <Package className="w-3.5 h-3.5" />
+          <span>
+            {t.arena.tabDeliverables} ({candidate.deliverables.length})
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('digest')}
+          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-semibold transition cursor-pointer ${
+            activeTab === 'digest'
+              ? 'bg-indigo-600 text-white'
+              : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+          }`}
+        >
+          <Activity className="w-3.5 h-3.5" />
+          <span>{t.arena.tabTrajectoryDigest}</span>
+        </button>
+      </div>
+
+      {activeTab === 'deliverables' ? (
+        <DeliverablePreview deliverables={candidate.deliverables} heightClass={heightClass} />
+      ) : (
+        <div
+          className={`${heightClass} rounded-lg border border-[var(--pb-border)] bg-[var(--pb-surface-2)] p-3.5 overflow-auto`}
+        >
+          {digestLoading ? (
+            <div className="h-full flex items-center justify-center gap-2 text-[12.5px] text-[var(--pb-text-muted)]">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>{t.arena.loadingTrajectoryDigest}</span>
+            </div>
+          ) : digestError ? (
+            <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3 py-2.5 text-[12px] text-amber-800 dark:text-amber-200">
+              {digestError}
+            </div>
+          ) : digestText ? (
+            <div className="space-y-2">
+              {digestData?.source && (
+                <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--pb-border)] font-mono text-[11px] text-[var(--pb-text-muted)]">
+                  <span>source: {digestData.source}</span>
+                  {(digestData.turns != null || digestData.tool_calls != null) && (
+                    <span>
+                      {digestData.turns != null ? `${digestData.turns}t` : ''}
+                      {digestData.tool_calls != null ? ` · ${digestData.tool_calls} tools` : ''}
+                      {digestData.net_requests != null ? ` · ${digestData.net_requests} net` : ''}
+                    </span>
+                  )}
+                </div>
+              )}
+              <pre className="font-mono text-[12px] leading-relaxed whitespace-pre-wrap break-words text-[var(--pb-text-secondary)]">
+                {digestText}
+              </pre>
+            </div>
+          ) : (
+            <div className="h-full flex items-center justify-center text-[12.5px] text-[var(--pb-text-muted)]">
+              {t.arena.noTrajectoryDigest}
+            </div>
+          )}
+        </div>
       )}
     </div>
   );

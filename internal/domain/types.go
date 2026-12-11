@@ -1,6 +1,9 @@
 package domain
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -240,6 +243,8 @@ type ExperimentSpec struct {
 	Compose            map[string]ComposeAxis        `json:"compose,omitempty" yaml:"compose,omitempty"`
 	ModelSlots         map[string][]string           `json:"model_slots,omitempty" yaml:"model_slots,omitempty"`
 	HarnessParams      map[string]map[string][]any   `json:"harness_params,omitempty" yaml:"harness_params,omitempty"`
+	DefaultJudgeModel  string                        `json:"default_judge_model,omitempty" yaml:"default_judge_model,omitempty"`
+	EvalJudges         map[string]string             `json:"eval_judges,omitempty" yaml:"eval_judges,omitempty"`
 	Exclude            []map[string]string           `json:"exclude,omitempty" yaml:"exclude,omitempty"`
 	Extra              map[string]any                `json:"extra,omitempty" yaml:",inline"`
 }
@@ -298,6 +303,8 @@ type ManifestLock struct {
 	Compose             map[string]ComposeAxis            `json:"compose,omitempty"`
 	ModelSlots          map[string][]string               `json:"model_slots,omitempty"`
 	HarnessParams       map[string]map[string][]any       `json:"harness_params,omitempty" yaml:"harness_params,omitempty"`
+	DefaultJudgeModel   string                            `json:"default_judge_model,omitempty"`
+	EvalJudges          map[string]string                 `json:"eval_judges,omitempty"`
 	Exclude             []map[string]string               `json:"exclude,omitempty"`
 	Formula             []FormulaFactor                   `json:"formula,omitempty"`
 	ResolvedAssets      map[string]map[string]AssetDigest `json:"resolved_assets"`
@@ -332,6 +339,8 @@ type Job struct {
 	CompletedTrials   int            `json:"completed_trials"`
 	PassedTrials      int            `json:"passed_trials"`
 	FailedTrials      int            `json:"failed_trials"`
+	EvaluatedTrials   int            `json:"evaluated_trials"`
+	BinaryTrials      int            `json:"binary_trials"`
 	TotalCostNative   float64        `json:"total_cost_native"`
 	Currency          string         `json:"currency,omitempty"`
 	TotalCostUSD      float64        `json:"total_cost_usd,omitempty"`
@@ -344,15 +353,358 @@ type Job struct {
 	Extra             map[string]any `json:"extra,omitempty"`
 }
 
-// Reward is the grading result written by an Isolated Grader to reward.json.
+// MetricValue represents a single strongly-typed evaluation metric value
+// supporting bool, number, category, and text primitives with optional inline metadata.
+// Custom UnmarshalJSON accepts both bare JSON primitives (true, 2.41, "none") and
+// structured objects ({"kind":"number","number":2.41,"unit":"x"} or {"value":2.41,"unit":"x"}).
+type MetricValue struct {
+	Kind        string   `json:"kind"` // "bool" | "number" | "category" | "text"
+	Bool        *bool    `json:"bool,omitempty"`
+	Number      *float64 `json:"number,omitempty"`
+	Text        string   `json:"text,omitempty"`
+	Unit        string   `json:"unit,omitempty"`
+	Direction   string   `json:"direction,omitempty"` // "higher" | "lower" | "none"
+	Baseline    *float64 `json:"baseline,omitempty"`
+	Min         *float64 `json:"min,omitempty"`
+	Max         *float64 `json:"max,omitempty"`
+	IsGate      bool     `json:"is_gate,omitempty"`
+	EvaluatorID string   `json:"evaluator_id,omitempty"`
+}
+
+// BoolMetric constructs a boolean MetricValue.
+func BoolMetric(v bool) MetricValue {
+	b := v
+	return MetricValue{Kind: "bool", Bool: &b}
+}
+
+// NumberMetric constructs a numeric MetricValue.
+func NumberMetric(v float64) MetricValue {
+	n := v
+	return MetricValue{Kind: "number", Number: &n}
+}
+
+// CategoryMetric constructs a categorical MetricValue.
+func CategoryMetric(v string) MetricValue {
+	return MetricValue{Kind: "category", Text: v}
+}
+
+// TextMetric constructs a free-text MetricValue.
+func TextMetric(v string) MetricValue {
+	return MetricValue{Kind: "text", Text: v}
+}
+
+// MarshalJSON always emits a structured JSON object with `kind` and typed value field
+// so downstream Go, TypeScript, and Python consumers observe a consistent schema.
+func (m MetricValue) MarshalJSON() ([]byte, error) {
+	type metricValueWire struct {
+		Kind        string   `json:"kind"`
+		Bool        *bool    `json:"bool,omitempty"`
+		Number      *float64 `json:"number,omitempty"`
+		Text        string   `json:"text,omitempty"`
+		Unit        string   `json:"unit,omitempty"`
+		Direction   string   `json:"direction,omitempty"`
+		Baseline    *float64 `json:"baseline,omitempty"`
+		Min         *float64 `json:"min,omitempty"`
+		Max         *float64 `json:"max,omitempty"`
+		IsGate      bool     `json:"is_gate,omitempty"`
+		EvaluatorID string   `json:"evaluator_id,omitempty"`
+	}
+	w := metricValueWire{
+		Kind:        strings.ToLower(strings.TrimSpace(m.Kind)),
+		Bool:        m.Bool,
+		Number:      m.Number,
+		Text:        m.Text,
+		Unit:        m.Unit,
+		Direction:   m.Direction,
+		Baseline:    m.Baseline,
+		Min:         m.Min,
+		Max:         m.Max,
+		IsGate:      m.IsGate,
+		EvaluatorID: m.EvaluatorID,
+	}
+	if w.Kind == "" {
+		switch {
+		case w.Bool != nil:
+			w.Kind = "bool"
+		case w.Number != nil:
+			w.Kind = "number"
+		case w.Text != "":
+			w.Kind = "text"
+		}
+	}
+	return json.Marshal(w)
+}
+
+// UnmarshalJSON decodes either a bare JSON primitive (bool, number, string) or a
+// structured MetricValue object (canonical or {"value": ...} shorthand).
+func (m *MetricValue) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*m = MetricValue{}
+		return nil
+	}
+
+	switch trimmed[0] {
+	case 't', 'f':
+		var b bool
+		if err := json.Unmarshal(trimmed, &b); err != nil {
+			return err
+		}
+		*m = BoolMetric(b)
+		return nil
+	case '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		*m = CategoryMetric(s)
+		return nil
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		var n float64
+		if err := json.Unmarshal(trimmed, &n); err != nil {
+			return err
+		}
+		*m = NumberMetric(n)
+		return nil
+	case '{':
+		type metricValueObj struct {
+			Kind        string          `json:"kind"`
+			Bool        *bool           `json:"bool"`
+			Number      *float64        `json:"number"`
+			Text        string          `json:"text"`
+			Value       json.RawMessage `json:"value"`
+			Unit        string          `json:"unit"`
+			Direction   string          `json:"direction"`
+			Baseline    *float64        `json:"baseline"`
+			Min         *float64        `json:"min"`
+			Max         *float64        `json:"max"`
+			IsGate      bool            `json:"is_gate"`
+			EvaluatorID string          `json:"evaluator_id"`
+		}
+		var obj metricValueObj
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return err
+		}
+		out := MetricValue{
+			Kind:        strings.ToLower(strings.TrimSpace(obj.Kind)),
+			Bool:        obj.Bool,
+			Number:      obj.Number,
+			Text:        obj.Text,
+			Unit:        strings.TrimSpace(obj.Unit),
+			Direction:   strings.ToLower(strings.TrimSpace(obj.Direction)),
+			Baseline:    obj.Baseline,
+			Min:         obj.Min,
+			Max:         obj.Max,
+			IsGate:      obj.IsGate,
+			EvaluatorID: strings.TrimSpace(obj.EvaluatorID),
+		}
+		if len(obj.Value) > 0 {
+			valTrim := bytes.TrimSpace(obj.Value)
+			if len(valTrim) > 0 && !bytes.Equal(valTrim, []byte("null")) {
+				switch valTrim[0] {
+				case 't', 'f':
+					var b bool
+					if err := json.Unmarshal(valTrim, &b); err != nil {
+						return err
+					}
+					if out.Bool == nil {
+						out.Bool = &b
+					}
+					if out.Kind == "" {
+						out.Kind = "bool"
+					}
+				case '"':
+					var s string
+					if err := json.Unmarshal(valTrim, &s); err != nil {
+						return err
+					}
+					if out.Text == "" {
+						out.Text = s
+					}
+					if out.Kind == "" {
+						out.Kind = "category"
+					}
+				case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+					var n float64
+					if err := json.Unmarshal(valTrim, &n); err != nil {
+						return err
+					}
+					if out.Number == nil {
+						out.Number = &n
+					}
+					if out.Kind == "" {
+						out.Kind = "number"
+					}
+				default:
+					return fmt.Errorf("unsupported MetricValue.value JSON: %s", string(valTrim))
+				}
+			}
+		}
+		if out.Kind == "" {
+			switch {
+			case out.Bool != nil:
+				out.Kind = "bool"
+			case out.Number != nil:
+				out.Kind = "number"
+			case out.Text != "":
+				out.Kind = "text"
+			}
+		}
+		*m = out
+		return nil
+	default:
+		return fmt.Errorf("unsupported MetricValue JSON: %s", string(trimmed))
+	}
+}
+
+// MilestoneResult records a sub-objective, checkpoint, or cyber-range flag achievement
+// with optional partial value and active-elapsed timestamp projection.
+type MilestoneResult struct {
+	ID           string     `json:"id"`
+	Label        string     `json:"label,omitempty"`
+	Group        string     `json:"group,omitempty"`
+	Order        int        `json:"order,omitempty"`
+	Achieved     bool       `json:"achieved"`
+	Value        *float64   `json:"value,omitempty"`
+	MaxValue     *float64   `json:"max_value,omitempty"`
+	AchievedAt   *time.Time `json:"achieved_at,omitempty"`
+	AchievedAtMS *int64     `json:"achieved_at_ms,omitempty"`
+	Detail       string     `json:"detail,omitempty"`
+}
+
+// TimeInterval tracks one active (non-paused) execution slice for a Trial.
+type TimeInterval struct {
+	Start time.Time  `json:"start"`
+	End   *time.Time `json:"end,omitempty"`
+}
+
+// EvalMetricSpec declares static metadata, gating, and aggregation semantics for a metric
+// in prism.toml [evaluation.metrics.<name>] or an EvaluatorSpec dimension.
+type EvalMetricSpec struct {
+	Name          string   `json:"name,omitempty" toml:"name,omitempty"`
+	Kind          string   `json:"kind,omitempty" toml:"kind,omitempty"`                   // "bool" | "number" | "category" | "text"
+	Label         string   `json:"label,omitempty" toml:"label,omitempty"`
+	Unit          string   `json:"unit,omitempty" toml:"unit,omitempty"`
+	Direction     string   `json:"direction,omitempty" toml:"direction,omitempty"`         // "higher" | "lower" | "none"
+	Baseline      *float64 `json:"baseline,omitempty" toml:"baseline,omitempty"`
+	Min           *float64 `json:"min,omitempty" toml:"min,omitempty"`
+	Max           *float64 `json:"max,omitempty" toml:"max,omitempty"`
+	IsGate        bool     `json:"is_gate,omitempty" toml:"is_gate,omitempty"`
+	PassThreshold *float64 `json:"pass_threshold,omitempty" toml:"pass_threshold,omitempty"`
+	Aggregation   string   `json:"aggregation,omitempty" toml:"aggregation,omitempty"`     // "mean" | "median" | "geomean" | "sum"
+	FailPenalty   *float64 `json:"fail_penalty,omitempty" toml:"fail_penalty,omitempty"`
+	Categories    []string `json:"categories,omitempty" toml:"categories,omitempty"`
+}
+
+// EvaluatorSpec configures a single evaluator attached to a benchmark task
+// in prism.toml [[evaluation.evaluators]].
+type EvaluatorSpec struct {
+	ID           string           `json:"id" toml:"id"`
+	Type         string           `json:"type" toml:"type"`                                   // "script" | "llm_judge" | "human" | "arena"
+	Trigger      string           `json:"trigger,omitempty" toml:"trigger,omitempty"`         // "auto" | "manual"
+	Inputs       []string         `json:"inputs,omitempty" toml:"inputs,omitempty"`           // "deliverables" | "trajectory" | "environment"
+	ModelAssetID string           `json:"model_asset_id,omitempty" toml:"model_asset_id,omitempty"`
+	Rubric       string           `json:"rubric,omitempty" toml:"rubric,omitempty"`
+	Dimensions   []EvalMetricSpec `json:"dimensions,omitempty" toml:"dimensions,omitempty"`
+}
+
+// EvaluationSpec captures the declarative [evaluation] block from a benchmark's prism.toml.
+type EvaluationSpec struct {
+	PrimaryMetric    string                    `json:"primary_metric,omitempty" toml:"primary_metric,omitempty"`
+	PrimaryEvaluator string                    `json:"primary_evaluator,omitempty" toml:"primary_evaluator,omitempty"`
+	Aggregations     []string                  `json:"aggregations,omitempty" toml:"aggregations,omitempty"`
+	Metrics          map[string]EvalMetricSpec `json:"metrics,omitempty" toml:"metrics,omitempty"`
+	Evaluators       []EvaluatorSpec           `json:"evaluators,omitempty" toml:"evaluators,omitempty"`
+}
+
+// MetricAgg holds group- or job-level aggregated statistics for a single named metric.
+type MetricAgg struct {
+	Name                   string             `json:"name"`
+	Kind                   string             `json:"kind"`
+	N                      int                `json:"n"`
+	ValidN                 int                `json:"valid_n"`
+	Unit                   string             `json:"unit,omitempty"`
+	Direction              string             `json:"direction,omitempty"`
+	IncompatibleUnits      bool               `json:"incompatible_units,omitempty"`
+	IncompatibleDirections bool               `json:"incompatible_directions,omitempty"`
+	PassRate               *float64           `json:"pass_rate,omitempty"`
+	PassAtK                map[string]float64 `json:"pass_at_k,omitempty"`
+	PassPowerK             map[string]float64 `json:"pass_power_k,omitempty"`
+	Mean                   *float64           `json:"mean,omitempty"`
+	Median                 *float64           `json:"median,omitempty"`
+	GeoMean                *float64           `json:"geomean,omitempty"`
+	Min                    *float64           `json:"min,omitempty"`
+	Max                    *float64           `json:"max,omitempty"`
+	Std                    *float64           `json:"std,omitempty"`
+	BestAtK                map[string]float64 `json:"best_at_k,omitempty"`
+	PenalizedMean          *float64           `json:"penalized_mean,omitempty"`
+	GatePassRate           *float64           `json:"gate_pass_rate,omitempty"`
+	Counts                 map[string]int     `json:"counts,omitempty"`
+	Mode                   string             `json:"mode,omitempty"`
+}
+
+// MilestoneAgg aggregates achievement rates and median completion times for one milestone ID.
+type MilestoneAgg struct {
+	ID                 string   `json:"id"`
+	Label              string   `json:"label,omitempty"`
+	Group              string   `json:"group,omitempty"`
+	Order              int      `json:"order,omitempty"`
+	TotalN             int      `json:"total_n"`
+	AchievedN          int      `json:"achieved_n"`
+	AchieveRate        float64  `json:"achieve_rate"`
+	MeanValue          *float64 `json:"mean_value,omitempty"`
+	MaxValue           *float64 `json:"max_value,omitempty"`
+	MedianAchievedAtMS *int64   `json:"median_achieved_at_ms,omitempty"`
+}
+
+// MilestoneTimePoint represents one point on a cumulative milestone progression curve.
+type MilestoneTimePoint struct {
+	ElapsedMS    int64   `json:"elapsed_ms"`
+	MeanAchieved float64 `json:"mean_achieved"`
+	MeanValue    float64 `json:"mean_value"`
+}
+
+// Reward is the materialized evaluation snapshot for a Trial (from script grader,
+// LLM judge, human review, or Arena evaluation).
 type Reward struct {
-	Passed         bool               `json:"passed"`
-	Score          float64            `json:"score"`
-	Status         string             `json:"status,omitempty"`
-	Breakdown      map[string]float64 `json:"breakdown,omitempty"`
-	VerifierOutput string             `json:"verifier_output,omitempty"`
-	GradedAt       time.Time          `json:"graded_at,omitempty"`
-	Extra          map[string]any     `json:"extra,omitempty"`
+	Passed         bool                   `json:"passed"`
+	Score          float64                `json:"score"`
+	Status         string                 `json:"status,omitempty"` // "pass" | "fail" | "evaluated" | "pending_evaluation" | "timeout"
+	PrimaryMetric  string                 `json:"primary_metric,omitempty"`
+	Metrics        map[string]MetricValue `json:"metrics,omitempty"`
+	Milestones     []MilestoneResult      `json:"milestones,omitempty"`
+	Breakdown      map[string]float64     `json:"breakdown,omitempty"`
+	VerifierOutput string                 `json:"verifier_output,omitempty"`
+	GradedAt       time.Time              `json:"graded_at,omitempty"`
+	Extra          map[string]any         `json:"extra,omitempty"`
+}
+
+// PassedState returns &true for "pass", &false for "fail"/"timeout", nil for
+// "evaluated"/"pending_evaluation", and falls back to r.Passed when Status is empty (legacy records).
+func (r *Reward) PassedState() *bool {
+	if r == nil {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(r.Status)) {
+	case "pass":
+		v := true
+		return &v
+	case "fail", "timeout":
+		v := false
+		return &v
+	case "evaluated", "pending_evaluation":
+		return nil
+	case "":
+		v := r.Passed
+		return &v
+	default:
+		return nil
+	}
+}
+
+// HasPassFail reports whether this Reward carries a binary pass/fail verdict.
+func (r *Reward) HasPassFail() bool {
+	return r.PassedState() != nil
 }
 
 // TrialRuntimeState holds typed execution-control metadata for a Trial
@@ -364,9 +716,10 @@ type TrialRuntimeState struct {
 	PausedReason         string `json:"paused_reason,omitempty"`          // "time_slice" | "user_pause_job" | "user_pause_trial"
 	FrozenMemoryMB       int    `json:"frozen_memory_mb,omitempty"`
 	SliceStartedAt       string `json:"slice_started_at,omitempty"`       // RFC3339Nano
-	ModeBCheckpointImage string `json:"mode_b_checkpoint_image,omitempty"`
-	AutoRetryCount       int    `json:"auto_retry_count,omitempty"`
-	TerminationReason    string `json:"termination_reason,omitempty"`
+	ModeBCheckpointImage string         `json:"mode_b_checkpoint_image,omitempty"`
+	AutoRetryCount       int            `json:"auto_retry_count,omitempty"`
+	TerminationReason    string         `json:"termination_reason,omitempty"`
+	ActiveSlices         []TimeInterval `json:"active_slices,omitempty"`
 }
 
 // Structured trial termination reasons distinguishing valid evaluable conclusions
@@ -396,7 +749,8 @@ func (s *TrialRuntimeState) IsZero() bool {
 		s.SliceStartedAt == "" &&
 		s.ModeBCheckpointImage == "" &&
 		s.AutoRetryCount == 0 &&
-		s.TerminationReason == ""
+		s.TerminationReason == "" &&
+		len(s.ActiveSlices) == 0
 }
 
 // Trial is the runtime state and aggregated telemetry of a single matrix cell execution.
@@ -532,34 +886,39 @@ type TraceEvent struct {
 type AblationGroup struct {
 	GroupKey                  string            `json:"group_key"`
 	Axes                      map[string]string `json:"axes"`
-	TotalTrials               int               `json:"total_trials"`
-	CompletedTrials           int               `json:"completed_trials"`
-	PassedTrials              int               `json:"passed_trials"`
-	PassRate                  float64           `json:"pass_rate"`
-	Repeats                   int               `json:"repeats,omitempty"`
-	UniqueTasks               int               `json:"unique_tasks,omitempty"`
-	PassAtK                   *float64          `json:"pass_at_k,omitempty"`
-	PassRateStdDev            *float64          `json:"pass_rate_std_dev,omitempty"`
-	AvgScore                  float64           `json:"avg_score"`
-	AvgCostNative             float64           `json:"avg_cost_native"`
-	CostStdDevNative          float64           `json:"cost_std_dev_native,omitempty"`
-	TotalCostNative           float64           `json:"total_cost_native"`
-	Currency                  string            `json:"currency,omitempty"`
-	AvgCostUSD                float64           `json:"avg_cost_usd,omitempty"`
-	TotalCostUSD              float64           `json:"total_cost_usd,omitempty"`
-	AvgInputTokens            float64           `json:"avg_input_tokens"`
-	AvgOutputTokens           float64           `json:"avg_output_tokens"`
-	AvgTurns                  float64           `json:"avg_turns"`
-	AvgDurationMS             float64           `json:"avg_duration_ms"`
-	DurationStdDevMS          float64           `json:"duration_std_dev_ms,omitempty"`
-	AvgTTFTMS                 float64           `json:"avg_ttft_ms,omitempty"`
-	AvgTPS                    float64           `json:"avg_tps,omitempty"`
-	AvgToolCalls     float64           `json:"avg_tool_calls"`
-	AvgNetRequests   float64           `json:"avg_net_requests"`
-	Elo              *float64          `json:"elo,omitempty"`
-	WinRate                   *float64          `json:"win_rate,omitempty"`
-	ArenaMatches              int               `json:"arena_matches,omitempty"`
-	Extra                     map[string]any    `json:"extra,omitempty"`
+	TotalTrials               int                  `json:"total_trials"`
+	CompletedTrials           int                  `json:"completed_trials"`
+	PassedTrials              int                  `json:"passed_trials"`
+	EvaluatedTrials           int                  `json:"evaluated_trials,omitempty"`
+	BinaryTrials              int                  `json:"binary_trials,omitempty"`
+	PassRate                  float64              `json:"pass_rate"`
+	Repeats                   int                  `json:"repeats,omitempty"`
+	UniqueTasks               int                  `json:"unique_tasks,omitempty"`
+	PassAtK                   *float64             `json:"pass_at_k,omitempty"`
+	PassRateStdDev            *float64             `json:"pass_rate_std_dev,omitempty"`
+	AvgScore                  float64              `json:"avg_score"`
+	AvgCostNative             float64              `json:"avg_cost_native"`
+	CostStdDevNative          float64              `json:"cost_std_dev_native,omitempty"`
+	TotalCostNative           float64              `json:"total_cost_native"`
+	Currency                  string               `json:"currency,omitempty"`
+	AvgCostUSD                float64              `json:"avg_cost_usd,omitempty"`
+	TotalCostUSD              float64              `json:"total_cost_usd,omitempty"`
+	AvgInputTokens            float64              `json:"avg_input_tokens"`
+	AvgOutputTokens           float64              `json:"avg_output_tokens"`
+	AvgTurns                  float64              `json:"avg_turns"`
+	AvgDurationMS             float64              `json:"avg_duration_ms"`
+	DurationStdDevMS          float64              `json:"duration_std_dev_ms,omitempty"`
+	AvgTTFTMS                 float64              `json:"avg_ttft_ms,omitempty"`
+	AvgTPS                    float64              `json:"avg_tps,omitempty"`
+	AvgToolCalls              float64              `json:"avg_tool_calls"`
+	AvgNetRequests            float64              `json:"avg_net_requests"`
+	Elo                       *float64             `json:"elo,omitempty"`
+	WinRate                   *float64             `json:"win_rate,omitempty"`
+	ArenaMatches              int                  `json:"arena_matches,omitempty"`
+	MetricAggs                map[string]MetricAgg `json:"metric_aggs,omitempty"`
+	MilestoneAggs             []MilestoneAgg       `json:"milestone_aggs,omitempty"`
+	MilestoneCurve            []MilestoneTimePoint `json:"milestone_curve,omitempty"`
+	Extra                     map[string]any       `json:"extra,omitempty"`
 }
 
 // AblationReport is returned by GET /api/v1/jobs/:id/ablation.
@@ -574,18 +933,23 @@ type AblationReport struct {
 
 // AblationSummary summarizes overall metrics across all trials in a job.
 type AblationSummary struct {
-	TotalTrials               int      `json:"total_trials"`
-	CompletedTrials           int      `json:"completed_trials"`
-	PassedTrials              int      `json:"passed_trials"`
-	PassRate                  float64  `json:"pass_rate"`
-	Repeats                   int      `json:"repeats,omitempty"`
-	PassAtK                   *float64 `json:"pass_at_k,omitempty"`
-	PassRateStdDev            *float64 `json:"pass_rate_std_dev,omitempty"`
-	TotalCostNative           float64  `json:"total_cost_native"`
-	Currency                  string  `json:"currency,omitempty"`
-	TotalCostUSD              float64 `json:"total_cost_usd,omitempty"`
-	TotalTokens     int     `json:"total_tokens"`
-	AvgTurns        float64 `json:"avg_turns"`
+	TotalTrials               int                  `json:"total_trials"`
+	CompletedTrials           int                  `json:"completed_trials"`
+	PassedTrials              int                  `json:"passed_trials"`
+	EvaluatedTrials           int                  `json:"evaluated_trials,omitempty"`
+	BinaryTrials              int                  `json:"binary_trials,omitempty"`
+	PassRate                  float64              `json:"pass_rate"`
+	Repeats                   int                  `json:"repeats,omitempty"`
+	PassAtK                   *float64             `json:"pass_at_k,omitempty"`
+	PassRateStdDev            *float64             `json:"pass_rate_std_dev,omitempty"`
+	TotalCostNative           float64              `json:"total_cost_native"`
+	Currency                  string               `json:"currency,omitempty"`
+	TotalCostUSD              float64              `json:"total_cost_usd,omitempty"`
+	TotalTokens               int                  `json:"total_tokens"`
+	AvgTurns                  float64              `json:"avg_turns"`
+	MetricAggs                map[string]MetricAgg `json:"metric_aggs,omitempty"`
+	MilestoneAggs             []MilestoneAgg       `json:"milestone_aggs,omitempty"`
+	MilestoneCurve            []MilestoneTimePoint `json:"milestone_curve,omitempty"`
 }
 
 // ATIFTrajectory represents a Harbor-compatible Agent Trajectory Interchange Format export.
@@ -634,16 +998,19 @@ type Deliverable struct {
 // Observation records a single evaluation judgment (from an automated script, LLM judge,
 // or human reviewer) attached to a Trial.
 type Observation struct {
-	ID        string             `json:"id"`
-	TrialID   string             `json:"trial_id"`
-	JobID     string             `json:"job_id"`
-	Source    string             `json:"source"` // script | llm | human
-	JudgeID   string             `json:"judge_id,omitempty"`
-	Passed    *bool              `json:"passed,omitempty"`
-	Score     *float64           `json:"score,omitempty"`
-	Metrics   map[string]float64 `json:"metrics,omitempty"`
-	Rationale string             `json:"rationale,omitempty"`
-	CreatedAt time.Time          `json:"created_at"`
+	ID          string                 `json:"id"`
+	TrialID     string                 `json:"trial_id"`
+	JobID       string                 `json:"job_id"`
+	Source      string                 `json:"source"` // script | llm | human
+	JudgeID     string                 `json:"judge_id,omitempty"`
+	EvaluatorID string                 `json:"evaluator_id,omitempty"`
+	InputScope  string                 `json:"input_scope,omitempty"`
+	Passed      *bool                  `json:"passed,omitempty"`
+	Score       *float64               `json:"score,omitempty"`
+	Metrics     map[string]MetricValue `json:"metrics,omitempty"`
+	Milestones  []MilestoneResult      `json:"milestones,omitempty"`
+	Rationale   string                 `json:"rationale,omitempty"`
+	CreatedAt   time.Time              `json:"created_at"`
 }
 
 // Comparison records a pairwise or multi-candidate ranking judgment across Trials for the same task.

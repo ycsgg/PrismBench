@@ -41,18 +41,21 @@ type aggregateJobSummary struct {
 	CompletedTrials int    `json:"completed_trials"`
 	PassedTrials    int    `json:"passed_trials"`
 	FailedTrials    int    `json:"failed_trials"`
+	EvaluatedTrials int    `json:"evaluated_trials,omitempty"`
+	BinaryTrials    int    `json:"binary_trials,omitempty"`
 	BenchmarksCount int    `json:"benchmarks_count"`
 }
 
 type aggregateAnalyticsResponse struct {
-	JobIDs                 []string               `json:"job_ids"`
-	Jobs                   []aggregateJobSummary  `json:"jobs"`
-	BenchmarkAlign         string                 `json:"benchmark_align"`
-	UnionBenchmarks        []string               `json:"union_benchmarks"`
-	CommonBenchmarks       []string               `json:"common_benchmarks"`
-	TotalTrialsBeforeAlign int                    `json:"total_trials_before_align"`
-	TotalTrialsAfterAlign  int                    `json:"total_trials_after_align"`
-	Report                 *domain.AblationReport `json:"report"`
+	JobIDs                 []string                 `json:"job_ids"`
+	Jobs                   []aggregateJobSummary    `json:"jobs"`
+	BenchmarkAlign         string                   `json:"benchmark_align"`
+	UnionBenchmarks        []string                 `json:"union_benchmarks"`
+	CommonBenchmarks       []string                 `json:"common_benchmarks"`
+	TotalTrialsBeforeAlign int                      `json:"total_trials_before_align"`
+	TotalTrialsAfterAlign  int                      `json:"total_trials_after_align"`
+	Report                 *domain.AblationReport   `json:"report"`
+	ArenaLeaderboard       *domain.ArenaLeaderboard `json:"arena_leaderboard,omitempty"`
 }
 
 func (s *Server) handleAggregateAnalytics(w http.ResponseWriter, r *http.Request) {
@@ -206,24 +209,36 @@ func (s *Server) handleAggregateAnalytics(w http.ResponseWriter, r *http.Request
 		completedTrials := 0
 		passedTrials := 0
 		failedTrials := 0
+		evaluatedTrials := 0
+		binaryTrials := 0
 		if totalTrials == 0 {
 			totalTrials = item.job.TotalTrials
 			completedTrials = item.job.CompletedTrials
 			passedTrials = item.job.PassedTrials
 			failedTrials = item.job.FailedTrials
+			evaluatedTrials = item.job.EvaluatedTrials
+			binaryTrials = item.job.BinaryTrials
 		} else {
 			for _, tr := range item.trials {
 				switch tr.Status {
 				case domain.StatusCompleted:
 					completedTrials++
+					if tr.Reward != nil {
+						if ps := tr.Reward.PassedState(); ps != nil {
+							binaryTrials++
+							evaluatedTrials++
+							if *ps {
+								passedTrials++
+							}
+						} else if strings.EqualFold(strings.TrimSpace(tr.Reward.Status), "evaluated") {
+							evaluatedTrials++
+						}
+					}
 				case domain.StatusFailed:
 					completedTrials++
 					failedTrials++
 				case domain.StatusCancelled:
 					completedTrials++
-				}
-				if tr.Reward != nil && tr.Reward.Passed {
-					passedTrials++
 				}
 			}
 		}
@@ -237,6 +252,8 @@ func (s *Server) handleAggregateAnalytics(w http.ResponseWriter, r *http.Request
 			CompletedTrials: completedTrials,
 			PassedTrials:    passedTrials,
 			FailedTrials:    failedTrials,
+			EvaluatedTrials: evaluatedTrials,
+			BinaryTrials:    binaryTrials,
 			BenchmarksCount: len(item.benchmarks),
 		})
 
@@ -259,12 +276,26 @@ func (s *Server) handleAggregateAnalytics(w http.ResponseWriter, r *http.Request
 	mergedAxesOrder := buildMergedAxesOrder(allJobs, allManifests, mergedTrials)
 	syntheticJob := buildSyntheticAggregateJob(allJobs, allManifests, mergedAxesOrder)
 
+	filteredTrialSet := make(map[string]bool, len(filteredTrials))
+	for _, tr := range filteredTrials {
+		filteredTrialSet[tr.ID] = true
+	}
 	var comparisons []domain.Comparison
-	if len(loaded) == 1 && len(groupBy) == 0 {
-		comparisons, _ = s.store.ListComparisonsByJob(ctx, loaded[0].job.ID)
+	for _, item := range loaded {
+		if cmps, err := s.store.ListComparisonsByJob(ctx, item.job.ID); err == nil {
+			for _, c := range cmps {
+				if comparisonInTrialSet(c, filteredTrialSet) {
+					comparisons = append(comparisons, c)
+				}
+			}
+		}
 	}
 
 	report := analytics.ComputeAblation(syntheticJob, filteredTrials, comparisons, groupBy)
+	var arenaLB *domain.ArenaLeaderboard
+	if len(comparisons) > 0 {
+		arenaLB = analytics.ComputeArenaLeaderboardByAxes(syntheticJob.ID, filteredTrials, comparisons, groupBy)
+	}
 
 	respPayload := aggregateAnalyticsResponse{
 		JobIDs:                 jobIDs,
@@ -275,6 +306,7 @@ func (s *Server) handleAggregateAnalytics(w http.ResponseWriter, r *http.Request
 		TotalTrialsBeforeAlign: totalBeforeAlign,
 		TotalTrialsAfterAlign:  len(filteredTrials),
 		Report:                 report,
+		ArenaLeaderboard:       arenaLB,
 	}
 
 	if format == "csv" {
@@ -488,12 +520,50 @@ func aggregateJobStatus(jobs []*domain.Job) string {
 	}
 }
 
+func comparisonInTrialSet(c domain.Comparison, trialSet map[string]bool) bool {
+	if strings.EqualFold(strings.TrimSpace(c.Mode), "ranking") {
+		if len(c.Ranking) < 2 {
+			return false
+		}
+		for _, tid := range c.Ranking {
+			if !trialSet[tid] {
+				return false
+			}
+		}
+		return true
+	}
+	return trialSet[c.TrialAID] && trialSet[c.TrialBID]
+}
+
+func formatMetricAggCSVCell(agg domain.MetricAgg) string {
+	if agg.IncompatibleUnits {
+		return "incompatible_units"
+	}
+	switch agg.Kind {
+	case "bool":
+		if agg.PassRate != nil {
+			return strconv.FormatFloat(*agg.PassRate, 'f', -1, 64)
+		}
+	case "number":
+		if agg.Mean != nil {
+			return strconv.FormatFloat(*agg.Mean, 'f', -1, 64)
+		}
+	case "category":
+		return agg.Mode
+	}
+	return ""
+}
+
 func buildAggregateGroupsCSV(report *domain.AblationReport) ([]byte, error) {
 	axisSet := map[string]bool{}
+	metricSet := map[string]bool{}
 	if report != nil {
 		for _, g := range report.Groups {
 			for k := range g.Axes {
 				axisSet[k] = true
+			}
+			for mk := range g.MetricAggs {
+				metricSet[mk] = true
 			}
 		}
 	}
@@ -517,6 +587,12 @@ func buildAggregateGroupsCSV(report *domain.AblationReport) ([]byte, error) {
 	sort.Strings(remaining)
 	axes = append(axes, remaining...)
 
+	metricNames := make([]string, 0, len(metricSet))
+	for mk := range metricSet {
+		metricNames = append(metricNames, mk)
+	}
+	sort.Strings(metricNames)
+
 	headers := []string{"group_key"}
 	for _, ax := range axes {
 		headers = append(headers, "axis."+ax)
@@ -524,10 +600,17 @@ func buildAggregateGroupsCSV(report *domain.AblationReport) ([]byte, error) {
 	headers = append(headers,
 		"total_trials",
 		"completed_trials",
+		"evaluated_trials",
+		"binary_trials",
 		"passed_trials",
 		"pass_rate",
 		"unique_tasks",
 		"avg_score",
+	)
+	for _, mk := range metricNames {
+		headers = append(headers, "metric."+mk)
+	}
+	headers = append(headers,
 		"avg_turns",
 		"avg_input_tokens",
 		"avg_output_tokens",
@@ -560,10 +643,21 @@ func buildAggregateGroupsCSV(report *domain.AblationReport) ([]byte, error) {
 			row = append(row,
 				strconv.Itoa(g.TotalTrials),
 				strconv.Itoa(g.CompletedTrials),
+				strconv.Itoa(g.EvaluatedTrials),
+				strconv.Itoa(g.BinaryTrials),
 				strconv.Itoa(g.PassedTrials),
 				strconv.FormatFloat(g.PassRate, 'f', -1, 64),
 				strconv.Itoa(g.UniqueTasks),
 				strconv.FormatFloat(g.AvgScore, 'f', -1, 64),
+			)
+			for _, mk := range metricNames {
+				cell := ""
+				if agg, ok := g.MetricAggs[mk]; ok {
+					cell = formatMetricAggCSVCell(agg)
+				}
+				row = append(row, cell)
+			}
+			row = append(row,
 				strconv.FormatFloat(g.AvgTurns, 'f', -1, 64),
 				strconv.FormatFloat(g.AvgInputTokens, 'f', -1, 64),
 				strconv.FormatFloat(g.AvgOutputTokens, 'f', -1, 64),
@@ -648,6 +742,8 @@ func (s *Server) streamAggregateExportZIP(
 	exportJob.CompletedTrials = 0
 	exportJob.PassedTrials = 0
 	exportJob.FailedTrials = 0
+	exportJob.EvaluatedTrials = 0
+	exportJob.BinaryTrials = 0
 	exportJob.TotalCostUSD = 0
 	exportJob.TotalCostNative = 0
 	exportJob.TotalInputTokens = 0
@@ -656,14 +752,22 @@ func (s *Server) streamAggregateExportZIP(
 		switch tr.Status {
 		case domain.StatusCompleted:
 			exportJob.CompletedTrials++
+			if tr.Reward != nil {
+				if ps := tr.Reward.PassedState(); ps != nil {
+					exportJob.BinaryTrials++
+					exportJob.EvaluatedTrials++
+					if *ps {
+						exportJob.PassedTrials++
+					}
+				} else if strings.EqualFold(strings.TrimSpace(tr.Reward.Status), "evaluated") {
+					exportJob.EvaluatedTrials++
+				}
+			}
 		case domain.StatusFailed:
 			exportJob.CompletedTrials++
 			exportJob.FailedTrials++
 		case domain.StatusCancelled:
 			exportJob.CompletedTrials++
-		}
-		if tr.Reward != nil && tr.Reward.Passed {
-			exportJob.PassedTrials++
 		}
 		exportJob.TotalCostUSD += tr.CostUSD
 		exportJob.TotalCostNative += tr.CostNative
@@ -722,7 +826,7 @@ func (s *Server) streamAggregateExportZIP(
 		}
 		if cmps, err := s.store.ListComparisonsByJob(ctx, jid); err == nil {
 			for _, c := range cmps {
-				if trialSet[c.TrialAID] && trialSet[c.TrialBID] {
+				if comparisonInTrialSet(c, trialSet) {
 					allCmps = append(allCmps, c)
 				}
 			}

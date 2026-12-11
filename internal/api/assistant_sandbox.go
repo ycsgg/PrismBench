@@ -229,12 +229,13 @@ func (sb *AnalyticsSandbox) RefreshSnapshot(ctx context.Context) (string, error)
 			}
 		}
 
-		// 2. Insert jobs & trials
+		// 2. Insert jobs, trials, metrics, milestones, observations & arena comparisons
 		jobStmt, err := tx.PrepareContext(ctx, `
 			INSERT INTO jobs (
 				id, name, status, total_trials, completed_trials, passed_trials, failed_trials,
+				evaluated_trials, binary_trials,
 				total_cost, total_cost_usd, currency, created_at, started_at, completed_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`)
 		if err != nil {
 			return err
@@ -258,6 +259,50 @@ func (sb *AnalyticsSandbox) RefreshSnapshot(ctx context.Context) (string, error)
 		}
 		defer trialStmt.Close()
 
+		metricStmt, err := tx.PrepareContext(ctx, `
+			INSERT INTO trial_metrics (
+				trial_id, job_id, evaluator_id, metric_name, kind,
+				bool_val, num_val, text_val, unit, direction, baseline, is_gate
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`)
+		if err != nil {
+			return err
+		}
+		defer metricStmt.Close()
+
+		milestoneStmt, err := tx.PrepareContext(ctx, `
+			INSERT INTO trial_milestones (
+				trial_id, job_id, milestone_id, label, grp, ord,
+				achieved, value, max_value, achieved_at_ms
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`)
+		if err != nil {
+			return err
+		}
+		defer milestoneStmt.Close()
+
+		obsStmt, err := tx.PrepareContext(ctx, `
+			INSERT INTO trial_observations (
+				id, trial_id, job_id, source, evaluator_id, judge_id, input_scope,
+				passed, score, rationale, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`)
+		if err != nil {
+			return err
+		}
+		defer obsStmt.Close()
+
+		cmpStmt, err := tx.PrepareContext(ctx, `
+			INSERT INTO arena_comparisons (
+				id, job_id, task_id, mode, judge_kind, judge_id,
+				trial_a_id, trial_b_id, winner, ranking_json, rubric, rationale, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`)
+		if err != nil {
+			return err
+		}
+		defer cmpStmt.Close()
+
 		for _, j := range jobs {
 			jobCost := j.TotalCostNative
 			if jobCost <= 0 {
@@ -266,6 +311,7 @@ func (sb *AnalyticsSandbox) RefreshSnapshot(ctx context.Context) (string, error)
 			if _, err := jobStmt.ExecContext(ctx,
 				j.ID, j.Name, string(j.Status),
 				j.TotalTrials, j.CompletedTrials, j.PassedTrials, j.FailedTrials,
+				j.EvaluatedTrials, j.BinaryTrials,
 				jobCost, j.TotalCostUSD, j.Currency,
 				formatNullableTime(j.CreatedAt),
 				formatNullableTimePtr(j.StartedAt),
@@ -305,15 +351,21 @@ func (sb *AnalyticsSandbox) RefreshSnapshot(ctx context.Context) (string, error)
 				}
 				bTagsJSON, _ := json.Marshal(bTags)
 
-				passedInt := 0
-				var score float64
+				var passedVal any
+				var scoreVal any
 				rewardStatus := ""
 				if tr.Reward != nil {
-					if tr.Reward.Passed {
-						passedInt = 1
+					if ps := tr.Reward.PassedState(); ps != nil {
+						if *ps {
+							passedVal = 1
+						} else {
+							passedVal = 0
+						}
 					}
-					score = tr.Reward.Score
 					rewardStatus = tr.Reward.Status
+					if !strings.EqualFold(strings.TrimSpace(rewardStatus), "pending_evaluation") {
+						scoreVal = tr.Reward.Score
+					}
 				}
 				termReason := ""
 				if tr.Runtime != nil {
@@ -330,7 +382,7 @@ func (sb *AnalyticsSandbox) RefreshSnapshot(ctx context.Context) (string, error)
 				outcome := classifyTrialOutcome(tr)
 
 				if _, err := trialStmt.ExecContext(ctx,
-					tr.ID, tr.JobID, j.Name, string(tr.Status), outcome, passedInt, score, rewardStatus, termReason,
+					tr.ID, tr.JobID, j.Name, string(tr.Status), outcome, passedVal, scoreVal, rewardStatus, termReason,
 					benchID, string(bTagsJSON), strings.Join(bTags, ","),
 					axes[domain.AssetKindModel],
 					axes[domain.AssetKindHarness],
@@ -348,6 +400,123 @@ func (sb *AnalyticsSandbox) RefreshSnapshot(ctx context.Context) (string, error)
 					formatNullableTimePtr(tr.FinishedAt),
 				); err != nil {
 					return err
+				}
+
+				if tr.Reward != nil {
+					if len(tr.Reward.Metrics) > 0 {
+						metricNames := make([]string, 0, len(tr.Reward.Metrics))
+						for mk := range tr.Reward.Metrics {
+							metricNames = append(metricNames, mk)
+						}
+						sort.Strings(metricNames)
+						for _, mk := range metricNames {
+							mv := tr.Reward.Metrics[mk]
+							kind := strings.ToLower(strings.TrimSpace(mv.Kind))
+							if kind == "" {
+								switch {
+								case mv.Bool != nil:
+									kind = "bool"
+								case mv.Number != nil:
+									kind = "number"
+								case mv.Text != "":
+									kind = "text"
+								}
+							}
+							var boolVal any
+							if mv.Bool != nil {
+								if *mv.Bool {
+									boolVal = 1
+								} else {
+									boolVal = 0
+								}
+							}
+							var numVal any
+							if mv.Number != nil {
+								numVal = *mv.Number
+							}
+							var textVal any
+							if mv.Text != "" {
+								textVal = mv.Text
+							}
+							var baselineVal any
+							if mv.Baseline != nil {
+								baselineVal = *mv.Baseline
+							}
+							isGateInt := 0
+							if mv.IsGate {
+								isGateInt = 1
+							}
+							if _, err := metricStmt.ExecContext(ctx,
+								tr.ID, tr.JobID, mv.EvaluatorID, mk, kind,
+								boolVal, numVal, textVal, mv.Unit, mv.Direction, baselineVal, isGateInt,
+							); err != nil {
+								return err
+							}
+						}
+					}
+
+					for _, ms := range tr.Reward.Milestones {
+						achievedInt := 0
+						if ms.Achieved {
+							achievedInt = 1
+						}
+						var valAny, maxAny, atMSAny any
+						if ms.Value != nil {
+							valAny = *ms.Value
+						}
+						if ms.MaxValue != nil {
+							maxAny = *ms.MaxValue
+						}
+						if ms.AchievedAtMS != nil {
+							atMSAny = *ms.AchievedAtMS
+						}
+						if _, err := milestoneStmt.ExecContext(ctx,
+							tr.ID, tr.JobID, ms.ID, ms.Label, ms.Group, ms.Order,
+							achievedInt, valAny, maxAny, atMSAny,
+						); err != nil {
+							return err
+						}
+					}
+				}
+			}
+
+			if observations, oErr := sb.store.ListObservationsByJob(ctx, j.ID); oErr == nil {
+				for _, o := range observations {
+					var oPassed any
+					if o.Passed != nil {
+						if *o.Passed {
+							oPassed = 1
+						} else {
+							oPassed = 0
+						}
+					}
+					var oScore any
+					if o.Score != nil {
+						oScore = *o.Score
+					}
+					if _, err := obsStmt.ExecContext(ctx,
+						o.ID, o.TrialID, o.JobID, o.Source, o.EvaluatorID, o.JudgeID, o.InputScope,
+						oPassed, oScore, o.Rationale, formatNullableTime(o.CreatedAt),
+					); err != nil {
+						return err
+					}
+				}
+			}
+
+			if comparisons, cErr := sb.store.ListComparisonsByJob(ctx, j.ID); cErr == nil {
+				for _, c := range comparisons {
+					ranking := c.Ranking
+					if ranking == nil {
+						ranking = []string{}
+					}
+					rankingJSON, _ := json.Marshal(ranking)
+					if _, err := cmpStmt.ExecContext(ctx,
+						c.ID, c.JobID, c.TaskID, c.Mode, c.JudgeKind, c.JudgeID,
+						c.TrialAID, c.TrialBID, c.Winner, string(rankingJSON), c.Rubric, c.Rationale,
+						formatNullableTime(c.CreatedAt),
+					); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -635,17 +804,30 @@ func formatNullableTimePtr(t *time.Time) string {
 func classifyTrialOutcome(tr domain.Trial) string {
 	switch tr.Status {
 	case domain.StatusCompleted:
-		if tr.Reward != nil && tr.Reward.Passed {
-			return "passed"
+		if tr.Reward != nil {
+			rs := strings.ToLower(strings.TrimSpace(tr.Reward.Status))
+			switch rs {
+			case "pass":
+				return "passed"
+			case "pending_evaluation":
+				return "pending_evaluation"
+			case "evaluated":
+				return "evaluated"
+			case "timeout":
+				return "wall_timeout"
+			}
+			if ps := tr.Reward.PassedState(); ps != nil && *ps {
+				return "passed"
+			}
 		}
 		if tr.Runtime != nil && tr.Runtime.TerminationReason == domain.TerminationWallTimeout {
 			return "wall_timeout"
 		}
-		if tr.Reward != nil && strings.EqualFold(strings.TrimSpace(tr.Reward.Status), "timeout") {
-			return "wall_timeout"
-		}
 		if tr.Runtime != nil && strings.Contains(strings.ToLower(tr.Runtime.TerminationReason), "budget") {
 			return "budget_tripped"
+		}
+		if tr.Reward == nil {
+			return "pending_evaluation"
 		}
 		return "failed_grade"
 	case domain.StatusCancelled:
@@ -684,6 +866,8 @@ CREATE TABLE jobs (
 	completed_trials INTEGER,
 	passed_trials INTEGER,
 	failed_trials INTEGER,
+	evaluated_trials INTEGER,
+	binary_trials INTEGER,
 	total_cost REAL,
 	total_cost_usd REAL,
 	currency TEXT,
@@ -743,9 +927,74 @@ CREATE TABLE trials (
 	completed_at TEXT
 );
 
+CREATE TABLE trial_metrics (
+	trial_id TEXT,
+	job_id TEXT,
+	evaluator_id TEXT,
+	metric_name TEXT,
+	kind TEXT,
+	bool_val INTEGER,
+	num_val REAL,
+	text_val TEXT,
+	unit TEXT,
+	direction TEXT,
+	baseline REAL,
+	is_gate INTEGER
+);
+
+CREATE TABLE trial_milestones (
+	trial_id TEXT,
+	job_id TEXT,
+	milestone_id TEXT,
+	label TEXT,
+	grp TEXT,
+	ord INTEGER,
+	achieved INTEGER,
+	value REAL,
+	max_value REAL,
+	achieved_at_ms INTEGER
+);
+
+CREATE TABLE trial_observations (
+	id TEXT PRIMARY KEY,
+	trial_id TEXT,
+	job_id TEXT,
+	source TEXT,
+	evaluator_id TEXT,
+	judge_id TEXT,
+	input_scope TEXT,
+	passed INTEGER,
+	score REAL,
+	rationale TEXT,
+	created_at TEXT
+);
+
+CREATE TABLE arena_comparisons (
+	id TEXT PRIMARY KEY,
+	job_id TEXT,
+	task_id TEXT,
+	mode TEXT,
+	judge_kind TEXT,
+	judge_id TEXT,
+	trial_a_id TEXT,
+	trial_b_id TEXT,
+	winner TEXT,
+	ranking_json TEXT,
+	rubric TEXT,
+	rationale TEXT,
+	created_at TEXT
+);
+
 CREATE INDEX idx_trials_job_id ON trials(job_id);
 CREATE INDEX idx_trials_benchmark ON trials(benchmark);
 CREATE INDEX idx_trials_model_harness ON trials(model, harness);
+CREATE INDEX idx_trial_metrics_job_name ON trial_metrics(job_id, metric_name);
+CREATE INDEX idx_trial_metrics_trial_id ON trial_metrics(trial_id);
+CREATE INDEX idx_trial_milestones_job_id ON trial_milestones(job_id);
+CREATE INDEX idx_trial_milestones_trial_id ON trial_milestones(trial_id);
+CREATE INDEX idx_trial_observations_job_id ON trial_observations(job_id);
+CREATE INDEX idx_trial_observations_trial_id ON trial_observations(trial_id);
+CREATE INDEX idx_arena_comparisons_job_id ON arena_comparisons(job_id);
 `
 
 const prismSandboxHelperPy = `"""PrismBench read-only analytics snapshot helper (auto-mounted at /data/prism.py)."""
@@ -777,6 +1026,11 @@ def query_sql(sql, params=()):
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
 
+def _map_nullable_bool(series):
+    """Map SQLite nullable 0/1 integer column to True/False/NaN without turning NULL into True."""
+    return series.map({1: True, 0: False, 1.0: True, 0.0: False})
+
+
 def load_jobs(job_ids=None):
     """Load jobs table as DataFrame; optionally filter by job_ids."""
     if job_ids:
@@ -794,21 +1048,77 @@ def load_benchmarks():
 
 
 def load_trials(job_ids=None):
-    """Load flattened trials table as DataFrame with parsed benchmark_tags, harness_params, axes, and bool passed."""
+    """Load flattened trials table as DataFrame with parsed benchmark_tags, harness_params, axes, and nullable bool passed."""
     if job_ids:
         placeholders = ",".join("?" for _ in job_ids)
         df = query_sql(f"SELECT * FROM trials WHERE job_id IN ({placeholders})", tuple(job_ids))
     else:
         df = query_sql("SELECT * FROM trials")
     if hasattr(df, "assign") and len(df) > 0:
-        df["passed"] = df["passed"].astype(bool)
+        df["passed"] = _map_nullable_bool(df["passed"])
         df["benchmark_tags"] = df["benchmark_tags_json"].apply(lambda s: json.loads(s) if s else [])
         df["harness_params"] = df["harness_params_json"].apply(lambda s: json.loads(s) if s else {})
         df["axes"] = df["axes_json"].apply(lambda s: json.loads(s) if s else {})
     elif hasattr(df, "assign"):
-        df["passed"] = df["passed"].astype(bool)
+        df["passed"] = df["passed"].astype("object")
         df["benchmark_tags"] = []
         df["harness_params"] = []
         df["axes"] = []
+    return df
+
+
+def load_metrics(job_ids=None):
+    """Load normalized trial_metrics table (bool_val, num_val, text_val, unit, direction, baseline, is_gate)."""
+    if job_ids:
+        placeholders = ",".join("?" for _ in job_ids)
+        df = query_sql(f"SELECT * FROM trial_metrics WHERE job_id IN ({placeholders})", tuple(job_ids))
+    else:
+        df = query_sql("SELECT * FROM trial_metrics")
+    if hasattr(df, "assign") and len(df) > 0:
+        df["bool_val"] = _map_nullable_bool(df["bool_val"])
+        df["is_gate"] = df["is_gate"].astype(bool)
+    elif hasattr(df, "assign"):
+        df["bool_val"] = df["bool_val"].astype("object")
+        df["is_gate"] = df["is_gate"].astype(bool)
+    return df
+
+
+def load_milestones(job_ids=None):
+    """Load normalized trial_milestones table (milestone_id, label, grp, ord, achieved, value, max_value, achieved_at_ms)."""
+    if job_ids:
+        placeholders = ",".join("?" for _ in job_ids)
+        df = query_sql(f"SELECT * FROM trial_milestones WHERE job_id IN ({placeholders})", tuple(job_ids))
+    else:
+        df = query_sql("SELECT * FROM trial_milestones")
+    if hasattr(df, "assign"):
+        df["achieved"] = df["achieved"].astype(bool)
+    return df
+
+
+def load_observations(job_ids=None):
+    """Load trial_observations ledger (script, llm, human judgments with nullable passed & score)."""
+    if job_ids:
+        placeholders = ",".join("?" for _ in job_ids)
+        df = query_sql(f"SELECT * FROM trial_observations WHERE job_id IN ({placeholders})", tuple(job_ids))
+    else:
+        df = query_sql("SELECT * FROM trial_observations")
+    if hasattr(df, "assign") and len(df) > 0:
+        df["passed"] = _map_nullable_bool(df["passed"])
+    elif hasattr(df, "assign"):
+        df["passed"] = df["passed"].astype("object")
+    return df
+
+
+def load_comparisons(job_ids=None):
+    """Load arena_comparisons table with parsed 'ranking' list."""
+    if job_ids:
+        placeholders = ",".join("?" for _ in job_ids)
+        df = query_sql(f"SELECT * FROM arena_comparisons WHERE job_id IN ({placeholders})", tuple(job_ids))
+    else:
+        df = query_sql("SELECT * FROM arena_comparisons")
+    if hasattr(df, "assign") and len(df) > 0:
+        df["ranking"] = df["ranking_json"].apply(lambda s: json.loads(s) if s else [])
+    elif hasattr(df, "assign"):
+        df["ranking"] = []
     return df
 `

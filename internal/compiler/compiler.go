@@ -83,7 +83,7 @@ func ParseExperimentJSON(raw []byte) (*domain.ExperimentSpec, error) {
 			"trial_budget": true, "job_budget": true, "resources": true, "preemption": true,
 			"workspace_retention": true,
 			"matrix": true, "sweep": true, "compose": true, "model_slots": true,
-			"harness_params": true,
+			"harness_params": true, "default_judge_model": true, "eval_judges": true,
 			"exclude": true, "extra": true,
 		}
 		for k, v := range generic {
@@ -411,6 +411,36 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 		}
 	}
 
+	// Resolve optional judge model overrides (default_judge_model & eval_judges).
+	defaultJudgeModel := strings.TrimSpace(spec.DefaultJudgeModel)
+	if defaultJudgeModel != "" {
+		if err := resolveOne(domain.AssetKindModel, defaultJudgeModel); err != nil {
+			return nil, fmt.Errorf("default_judge_model %q: %w", defaultJudgeModel, err)
+		}
+	}
+	var cleanEvalJudges map[string]string
+	if len(spec.EvalJudges) > 0 {
+		evalKeys := make([]string, 0, len(spec.EvalJudges))
+		for k := range spec.EvalJudges {
+			evalKeys = append(evalKeys, k)
+		}
+		sort.Strings(evalKeys)
+		for _, rawKey := range evalKeys {
+			k := strings.TrimSpace(rawKey)
+			mID := strings.TrimSpace(spec.EvalJudges[rawKey])
+			if k == "" || mID == "" {
+				continue
+			}
+			if err := resolveOne(domain.AssetKindModel, mID); err != nil {
+				return nil, fmt.Errorf("eval_judges[%q] model %q: %w", k, mID, err)
+			}
+			if cleanEvalJudges == nil {
+				cleanEvalJudges = make(map[string]string, len(spec.EvalJudges))
+			}
+			cleanEvalJudges[k] = mID
+		}
+	}
+
 	// 6b. Validate, normalize, and prepare scoped Harness Parameter Ablation (`harness_params`).
 	cleanHarnessParams, harnessParamCombos, activeParamAxes, err := prepareScopedHarnessParams(
 		spec.HarnessParams,
@@ -691,6 +721,8 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 		Compose:             manifestCompose,
 		ModelSlots:          manifestModelSlots,
 		HarnessParams:       cleanHarnessParams,
+		DefaultJudgeModel:   defaultJudgeModel,
+		EvalJudges:          cleanEvalJudges,
 		Exclude:             spec.Exclude,
 		Formula:             formula,
 		ResolvedAssets:      resolvedAssets,
@@ -1099,9 +1131,11 @@ func computeLockDigest(m *domain.ManifestLock) (string, error) {
 		Matrix         map[string][]string                      `json:"matrix,omitempty"`
 		Sweep          map[string][]string                      `json:"sweep,omitempty"`
 		Compose        map[string]domain.ComposeAxis            `json:"compose,omitempty"`
-		ModelSlots     map[string][]string                      `json:"model_slots,omitempty"`
-		HarnessParams  map[string]map[string][]any              `json:"harness_params,omitempty"`
-		Exclude        []map[string]string                      `json:"exclude,omitempty"`
+		ModelSlots        map[string][]string                      `json:"model_slots,omitempty"`
+		HarnessParams     map[string]map[string][]any              `json:"harness_params,omitempty"`
+		DefaultJudgeModel string                                   `json:"default_judge_model,omitempty"`
+		EvalJudges        map[string]string                        `json:"eval_judges,omitempty"`
+		Exclude           []map[string]string                      `json:"exclude,omitempty"`
 		Formula        []domain.FormulaFactor                   `json:"formula,omitempty"`
 		ResolvedAssets map[string]map[string]domain.AssetDigest `json:"resolved_assets"`
 		Trials         []domain.TrialLock                       `json:"trials"`
@@ -1118,9 +1152,11 @@ func computeLockDigest(m *domain.ManifestLock) (string, error) {
 		Matrix:         m.Matrix,
 		Sweep:          m.Sweep,
 		Compose:        m.Compose,
-		ModelSlots:     m.ModelSlots,
-		HarnessParams:  m.HarnessParams,
-		Exclude:        m.Exclude,
+		ModelSlots:        m.ModelSlots,
+		HarnessParams:     m.HarnessParams,
+		DefaultJudgeModel: m.DefaultJudgeModel,
+		EvalJudges:        m.EvalJudges,
+		Exclude:           m.Exclude,
 		Formula:        m.Formula,
 		ResolvedAssets: m.ResolvedAssets,
 		Trials:         m.Trials,

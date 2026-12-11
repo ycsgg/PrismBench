@@ -55,6 +55,17 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const totalTrials = jobs.reduce((acc, j) => acc + (j.total_trials || 0), 0);
   const completedTrials = jobs.reduce((acc, j) => acc + (j.completed_trials || 0), 0);
   const passedTrials = jobs.reduce((acc, j) => acc + (j.passed_trials || 0), 0);
+  const evaluatedTrials = jobs.reduce((acc, j) => acc + (j.evaluated_trials || 0), 0);
+  const binaryTrials = jobs.reduce((acc, j) => {
+    // Backward-compatible: if backend reports binary_trials, use it; otherwise treat
+    // completed_trials (excluding evaluated_trials) as binary trials.
+    if (typeof j.binary_trials === 'number') {
+      if (j.binary_trials > 0 || (j.evaluated_trials ?? 0) > 0 || j.completed_trials === 0) {
+        return acc + j.binary_trials;
+      }
+    }
+    return acc + Math.max(0, (j.completed_trials || 0) - (j.evaluated_trials || 0));
+  }, 0);
   const totalCost = jobs.reduce(
     (acc, j) => acc + (j.total_cost_native ?? j.total_cost_usd ?? 0),
     0
@@ -65,7 +76,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const totalTokens = totalInputTokens + totalOutputTokens;
 
   const avgCost = completedTrials > 0 ? totalCost / completedTrials : 0;
-  const overallPassRate = completedTrials > 0 ? (passedTrials / completedTrials) * 100 : 0;
+  const overallPassRate = binaryTrials > 0 ? (passedTrials / binaryTrials) * 100 : 0;
 
   const formatTokenCount = (n: number): string => {
     if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
@@ -101,11 +112,18 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             <span>{t.overview.kpiTotalTrials}</span>
             <Layers className="w-4 h-4 text-sky-600 dark:text-sky-400" />
           </div>
-          <div className="mt-2.5 flex items-baseline gap-2">
+          <div className="mt-2.5 flex items-baseline gap-2 flex-wrap">
             <span className="text-2xl font-bold font-mono tabular-nums">{totalTrials}</span>
-            <span className="text-[12px] text-emerald-700 dark:text-emerald-400 font-medium tabular-nums">
-              {passedTrials} {t.overview.kpiPassed}
-            </span>
+            {binaryTrials > 0 && (
+              <span className="text-[12px] text-emerald-700 dark:text-emerald-400 font-medium tabular-nums">
+                {passedTrials} {t.overview.kpiPassed}
+              </span>
+            )}
+            {evaluatedTrials > 0 && (
+              <span className="text-[12px] text-teal-700 dark:text-teal-400 font-medium tabular-nums">
+                {evaluatedTrials} {t.monitor.statuses.evaluated}
+              </span>
+            )}
           </div>
           <div className="mt-1.5 text-[12px] text-[var(--pb-text-muted)] tabular-nums">
             {completedTrials} / {totalTrials} {t.overview.kpiCompletedJobs}
@@ -114,16 +132,44 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 
         <div className="surface-card rounded-xl p-4">
           <div className="flex items-center justify-between text-[12.5px] font-medium text-[var(--pb-text-muted)]">
-            <span>{t.overview.kpiPassRate}</span>
-            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+            <span>
+              {binaryTrials === 0 && evaluatedTrials > 0
+                ? t.monitor.statuses.evaluated
+                : t.overview.kpiPassRate}
+            </span>
+            <CheckCircle2
+              className={`w-4 h-4 ${
+                binaryTrials === 0 && evaluatedTrials > 0
+                  ? 'text-teal-600 dark:text-teal-400'
+                  : 'text-emerald-600'
+              }`}
+            />
           </div>
           <div className="mt-2.5 flex items-baseline gap-2">
-            <span className="text-2xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-              {completedTrials > 0 ? `${overallPassRate.toFixed(1)}%` : '—'}
-            </span>
+            {binaryTrials > 0 ? (
+              <span className="text-2xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                {`${overallPassRate.toFixed(1)}%`}
+              </span>
+            ) : evaluatedTrials > 0 ? (
+              <span className="text-2xl font-bold font-mono tabular-nums text-teal-700 dark:text-teal-400">
+                {`${evaluatedTrials}/${totalTrials}`}
+              </span>
+            ) : (
+              <span className="text-2xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                —
+              </span>
+            )}
           </div>
           <div className="mt-1.5 text-[12px] text-[var(--pb-text-muted)] tabular-nums">
-            {passedTrials} / {completedTrials} {t.overview.trialsUnit}
+            {binaryTrials > 0
+              ? `${passedTrials} / ${binaryTrials} ${t.overview.trialsUnit}${
+                  evaluatedTrials > 0
+                    ? ` · ${evaluatedTrials} ${t.monitor.statuses.evaluated}`
+                    : ''
+                }`
+              : evaluatedTrials > 0
+                ? `${evaluatedTrials} / ${totalTrials} ${t.overview.trialsUnit}`
+                : `0 / ${completedTrials} ${t.overview.trialsUnit}`}
           </div>
         </div>
 
@@ -206,10 +252,15 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         ) : (
           <div className="divide-y divide-[var(--pb-border)] border border-[var(--pb-border)] rounded-lg overflow-hidden">
             {jobs.map((job) => {
+              const jobEvalCount = job.evaluated_trials ?? 0;
+              const jobBinaryCount =
+                typeof job.binary_trials === 'number' &&
+                (job.binary_trials > 0 || jobEvalCount > 0 || job.completed_trials === 0)
+                  ? job.binary_trials
+                  : Math.max(0, (job.completed_trials || 0) - jobEvalCount);
+              const isNonBinaryJob = jobBinaryCount === 0 && jobEvalCount > 0;
               const passRate =
-                job.completed_trials > 0
-                  ? (job.passed_trials / job.completed_trials) * 100
-                  : 0;
+                jobBinaryCount > 0 ? (job.passed_trials / jobBinaryCount) * 100 : 0;
               const isRunning = job.status === 'running' || job.status === 'pending';
               const statusBadge =
                 job.status === 'completed'
@@ -251,10 +302,20 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                       </p>
                     )}
                     <div className="flex flex-wrap items-center gap-3 font-mono text-[12px] text-[var(--pb-text-muted)] tabular-nums">
-                      <span>
-                        {job.passed_trials}/{job.total_trials} {t.overview.kpiPassed} (
-                        {job.completed_trials > 0 ? `${passRate.toFixed(0)}%` : '—'})
-                      </span>
+                      {isNonBinaryJob ? (
+                        <span className="text-teal-700 dark:text-teal-400 font-semibold">
+                          {t.monitor.statuses.evaluated} {jobEvalCount}/{job.total_trials}
+                        </span>
+                      ) : (
+                        <span>
+                          {job.passed_trials}/{jobBinaryCount > 0 ? jobBinaryCount : job.total_trials}{' '}
+                          {t.overview.kpiPassed} (
+                          {jobBinaryCount > 0 ? `${passRate.toFixed(0)}%` : '—'})
+                          {jobEvalCount > 0
+                            ? ` · ${jobEvalCount} ${t.monitor.statuses.evaluated}`
+                            : ''}
+                        </span>
+                      )}
                       <span>·</span>
                       <span>
                         {formatNativeCost(

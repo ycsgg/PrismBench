@@ -2,7 +2,7 @@ import React from 'react';
 import { Activity, AlertTriangle } from 'lucide-react';
 import type { Trial } from '../../types/prism';
 import { formatNativeCost, getTrialDisplayStatus } from '../../utils/apiClient';
-import { formatWallClock } from '../../utils/trialFormat';
+import { formatWallClock, getTrialPrimaryMetricChip } from '../../utils/trialFormat';
 import { useI18n } from '../../i18n';
 import { formatCompactTokens, getLiveDurationMs } from './monitorStyles';
 
@@ -20,15 +20,22 @@ export const TrialSummaryCards: React.FC<TrialSummaryCardsProps> = ({
   isActive,
 }) => {
   const { t } = useI18n();
+  const disp = getTrialDisplayStatus(trial);
+  const primaryChip = getTrialPrimaryMetricChip(trial);
 
   return (
     <>
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-[12.5px] tabular-nums">
         <div className="surface-card rounded-xl p-3">
           <div className="text-[11px] text-[var(--pb-text-muted)]">{t.monitor.colStatus}</div>
-          <div className="font-bold mt-1 flex items-center gap-1.5">
+          <div className="font-bold mt-1 flex flex-wrap items-center gap-1.5">
             {isActive && <Activity className="w-3.5 h-3.5 text-blue-600 animate-pulse" />}
-            <span>{t.monitor.statuses[getTrialDisplayStatus(trial)]}</span>
+            <span>{t.monitor.statuses[disp]}</span>
+            {primaryChip && (
+              <span className="font-mono text-[11px] font-semibold px-1.5 py-0.5 rounded bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800">
+                {primaryChip.text}
+              </span>
+            )}
           </div>
         </div>
         <div className="surface-card rounded-xl p-3">

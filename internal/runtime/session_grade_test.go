@@ -109,6 +109,20 @@ func TestClassifyOutcomeStateMachine(t *testing.T) {
 			wantErr:    false,
 		},
 		{
+			name:       "non-zero exit when non-binary grader evaluated -> normal",
+			outcome:    sessionWaitResult{exitCode: 1},
+			reward:     &domain.Reward{Passed: false, Score: 2.41, Status: "evaluated"},
+			wantReason: domain.TerminationNormal,
+			wantErr:    false,
+		},
+		{
+			name:       "waitErr when non-binary grader evaluated -> normal",
+			outcome:    sessionWaitResult{exitCode: -1, waitErr: waitBoom},
+			reward:     &domain.Reward{Passed: false, Score: 2.41, Status: "evaluated"},
+			wantReason: domain.TerminationNormal,
+			wantErr:    false,
+		},
+		{
 			name:           "waitErr when non-passing -> harness_crash",
 			outcome:        sessionWaitResult{exitCode: -1, waitErr: waitBoom},
 			reward:         &domain.Reward{Passed: false, Score: 0.0, Status: "fail"},

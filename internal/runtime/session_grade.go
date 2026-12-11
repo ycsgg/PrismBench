@@ -45,6 +45,7 @@ func (s *trialSession) collectGradeAndFinalize(ctx context.Context, outcome sess
 	// Return ONLY this slice's active duration (starting from the first LLM request);
 	// runSingleTrial accumulates priorDurationMS + res.DurationMS once.
 	sliceDurationMS := outcome.activeDuration.Milliseconds()
+	runSlices := append([]domain.TimeInterval(nil), outcome.activeSlices...)
 	if sliceDurationMS <= 0 {
 		// Fast single-turn trials may exit before liveTraceTailer ticks; derive from flushed LLM trace events.
 		var firstLLMStart, lastLLMEnd time.Time
@@ -67,12 +68,24 @@ func (s *trialSession) collectGradeAndFinalize(ctx context.Context, outcome sess
 			if d := lastLLMEnd.Sub(firstLLMStart).Milliseconds(); d > 0 {
 				sliceDurationMS = d
 			}
+			if len(runSlices) == 0 {
+				endUTC := lastLLMEnd.UTC()
+				runSlices = append(runSlices, domain.TimeInterval{Start: firstLLMStart.UTC(), End: &endUTC})
+			}
 		}
 	}
 	res := &execution.TrialRunResult{
 		DurationMS:           sliceDurationMS,
 		ModeBCheckpointImage: s.keepCheckpointImg,
+		ActiveSlices:         runSlices,
 	}
+
+	// Build combined active slices across prior cold-swaps + this run for milestone timestamp projection.
+	var combinedSlices []domain.TimeInterval
+	if s.trial != nil && s.trial.Runtime != nil && len(s.trial.Runtime.ActiveSlices) > 0 {
+		combinedSlices = append(combinedSlices, s.trial.Runtime.ActiveSlices...)
+	}
+	combinedSlices = append(combinedSlices, runSlices...)
 
 	if outcome.preemptedColdSwap {
 		applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents))
@@ -95,7 +108,7 @@ func (s *trialSession) collectGradeAndFinalize(ctx context.Context, outcome sess
 	}
 
 	// Post-trial Isolated Grader (Harbor tests/test.sh), subjective pending_evaluation, or Stage 1 exit-code check.
-	reward, gradeErr := s.gradeObjective(ctx, outcome)
+	reward, gradeErr := s.gradeObjective(ctx, outcome, combinedSlices)
 	res.Reward = reward
 
 	// Align three-stream telemetry into TrialRunResult metrics.
@@ -121,7 +134,7 @@ func classifyOutcome(outcome sessionWaitResult, events []domain.TraceEvent, rewa
 		return domain.TerminationBudgetTripped, nil
 	}
 	if outcome.waitErr != nil {
-		if reward != nil && reward.Passed {
+		if reward != nil && (reward.Passed || reward.Status == "evaluated") {
 			return domain.TerminationNormal, nil
 		}
 		return domain.TerminationHarnessCrash, outcome.waitErr
@@ -129,7 +142,7 @@ func classifyOutcome(outcome sessionWaitResult, events []domain.TraceEvent, rewa
 	if outcome.exitCode == 0 {
 		return domain.TerminationNormal, nil
 	}
-	if reward != nil && reward.Passed {
+	if reward != nil && (reward.Passed || reward.Status == "evaluated") {
 		return domain.TerminationNormal, nil
 	}
 	msg := fmt.Sprintf("harness exited with code %d", outcome.exitCode)
@@ -170,11 +183,18 @@ func lastLLMError(events []domain.TraceEvent) string {
 	return ""
 }
 
-func (s *trialSession) gradeObjective(ctx context.Context, outcome sessionWaitResult) (*domain.Reward, error) {
+func (s *trialSession) gradeObjective(ctx context.Context, outcome sessionWaitResult, activeSlices []domain.TimeInterval) (*domain.Reward, error) {
 	if s.taskHandle != nil && s.taskHandle.HasTestsScript {
 		var graderExtraNets []string
 		if s.composeStack != nil {
 			graderExtraNets = s.composeStack.GraderNetworks
+		}
+		var evalSpec *domain.EvaluationSpec
+		if s.taskHandle.Task != nil {
+			evalSpec = s.taskHandle.Task.EvaluationSpec()
+		}
+		if evalSpec == nil {
+			evalSpec = domain.BenchmarkEvaluationSpec(s.benchAsset)
 		}
 		gradeOpts := benchdock.GradeOptions{
 			JobID:         s.job.ID,
@@ -185,6 +205,8 @@ func (s *trialSession) gradeObjective(ctx context.Context, outcome sessionWaitRe
 			VerifierDir:   s.verifierDir,
 			Labels:        s.labels,
 			Resources:     s.effectiveResources,
+			EvalSpec:      evalSpec,
+			ActiveSlices:  activeSlices,
 		}
 		var reward *domain.Reward
 		var gradeErr error

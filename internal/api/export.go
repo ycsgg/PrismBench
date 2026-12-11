@@ -298,9 +298,15 @@ func (s *Server) handleExportJob(w http.ResponseWriter, r *http.Request) {
 
 func buildTrialsCSV(trials []domain.Trial) ([]byte, error) {
 	axisSet := map[string]bool{}
+	metricSet := map[string]bool{}
 	for _, tr := range trials {
 		for k := range tr.Axes {
 			axisSet[k] = true
+		}
+		if tr.Reward != nil {
+			for k := range tr.Reward.Metrics {
+				metricSet[k] = true
+			}
 		}
 	}
 	axes := make([]string, 0, len(axisSet))
@@ -308,6 +314,12 @@ func buildTrialsCSV(trials []domain.Trial) ([]byte, error) {
 		axes = append(axes, k)
 	}
 	sort.Strings(axes)
+
+	metricKeys := make([]string, 0, len(metricSet))
+	for k := range metricSet {
+		metricKeys = append(metricKeys, k)
+	}
+	sort.Strings(metricKeys)
 
 	headers := []string{"trial_id", "job_id", "group_key", "repeat_index"}
 	for _, ax := range axes {
@@ -320,6 +332,11 @@ func buildTrialsCSV(trials []domain.Trial) ([]byte, error) {
 		"passed",
 		"score",
 		"reward_status",
+	)
+	for _, mk := range metricKeys {
+		headers = append(headers, "metric."+mk)
+	}
+	headers = append(headers,
 		"turns",
 		"input_tokens",
 		"output_tokens",
@@ -363,11 +380,13 @@ func buildTrialsCSV(trials []domain.Trial) ([]byte, error) {
 			}
 		}
 
-		passedStr := "false"
+		passedStr := ""
 		scoreStr := "0"
 		rewardStatus := ""
 		if tr.Reward != nil {
-			passedStr = strconv.FormatBool(tr.Reward.Passed)
+			if ps := tr.Reward.PassedState(); ps != nil {
+				passedStr = strconv.FormatBool(*ps)
+			}
 			scoreStr = strconv.FormatFloat(tr.Reward.Score, 'f', -1, 64)
 			rewardStatus = tr.Reward.Status
 		}
@@ -393,6 +412,17 @@ func buildTrialsCSV(trials []domain.Trial) ([]byte, error) {
 			passedStr,
 			scoreStr,
 			rewardStatus,
+		)
+		for _, mk := range metricKeys {
+			val := ""
+			if tr.Reward != nil {
+				if mv, ok := tr.Reward.Metrics[mk]; ok {
+					val = formatMetricCSVValue(mv)
+				}
+			}
+			row = append(row, val)
+		}
+		row = append(row,
 			strconv.Itoa(tr.Turns),
 			strconv.Itoa(tr.InputTokens),
 			strconv.Itoa(tr.OutputTokens),
@@ -419,6 +449,17 @@ func buildTrialsCSV(trials []domain.Trial) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+func formatMetricCSVValue(mv domain.MetricValue) string {
+	switch {
+	case mv.Bool != nil:
+		return strconv.FormatBool(*mv.Bool)
+	case mv.Number != nil:
+		return strconv.FormatFloat(*mv.Number, 'f', -1, 64)
+	default:
+		return mv.Text
+	}
 }
 
 func marshalJSONLines[T any](items []T) ([]byte, error) {

@@ -1,8 +1,7 @@
 import React, { useEffect } from 'react';
 import type { ArenaNextResponse, RevealedCandidate } from '../../types/prism';
-import { DeliverablePreview } from '../../components/DeliverablePreview';
 import { useI18n } from '../../i18n';
-import { ArenaTaskHeader, RevealedBanner } from './arenaShared';
+import { ArenaCandidateContentTabs, ArenaTaskHeader, RevealedBanner } from './arenaShared';
 
 export type PairwiseVoteOutcome = 'a_better' | 'b_better' | 'tie' | 'both_bad';
 
@@ -107,7 +106,7 @@ export const BlindMatchupPanel: React.FC<BlindMatchupPanelProps> = ({
                 {cand.deliverables.length} deliverables
               </span>
             </div>
-            <DeliverablePreview deliverables={cand.deliverables} heightClass="h-[460px]" />
+            <ArenaCandidateContentTabs candidate={cand} heightClass="h-[460px]" />
           </div>
         ))}
       </div>

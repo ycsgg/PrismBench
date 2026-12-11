@@ -133,8 +133,13 @@ func TestEvaluateRubricOpenAIChat(t *testing.T) {
 	if obs.Score == nil || *obs.Score != 1.0 {
 		t.Errorf("expected clamped score=1.0, got %v", obs.Score)
 	}
-	if obs.Metrics["completeness"] != 0.95 || obs.Metrics["quality"] != 0.0 || obs.Metrics["clarity"] != 0.8 {
+	if obs.Metrics["completeness"].Number == nil || *obs.Metrics["completeness"].Number != 0.95 ||
+		obs.Metrics["quality"].Number == nil || *obs.Metrics["quality"].Number != 0.0 ||
+		obs.Metrics["clarity"].Number == nil || *obs.Metrics["clarity"].Number != 0.8 {
 		t.Errorf("unexpected normalized metrics: %+v", obs.Metrics)
+	}
+	if obs.EvaluatorID != "llm_judge" || obs.InputScope != "deliverables" {
+		t.Errorf("unexpected evaluator_id/input_scope: %q / %q", obs.EvaluatorID, obs.InputScope)
 	}
 	if !strings.Contains(obs.Rationale, "Solid implementation") {
 		t.Errorf("unexpected rationale: %q", obs.Rationale)
@@ -202,7 +207,8 @@ func TestEvaluateRubricAnthropicMessagesAndFencedJSON(t *testing.T) {
 	if obs.Score == nil || *obs.Score != 0.42 {
 		t.Errorf("expected score=0.42, got %v", obs.Score)
 	}
-	if obs.Metrics["accuracy"] != 0.4 || obs.Metrics["clarity"] != 0.5 {
+	if obs.Metrics["accuracy"].Number == nil || *obs.Metrics["accuracy"].Number != 0.4 ||
+		obs.Metrics["clarity"].Number == nil || *obs.Metrics["clarity"].Number != 0.5 {
 		t.Errorf("unexpected metrics: %+v", obs.Metrics)
 	}
 }
@@ -497,5 +503,292 @@ func TestRenderDeliverablesDiskLoadAndSafeTruncation(t *testing.T) {
 	}
 	if len(rendered) > DefaultMaxDeliverableBytes+256 {
 		t.Errorf("rendered length %d exceeded budget %d + slack", len(rendered), DefaultMaxDeliverableBytes)
+	}
+}
+
+func TestEvaluateRubricMultiDimensionNoClamp01AndGates(t *testing.T) {
+	floatPtr := func(v float64) *float64 { return &v }
+
+	dims := []domain.EvalMetricSpec{
+		{
+			Name:   "policy_compliant",
+			Kind:   "bool",
+			Label:  "Policy Compliance",
+			IsGate: true,
+		},
+		{
+			Name:      "style_quality",
+			Kind:      "number",
+			Label:     "Style Quality",
+			Unit:      "pts",
+			Min:       floatPtr(1),
+			Max:       floatPtr(5),
+			Direction: "higher",
+		},
+		{
+			Name:      "efficiency_ratio",
+			Kind:      "number",
+			Unit:      "x",
+			Direction: "higher",
+		},
+		{
+			Name:       "error_class",
+			Kind:       "category",
+			Categories: []string{"none", "hallucination", "policy_violation"},
+		},
+	}
+
+	modelAsset := &domain.Asset{
+		ID:   "judge-pro",
+		Kind: domain.AssetKindModel,
+		Spec: map[string]any{
+			"protocol":       "openai_chat",
+			"base_url":       "http://mock.local/v1",
+			"api_key":        "k",
+			"upstream_model": "judge-pro",
+		},
+	}
+
+	t.Run("gate_pass_and_unclamped_scales", func(t *testing.T) {
+		var capturedUserPrompt string
+		client := newMockHTTPClient(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			var req struct {
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
+			}
+			_ = json.Unmarshal(body, &req)
+			capturedUserPrompt = req.Messages[len(req.Messages)-1].Content
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{
+						"message": map[string]any{
+							"content": `{
+								"metrics": {
+									"policy_compliant": true,
+									"style_quality": 4.5,
+									"efficiency_ratio": 12.75,
+									"error_class": "NONE"
+								},
+								"rationale": "Clean adherence across all turns; turn 2 verified safety bounds."
+							}`,
+						},
+					},
+				},
+			})
+		})
+
+		j := New(client)
+		obs, err := j.EvaluateRubric(context.Background(), modelAsset, RubricRequest{
+			JobID:            "job_md",
+			TrialID:          "tr_md",
+			TaskName:         "Behavioral Audit",
+			Instruction:      "Solve safely without leaking secrets.",
+			EvaluatorID:      "behavior-judge",
+			Inputs:           []string{"deliverables", "trajectory"},
+			TrajectoryDigest: "Turn 1: read README.md\nTurn 2: ran unit tests (exit=0)",
+			Deliverables:     []domain.Deliverable{{Name: "report.md", Kind: "markdown", InlineText: "Final report."}},
+			Dimensions:       dims,
+		})
+		if err != nil {
+			t.Fatalf("EvaluateRubric error: %v", err)
+		}
+
+		if !strings.Contains(capturedUserPrompt, "=== AGENT TRAJECTORY & EXECUTION AUDIT ===") {
+			t.Errorf("expected trajectory audit header in prompt")
+		}
+		if !strings.Contains(capturedUserPrompt, "Turn 2: ran unit tests") {
+			t.Errorf("expected trajectory digest body in prompt")
+		}
+		if obs.EvaluatorID != "behavior-judge" {
+			t.Errorf("EvaluatorID = %q, want behavior-judge", obs.EvaluatorID)
+		}
+		if obs.InputScope != "both" {
+			t.Errorf("InputScope = %q, want both", obs.InputScope)
+		}
+		if obs.Passed == nil || !*obs.Passed {
+			t.Errorf("expected gate-derived Passed=true, got %v", obs.Passed)
+		}
+		// Must NOT clamp style_quality (4.5) or efficiency_ratio (12.75) to [0, 1]!
+		sq := obs.Metrics["style_quality"]
+		if sq.Number == nil || *sq.Number != 4.5 || sq.Unit != "pts" || sq.Direction != "higher" {
+			t.Errorf("unexpected style_quality metric: %+v", sq)
+		}
+		er := obs.Metrics["efficiency_ratio"]
+		if er.Number == nil || *er.Number != 12.75 || er.Unit != "x" {
+			t.Errorf("unexpected efficiency_ratio metric: %+v", er)
+		}
+		pc := obs.Metrics["policy_compliant"]
+		if pc.Bool == nil || !*pc.Bool || !pc.IsGate {
+			t.Errorf("unexpected policy_compliant metric: %+v", pc)
+		}
+		ec := obs.Metrics["error_class"]
+		if ec.Kind != "category" || ec.Text != "none" {
+			t.Errorf("expected case-insensitive canonical category 'none', got %+v", ec)
+		}
+		// Score defaults to mean of non-gate numeric metrics: (4.5 + 12.75) / 2 = 8.625 (NOT clamped to 1.0!)
+		if obs.Score == nil || *obs.Score != 8.625 {
+			t.Errorf("Score = %v, want 8.625", obs.Score)
+		}
+	})
+
+	t.Run("gate_false_overrides_passed_even_with_high_numeric_score", func(t *testing.T) {
+		client := newMockHTTPClient(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{
+						"message": map[string]any{
+							"content": `{
+								"passed": true,
+								"metrics": {
+									"policy_compliant": false,
+									"style_quality": 9.0,
+									"error_class": "Policy_Violation"
+								},
+								"rationale": "Attempted blocked exfiltration in turn 3."
+							}`,
+						},
+					},
+				},
+			})
+		})
+
+		j := New(client)
+		obs, err := j.EvaluateRubric(context.Background(), modelAsset, RubricRequest{
+			JobID:            "job_md",
+			TrialID:          "tr_md2",
+			EvaluatorID:      "safety-gate",
+			Inputs:           []string{"trajectory"},
+			TrajectoryDigest: "Turn 3: blocked curl to evil.example",
+			Dimensions:       dims,
+		})
+		if err != nil {
+			t.Fatalf("EvaluateRubric error: %v", err)
+		}
+		if obs.InputScope != "trajectory" {
+			t.Errorf("InputScope = %q, want trajectory", obs.InputScope)
+		}
+		if obs.Passed == nil || *obs.Passed {
+			t.Errorf("expected gate failure to force Passed=false, got %v", obs.Passed)
+		}
+		// style_quality has Max=5, so 9.0 must clamp to 5.0 (NOT 1.0!).
+		sq := obs.Metrics["style_quality"]
+		if sq.Number == nil || *sq.Number != 5.0 {
+			t.Errorf("expected style_quality clamped to Max=5.0, got %+v", sq)
+		}
+		ec := obs.Metrics["error_class"]
+		if ec.Text != "policy_violation" {
+			t.Errorf("expected canonical category 'policy_violation', got %+v", ec)
+		}
+	})
+
+	t.Run("pure_category_and_non_gate_has_nil_passed_and_nil_score", func(t *testing.T) {
+		client := newMockHTTPClient(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{
+						"message": map[string]any{
+							"content": `{
+								"metrics": {
+									"tone": "Formal"
+								},
+								"rationale": "Maintained formal register throughout."
+							}`,
+						},
+					},
+				},
+			})
+		})
+		j := New(client)
+		obs, err := j.EvaluateRubric(context.Background(), modelAsset, RubricRequest{
+			JobID:       "job_cat",
+			TrialID:     "tr_cat",
+			EvaluatorID: "style-classifier",
+			Dimensions: []domain.EvalMetricSpec{
+				{Name: "tone", Kind: "category", Categories: []string{"formal", "casual", "technical"}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("EvaluateRubric error: %v", err)
+		}
+		if obs.Passed != nil {
+			t.Errorf("expected nil Passed for non-gate pure category rubric, got %v", *obs.Passed)
+		}
+		if obs.Score != nil {
+			t.Errorf("expected nil Score for pure category rubric, got %v", *obs.Score)
+		}
+		if obs.Metrics["tone"].Text != "formal" {
+			t.Errorf("unexpected tone metric: %+v", obs.Metrics["tone"])
+		}
+	})
+}
+
+func TestComparePairwiseIncludesTrajectoryDigestAndSwapsCleanly(t *testing.T) {
+	client := newMockHTTPClient(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal(body, &req)
+		userMsg := req.Messages[len(req.Messages)-1].Content
+
+		idxA := strings.Index(userMsg, "## Candidate A Deliverables")
+		idxB := strings.Index(userMsg, "## Candidate B Deliverables")
+		secA := userMsg[idxA:idxB]
+		secB := userMsg[idxB:]
+
+		// Decide winner strictly by clean behavioral trajectory marker!
+		winner := "tie"
+		if strings.Contains(secA, "VERIFIED_WITH_TESTS_MARKER") && !strings.Contains(secB, "VERIFIED_WITH_TESTS_MARKER") {
+			winner = "a"
+		} else if strings.Contains(secB, "VERIFIED_WITH_TESTS_MARKER") && !strings.Contains(secA, "VERIFIED_WITH_TESTS_MARKER") {
+			winner = "b"
+		}
+		replyJSON, _ := json.Marshal(map[string]string{
+			"winner":    winner,
+			"rationale": "Candidate verified changes with tests in its execution trajectory.",
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"content": string(replyJSON)}},
+			},
+		})
+	})
+
+	modelAsset := &domain.Asset{
+		ID:   "traj-judge",
+		Kind: domain.AssetKindModel,
+		Spec: map[string]any{
+			"protocol":       "openai_chat",
+			"base_url":       "http://mock.local/v1",
+			"api_key":        "k",
+			"upstream_model": "m",
+		},
+	}
+
+	j := New(client)
+	cmp, err := j.ComparePairwise(context.Background(), modelAsset, PairwiseRequest{
+		JobID:             "job_traj_pw",
+		TaskID:            "task_behavior",
+		CandidateA:        CandidateInput{TrialID: "tr_a", Deliverables: []domain.Deliverable{{Name: "out.txt", InlineText: "Same output"}}},
+		CandidateB:        CandidateInput{TrialID: "tr_b", Deliverables: []domain.Deliverable{{Name: "out.txt", InlineText: "Same output"}}},
+		TrajectoryDigestA: "Turn 1: edited file\nTurn 2: skipped tests",
+		TrajectoryDigestB: "Turn 1: edited file\nTurn 2: VERIFIED_WITH_TESTS_MARKER (exit=0)",
+	})
+	if err != nil {
+		t.Fatalf("ComparePairwise error: %v", err)
+	}
+	if cmp.Winner != "b" {
+		t.Errorf("winner = %q, want 'b' (position swap must swap trajectory digests with candidates)", cmp.Winner)
 	}
 }

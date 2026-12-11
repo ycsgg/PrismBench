@@ -1,12 +1,19 @@
-import type { DisplayTrialStatus, Trial } from '../../types/prism';
+import type {
+  AblationGroup,
+  AblationReport,
+  DisplayTrialStatus,
+  MetricAgg,
+  Trial,
+} from '../../types/prism';
 import { formatNativeCost, getTrialDisplayStatus } from '../../utils/apiClient';
 import {
   formatAxisLabel,
   formatAxisValueDisplay,
+  formatNumericWithUnit,
   isHarnessParamAxis,
   orderedAxisKeys,
 } from '../../utils/trialFormat';
-import { getAxisVal } from './analyticsMetrics';
+import { getAxisVal, trialCellIdentity } from './analyticsMetrics';
 import {
   formatCompositeAxisValue,
   getCompositeAxisKey,
@@ -17,9 +24,11 @@ import {
 
 export type ChartType = 'bar' | 'line' | 'pie';
 
-export type ChartMetricId =
+export type BuiltinChartMetricId =
   | 'pass_rate'
   | 'avg_score'
+  | 'pass_power_k'
+  | 'arena_elo'
   | 'passed_count'
   | 'trial_count'
   | 'avg_turns'
@@ -29,9 +38,34 @@ export type ChartMetricId =
   | 'total_tokens'
   | 'avg_tokens';
 
-export const CHART_METRIC_IDS: ChartMetricId[] = [
+export type DynamicChartMetricId = `metric:${string}`;
+export type ChartMetricId = BuiltinChartMetricId | DynamicChartMetricId;
+
+export const CHART_METRIC_PREFIX = 'metric:' as const;
+
+export function isDynamicChartMetric(metric: ChartMetricId): metric is DynamicChartMetricId {
+  return metric.startsWith(CHART_METRIC_PREFIX);
+}
+
+export function extractDynamicMetricName(metric: ChartMetricId): string {
+  return isDynamicChartMetric(metric) ? metric.slice(CHART_METRIC_PREFIX.length) : metric;
+}
+
+export interface DynamicMetricMeta {
+  id: DynamicChartMetricId;
+  name: string;
+  kind: string;
+  unit?: string;
+  direction?: string;
+  incompatibleUnits?: boolean;
+  incompatibleDirections?: boolean;
+}
+
+export const CHART_METRIC_IDS: BuiltinChartMetricId[] = [
   'pass_rate',
   'avg_score',
+  'pass_power_k',
+  'arena_elo',
   'passed_count',
   'trial_count',
   'avg_turns',
@@ -53,6 +87,7 @@ export const OUTCOME_STATUS_AXIS = 'outcome_status';
 
 export const OUTCOME_STATUS_ORDER: DisplayTrialStatus[] = [
   'passed',
+  'evaluated',
   'failed',
   'error',
   'pending_evaluation',
@@ -65,6 +100,7 @@ export const OUTCOME_STATUS_ORDER: DisplayTrialStatus[] = [
 
 export const OUTCOME_STATUS_COLORS: Record<DisplayTrialStatus, string> = {
   passed: '#10b981',
+  evaluated: '#14b8a6',
   failed: '#f59e0b',
   error: '#f43f5e',
   pending_evaluation: '#0ea5e9',
@@ -116,6 +152,8 @@ export interface ChartDataset {
   categories: ChartCategory[];
   series: ChartSeries[];
   metric: ChartMetricId;
+  metricUnit?: string;
+  metricDirection?: string;
   currency: string;
   isNumericX: boolean;
   maxValue: number;
@@ -136,10 +174,12 @@ export interface PieSlice {
 export interface PieDataset {
   slices: PieSlice[];
   metric: ChartMetricId;
+  metricUnit?: string;
   currency: string;
   totalValue: number;
   averageValue: number;
   isAdditiveMetric: boolean;
+  hasNegativeValues?: boolean;
   totalTrials: number;
 }
 
@@ -245,15 +285,117 @@ function makeDefaultChartConfig(
   };
 }
 
+export function discoverDynamicMetrics(
+  trials: Trial[],
+  report?: AblationReport | null
+): DynamicMetricMeta[] {
+  const byName = new Map<string, DynamicMetricMeta>();
+  const primaryHint = trials.find((tr) => tr.reward?.primary_metric)?.reward?.primary_metric;
+
+  const absorbAgg = (aggs?: Record<string, MetricAgg>) => {
+    if (!aggs) return;
+    for (const [name, agg] of Object.entries(aggs)) {
+      if (agg.kind !== 'number' && agg.kind !== 'bool') continue;
+      const existing = byName.get(name);
+      if (!existing) {
+        byName.set(name, {
+          id: `${CHART_METRIC_PREFIX}${name}`,
+          name,
+          kind: agg.kind,
+          unit: agg.unit || (agg.kind === 'bool' ? '%' : undefined),
+          direction: agg.direction,
+          incompatibleUnits: Boolean(agg.incompatible_units),
+          incompatibleDirections: Boolean(agg.incompatible_directions),
+        });
+      } else {
+        if (agg.incompatible_units) existing.incompatibleUnits = true;
+        if (agg.incompatible_directions) existing.incompatibleDirections = true;
+        if (!existing.unit && agg.unit) existing.unit = agg.unit;
+        if (!existing.direction && agg.direction) existing.direction = agg.direction;
+      }
+    }
+  };
+
+  if (report) {
+    absorbAgg(report.overall?.metric_aggs);
+    for (const g of report.groups ?? []) {
+      absorbAgg(g.metric_aggs);
+    }
+  }
+
+  // Also discover from trials (ensures instant availability before backend report resolves)
+  for (const tr of trials) {
+    const metrics = tr.reward?.metrics;
+    if (!metrics) continue;
+    for (const [name, mv] of Object.entries(metrics)) {
+      const kind = (mv.kind || '').toLowerCase();
+      const isNum = kind === 'number' || (kind === '' && mv.number !== undefined);
+      const isBool = kind === 'bool' || (kind === '' && mv.bool !== undefined);
+      if (!isNum && !isBool) continue;
+      const existing = byName.get(name);
+      if (!existing) {
+        byName.set(name, {
+          id: `${CHART_METRIC_PREFIX}${name}`,
+          name,
+          kind: isBool ? 'bool' : 'number',
+          unit: mv.unit || (isBool ? '%' : undefined),
+          direction: mv.direction,
+        });
+      } else {
+        if (!existing.unit && mv.unit) existing.unit = mv.unit;
+        if (!existing.direction && mv.direction) existing.direction = mv.direction;
+      }
+    }
+  }
+
+  return Array.from(byName.values()).sort((a, b) => {
+    if (a.name === primaryHint) return -1;
+    if (b.name === primaryHint) return 1;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+function pickDefaultNonPieMetric(
+  trials: Trial[],
+  report?: AblationReport | null
+): ChartMetricId {
+  const hasBinaryTrials =
+    (report?.overall?.binary_trials ?? 0) > 0 ||
+    trials.some((tr) => {
+      const st = getTrialDisplayStatus(tr);
+      return st === 'passed' || st === 'failed';
+    });
+  if (hasBinaryTrials) return 'pass_rate';
+
+  const hasEvaluated =
+    (report?.overall?.evaluated_trials ?? 0) > 0 ||
+    trials.some((tr) => getTrialDisplayStatus(tr) === 'evaluated');
+
+  const dyn = discoverDynamicMetrics(trials, report);
+  if (hasEvaluated || dyn.length > 0) {
+    const primary = dyn.find((m) => !m.incompatibleUnits) ?? dyn[0];
+    if (primary) return primary.id;
+  }
+
+  if (report?.groups?.some((g) => g.elo != null)) {
+    return 'arena_elo';
+  }
+
+  return 'pass_rate';
+}
+
 export function pickDefaultChartConfig(
   trials: Trial[],
-  chartType: ChartType
+  chartType: ChartType,
+  report?: AblationReport | null
 ): DefaultChartConfig {
   const rawKeys = orderedAxisKeys(trials);
   const varying = getVaryingAxisKeys(trials);
   const varyingNonBench = varying.filter((ax) => ax !== 'benchmark');
   const hasHarnessAndModel =
     varyingNonBench.includes('harness') && varyingNonBench.includes('model');
+  const defaultMetric: ChartMetricId =
+    chartType === 'pie' ? 'trial_count' : pickDefaultNonPieMetric(trials, report);
 
   if (chartType === 'pie') {
     if (varying.length === 0) {
@@ -284,11 +426,11 @@ export function pickDefaultChartConfig(
         return makeDefaultChartConfig(
           [numericAxis],
           comboCount > 0 && comboCount <= 8 ? ['harness', 'model'] : [],
-          'pass_rate'
+          defaultMetric
         );
       }
     }
-    return makeDefaultChartConfig(['harness', 'model'], [], 'pass_rate');
+    return makeDefaultChartConfig(['harness', 'model'], [], defaultMetric);
   }
 
   if (varyingNonBench.length >= 2) {
@@ -304,10 +446,10 @@ export function pickDefaultChartConfig(
       if (hasVaryingBench) {
         const benchCount = new Set(trials.map((tr) => getAxisVal(tr, 'benchmark'))).size;
         if (benchCount <= 6) {
-          return makeDefaultChartConfig([primary], ['benchmark'], 'pass_rate');
+          return makeDefaultChartConfig([primary], ['benchmark'], defaultMetric);
         }
       }
-      return makeDefaultChartConfig([primary], [], 'pass_rate');
+      return makeDefaultChartConfig([primary], [], defaultMetric);
     }
 
     const xAxis = numericAxis ?? smart[0] ?? varyingNonBench[0];
@@ -324,7 +466,7 @@ export function pickDefaultChartConfig(
       candidateSeries !== 'none' && seriesUniq > 0 && seriesUniq <= 8
         ? [candidateSeries]
         : [],
-      'pass_rate'
+      defaultMetric
     );
   }
 
@@ -340,22 +482,22 @@ export function pickDefaultChartConfig(
         return makeDefaultChartConfig(
           [nonBench],
           benchCount <= 6 ? ['benchmark'] : [],
-          'pass_rate'
+          defaultMetric
         );
       }
       // If few benchmarks (<= 6), show grouped/multi-series benchmark comparison cleanly
       if (benchCount <= 6) {
-        return makeDefaultChartConfig([nonBench], ['benchmark'], 'pass_rate');
+        return makeDefaultChartConfig([nonBench], ['benchmark'], defaultMetric);
       }
     }
-    return makeDefaultChartConfig([nonBench], [], 'pass_rate');
+    return makeDefaultChartConfig([nonBench], [], defaultMetric);
   }
 
   if (varying.length === 1) {
-    return makeDefaultChartConfig([varying[0]], [], 'pass_rate');
+    return makeDefaultChartConfig([varying[0]], [], defaultMetric);
   }
 
-  return makeDefaultChartConfig([rawKeys[0] ?? 'group_key'], [], 'pass_rate');
+  return makeDefaultChartConfig([rawKeys[0] ?? 'group_key'], [], defaultMetric);
 }
 
 export function formatCategoryDisplayLabel(
@@ -423,12 +565,32 @@ export function formatCategoryDisplayLabel(
   });
 }
 
+function findMatchingBackendGroup(
+  report: AblationReport | null | undefined,
+  xAxes: string[],
+  xKey: string
+): AblationGroup | null {
+  if (!report || !report.groups || report.groups.length === 0) return null;
+  for (const g of report.groups) {
+    if (xAxes.length === 1 && xAxes[0] === 'group_key') {
+      if (g.group_key === xKey) return g;
+    } else {
+      const candidateKey = xAxes
+        .map((ax) => (ax === 'group_key' ? g.group_key || 'default' : g.axes?.[ax] || '—'))
+        .join('\x1f');
+      if (candidateKey === xKey) return g;
+    }
+  }
+  return null;
+}
+
 export function computeBucketStats(
   bucketTrials: Trial[],
-  metric: ChartMetricId
+  metric: ChartMetricId,
+  backendGroup?: AblationGroup | null
 ): ChartBucketStats {
   const trialCount = bucketTrials.length;
-  if (trialCount === 0) {
+  if (trialCount === 0 && !backendGroup) {
     return {
       value: 0,
       trialCount: 0,
@@ -478,37 +640,135 @@ export function computeBucketStats(
   }
 
   let value = 0;
-  switch (metric) {
-    case 'pass_rate':
-      value = validCount > 0 ? (passedCount / validCount) * 100 : 0;
-      break;
-    case 'avg_score':
-      value = scoredCount > 0 ? sumScore / scoredCount : 0;
-      break;
-    case 'passed_count':
-      value = passedCount;
-      break;
-    case 'trial_count':
-      value = trialCount;
-      break;
-    case 'avg_turns':
-      value = sumTurns / trialCount;
-      break;
-    case 'avg_duration_min':
-      value = sumDurationMs / trialCount / 60000;
-      break;
-    case 'total_cost':
-      value = sumCost;
-      break;
-    case 'avg_cost':
-      value = sumCost / trialCount;
-      break;
-    case 'total_tokens':
-      value = sumTokens;
-      break;
-    case 'avg_tokens':
-      value = sumTokens / trialCount;
-      break;
+  let hasData = trialCount > 0;
+
+  if (isDynamicChartMetric(metric)) {
+    const metricName = extractDynamicMetricName(metric);
+    const backendAgg = backendGroup?.metric_aggs?.[metricName];
+    if (backendAgg && !backendAgg.incompatible_units && !backendAgg.incompatible_directions) {
+      if (backendAgg.kind === 'bool' && typeof backendAgg.pass_rate === 'number') {
+        value = backendAgg.pass_rate * 100;
+        scoredCount = backendAgg.valid_n;
+        hasData = backendAgg.n > 0;
+      } else if (typeof backendAgg.geomean === 'number' && Number.isFinite(backendAgg.geomean)) {
+        value = backendAgg.geomean;
+        scoredCount = backendAgg.valid_n;
+        hasData = backendAgg.valid_n > 0;
+      } else if (typeof backendAgg.mean === 'number' && Number.isFinite(backendAgg.mean)) {
+        value = backendAgg.mean;
+        scoredCount = backendAgg.valid_n;
+        hasData = backendAgg.valid_n > 0;
+      } else if (typeof backendAgg.median === 'number' && Number.isFinite(backendAgg.median)) {
+        value = backendAgg.median;
+        scoredCount = backendAgg.valid_n;
+        hasData = backendAgg.valid_n > 0;
+      } else {
+        hasData = false;
+      }
+    } else {
+      const nums: number[] = [];
+      let boolTotal = 0;
+      let boolTrue = 0;
+      for (const tr of bucketTrials) {
+        const mv = tr.reward?.metrics?.[metricName];
+        if (!mv) continue;
+        if (mv.kind === 'bool' || (mv.kind === '' && mv.bool !== undefined)) {
+          boolTotal += 1;
+          if (mv.bool) boolTrue += 1;
+        } else if (typeof mv.number === 'number' && Number.isFinite(mv.number)) {
+          // Exclude gate-failed trials if another metric on this trial is a failed gate
+          const gateFailed = Object.values(tr.reward?.metrics ?? {}).some(
+            (other) => other.is_gate && other.bool === false
+          );
+          if (!gateFailed || mv.is_gate) {
+            nums.push(mv.number);
+          }
+        }
+      }
+      if (nums.length > 0) {
+        value = nums.reduce((s, v) => s + v, 0) / nums.length;
+        scoredCount = nums.length;
+        hasData = true;
+      } else if (boolTotal > 0) {
+        value = (boolTrue / boolTotal) * 100;
+        scoredCount = boolTotal;
+        hasData = true;
+      } else {
+        hasData = false;
+      }
+    }
+  } else {
+    switch (metric) {
+      case 'pass_rate':
+        if (backendGroup && (backendGroup.binary_trials ?? 0) > 0) {
+          value = backendGroup.pass_rate * (backendGroup.pass_rate <= 1 ? 100 : 1);
+          passedCount = backendGroup.passed_trials;
+          validCount = backendGroup.binary_trials ?? validCount;
+        } else {
+          value = validCount > 0 ? (passedCount / validCount) * 100 : 0;
+        }
+        break;
+      case 'pass_power_k': {
+        // Compute pass^k consistency across repeated task cells
+        const byCell = new Map<string, { n: number; c: number }>();
+        for (const tr of bucketTrials) {
+          const st = getTrialDisplayStatus(tr);
+          if (st !== 'passed' && st !== 'failed') continue;
+          const ck = trialCellIdentity(tr);
+          const cur = byCell.get(ck) ?? { n: 0, c: 0 };
+          cur.n += 1;
+          if (st === 'passed') cur.c += 1;
+          byCell.set(ck, cur);
+        }
+        if (byCell.size > 0) {
+          let sum = 0;
+          for (const cell of byCell.values()) {
+            const p = cell.n > 0 ? cell.c / cell.n : 0;
+            sum += Math.pow(p, cell.n);
+          }
+          value = (sum / byCell.size) * 100;
+        } else {
+          value = 0;
+        }
+        break;
+      }
+      case 'arena_elo':
+        if (backendGroup?.elo != null && Number.isFinite(backendGroup.elo)) {
+          value = backendGroup.elo;
+          hasData = true;
+        } else {
+          value = 0;
+          hasData = false;
+        }
+        break;
+      case 'avg_score':
+        value = scoredCount > 0 ? sumScore / scoredCount : 0;
+        break;
+      case 'passed_count':
+        value = passedCount;
+        break;
+      case 'trial_count':
+        value = trialCount;
+        break;
+      case 'avg_turns':
+        value = trialCount > 0 ? sumTurns / trialCount : 0;
+        break;
+      case 'avg_duration_min':
+        value = trialCount > 0 ? sumDurationMs / trialCount / 60000 : 0;
+        break;
+      case 'total_cost':
+        value = sumCost;
+        break;
+      case 'avg_cost':
+        value = trialCount > 0 ? sumCost / trialCount : 0;
+        break;
+      case 'total_tokens':
+        value = sumTokens;
+        break;
+      case 'avg_tokens':
+        value = trialCount > 0 ? sumTokens / trialCount : 0;
+        break;
+    }
   }
 
   return {
@@ -518,7 +778,7 @@ export function computeBucketStats(
     validCount,
     errorCount,
     scoredCount,
-    hasData: true,
+    hasData,
   };
 }
 
@@ -527,6 +787,9 @@ export function buildChartDataset(params: {
   xAxis: string | string[];
   seriesAxis: string | string[];
   metric: ChartMetricId;
+  ablationReport?: AblationReport | null;
+  metricUnit?: string;
+  metricDirection?: string;
   fallbackCurrency?: string;
   baselineLabel?: string;
   singleSeriesLabel?: string;
@@ -538,6 +801,9 @@ export function buildChartDataset(params: {
     xAxis,
     seriesAxis,
     metric,
+    ablationReport,
+    metricUnit,
+    metricDirection,
     fallbackCurrency,
     baselineLabel,
     singleSeriesLabel = 'All',
@@ -548,11 +814,19 @@ export function buildChartDataset(params: {
   const currency =
     trials.find((tr) => tr.currency)?.currency ?? fallbackCurrency ?? 'USD';
 
+  const resolvedMeta = isDynamicChartMetric(metric)
+    ? discoverDynamicMetrics(trials, ablationReport).find((m) => m.id === metric)
+    : undefined;
+  const resolvedUnit = metricUnit ?? resolvedMeta?.unit;
+  const resolvedDirection = metricDirection ?? resolvedMeta?.direction;
+
   if (trials.length === 0) {
     return {
       categories: [],
       series: [],
       metric,
+      metricUnit: resolvedUnit,
+      metricDirection: resolvedDirection,
       currency,
       isNumericX: false,
       maxValue: 0,
@@ -651,7 +925,10 @@ export function buildChartDataset(params: {
   const series: ChartSeries[] = sortedSeriesKeys.map((sk, idx) => {
     const byX = buckets.get(sk) ?? new Map<string, Trial[]>();
     const points = sortedXKeys.map((xk) => {
-      const stats = computeBucketStats(byX.get(xk) ?? [], metric);
+      const matchedGroup = !hasSeries
+        ? findMatchingBackendGroup(ablationReport, xAxes, xk)
+        : null;
+      const stats = computeBucketStats(byX.get(xk) ?? [], metric, matchedGroup);
       if (stats.hasData) {
         if (stats.value > maxValue) maxValue = stats.value;
         if (stats.value < minValue) minValue = stats.value;
@@ -692,6 +969,8 @@ export function buildChartDataset(params: {
     categories,
     series,
     metric,
+    metricUnit: resolvedUnit,
+    metricDirection: resolvedDirection,
     currency,
     isNumericX,
     maxValue,
@@ -704,26 +983,43 @@ export function buildPieDataset(params: {
   trials: Trial[];
   categoryAxis: string | string[];
   metric: ChartMetricId;
+  ablationReport?: AblationReport | null;
+  metricUnit?: string;
   fallbackCurrency?: string;
   baselineLabel?: string;
   statusLabels?: Partial<Record<DisplayTrialStatus, string>>;
   locale?: 'zh' | 'en';
 }): PieDataset {
-  const { trials, categoryAxis, metric, fallbackCurrency, baselineLabel, statusLabels, locale } =
-    params;
+  const {
+    trials,
+    categoryAxis,
+    metric,
+    ablationReport,
+    metricUnit,
+    fallbackCurrency,
+    baselineLabel,
+    statusLabels,
+    locale,
+  } = params;
 
   const currency =
     trials.find((tr) => tr.currency)?.currency ?? fallbackCurrency ?? 'USD';
   const isAdditiveMetric = ADDITIVE_METRICS.has(metric);
+  const resolvedMeta = isDynamicChartMetric(metric)
+    ? discoverDynamicMetrics(trials, ablationReport).find((m) => m.id === metric)
+    : undefined;
+  const resolvedUnit = metricUnit ?? resolvedMeta?.unit;
 
   if (trials.length === 0) {
     return {
       slices: [],
       metric,
+      metricUnit: resolvedUnit,
       currency,
       totalValue: 0,
       averageValue: 0,
       isAdditiveMetric,
+      hasNegativeValues: false,
       totalTrials: 0,
     };
   }
@@ -754,7 +1050,10 @@ export function buildPieDataset(params: {
 
   const rawSlices = sorted.map((key, idx) => {
     const bucket = grouped.get(key) ?? [];
-    const stats = computeBucketStats(bucket, metric);
+    const matchedGroup = !isOutcomeStatus
+      ? findMatchingBackendGroup(ablationReport, catAxes, key)
+      : null;
+    const stats = computeBucketStats(bucket, metric, matchedGroup);
     const labelOpts = {
       baselineLabel,
       statusLabels,
@@ -775,26 +1074,31 @@ export function buildPieDataset(params: {
       label,
       fullLabel,
       color,
-      value: Math.max(0, stats.value),
+      // Preserve signed values instead of silently clamping negatives to 0
+      value: stats.value,
       stats,
     };
   });
 
+  const hasNegativeValues = rawSlices.some((item) => item.value < 0);
   const totalValue = rawSlices.reduce((s, item) => s + item.value, 0);
+  const absTotal = rawSlices.reduce((s, item) => s + Math.abs(item.value), 0);
   const averageValue = rawSlices.length > 0 ? totalValue / rawSlices.length : 0;
 
   const slices: PieSlice[] = rawSlices.map((item) => ({
     ...item,
-    share: totalValue > 0 ? item.value / totalValue : 0,
+    share: absTotal > 0 ? Math.abs(item.value) / absTotal : 0,
   }));
 
   return {
     slices,
     metric,
+    metricUnit: resolvedUnit,
     currency,
     totalValue,
     averageValue,
     isAdditiveMetric,
+    hasNegativeValues,
     totalTrials: trials.length,
   };
 }
@@ -816,13 +1120,19 @@ export function formatMetricValue(
   metric: ChartMetricId,
   value: number,
   currency: string,
-  opts?: { compact?: boolean }
+  opts?: { compact?: boolean; unit?: string }
 ): string {
   const compact = opts?.compact === true;
   if (!Number.isFinite(value)) return '0';
+  if (isDynamicChartMetric(metric)) {
+    return formatNumericWithUnit(value, opts?.unit, { compact });
+  }
   switch (metric) {
     case 'pass_rate':
+    case 'pass_power_k':
       return compact ? `${Math.round(value)}%` : `${value.toFixed(1)}%`;
+    case 'arena_elo':
+      return `${Math.round(value)}`;
     case 'avg_score':
       return value.toFixed(2);
     case 'passed_count':
@@ -851,14 +1161,15 @@ export function computeNiceTicks(
   metric: ChartMetricId,
   targetCount = 5
 ): { domainMax: number; ticks: number[] } {
-  if (metric === 'pass_rate') {
+  if (metric === 'pass_rate' || metric === 'pass_power_k') {
     return { domainMax: 100, ticks: [0, 25, 50, 75, 100] };
   }
   if (metric === 'avg_score' && maxValue <= 1) {
     return { domainMax: 1, ticks: [0, 0.25, 0.5, 0.75, 1] };
   }
 
-  const isIntegerMetric = metric === 'passed_count' || metric === 'trial_count';
+  const isIntegerMetric =
+    metric === 'passed_count' || metric === 'trial_count' || metric === 'arena_elo';
   if (!Number.isFinite(maxValue) || maxValue <= 0) {
     if (isIntegerMetric) {
       return { domainMax: 4, ticks: [0, 1, 2, 3, 4] };

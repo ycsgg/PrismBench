@@ -10,6 +10,7 @@ import type {
   DockKind,
   ExperimentConfig,
   HarnessPresetAsset,
+  ImportJobResponse,
   Job,
   ModelAssetPayload,
   RunMode,
@@ -31,6 +32,7 @@ import {
   fetchAllAssetsBundle,
   fetchJobDetail,
   fetchJobs,
+  importJobArchive,
   listBenchmarkGroups,
   pauseJob,
   pauseTrial,
@@ -43,6 +45,7 @@ import {
   updateAsset,
   updateBenchmarkGroup,
   updateModelAsset,
+  type ImportJobArchiveOptions,
   type SaveHarnessPresetPayload,
 } from '../utils/apiClient';
 import { EMPTY_CATALOG, makeInitialBuilderConfig } from '../utils/builderDefaults';
@@ -378,6 +381,16 @@ export function useWorkspaceData(options?: UseWorkspaceDataOptions) {
     });
   }, []);
 
+  const handleImportJobArchive = useCallback(
+    async (file: File, opts?: ImportJobArchiveOptions): Promise<ImportJobResponse> => {
+      const res = await importJobArchive(file, opts);
+      setJobs((prev) => [res.job, ...prev.filter((j) => j.id !== res.job.id)]);
+      setTrialsByJobId((prev) => ({ ...prev, [res.job.id]: res.trials ?? [] }));
+      return res;
+    },
+    []
+  );
+
   return {
     catalog,
     harnessPresets,
@@ -415,5 +428,6 @@ export function useWorkspaceData(options?: UseWorkspaceDataOptions) {
     handleRetryTrial,
     handleRetryFailedTrials,
     handleDeleteJob,
+    handleImportJobArchive,
   };
 }

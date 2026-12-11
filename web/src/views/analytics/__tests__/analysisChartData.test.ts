@@ -372,4 +372,224 @@ describe('analysisChartData', () => {
       expect(countTicks.ticks.every((t) => Number.isInteger(t))).toBe(true);
     });
   });
+
+  describe('multi-job virtual job axis support', () => {
+    const multiJobTrials: Trial[] = [
+      makeTrial({
+        id: 'mj1',
+        job_id: 'job_1',
+        axes: { harness: 'claude-code', benchmark: 'task-1', job: 'Exp A' },
+        reward: { passed: true, score: 1 },
+      }),
+      makeTrial({
+        id: 'mj2',
+        job_id: 'job_2',
+        axes: { harness: 'claude-code', benchmark: 'task-1', job: 'Exp B' },
+        reward: { passed: false, score: 0 },
+      }),
+      makeTrial({
+        id: 'mj3',
+        job_id: 'job_2',
+        axes: { harness: 'claude-code', benchmark: 'task-2', job: 'Exp B' },
+        reward: { passed: true, score: 1 },
+      }),
+    ];
+
+    it('exposes job axis and supports grouping by job on X-axis, Series, and Pie', () => {
+      expect(getAvailableChartAxes(multiJobTrials, 'bar')).toContain('job');
+
+      const byJobX = buildChartDataset({
+        trials: multiJobTrials,
+        xAxis: 'job',
+        seriesAxis: 'none',
+        metric: 'pass_rate',
+      });
+      expect(byJobX.categories.map((c) => c.key)).toEqual(['Exp A', 'Exp B']);
+      expect(byJobX.series[0].points.map((p) => p.value)).toEqual([100, 50]);
+
+      const byJobSeries = buildChartDataset({
+        trials: multiJobTrials,
+        xAxis: 'benchmark',
+        seriesAxis: 'job',
+        metric: 'trial_count',
+      });
+      expect(byJobSeries.series.map((s) => s.key)).toEqual(['Exp A', 'Exp B']);
+      expect(byJobSeries.series[0].points.map((p) => p.value)).toEqual([1, 0]);
+      expect(byJobSeries.series[1].points.map((p) => p.value)).toEqual([1, 1]);
+
+      const byJobPie = buildPieDataset({
+        trials: multiJobTrials,
+        categoryAxis: 'job',
+        metric: 'trial_count',
+      });
+      expect(byJobPie.slices.map((s) => ({ key: s.key, value: s.value }))).toEqual([
+        { key: 'Exp A', value: 1 },
+        { key: 'Exp B', value: 2 },
+      ]);
+    });
+  });
+
+  describe('composable multi-axis chart grouping (harness × model across 3 experiments)', () => {
+    const threeJobTrials: Trial[] = [
+      // Exp 1: claude-code & codex-cli on deepseek-flash
+      makeTrial({
+        id: 'e1-claude-t1',
+        job_id: 'job-1',
+        axes: {
+          harness: 'claude-code',
+          model: 'deepseek-flash',
+          benchmark: 'task-1',
+          toolset: 'chromium-misc+crypto-libs+pwntools+reverse+sage+web-pentest',
+          job: 'Exp 1',
+        },
+        reward: { passed: true, score: 1 },
+      }),
+      makeTrial({
+        id: 'e1-claude-t2',
+        job_id: 'job-1',
+        axes: {
+          harness: 'claude-code',
+          model: 'deepseek-flash',
+          benchmark: 'task-2',
+          toolset: 'chromium-misc+crypto-libs+pwntools+reverse+sage+web-pentest',
+          job: 'Exp 1',
+        },
+        reward: { passed: false, score: 0 },
+      }),
+      makeTrial({
+        id: 'e1-codex-t1',
+        job_id: 'job-1',
+        axes: {
+          harness: 'codex-cli',
+          model: 'deepseek-flash',
+          benchmark: 'task-1',
+          toolset: 'chromium-misc+crypto-libs+pwntools+reverse+sage+web-pentest',
+          job: 'Exp 1',
+        },
+        reward: { passed: true, score: 1 },
+      }),
+      // Exp 2: opencode on deepseek-flash
+      makeTrial({
+        id: 'e2-oc-t1',
+        job_id: 'job-2',
+        axes: {
+          harness: 'opencode',
+          model: 'deepseek-flash',
+          benchmark: 'task-1',
+          toolset: 'minimal',
+          job: 'Exp 2',
+        },
+        reward: { passed: false, score: 0 },
+      }),
+      // Exp 3: opencode on deepseek-flash-cyber
+      makeTrial({
+        id: 'e3-oc-cyber-t1',
+        job_id: 'job-3',
+        axes: {
+          harness: 'opencode',
+          model: 'deepseek-flash-cyber',
+          benchmark: 'task-1',
+          toolset: 'minimal',
+          job: 'Exp 3',
+        },
+        reward: { passed: true, score: 1 },
+      }),
+      makeTrial({
+        id: 'e3-oc-cyber-t2',
+        job_id: 'job-3',
+        axes: {
+          harness: 'opencode',
+          model: 'deepseek-flash-cyber',
+          benchmark: 'task-2',
+          toolset: 'minimal',
+          job: 'Exp 3',
+        },
+        reward: { passed: true, score: 1 },
+      }),
+    ];
+
+    it('defaults Bar and Pie charts to ["harness", "model"] when both harness and model vary', () => {
+      const barDef = pickDefaultChartConfig(threeJobTrials, 'bar');
+      expect(barDef.xAxes).toEqual(['harness', 'model']);
+      expect(barDef.seriesAxes).toEqual([]);
+      expect(barDef.xAxis).toEqual(['harness', 'model']);
+      expect(barDef.seriesAxis).toBe('none');
+      expect(barDef.metric).toBe('pass_rate');
+
+      const pieDef = pickDefaultChartConfig(threeJobTrials, 'pie');
+      expect(pieDef.xAxes).toEqual(['harness', 'model']);
+      expect(pieDef.metric).toBe('trial_count');
+    });
+
+    it('supports composite ["harness", "model"] on X-axis without mixing models', () => {
+      const ds = buildChartDataset({
+        trials: threeJobTrials,
+        xAxis: ['harness', 'model'],
+        seriesAxis: 'none',
+        metric: 'pass_rate',
+      });
+
+      expect(ds.categories.map((c) => c.label)).toEqual([
+        'claude-code × deepseek-flash',
+        'codex-cli × deepseek-flash',
+        'opencode × deepseek-flash',
+        'opencode × deepseek-flash-cyber',
+      ]);
+      // Pass rates: claude(1/2=50%), codex(1/1=100%), opencode/flash(0/1=0%), opencode/cyber(2/2=100%)
+      expect(ds.series[0].points.map((p) => p.value)).toEqual([50, 100, 0, 100]);
+    });
+
+    it('supports composite ["harness", "model"] as Series grouped by benchmark X-axis', () => {
+      const ds = buildChartDataset({
+        trials: threeJobTrials,
+        xAxis: 'benchmark',
+        seriesAxis: ['harness', 'model'],
+        metric: 'pass_rate',
+      });
+
+      expect(ds.categories.map((c) => c.label)).toEqual(['task-1', 'task-2']);
+      expect(ds.series.map((s) => s.label)).toEqual([
+        'claude-code × deepseek-flash',
+        'codex-cli × deepseek-flash',
+        'opencode × deepseek-flash',
+        'opencode × deepseek-flash-cyber',
+      ]);
+      // claude-code × deepseek-flash: task-1=100%, task-2=0%
+      expect(ds.series[0].points.map((p) => p.value)).toEqual([100, 0]);
+      // opencode × deepseek-flash-cyber: task-1=100%, task-2=100%
+      expect(ds.series[3].points.map((p) => p.value)).toEqual([100, 100]);
+      // codex-cli × deepseek-flash missing task-2
+      expect(ds.series[1].points[1].hasData).toBe(false);
+    });
+
+    it('supports composite ["harness", "model"] slices on Pie chart', () => {
+      const pie = buildPieDataset({
+        trials: threeJobTrials,
+        categoryAxis: ['harness', 'model'],
+        metric: 'trial_count',
+      });
+
+      expect(pie.slices.map((s) => ({ label: s.label, value: s.value }))).toEqual([
+        { label: 'claude-code × deepseek-flash', value: 2 },
+        { label: 'codex-cli × deepseek-flash', value: 1 },
+        { label: 'opencode × deepseek-flash', value: 1 },
+        { label: 'opencode × deepseek-flash-cyber', value: 2 },
+      ]);
+      expect(pie.totalValue).toBe(6);
+    });
+
+    it('compacts long multi-item toolset labels while retaining fullLabel for tooltips', () => {
+      const ds = buildChartDataset({
+        trials: threeJobTrials,
+        xAxis: 'toolset',
+        seriesAxis: 'none',
+        metric: 'trial_count',
+      });
+      expect(ds.categories[0].label).toBe('chromium-misc +5');
+      expect(ds.categories[0].fullLabel).toBe(
+        'chromium-misc+crypto-libs+pwntools+reverse+sage+web-pentest'
+      );
+      expect(ds.categories[1].label).toBe('minimal');
+    });
+  });
 });

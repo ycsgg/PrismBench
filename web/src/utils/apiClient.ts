@@ -19,6 +19,8 @@ import type {
   HarnessParamValue,
   HarnessPresetAsset,
   HarnessPresetDef,
+  ImportJobConflictMode,
+  ImportJobResponse,
   Job,
   JudgeRun,
   ModelAssetPayload,
@@ -294,6 +296,29 @@ export async function pauseJob(jobId: string): Promise<Job> {
 export async function resumeJob(jobId: string): Promise<Job> {
   return apiJson<Job>(`/api/v1/jobs/${encodeURIComponent(jobId)}/resume`, {
     method: 'POST',
+  });
+}
+
+export interface ImportJobArchiveOptions {
+  onConflict?: ImportJobConflictMode;
+  name?: string;
+}
+
+export async function importJobArchive(
+  file: File,
+  opts?: ImportJobArchiveOptions
+): Promise<ImportJobResponse> {
+  const form = new FormData();
+  form.append('file', file);
+  if (opts?.onConflict) {
+    form.append('on_conflict', opts.onConflict);
+  }
+  if (opts?.name && opts.name.trim()) {
+    form.append('name', opts.name.trim());
+  }
+  return apiJson<ImportJobResponse>('/api/v1/jobs/import', {
+    method: 'POST',
+    body: form,
   });
 }
 
@@ -774,6 +799,109 @@ export async function listJudgeRuns(jobId: string): Promise<JudgeRun[]> {
     `/api/v1/jobs/${encodeURIComponent(jobId)}/judge/runs`
   );
   return Array.isArray(data.items) ? data.items : [];
+}
+
+// =========================================================================
+// Multi-Experiment Aggregated Analytics API
+// =========================================================================
+
+export interface AggregateAnalyticsPayload {
+  job_ids: string[];
+  benchmark_align?: 'union' | 'intersection';
+  group_by?: string[];
+  format?: 'json' | 'csv' | 'zip';
+}
+
+export interface AggregateAnalyticsResponse {
+  job_ids: string[];
+  jobs: Job[];
+  benchmark_align: 'union' | 'intersection';
+  union_benchmarks: string[];
+  common_benchmarks: string[];
+  total_trials_before_align: number;
+  total_trials_after_align: number;
+  report: Record<string, unknown>;
+}
+
+export async function fetchAggregatedAnalytics(
+  payload: AggregateAnalyticsPayload
+): Promise<AggregateAnalyticsResponse> {
+  return apiJson<AggregateAnalyticsResponse>('/api/v1/analytics/aggregate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...payload, format: 'json' }),
+  });
+}
+
+function extractDownloadFilename(
+  contentDisposition: string | null,
+  fallback: string
+): string {
+  if (!contentDisposition) return fallback;
+  const utf8Match = contentDisposition.match(/filename\*=UTF-8''([^;\s]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1]);
+    } catch {
+      return utf8Match[1];
+    }
+  }
+  const plainMatch = contentDisposition.match(/filename="?([^";]+)"?/i);
+  if (plainMatch?.[1]) return plainMatch[1];
+  return fallback;
+}
+
+export async function downloadAggregatedAnalytics(
+  payload: Omit<AggregateAnalyticsPayload, 'format'>,
+  format: 'json' | 'csv' | 'zip'
+): Promise<void> {
+  const res = await fetch('/api/v1/analytics/aggregate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...payload, format }),
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    let code: string | undefined;
+    let parsedBody: Record<string, unknown> | undefined;
+    try {
+      const errBody = (await res.json()) as Record<string, unknown>;
+      if (errBody && typeof errBody === 'object') {
+        parsedBody = errBody;
+        if (typeof errBody.error === 'string' && errBody.error.trim()) {
+          msg = errBody.error;
+        } else if (typeof errBody.message === 'string' && errBody.message.trim()) {
+          msg = errBody.message;
+        }
+        if (typeof errBody.code === 'string' && errBody.code.trim()) {
+          code = errBody.code;
+        }
+      }
+    } catch {
+      // non-JSON error body
+    }
+    throw new ApiError(msg, res.status, code, parsedBody);
+  }
+
+  const blob = await res.blob();
+  const alignTag = payload.benchmark_align ?? 'union';
+  const fallbackName = `prismbench_aggregate_${payload.job_ids.length}jobs_${alignTag}.${format}`;
+  const filename = extractDownloadFilename(
+    res.headers.get('content-disposition'),
+    fallbackName
+  );
+
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const anchor = document.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
 }
 
 // =========================================================================

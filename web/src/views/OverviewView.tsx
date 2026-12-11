@@ -11,6 +11,7 @@ import {
   Layers,
   Plus,
   RefreshCw,
+  Upload,
 } from 'lucide-react';
 import type { AssetEnvelope, DockKind, Job, NavView } from '../types/prism';
 import { DOCK_ORDER } from '../data/dockMeta';
@@ -28,6 +29,7 @@ interface OverviewViewProps {
   onOpenJobInAnalytics: (jobId: string) => void;
   onOpenInPrismTraj?: (jobId: string, opts?: OpenPrismTrajPayload) => void;
   openingPrismTraj?: boolean;
+  onOpenImportJob?: () => void;
   onSelectDockInCatalog: (kind: DockKind) => void;
 }
 
@@ -41,6 +43,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   onOpenJobInAnalytics,
   onOpenInPrismTraj,
   openingPrismTraj,
+  onOpenImportJob,
   onSelectDockInCatalog,
 }) => {
   const { t, dockLabel } = useI18n();
@@ -176,6 +179,16 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
               {t.common.refresh}
             </button>
+            {onOpenImportJob && (
+              <button
+                type="button"
+                onClick={onOpenImportJob}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-400 text-[12.5px] font-semibold transition cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                {t.overview.btnImportJob}
+              </button>
+            )}
             <button
               onClick={() => onNavigate('builder')}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[13px] font-semibold transition cursor-pointer"
@@ -226,6 +239,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                       <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-secondary)]">
                         {job.mode || 'docker'}
                       </span>
+                      {job.extra?.imported === true && (
+                        <span className="font-mono text-[10.5px] font-semibold px-2 py-0.5 rounded border border-violet-200 dark:border-violet-800 bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300">
+                          {t.overview.importedBadge}
+                        </span>
+                      )}
                     </div>
                     {job.description && (
                       <p className="text-[12.5px] text-[var(--pb-text-muted)] truncate">

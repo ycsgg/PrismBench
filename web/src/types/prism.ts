@@ -325,7 +325,29 @@ export interface Job {
   started_at?: string | null;
   finished_at?: string | null;
   error?: string;
+  extra?: Record<string, unknown>;
   trials?: Trial[];
+}
+
+export type ImportJobConflictMode = 'rename' | 'replace' | 'reject';
+
+export interface ImportJobSummary {
+  original_job_id: string;
+  imported_job_id: string;
+  remapped_ids: boolean;
+  is_aggregate: boolean;
+  replaced_existing: boolean;
+  trials_imported: number;
+  trace_files_imported: number;
+  observations_imported: number;
+  comparisons_imported: number;
+  deliverables_imported: number;
+}
+
+export interface ImportJobResponse {
+  job: Job;
+  trials: Trial[];
+  summary: ImportJobSummary;
 }
 
 export interface ToolCallSummary {

@@ -7,7 +7,6 @@ import {
   PieChart as PieChartIcon,
 } from 'lucide-react';
 import type { Job, Trial } from '../../types/prism';
-import { formatAxisLabel } from '../../utils/trialFormat';
 import { useI18n } from '../../i18n';
 import {
   ADDITIVE_METRICS,
@@ -27,10 +26,13 @@ import {
   type PieDataset,
   truncateLabel,
 } from './analysisChartData';
+import { formatAxisDisplayName } from './axisCompose';
+import { AxisMultiPicker } from './AxisMultiPicker';
 
 export interface AnalysisChartPanelProps {
   job: Job;
   trials: Trial[];
+  datasetKey?: string;
 }
 
 function polarToCartesian(cx: number, cy: number, radius: number, angleDeg: number) {
@@ -86,28 +88,33 @@ function useContainerWidth(ref: React.RefObject<HTMLDivElement | null>, fallback
   return width;
 }
 
-export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({ job, trials }) => {
-  const { t } = useI18n();
+export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({
+  job,
+  trials,
+  datasetKey,
+}) => {
+  const { t, locale } = useI18n();
   const [chartType, setChartType] = useState<ChartType>('bar');
 
+  const effectiveDatasetKey = datasetKey ?? job.id;
   const initialDefaults = useMemo(() => pickDefaultChartConfig(trials, 'bar'), [trials]);
-  const [xAxis, setXAxis] = useState<string>(initialDefaults.xAxis);
-  const [seriesAxis, setSeriesAxis] = useState<string>(initialDefaults.seriesAxis);
+  const [xAxes, setXAxes] = useState<string[]>(initialDefaults.xAxes);
+  const [seriesAxes, setSeriesAxes] = useState<string[]>(initialDefaults.seriesAxes);
   const [metric, setMetric] = useState<ChartMetricId>(initialDefaults.metric);
   const [hiddenSeries, setHiddenSeries] = useState<Set<string>>(() => new Set());
 
-  // Reset axis selections when switching to a different job
-  const prevJobIdRef = useRef<string>(job.id);
+  // Reset axis selections when switching to a different job / multi-job dataset
+  const prevJobIdRef = useRef<string>(effectiveDatasetKey);
   useEffect(() => {
-    if (prevJobIdRef.current !== job.id) {
-      prevJobIdRef.current = job.id;
+    if (prevJobIdRef.current !== effectiveDatasetKey) {
+      prevJobIdRef.current = effectiveDatasetKey;
       const nextDefaults = pickDefaultChartConfig(trials, chartType);
-      setXAxis(nextDefaults.xAxis);
-      setSeriesAxis(nextDefaults.seriesAxis);
+      setXAxes(nextDefaults.xAxes);
+      setSeriesAxes(nextDefaults.seriesAxes);
       setMetric(nextDefaults.metric);
       setHiddenSeries(new Set());
     }
-  }, [job.id, trials, chartType]);
+  }, [effectiveDatasetKey, trials, chartType]);
 
   // Also initialize smart defaults when trials first populate for a job
   const hadTrialsRef = useRef<boolean>(trials.length > 0);
@@ -115,8 +122,8 @@ export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({ job, tri
     if (!hadTrialsRef.current && trials.length > 0) {
       hadTrialsRef.current = true;
       const nextDefaults = pickDefaultChartConfig(trials, chartType);
-      setXAxis(nextDefaults.xAxis);
-      setSeriesAxis(nextDefaults.seriesAxis);
+      setXAxes(nextDefaults.xAxes);
+      setSeriesAxes(nextDefaults.seriesAxes);
       setMetric(nextDefaults.metric);
       setHiddenSeries(new Set());
     } else if (trials.length === 0) {
@@ -131,30 +138,33 @@ export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({ job, tri
 
   const varyingAxes = useMemo(() => getVaryingAxisKeys(trials), [trials]);
 
-  const effectiveXAxis = useMemo(() => {
-    if (availableXAxes.includes(xAxis)) return xAxis;
-    return pickDefaultChartConfig(trials, chartType).xAxis;
-  }, [availableXAxes, xAxis, trials, chartType]);
+  const effectiveXAxes = useMemo(() => {
+    const valid = xAxes.filter((ax) => availableXAxes.includes(ax));
+    if (valid.length > 0) return valid;
+    return pickDefaultChartConfig(trials, chartType).xAxes;
+  }, [availableXAxes, xAxes, trials, chartType]);
+
+  const effectiveXSet = useMemo(() => new Set(effectiveXAxes), [effectiveXAxes]);
 
   const availableSeriesAxes = useMemo(
     () =>
       availableXAxes.filter(
-        (ax) => ax !== effectiveXAxis && ax !== OUTCOME_STATUS_AXIS
+        (ax) => !effectiveXSet.has(ax) && ax !== OUTCOME_STATUS_AXIS
       ),
-    [availableXAxes, effectiveXAxis]
+    [availableXAxes, effectiveXSet]
   );
 
-  const effectiveSeriesAxis = useMemo(() => {
-    if (chartType === 'pie') return 'none';
-    if (seriesAxis === 'none') return 'none';
-    if (availableSeriesAxes.includes(seriesAxis)) return seriesAxis;
-    return 'none';
-  }, [chartType, seriesAxis, availableSeriesAxes]);
+  const effectiveSeriesAxes = useMemo(() => {
+    if (chartType === 'pie') return [];
+    return seriesAxes.filter((ax) => availableSeriesAxes.includes(ax));
+  }, [chartType, seriesAxes, availableSeriesAxes]);
+
+  const hasSeries = effectiveSeriesAxes.length > 0;
 
   const formatAxisOptionLabel = (ax: string): string => {
     if (ax === OUTCOME_STATUS_AXIS) return t.analytics.chart.axisOutcomeStatus;
     if (ax === 'group_key') return t.analytics.chart.axisGroupKey;
-    return formatAxisLabel(ax, { withPrefix: true });
+    return formatAxisDisplayName(ax, locale, { withPrefix: true });
   };
 
   const handleSelectChartType = (nextType: ChartType) => {
@@ -164,33 +174,34 @@ export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({ job, tri
 
     if (nextType === 'pie') {
       if (varyingAxes.length === 0) {
-        setXAxis(OUTCOME_STATUS_AXIS);
+        setXAxes([OUTCOME_STATUS_AXIS]);
         if (!ADDITIVE_METRICS.has(metric) || metric === 'passed_count') {
           setMetric('trial_count');
         }
-      } else if (!ADDITIVE_METRICS.has(metric)) {
-        // Keep current metric if user prefers, or default cleanly when switching to outcome_status
-        if (xAxis === OUTCOME_STATUS_AXIS) {
-          setMetric('trial_count');
-        }
+      } else if (
+        !ADDITIVE_METRICS.has(metric) &&
+        effectiveXAxes.length === 1 &&
+        effectiveXAxes[0] === OUTCOME_STATUS_AXIS
+      ) {
+        setMetric('trial_count');
       }
     } else {
       // Switching from Pie to Bar/Line
-      if (effectiveXAxis === OUTCOME_STATUS_AXIS) {
+      if (effectiveXAxes.includes(OUTCOME_STATUS_AXIS)) {
         const defaults = pickDefaultChartConfig(trials, nextType);
-        setXAxis(defaults.xAxis);
-        setSeriesAxis(defaults.seriesAxis);
+        setXAxes(defaults.xAxes);
+        setSeriesAxes(defaults.seriesAxes);
       }
     }
   };
 
-  const handleChangeXAxis = (nextX: string) => {
-    setXAxis(nextX);
+  const handleChangeXAxes = (nextX: string[]) => {
+    if (nextX.length === 0) return;
+    setXAxes(nextX);
     setHiddenSeries(new Set());
-    if (nextX === seriesAxis) {
-      setSeriesAxis('none');
-    }
-    if (nextX === OUTCOME_STATUS_AXIS) {
+    const nextXSet = new Set(nextX);
+    setSeriesAxes((prev) => prev.filter((ax) => !nextXSet.has(ax)));
+    if (nextX.length === 1 && nextX[0] === OUTCOME_STATUS_AXIS) {
       if (
         metric !== 'trial_count' &&
         metric !== 'total_cost' &&
@@ -201,17 +212,17 @@ export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({ job, tri
     }
   };
 
-  const handleChangeSeriesAxis = (nextSeries: string) => {
-    setSeriesAxis(nextSeries);
+  const handleChangeSeriesAxes = (nextSeries: string[]) => {
+    setSeriesAxes(nextSeries);
     setHiddenSeries(new Set());
   };
 
   const handleSwapAxes = () => {
-    if (effectiveSeriesAxis === 'none') return;
-    const prevX = effectiveXAxis;
-    const prevS = effectiveSeriesAxis;
-    setXAxis(prevS);
-    setSeriesAxis(prevX);
+    if (!hasSeries) return;
+    const prevX = effectiveXAxes;
+    const prevS = effectiveSeriesAxes;
+    setXAxes(prevS);
+    setSeriesAxes(prevX);
     setHiddenSeries(new Set());
   };
 
@@ -231,23 +242,25 @@ export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({ job, tri
     () =>
       buildChartDataset({
         trials,
-        xAxis: effectiveXAxis,
-        seriesAxis: effectiveSeriesAxis,
+        xAxis: effectiveXAxes,
+        seriesAxis: effectiveSeriesAxes,
         metric,
         fallbackCurrency: job.currency,
         baselineLabel: t.analytics.baselineConfigLabel,
         singleSeriesLabel: t.analytics.chart.metrics[metric],
         statusLabels: t.monitor.statuses,
+        locale,
       }),
     [
       trials,
-      effectiveXAxis,
-      effectiveSeriesAxis,
+      effectiveXAxes,
+      effectiveSeriesAxes,
       metric,
       job.currency,
       t.analytics.baselineConfigLabel,
       t.analytics.chart.metrics,
       t.monitor.statuses,
+      locale,
     ]
   );
 
@@ -255,19 +268,21 @@ export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({ job, tri
     () =>
       buildPieDataset({
         trials,
-        categoryAxis: effectiveXAxis,
+        categoryAxis: effectiveXAxes,
         metric,
         fallbackCurrency: job.currency,
         baselineLabel: t.analytics.baselineConfigLabel,
         statusLabels: t.monitor.statuses,
+        locale,
       }),
     [
       trials,
-      effectiveXAxis,
+      effectiveXAxes,
       metric,
       job.currency,
       t.analytics.baselineConfigLabel,
       t.monitor.statuses,
+      locale,
     ]
   );
 
@@ -310,26 +325,31 @@ export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({ job, tri
           })}
         </div>
 
-        {/* X-Axis / Category Selector */}
-        <label className="flex items-center gap-1.5">
+        {/* X-Axis / Category Composable Selector */}
+        <div className="flex items-center gap-1.5">
           <span className="text-[var(--pb-text-muted)] font-medium">
             {chartType === 'pie'
               ? t.analytics.chart.categoryLabel
               : t.analytics.chart.xAxisLabel}
             :
           </span>
-          <select
-            value={effectiveXAxis}
-            onChange={(e) => handleChangeXAxis(e.target.value)}
-            className="px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px] text-[var(--pb-text)] cursor-pointer max-w-[200px]"
-          >
-            {availableXAxes.map((ax) => (
-              <option key={ax} value={ax}>
-                {formatAxisOptionLabel(ax)}
-              </option>
-            ))}
-          </select>
-        </label>
+          <AxisMultiPicker
+            value={effectiveXAxes}
+            onChange={handleChangeXAxes}
+            availableAxes={availableXAxes}
+            varyingAxes={varyingAxes}
+            allowEmpty={false}
+            standaloneAxes={
+              chartType === 'pie' ? ['group_key', OUTCOME_STATUS_AXIS] : ['group_key']
+            }
+            formatAxisName={formatAxisOptionLabel}
+            ariaLabel={
+              chartType === 'pie'
+                ? t.analytics.chart.categoryLabel
+                : t.analytics.chart.xAxisLabel
+            }
+          />
+        </div>
 
         {/* Y-Axis / Metric Selector */}
         <label className="flex items-center gap-1.5">
@@ -352,28 +372,25 @@ export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({ job, tri
           </select>
         </label>
 
-        {/* Series / Group-By Selector (Bar & Line only) */}
+        {/* Series / Group-By Composable Selector (Bar & Line only) */}
         {chartType !== 'pie' && (
           <div className="flex items-center gap-1.5">
-            <label className="flex items-center gap-1.5">
-              <span className="text-[var(--pb-text-muted)] font-medium">
-                {t.analytics.chart.seriesLabel}:
-              </span>
-              <select
-                value={effectiveSeriesAxis}
-                onChange={(e) => handleChangeSeriesAxis(e.target.value)}
-                className="px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px] text-[var(--pb-text)] cursor-pointer max-w-[190px]"
-              >
-                <option value="none">{t.analytics.chart.seriesNone}</option>
-                {availableSeriesAxes.map((ax) => (
-                  <option key={ax} value={ax}>
-                    {formatAxisOptionLabel(ax)}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <span className="text-[var(--pb-text-muted)] font-medium">
+              {t.analytics.chart.seriesLabel}:
+            </span>
+            <AxisMultiPicker
+              value={effectiveSeriesAxes}
+              onChange={handleChangeSeriesAxes}
+              availableAxes={availableSeriesAxes}
+              varyingAxes={varyingAxes}
+              allowEmpty={true}
+              emptyLabel={t.analytics.chart.seriesNone}
+              standaloneAxes={['group_key']}
+              formatAxisName={formatAxisOptionLabel}
+              ariaLabel={t.analytics.chart.seriesLabel}
+            />
 
-            {effectiveSeriesAxis !== 'none' && (
+            {hasSeries && (
               <button
                 type="button"
                 onClick={handleSwapAxes}
@@ -397,14 +414,14 @@ export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({ job, tri
       ) : chartType === 'bar' ? (
         <BarChartRenderer
           dataset={cartesianDataset}
-          isMultiSeries={effectiveSeriesAxis !== 'none'}
+          isMultiSeries={hasSeries}
           hiddenSeries={hiddenSeries}
           onToggleSeries={toggleSeriesVisibility}
         />
       ) : (
         <LineChartRenderer
           dataset={cartesianDataset}
-          isMultiSeries={effectiveSeriesAxis !== 'none'}
+          isMultiSeries={hasSeries}
           hiddenSeries={hiddenSeries}
           onToggleSeries={toggleSeriesVisibility}
         />
@@ -439,7 +456,7 @@ const SeriesLegend: React.FC<SeriesLegendProps> = ({
               key={s.key}
               type="button"
               onClick={() => onToggleSeries(s.key)}
-              title={s.label}
+              title={s.fullLabel ?? s.label}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11.5px] font-mono transition cursor-pointer ${
                 isHidden
                   ? 'border-[var(--pb-border)] bg-transparent text-[var(--pb-text-muted)] opacity-50 line-through'
@@ -558,7 +575,7 @@ const BarChartRenderer: React.FC<CartesianChartProps> = ({
   const marginLeft = Math.max(54, Math.min(86, maxYTickChars * 7.5 + 16));
   const marginRight = 20;
   const marginTop = 26;
-  const marginBottom = rotateX ? 88 : 40;
+  const marginBottom = rotateX ? 104 : 40;
   const plotHeight = 250;
   const svgHeight = marginTop + plotHeight + marginBottom;
 
@@ -748,7 +765,7 @@ const BarChartRenderer: React.FC<CartesianChartProps> = ({
                         fontWeight={isHoveredCat ? 600 : 400}
                         className="font-mono"
                       >
-                        {truncateLabel(cat.label, 20)}
+                        {truncateLabel(cat.label, 28)}
                       </text>
                     </g>
                   ) : (
@@ -782,7 +799,7 @@ const BarChartRenderer: React.FC<CartesianChartProps> = ({
             }}
           >
             <div className="font-mono font-bold text-[12px] text-[var(--pb-text)] break-all pb-1.5 mb-1.5 border-b border-[var(--pb-border)]">
-              {hoveredCategory.label}
+              {hoveredCategory.fullLabel ?? hoveredCategory.label}
             </div>
             <div className="space-y-1">
               {visibleSeries.map((s) => {
@@ -800,7 +817,9 @@ const BarChartRenderer: React.FC<CartesianChartProps> = ({
                         className="w-2 h-2 rounded-full shrink-0"
                         style={{ backgroundColor: s.color }}
                       />
-                      <span className="truncate font-mono text-[11.5px]">{s.label}</span>
+                      <span className="truncate font-mono text-[11.5px]" title={s.fullLabel ?? s.label}>
+                        {s.label}
+                      </span>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0 font-mono tabular-nums">
                       {pt && pt.hasData ? (
@@ -893,7 +912,7 @@ const LineChartRenderer: React.FC<CartesianChartProps> = ({
   const marginLeft = Math.max(54, Math.min(86, maxYTickChars * 7.5 + 16));
   const marginRight = 24;
   const marginTop = 24;
-  const marginBottom = rotateX ? 88 : 40;
+  const marginBottom = rotateX ? 104 : 40;
   const plotHeight = 250;
   const svgHeight = marginTop + plotHeight + marginBottom;
 
@@ -1117,7 +1136,7 @@ const LineChartRenderer: React.FC<CartesianChartProps> = ({
                         fontWeight={isHovered ? 600 : 400}
                         className="font-mono"
                       >
-                        {truncateLabel(cat.label, 20)}
+                        {truncateLabel(cat.label, 28)}
                       </text>
                     </g>
                   ) : (
@@ -1151,7 +1170,7 @@ const LineChartRenderer: React.FC<CartesianChartProps> = ({
             }}
           >
             <div className="font-mono font-bold text-[12px] text-[var(--pb-text)] break-all pb-1.5 mb-1.5 border-b border-[var(--pb-border)]">
-              {hoveredCategory.label}
+              {hoveredCategory.fullLabel ?? hoveredCategory.label}
             </div>
             <div className="space-y-1">
               {visibleSeries.map((s) => {
@@ -1166,7 +1185,9 @@ const LineChartRenderer: React.FC<CartesianChartProps> = ({
                         className="w-2.5 h-0.5 rounded-full shrink-0"
                         style={{ backgroundColor: s.color }}
                       />
-                      <span className="truncate font-mono text-[11.5px]">{s.label}</span>
+                      <span className="truncate font-mono text-[11.5px]" title={s.fullLabel ?? s.label}>
+                        {s.label}
+                      </span>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0 font-mono tabular-nums">
                       {pt && pt.hasData ? (
@@ -1399,7 +1420,7 @@ const PieChartRenderer: React.FC<PieChartRendererProps> = ({ dataset }) => {
                   className="w-2.5 h-2.5 rounded-full shrink-0"
                   style={{ backgroundColor: hoveredSlice.color }}
                 />
-                <span className="break-all">{hoveredSlice.label}</span>
+                <span className="break-all">{hoveredSlice.fullLabel ?? hoveredSlice.label}</span>
               </div>
               <div className="space-y-0.5 font-mono tabular-nums text-[11.5px]">
                 <div className="flex items-center justify-between gap-4">
@@ -1461,7 +1482,7 @@ const PieChartRenderer: React.FC<PieChartRendererProps> = ({ dataset }) => {
                     />
                     <span
                       className="font-mono text-[var(--pb-text)] truncate"
-                      title={slice.label}
+                      title={slice.fullLabel ?? slice.label}
                     >
                       {slice.label}
                     </span>

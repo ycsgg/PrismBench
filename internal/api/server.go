@@ -146,6 +146,7 @@ func (s *Server) registerRoutes() {
 	// Jobs + SSE + Ablation + Blind Arena & Comparisons
 	s.mux.HandleFunc("GET /api/v1/jobs", s.handleListJobs)
 	s.mux.HandleFunc("POST /api/v1/jobs", s.handleCreateJob)
+	s.mux.HandleFunc("POST /api/v1/jobs/import", s.handleImportJob)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}", s.handleGetJob)
 	s.mux.HandleFunc("DELETE /api/v1/jobs/{id}", s.handleDeleteJob)
 	s.mux.HandleFunc("POST /api/v1/jobs/{id}/pause", s.handlePauseJob)
@@ -154,6 +155,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/jobs/{id}/retry-failed", s.handleRetryFailedTrials)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/events", s.handleJobEvents)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/ablation", s.handleJobAblation)
+	s.mux.HandleFunc("POST /api/v1/analytics/aggregate", s.handleAggregateAnalytics)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/export", s.handleExportJob)
 	s.mux.HandleFunc("POST /api/v1/jobs/{id}/prismtraj", s.handleOpenJobInPrismTraj)
 	s.mux.HandleFunc("GET /api/v1/integrations/prismtraj", s.handlePrismTrajStatus)

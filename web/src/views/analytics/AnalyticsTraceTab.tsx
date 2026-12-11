@@ -94,7 +94,7 @@ export const AnalyticsTraceTab: React.FC<AnalyticsTraceTabProps> = ({
               onSelectTrialId(e.target.value);
               setSelectedSpanSeq(null);
             }}
-            className="px-3 py-1.5 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px] font-semibold cursor-pointer max-w-full sm:max-w-[520px]"
+            className="px-3 py-1.5 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px] font-semibold cursor-pointer max-w-full sm:max-w-[560px]"
           >
             {trials.map((tr) => (
               <option key={tr.id} value={tr.id}>
@@ -102,6 +102,11 @@ export const AnalyticsTraceTab: React.FC<AnalyticsTraceTabProps> = ({
               </option>
             ))}
           </select>
+          {activeTrial.axes?.job && (
+            <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 font-mono text-[11.5px] font-semibold text-blue-700 dark:text-blue-300">
+              {t.analytics.axisJob}: {activeTrial.axes.job}
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -110,7 +115,7 @@ export const AnalyticsTraceTab: React.FC<AnalyticsTraceTabProps> = ({
               type="button"
               disabled={openingPrismTraj}
               onClick={() =>
-                onOpenInPrismTraj(job.id, {
+                onOpenInPrismTraj(activeTrial.job_id || job.id, {
                   trial_id: activeTrial.id,
                   tab: 'trace',
                 })

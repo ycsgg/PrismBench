@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, Copy, Download, X } from 'lucide-react';
 import type { DockKind, NavView, ThemeMode } from './types/prism';
 import {
@@ -11,6 +11,7 @@ import { useWorkspaceData } from './hooks/useWorkspaceData';
 import { useI18n } from './i18n';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
+import { ImportJobModal } from './components/ImportJobModal';
 import { OverviewView } from './views/OverviewView';
 import { CatalogView } from './views/CatalogView';
 import { BuilderView } from './views/BuilderView';
@@ -33,11 +34,13 @@ export const App: React.FC = () => {
 
   const [catalogDock, setCatalogDock] = useState<DockKind>('model');
   const [catalogUploadOpen, setCatalogUploadOpen] = useState(false);
+  const [importJobModalOpen, setImportJobModalOpen] = useState(false);
   const [catalogSyncing, setCatalogSyncing] = useState(false);
   const [catalogSyncNotice, setCatalogSyncNotice] = useState<string | null>(null);
 
   const [monitorJobId, setMonitorJobId] = useState<string | null>(null);
   const [analyticsJobId, setAnalyticsJobId] = useState<string | null>(null);
+  const [analyticsJobIds, setAnalyticsJobIds] = useState<string[]>([]);
   const [analyticsSubTab, setAnalyticsSubTab] = useState<AnalyticsSubTab>('matrix');
   const [selectedTrialId, setSelectedTrialId] = useState<string | null>(null);
 
@@ -49,10 +52,16 @@ export const App: React.FC = () => {
     onFirstJobsLoaded: (firstId) => {
       setMonitorJobId((prev) => prev ?? firstId);
       setAnalyticsJobId((prev) => prev ?? firstId);
+      setAnalyticsJobIds((prev) => (prev.length > 0 ? prev : [firstId]));
     },
     onJobDeleted: (deletedId, nextId) => {
       setMonitorJobId((cur) => (cur === deletedId ? nextId : cur));
       setAnalyticsJobId((cur) => (cur === deletedId ? nextId : cur));
+      setAnalyticsJobIds((cur) => {
+        const remaining = cur.filter((id) => id !== deletedId);
+        if (remaining.length > 0) return remaining;
+        return nextId ? [nextId] : [];
+      });
     },
   });
 
@@ -63,6 +72,33 @@ export const App: React.FC = () => {
   const activeMonitorJobId = monitorJobId ?? workspace.jobs[0]?.id ?? null;
   const activeAnalyticsJobId = analyticsJobId ?? workspace.jobs[0]?.id ?? null;
 
+  const activeAnalyticsJobIds = useMemo(() => {
+    const validIds = new Set(workspace.jobs.map((j) => j.id));
+    const filtered = analyticsJobIds.filter((id) => validIds.has(id));
+    if (filtered.length > 0) return filtered;
+    if (activeAnalyticsJobId) return [activeAnalyticsJobId];
+    return [];
+  }, [analyticsJobIds, workspace.jobs, activeAnalyticsJobId]);
+
+  const activeAnalyticsJobIdsKey = activeAnalyticsJobIds.join(',');
+
+  const trialsByJobIdRef = useRef(workspace.trialsByJobId);
+  trialsByJobIdRef.current = workspace.trialsByJobId;
+  const jobsRef = useRef(workspace.jobs);
+  jobsRef.current = workspace.jobs;
+
+  const handleSelectAnalyticsJob = useCallback((jobId: string) => {
+    setAnalyticsJobId(jobId);
+    setAnalyticsJobIds([jobId]);
+  }, []);
+
+  const handleChangeAnalyticsJobIds = useCallback((nextIds: string[]) => {
+    const unique = Array.from(new Set(nextIds.filter(Boolean)));
+    if (unique.length === 0) return;
+    setAnalyticsJobIds(unique);
+    setAnalyticsJobId(unique[0]);
+  }, []);
+
   useEffect(() => {
     if (activeMonitorJobId) void workspace.loadJobDetail(activeMonitorJobId);
   }, [activeMonitorJobId, activeView, workspace.loadJobDetail]);
@@ -72,6 +108,24 @@ export const App: React.FC = () => {
       void workspace.loadJobDetail(activeAnalyticsJobId);
     }
   }, [activeAnalyticsJobId, activeMonitorJobId, workspace.loadJobDetail]);
+
+  // Ensure every selected analytics job has its trials loaded when viewing Analytics
+  useEffect(() => {
+    if (activeView !== 'analytics') return;
+    const ids = activeAnalyticsJobIdsKey ? activeAnalyticsJobIdsKey.split(',') : [];
+    for (const id of ids) {
+      const cached = trialsByJobIdRef.current[id];
+      const jobMeta = jobsRef.current.find((j) => j.id === id);
+      const isRunning =
+        jobMeta != null &&
+        (jobMeta.status === 'running' ||
+          jobMeta.status === 'pending' ||
+          jobMeta.status === 'paused');
+      if (!cached || isRunning || (jobMeta != null && jobMeta.total_trials > cached.length)) {
+        void workspace.loadJobDetail(id);
+      }
+    }
+  }, [activeView, activeAnalyticsJobIdsKey, workspace.loadJobDetail]);
 
   const monitorJob = useMemo(
     () => workspace.jobs.find((j) => j.id === activeMonitorJobId) ?? null,
@@ -313,12 +367,13 @@ export const App: React.FC = () => {
                 setActiveView('monitor');
               }}
               onOpenJobInAnalytics={(jobId) => {
-                setAnalyticsJobId(jobId);
+                handleSelectAnalyticsJob(jobId);
                 setAnalyticsSubTab('matrix');
                 setActiveView('analytics');
               }}
               onOpenInPrismTraj={(jobId, opts) => void handleOpenInPrismTraj(jobId, opts)}
               openingPrismTraj={openingPrismTrajKey !== null}
+              onOpenImportJob={() => setImportJobModalOpen(true)}
               onSelectDockInCatalog={(kind) => {
                 setCatalogDock(kind);
                 setActiveView('catalog');
@@ -386,7 +441,7 @@ export const App: React.FC = () => {
               onDeleteJob={workspace.handleDeleteJob}
               liveTraceEvents={liveTraceEvents}
               onInspectTrial={(jobId, trialId) => {
-                setAnalyticsJobId(jobId);
+                handleSelectAnalyticsJob(jobId);
                 setSelectedTrialId(trialId);
                 setAnalyticsSubTab('trace');
                 setActiveView('analytics');
@@ -400,15 +455,19 @@ export const App: React.FC = () => {
             <AnalyticsView
               jobs={workspace.jobs}
               selectedJobId={activeAnalyticsJobId}
+              selectedJobIds={activeAnalyticsJobIds}
               trials={activeAnalyticsJobId ? workspace.trialsByJobId[activeAnalyticsJobId] ?? [] : []}
+              trialsByJobId={workspace.trialsByJobId}
               loading={workspace.loadingData}
-              onSelectJob={setAnalyticsJobId}
+              onSelectJob={handleSelectAnalyticsJob}
+              onChangeSelectedJobIds={handleChangeAnalyticsJobIds}
               subTab={analyticsSubTab}
               onChangeSubTab={setAnalyticsSubTab}
               selectedTrialId={selectedTrialId}
               onSelectTrialId={setSelectedTrialId}
               onOpenInPrismTraj={(jobId, opts) => void handleOpenInPrismTraj(jobId, opts)}
               openingPrismTraj={openingPrismTrajKey !== null}
+              onOpenImportJob={() => setImportJobModalOpen(true)}
             />
           )}
 
@@ -427,6 +486,17 @@ export const App: React.FC = () => {
           )}
         </main>
       </div>
+
+      <ImportJobModal
+        open={importJobModalOpen}
+        onClose={() => setImportJobModalOpen(false)}
+        onImport={workspace.handleImportJobArchive}
+        onOpenImportedInAnalytics={(jobId) => {
+          handleSelectAnalyticsJob(jobId);
+          setAnalyticsSubTab('matrix');
+          setActiveView('analytics');
+        }}
+      />
     </div>
   );
 };

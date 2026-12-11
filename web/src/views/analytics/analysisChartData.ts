@@ -1,7 +1,19 @@
 import type { DisplayTrialStatus, Trial } from '../../types/prism';
 import { formatNativeCost, getTrialDisplayStatus } from '../../utils/apiClient';
-import { formatAxisLabel, isHarnessParamAxis, orderedAxisKeys } from '../../utils/trialFormat';
+import {
+  formatAxisLabel,
+  formatAxisValueDisplay,
+  isHarnessParamAxis,
+  orderedAxisKeys,
+} from '../../utils/trialFormat';
 import { getAxisVal } from './analyticsMetrics';
+import {
+  formatCompositeAxisValue,
+  getCompositeAxisKey,
+  normalizeAxesInput,
+  pickSmartPrimaryAxes,
+  sameAxesList,
+} from './axisCompose';
 
 export type ChartType = 'bar' | 'line' | 'pie';
 
@@ -89,11 +101,13 @@ export interface ChartBucketStats {
 export interface ChartCategory {
   key: string;
   label: string;
+  fullLabel?: string;
 }
 
 export interface ChartSeries {
   key: string;
   label: string;
+  fullLabel?: string;
   color: string;
   points: ChartBucketStats[];
 }
@@ -112,6 +126,7 @@ export interface ChartDataset {
 export interface PieSlice {
   key: string;
   label: string;
+  fullLabel?: string;
   color: string;
   value: number;
   share: number;
@@ -129,8 +144,10 @@ export interface PieDataset {
 }
 
 export interface DefaultChartConfig {
-  xAxis: string;
-  seriesAxis: string;
+  xAxis: string | string[];
+  seriesAxis: string | string[];
+  xAxes: string[];
+  seriesAxes: string[];
   metric: ChartMetricId;
 }
 
@@ -209,6 +226,25 @@ export function getAvailableChartAxes(trials: Trial[], chartType: ChartType): st
   return out;
 }
 
+function makeDefaultChartConfig(
+  xAxes: string[],
+  seriesAxes: string[],
+  metric: ChartMetricId
+): DefaultChartConfig {
+  return {
+    xAxes,
+    seriesAxes,
+    xAxis: xAxes.length === 1 ? xAxes[0] : xAxes,
+    seriesAxis:
+      seriesAxes.length === 0
+        ? 'none'
+        : seriesAxes.length === 1
+          ? seriesAxes[0]
+          : seriesAxes,
+    metric,
+  };
+}
+
 export function pickDefaultChartConfig(
   trials: Trial[],
   chartType: ChartType
@@ -216,41 +252,80 @@ export function pickDefaultChartConfig(
   const rawKeys = orderedAxisKeys(trials);
   const varying = getVaryingAxisKeys(trials);
   const varyingNonBench = varying.filter((ax) => ax !== 'benchmark');
+  const hasHarnessAndModel =
+    varyingNonBench.includes('harness') && varyingNonBench.includes('model');
 
   if (chartType === 'pie') {
     if (varying.length === 0) {
-      return {
-        xAxis: OUTCOME_STATUS_AXIS,
-        seriesAxis: 'none',
-        metric: 'trial_count',
-      };
+      return makeDefaultChartConfig([OUTCOME_STATUS_AXIS], [], 'trial_count');
     }
-    const xAxis = varyingNonBench[0] ?? varying[0] ?? OUTCOME_STATUS_AXIS;
-    return {
-      xAxis,
-      seriesAxis: 'none',
-      metric: 'trial_count',
-    };
+    if (hasHarnessAndModel) {
+      return makeDefaultChartConfig(['harness', 'model'], [], 'trial_count');
+    }
+    if (varyingNonBench.length > 0) {
+      const smart = pickSmartPrimaryAxes(trials, varyingNonBench);
+      return makeDefaultChartConfig(smart, [], 'trial_count');
+    }
+    return makeDefaultChartConfig([varying[0] ?? OUTCOME_STATUS_AXIS], [], 'trial_count');
   }
 
-  // Bar & Line charts
+  // Bar & Line charts: prioritize clean `harness × model` composition when both vary
+  if (hasHarnessAndModel) {
+    if (chartType === 'line') {
+      const numericAxis = varyingNonBench.find((ax) => {
+        if (ax === 'harness' || ax === 'model') return false;
+        const vals = Array.from(new Set(trials.map((tr) => getAxisVal(tr, ax))));
+        return isAllNumericValues(vals);
+      });
+      if (numericAxis) {
+        const comboCount = new Set(
+          trials.map((tr) => getCompositeAxisKey(tr, ['harness', 'model']))
+        ).size;
+        return makeDefaultChartConfig(
+          [numericAxis],
+          comboCount > 0 && comboCount <= 8 ? ['harness', 'model'] : [],
+          'pass_rate'
+        );
+      }
+    }
+    return makeDefaultChartConfig(['harness', 'model'], [], 'pass_rate');
+  }
+
   if (varyingNonBench.length >= 2) {
     // Prefer a numeric varying axis on X (ideal for ablation curves)
     const numericAxis = varyingNonBench.find((ax) => {
       const vals = Array.from(new Set(trials.map((tr) => getAxisVal(tr, ax))));
       return isAllNumericValues(vals);
     });
-    const xAxis = numericAxis ?? varyingNonBench[0];
-    const candidateSeries = varyingNonBench.find((ax) => ax !== xAxis) ?? 'none';
+    const smart = pickSmartPrimaryAxes(trials, varyingNonBench);
+    if (!numericAxis && smart.length === 1) {
+      const primary = smart[0];
+      const hasVaryingBench = varying.includes('benchmark');
+      if (hasVaryingBench) {
+        const benchCount = new Set(trials.map((tr) => getAxisVal(tr, 'benchmark'))).size;
+        if (benchCount <= 6) {
+          return makeDefaultChartConfig([primary], ['benchmark'], 'pass_rate');
+        }
+      }
+      return makeDefaultChartConfig([primary], [], 'pass_rate');
+    }
+
+    const xAxis = numericAxis ?? smart[0] ?? varyingNonBench[0];
+    const candidateSeries =
+      smart.find((ax) => ax !== xAxis) ??
+      varyingNonBench.find((ax) => ax !== xAxis) ??
+      'none';
     const seriesUniq =
       candidateSeries !== 'none'
         ? new Set(trials.map((tr) => getAxisVal(tr, candidateSeries))).size
         : 0;
-    return {
-      xAxis,
-      seriesAxis: seriesUniq > 0 && seriesUniq <= 8 ? candidateSeries : 'none',
-      metric: 'pass_rate',
-    };
+    return makeDefaultChartConfig(
+      [xAxis],
+      candidateSeries !== 'none' && seriesUniq > 0 && seriesUniq <= 8
+        ? [candidateSeries]
+        : [],
+      'pass_rate'
+    );
   }
 
   if (varyingNonBench.length === 1) {
@@ -262,72 +337,90 @@ export function pickDefaultChartConfig(
       const isNumericNonBench = isAllNumericValues(nonBenchVals);
       // If numeric sweep (e.g. auto_compact_window), keep it on X
       if (isNumericNonBench) {
-        return {
-          xAxis: nonBench,
-          seriesAxis: benchCount <= 6 ? 'benchmark' : 'none',
-          metric: 'pass_rate',
-        };
+        return makeDefaultChartConfig(
+          [nonBench],
+          benchCount <= 6 ? ['benchmark'] : [],
+          'pass_rate'
+        );
       }
       // If few benchmarks (<= 6), show grouped/multi-series benchmark comparison cleanly
       if (benchCount <= 6) {
-        return {
-          xAxis: nonBench,
-          seriesAxis: 'benchmark',
-          metric: 'pass_rate',
-        };
+        return makeDefaultChartConfig([nonBench], ['benchmark'], 'pass_rate');
       }
     }
-    return {
-      xAxis: nonBench,
-      seriesAxis: 'none',
-      metric: 'pass_rate',
-    };
+    return makeDefaultChartConfig([nonBench], [], 'pass_rate');
   }
 
   if (varying.length === 1) {
-    return {
-      xAxis: varying[0],
-      seriesAxis: 'none',
-      metric: 'pass_rate',
-    };
+    return makeDefaultChartConfig([varying[0]], [], 'pass_rate');
   }
 
-  return {
-    xAxis: rawKeys[0] ?? 'group_key',
-    seriesAxis: 'none',
-    metric: 'pass_rate',
-  };
+  return makeDefaultChartConfig([rawKeys[0] ?? 'group_key'], [], 'pass_rate');
 }
 
 export function formatCategoryDisplayLabel(
   rawKey: string,
-  axis: string,
+  axis: string | string[],
   trials: Trial[],
   varyingAxes: string[],
   opts?: {
     excludeAxis?: string;
+    excludeAxes?: string[];
     baselineLabel?: string;
     statusLabels?: Partial<Record<DisplayTrialStatus, string>>;
+    locale?: 'zh' | 'en';
+    sampleTrial?: Trial;
+    full?: boolean;
   }
 ): string {
-  if (axis === OUTCOME_STATUS_AXIS) {
-    const st = rawKey as DisplayTrialStatus;
-    return opts?.statusLabels?.[st] ?? rawKey;
-  }
-  if (axis === 'group_key') {
-    const sample = trials.find((tr) => getAxisVal(tr, 'group_key') === rawKey);
-    if (!sample) return rawKey;
-    const activeVarying = varyingAxes.filter(
-      (ax) => ax !== opts?.excludeAxis && !(isHarnessParamAxis(ax) && !sample.axes?.[ax])
-    );
-    if (activeVarying.length === 0) {
-      return opts?.baselineLabel ?? rawKey;
+  const axes = normalizeAxesInput(axis);
+  if (axes.length === 0) return rawKey;
+
+  const excludeAxes = [
+    ...(opts?.excludeAxes ?? []),
+    ...(opts?.excludeAxis ? [opts.excludeAxis] : []),
+  ];
+
+  if (axes.length === 1) {
+    const singleAxis = axes[0];
+    if (singleAxis === OUTCOME_STATUS_AXIS) {
+      const st = rawKey as DisplayTrialStatus;
+      return opts?.statusLabels?.[st] ?? rawKey;
     }
-    return activeVarying
-      .map((ax) => `${formatAxisLabel(ax)}=${sample.axes?.[ax] || '—'}`)
-      .join(' · ');
+    if (singleAxis === 'group_key') {
+      const sample =
+        opts?.sampleTrial ?? trials.find((tr) => getAxisVal(tr, 'group_key') === rawKey);
+      if (!sample) return rawKey;
+      const excludeSet = new Set(excludeAxes);
+      const activeVarying = varyingAxes.filter(
+        (ax) => !excludeSet.has(ax) && !(isHarnessParamAxis(ax) && !sample.axes?.[ax])
+      );
+      if (activeVarying.length === 0) {
+        return opts?.baselineLabel ?? rawKey;
+      }
+      return activeVarying
+        .map((ax) => {
+          const val = sample.axes?.[ax] || '—';
+          const disp = opts?.full ? val : formatAxisValueDisplay(ax, val);
+          return `${formatAxisLabel(ax, { locale: opts?.locale })}=${disp}`;
+        })
+        .join(' · ');
+    }
+    return opts?.full ? rawKey : formatAxisValueDisplay(singleAxis, rawKey);
   }
-  return rawKey;
+
+  const sample =
+    opts?.sampleTrial ??
+    trials.find((tr) => getCompositeAxisKey(tr, axes, getChartAxisValue) === rawKey);
+  if (!sample) return rawKey;
+
+  return formatCompositeAxisValue(sample, axes, opts?.locale ?? 'en', {
+    varyingAxes,
+    excludeAxes,
+    baselineLabel: opts?.baselineLabel,
+    valueGetter: getChartAxisValue,
+    full: opts?.full,
+  });
 }
 
 export function computeBucketStats(
@@ -431,13 +524,14 @@ export function computeBucketStats(
 
 export function buildChartDataset(params: {
   trials: Trial[];
-  xAxis: string;
-  seriesAxis: string;
+  xAxis: string | string[];
+  seriesAxis: string | string[];
   metric: ChartMetricId;
   fallbackCurrency?: string;
   baselineLabel?: string;
   singleSeriesLabel?: string;
   statusLabels?: Partial<Record<DisplayTrialStatus, string>>;
+  locale?: 'zh' | 'en';
 }): ChartDataset {
   const {
     trials,
@@ -448,6 +542,7 @@ export function buildChartDataset(params: {
     baselineLabel,
     singleSeriesLabel = 'All',
     statusLabels,
+    locale,
   } = params;
 
   const currency =
@@ -467,45 +562,67 @@ export function buildChartDataset(params: {
   }
 
   const varyingAxes = getVaryingAxisKeys(trials);
-  const effectiveSeriesAxis =
-    seriesAxis && seriesAxis !== 'none' && seriesAxis !== xAxis ? seriesAxis : 'none';
+  const rawXAxes = normalizeAxesInput(xAxis);
+  const xAxes = rawXAxes.length > 0 ? rawXAxes : ['group_key'];
+  const rawSeriesAxes = normalizeAxesInput(seriesAxis);
+  const effectiveSeriesAxes =
+    rawSeriesAxes.length > 0 && !sameAxesList(xAxes, rawSeriesAxes)
+      ? rawSeriesAxes
+      : [];
+  const hasSeries = effectiveSeriesAxes.length > 0;
 
   // Collect unique X keys in first-seen order
   const rawXKeys: string[] = [];
-  const seenX = new Set<string>();
+  const sampleByX = new Map<string, Trial>();
   for (const tr of trials) {
-    const xk = getChartAxisValue(tr, xAxis);
-    if (!seenX.has(xk)) {
-      seenX.add(xk);
+    const xk = getCompositeAxisKey(tr, xAxes, getChartAxisValue);
+    if (!sampleByX.has(xk)) {
+      sampleByX.set(xk, tr);
       rawXKeys.push(xk);
     }
   }
-  const { sorted: sortedXKeys, isNumeric: isNumericX } = sortCategoryKeys(rawXKeys, xAxis);
+  const { sorted: sortedXKeys, isNumeric: isNumericX } =
+    xAxes.length === 1
+      ? sortCategoryKeys(rawXKeys, xAxes[0])
+      : { sorted: [...rawXKeys], isNumeric: false };
 
-  const categories: ChartCategory[] = sortedXKeys.map((key) => ({
-    key,
-    label: formatCategoryDisplayLabel(key, xAxis, trials, varyingAxes, {
-      excludeAxis: effectiveSeriesAxis !== 'none' ? effectiveSeriesAxis : undefined,
+  const categories: ChartCategory[] = sortedXKeys.map((key) => {
+    const sampleTrial = sampleByX.get(key);
+    const labelOpts = {
+      excludeAxes: hasSeries ? effectiveSeriesAxes : undefined,
       baselineLabel,
       statusLabels,
-    }),
-  }));
+      locale,
+      sampleTrial,
+    };
+    return {
+      key,
+      label: formatCategoryDisplayLabel(key, xAxes, trials, varyingAxes, labelOpts),
+      fullLabel: formatCategoryDisplayLabel(key, xAxes, trials, varyingAxes, {
+        ...labelOpts,
+        full: true,
+      }),
+    };
+  });
 
   // Collect series keys
   let sortedSeriesKeys: string[];
-  if (effectiveSeriesAxis === 'none') {
+  const sampleBySeries = new Map<string, Trial>();
+  if (!hasSeries) {
     sortedSeriesKeys = ['__all__'];
   } else {
     const rawSKeys: string[] = [];
-    const seenS = new Set<string>();
     for (const tr of trials) {
-      const sk = getChartAxisValue(tr, effectiveSeriesAxis);
-      if (!seenS.has(sk)) {
-        seenS.add(sk);
+      const sk = getCompositeAxisKey(tr, effectiveSeriesAxes, getChartAxisValue);
+      if (!sampleBySeries.has(sk)) {
+        sampleBySeries.set(sk, tr);
         rawSKeys.push(sk);
       }
     }
-    sortedSeriesKeys = sortCategoryKeys(rawSKeys, effectiveSeriesAxis).sorted;
+    sortedSeriesKeys =
+      effectiveSeriesAxes.length === 1
+        ? sortCategoryKeys(rawSKeys, effectiveSeriesAxes[0]).sorted
+        : [...rawSKeys];
   }
 
   // Group trials into Map<seriesKey, Map<xKey, Trial[]>>
@@ -514,9 +631,10 @@ export function buildChartDataset(params: {
     buckets.set(sk, new Map<string, Trial[]>());
   }
   for (const tr of trials) {
-    const xk = getChartAxisValue(tr, xAxis);
-    const sk =
-      effectiveSeriesAxis === 'none' ? '__all__' : getChartAxisValue(tr, effectiveSeriesAxis);
+    const xk = getCompositeAxisKey(tr, xAxes, getChartAxisValue);
+    const sk = !hasSeries
+      ? '__all__'
+      : getCompositeAxisKey(tr, effectiveSeriesAxes, getChartAxisValue);
     const byX = buckets.get(sk);
     if (!byX) continue;
     const arr = byX.get(xk);
@@ -541,18 +659,28 @@ export function buildChartDataset(params: {
       return stats;
     });
 
-    const label =
-      effectiveSeriesAxis === 'none'
-        ? singleSeriesLabel
-        : formatCategoryDisplayLabel(sk, effectiveSeriesAxis, trials, varyingAxes, {
-            excludeAxis: xAxis,
-            baselineLabel,
-            statusLabels,
-          });
+    const sampleTrial = sampleBySeries.get(sk);
+    const labelOpts = {
+      excludeAxes: xAxes,
+      baselineLabel,
+      statusLabels,
+      locale,
+      sampleTrial,
+    };
+    const label = !hasSeries
+      ? singleSeriesLabel
+      : formatCategoryDisplayLabel(sk, effectiveSeriesAxes, trials, varyingAxes, labelOpts);
+    const fullLabel = !hasSeries
+      ? singleSeriesLabel
+      : formatCategoryDisplayLabel(sk, effectiveSeriesAxes, trials, varyingAxes, {
+          ...labelOpts,
+          full: true,
+        });
 
     return {
       key: sk,
       label,
+      fullLabel,
       color: CHART_SERIES_PALETTE[idx % CHART_SERIES_PALETTE.length],
       points,
     };
@@ -574,13 +702,15 @@ export function buildChartDataset(params: {
 
 export function buildPieDataset(params: {
   trials: Trial[];
-  categoryAxis: string;
+  categoryAxis: string | string[];
   metric: ChartMetricId;
   fallbackCurrency?: string;
   baselineLabel?: string;
   statusLabels?: Partial<Record<DisplayTrialStatus, string>>;
+  locale?: 'zh' | 'en';
 }): PieDataset {
-  const { trials, categoryAxis, metric, fallbackCurrency, baselineLabel, statusLabels } = params;
+  const { trials, categoryAxis, metric, fallbackCurrency, baselineLabel, statusLabels, locale } =
+    params;
 
   const currency =
     trials.find((tr) => tr.currency)?.currency ?? fallbackCurrency ?? 'USD';
@@ -598,12 +728,16 @@ export function buildPieDataset(params: {
     };
   }
 
+  const rawCatAxes = normalizeAxesInput(categoryAxis);
+  const catAxes = rawCatAxes.length > 0 ? rawCatAxes : ['group_key'];
+  const isOutcomeStatus = catAxes.length === 1 && catAxes[0] === OUTCOME_STATUS_AXIS;
+
   const varyingAxes = getVaryingAxisKeys(trials);
   const grouped = new Map<string, Trial[]>();
   const rawKeys: string[] = [];
 
   for (const tr of trials) {
-    const k = getChartAxisValue(tr, categoryAxis);
+    const k = getCompositeAxisKey(tr, catAxes, getChartAxisValue);
     const arr = grouped.get(k);
     if (arr) {
       arr.push(tr);
@@ -613,22 +747,33 @@ export function buildPieDataset(params: {
     }
   }
 
-  const { sorted } = sortCategoryKeys(rawKeys, categoryAxis);
+  const { sorted } =
+    catAxes.length === 1
+      ? sortCategoryKeys(rawKeys, catAxes[0])
+      : { sorted: [...rawKeys] };
 
   const rawSlices = sorted.map((key, idx) => {
-    const stats = computeBucketStats(grouped.get(key) ?? [], metric);
-    const label = formatCategoryDisplayLabel(key, categoryAxis, trials, varyingAxes, {
+    const bucket = grouped.get(key) ?? [];
+    const stats = computeBucketStats(bucket, metric);
+    const labelOpts = {
       baselineLabel,
       statusLabels,
+      locale,
+      sampleTrial: bucket[0],
+    };
+    const label = formatCategoryDisplayLabel(key, catAxes, trials, varyingAxes, labelOpts);
+    const fullLabel = formatCategoryDisplayLabel(key, catAxes, trials, varyingAxes, {
+      ...labelOpts,
+      full: true,
     });
-    const color =
-      categoryAxis === OUTCOME_STATUS_AXIS
-        ? OUTCOME_STATUS_COLORS[key as DisplayTrialStatus] ??
-          CHART_SERIES_PALETTE[idx % CHART_SERIES_PALETTE.length]
-        : CHART_SERIES_PALETTE[idx % CHART_SERIES_PALETTE.length];
+    const color = isOutcomeStatus
+      ? OUTCOME_STATUS_COLORS[key as DisplayTrialStatus] ??
+        CHART_SERIES_PALETTE[idx % CHART_SERIES_PALETTE.length]
+      : CHART_SERIES_PALETTE[idx % CHART_SERIES_PALETTE.length];
     return {
       key,
       label,
+      fullLabel,
       color,
       value: Math.max(0, stats.value),
       stats,

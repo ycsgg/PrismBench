@@ -1,10 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { ArenaLeaderboardRow, Trial } from '../../types/prism';
 import { formatNativeCost } from '../../utils/apiClient';
 import {
   formatAxisLabel,
+  formatAxisValueDisplay,
   formatWallClock,
-  isHarnessParamAxis,
 } from '../../utils/trialFormat';
 import { useI18n } from '../../i18n';
 import {
@@ -14,6 +14,15 @@ import {
   formatTtft,
   getAxisVal,
 } from './analyticsMetrics';
+import {
+  COMPOSITE_KEY_SEP,
+  formatAxisDisplayName,
+  formatCompositeAxisTitle,
+  formatCompositeAxisValue,
+  getCompositeAxisKey,
+  pickSmartPrimaryAxes,
+} from './axisCompose';
+import { AxisMultiPicker } from './AxisMultiPicker';
 
 export interface AblationTableProps {
   jobId: string;
@@ -23,6 +32,7 @@ export interface AblationTableProps {
   availableAxes: string[];
   defaultRowAxis: string;
   arenaEntries: ArenaLeaderboardRow[];
+  onChangeRowAxes?: (axes: string[]) => void;
 }
 
 export const AblationTable: React.FC<AblationTableProps> = ({
@@ -33,17 +43,42 @@ export const AblationTable: React.FC<AblationTableProps> = ({
   availableAxes,
   defaultRowAxis,
   arenaEntries,
+  onChangeRowAxes,
 }) => {
-  const { t } = useI18n();
-  const [rowAxis, setRowAxis] = useState<string>(defaultRowAxis);
+  const { t, locale } = useI18n();
+
+  const smartDefaultRowAxes = useMemo(
+    () => pickSmartPrimaryAxes(trials, varyingAxes, defaultRowAxis),
+    [trials, varyingAxes, defaultRowAxis]
+  );
+
+  const [rowAxes, setRowAxes] = useState<string[]>(smartDefaultRowAxes);
   const [colAxis, setColAxis] = useState<string>('none');
   const [baselineKey, setBaselineKey] = useState<string>('');
 
+  // Reset to smart defaults when switching dataset
+  const prevJobIdRef = useRef<string>(jobId);
   useEffect(() => {
-    setRowAxis(defaultRowAxis);
-    setColAxis('none');
-    setBaselineKey('');
-  }, [jobId, defaultRowAxis]);
+    if (prevJobIdRef.current !== jobId) {
+      prevJobIdRef.current = jobId;
+      setRowAxes(smartDefaultRowAxes);
+      setColAxis('none');
+      setBaselineKey('');
+    }
+  }, [jobId, smartDefaultRowAxes]);
+
+  // Also initialize smart defaults when trials first finish loading for a dataset
+  const hadTrialsRef = useRef<boolean>(trials.length > 0);
+  useEffect(() => {
+    if (!hadTrialsRef.current && trials.length > 0) {
+      hadTrialsRef.current = true;
+      setRowAxes(smartDefaultRowAxes);
+      setColAxis('none');
+      setBaselineKey('');
+    } else if (trials.length === 0) {
+      hadTrialsRef.current = false;
+    }
+  }, [trials.length, smartDefaultRowAxes]);
 
   const hasModelSpeedMetrics = useMemo(
     () => trials.some((tr) => (tr.avg_ttft_ms || 0) > 0 || (tr.tps || 0) > 0),
@@ -58,16 +93,46 @@ export const AblationTable: React.FC<AblationTableProps> = ({
     [arenaEntries]
   );
 
-  const effectiveRowAxis = availableAxes.includes(rowAxis) ? rowAxis : defaultRowAxis;
+  const effectiveRowAxes = useMemo(() => {
+    const valid = rowAxes.filter((ax) => availableAxes.includes(ax));
+    if (valid.length > 0) return valid;
+    const validDefaults = smartDefaultRowAxes.filter((ax) => availableAxes.includes(ax));
+    if (validDefaults.length > 0) return validDefaults;
+    return [defaultRowAxis];
+  }, [rowAxes, availableAxes, smartDefaultRowAxes, defaultRowAxis]);
+
+  // Notify parent of active row axes (for multi-job aggregate export group_by)
+  const onChangeRowAxesRef = useRef(onChangeRowAxes);
+  onChangeRowAxesRef.current = onChangeRowAxes;
+  const lastReportedAxesKeyRef = useRef<string>('');
+  useEffect(() => {
+    const sig = effectiveRowAxes.join(COMPOSITE_KEY_SEP);
+    if (sig !== lastReportedAxesKeyRef.current) {
+      lastReportedAxesKeyRef.current = sig;
+      onChangeRowAxesRef.current?.(effectiveRowAxes);
+    }
+  }, [effectiveRowAxes]);
+
   const showModelSpeedCols =
-    effectiveRowAxis === 'model' || (effectiveRowAxis === 'group_key' && hasModelSpeedMetrics);
+    (effectiveRowAxes.includes('model') || effectiveRowAxes.includes('group_key')) &&
+    hasModelSpeedMetrics;
+
   const effectiveColAxis =
     colAxis === 'none' || availableAxes.includes(colAxis) ? colAxis : 'none';
 
-  const rowKeys = useMemo(
-    () => Array.from(new Set(trials.map((tr) => getAxisVal(tr, effectiveRowAxis)))),
-    [trials, effectiveRowAxis]
-  );
+  const { rowKeys, sampleTrialByRowKey } = useMemo(() => {
+    const keys: string[] = [];
+    const sampleMap = new Map<string, Trial>();
+    for (const tr of trials) {
+      const rk = getCompositeAxisKey(tr, effectiveRowAxes);
+      if (!sampleMap.has(rk)) {
+        sampleMap.set(rk, tr);
+        keys.push(rk);
+      }
+    }
+    return { rowKeys: keys, sampleTrialByRowKey: sampleMap };
+  }, [trials, effectiveRowAxes]);
+
   const colKeys = useMemo(
     () =>
       effectiveColAxis === 'none'
@@ -83,22 +148,29 @@ export const AblationTable: React.FC<AblationTableProps> = ({
     for (const ck of colKeys) {
       const subset = trials.filter(
         (tr) =>
-          getAxisVal(tr, effectiveRowAxis) === effectiveBaseline &&
+          getCompositeAxisKey(tr, effectiveRowAxes) === effectiveBaseline &&
           (effectiveColAxis === 'none' || getAxisVal(tr, effectiveColAxis) === ck)
       );
       map[ck] = aggregateTrials(subset, repeatK);
     }
     return map;
-  }, [trials, effectiveRowAxis, effectiveColAxis, colKeys, effectiveBaseline, repeatK]);
+  }, [trials, effectiveRowAxes, effectiveColAxis, colKeys, effectiveBaseline, repeatK]);
 
   const arenaStatsForRow = (rk: string) => {
-    const matched = arenaEntries.filter(
-      (e) =>
-        (e.matches || 0) > 0 &&
-        (effectiveRowAxis === 'group_key'
-          ? e.group_key === rk
-          : (e.axes?.[effectiveRowAxis] || '—') === rk)
-    );
+    const matched = arenaEntries.filter((e) => {
+      if ((e.matches || 0) <= 0) return false;
+      const entryKey =
+        effectiveRowAxes.length === 1
+          ? effectiveRowAxes[0] === 'group_key'
+            ? e.group_key || 'default'
+            : e.axes?.[effectiveRowAxes[0]] || '—'
+          : effectiveRowAxes
+              .map((ax) =>
+                ax === 'group_key' ? e.group_key || 'default' : e.axes?.[ax] || '—'
+              )
+              .join(COMPOSITE_KEY_SEP);
+      return entryKey === rk;
+    });
     if (matched.length === 0) return null;
     const totalMatches = matched.reduce((s, e) => s + (e.matches || 0), 0);
     const avgElo = matched.reduce((s, e) => s + e.elo, 0) / matched.length;
@@ -107,38 +179,36 @@ export const AblationTable: React.FC<AblationTableProps> = ({
     return { elo: avgElo, winRate: avgWinRate, matches: totalMatches };
   };
 
-  const formatRowKeyDisplay = (rk: string, axis: string): string => {
-    if (axis !== 'group_key') return rk;
-    const sample = trials.find((tr) => getAxisVal(tr, 'group_key') === rk);
+  const formatRowKeyDisplay = (rk: string, full = false): string => {
+    const sample = sampleTrialByRowKey.get(rk);
     if (!sample) return rk;
-    const activeVarying = varyingAxes.filter(
-      (ax) => ax !== effectiveColAxis && !(isHarnessParamAxis(ax) && !sample.axes?.[ax])
-    );
-    if (activeVarying.length === 0) return t.analytics.baselineConfigLabel;
-    return activeVarying
-      .map((ax) => `${formatAxisLabel(ax)}=${sample.axes?.[ax] || '—'}`)
-      .join(' · ');
+    return formatCompositeAxisValue(sample, effectiveRowAxes, locale, {
+      varyingAxes,
+      excludeAxes: effectiveColAxis !== 'none' ? [effectiveColAxis] : undefined,
+      baselineLabel: t.analytics.baselineConfigLabel,
+      full,
+    });
   };
+
+  const rowHeaderTitle = formatCompositeAxisTitle(effectiveRowAxes, locale);
 
   return (
     <div className="surface-card rounded-xl p-5 space-y-4">
       <div className="space-y-3">
         <h2 className="text-[15.5px] font-bold">{t.analytics.pivotTitle}</h2>
         <div className="flex flex-wrap items-center gap-3 text-[12.5px]">
-          <label className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5">
             <span className="text-[var(--pb-text-muted)]">{t.analytics.rowAxis}:</span>
-            <select
-              value={effectiveRowAxis}
-              onChange={(e) => setRowAxis(e.target.value)}
-              className="px-2.5 py-1.5 rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] font-mono text-[12px]"
-            >
-              {availableAxes.map((ax) => (
-                <option key={ax} value={ax}>
-                  {formatAxisLabel(ax, { withPrefix: true })}
-                </option>
-              ))}
-            </select>
-          </label>
+            <AxisMultiPicker
+              value={effectiveRowAxes}
+              onChange={setRowAxes}
+              availableAxes={availableAxes}
+              varyingAxes={varyingAxes}
+              allowEmpty={false}
+              standaloneAxes={['group_key']}
+              ariaLabel={t.analytics.rowAxis}
+            />
+          </div>
 
           <label className="flex items-center gap-1.5">
             <span className="text-[var(--pb-text-muted)]">{t.analytics.colAxis}:</span>
@@ -150,7 +220,7 @@ export const AblationTable: React.FC<AblationTableProps> = ({
               <option value="none">{t.analytics.colSummary}</option>
               {availableAxes.map((ax) => (
                 <option key={ax} value={ax}>
-                  {formatAxisLabel(ax, { withPrefix: true })}
+                  {formatAxisDisplayName(ax, locale, { withPrefix: true })}
                 </option>
               ))}
             </select>
@@ -161,11 +231,11 @@ export const AblationTable: React.FC<AblationTableProps> = ({
             <select
               value={effectiveBaseline}
               onChange={(e) => setBaselineKey(e.target.value)}
-              className="px-2.5 py-1.5 rounded-md border border-blue-300 dark:border-blue-700 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-mono text-[12px] font-semibold"
+              className="px-2.5 py-1.5 rounded-md border border-blue-300 dark:border-blue-700 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-mono text-[12px] font-semibold max-w-[260px]"
             >
               {rowKeys.map((rk) => (
                 <option key={rk} value={rk}>
-                  {formatRowKeyDisplay(rk, effectiveRowAxis)}
+                  {formatRowKeyDisplay(rk)}
                 </option>
               ))}
             </select>
@@ -181,8 +251,8 @@ export const AblationTable: React.FC<AblationTableProps> = ({
             {constantAxes.map((item, idx) => (
               <React.Fragment key={item.key}>
                 {idx > 0 && <span>·</span>}
-                <span className="font-mono">
-                  {formatAxisLabel(item.key)}={item.value}
+                <span className="font-mono" title={item.value}>
+                  {formatAxisLabel(item.key, { locale })}={formatAxisValueDisplay(item.key, item.value)}
                 </span>
               </React.Fragment>
             ))}
@@ -195,9 +265,7 @@ export const AblationTable: React.FC<AblationTableProps> = ({
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-[var(--pb-border)] text-[12px] font-semibold text-[var(--pb-text-muted)] bg-[var(--pb-surface-2)]">
-                <th className="py-3 px-3.5 font-mono">
-                  {formatAxisLabel(effectiveRowAxis, { withPrefix: true })}
-                </th>
+                <th className="py-3 px-3.5">{rowHeaderTitle}</th>
                 <th className="py-3 px-3.5 text-right">{t.analytics.thPass}</th>
                 {hasRepeats && <th className="py-3 px-3.5 text-right">Pass@{repeatK}</th>}
                 <th className="py-3 px-3.5 text-right">{t.analytics.thCost}</th>
@@ -221,7 +289,9 @@ export const AblationTable: React.FC<AblationTableProps> = ({
             </thead>
             <tbody className="divide-y divide-[var(--pb-border)] font-mono text-[13px] tabular-nums">
               {rowKeys.map((rk) => {
-                const subset = trials.filter((tr) => getAxisVal(tr, effectiveRowAxis) === rk);
+                const subset = trials.filter(
+                  (tr) => getCompositeAxisKey(tr, effectiveRowAxes) === rk
+                );
                 const m = aggregateTrials(subset, repeatK);
                 const base = baselineMetricsByCol.ALL;
                 const isBase = rk === effectiveBaseline;
@@ -239,8 +309,8 @@ export const AblationTable: React.FC<AblationTableProps> = ({
                   >
                     <td className="py-3.5 px-3.5 font-bold">
                       <div className="flex items-center gap-2">
-                        <span className="break-all">
-                          {formatRowKeyDisplay(rk, effectiveRowAxis)}
+                        <span className="break-all" title={formatRowKeyDisplay(rk, true)}>
+                          {formatRowKeyDisplay(rk)}
                         </span>
                         {isBase && (
                           <span className="text-[11px] font-sans font-semibold px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300 shrink-0">
@@ -334,13 +404,12 @@ export const AblationTable: React.FC<AblationTableProps> = ({
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-[var(--pb-border)] text-[12px] font-semibold text-[var(--pb-text-muted)] bg-[var(--pb-surface-2)]">
-                <th className="py-3 px-3.5 font-mono">
-                  {formatAxisLabel(effectiveRowAxis, { withPrefix: true })} \{' '}
-                  {formatAxisLabel(effectiveColAxis, { withPrefix: true })}
+                <th className="py-3 px-3.5">
+                  {rowHeaderTitle} \ {formatAxisDisplayName(effectiveColAxis, locale)}
                 </th>
                 {colKeys.map((ck) => (
-                  <th key={ck} className="py-3 px-3.5 font-mono">
-                    {ck}
+                  <th key={ck} title={ck} className="py-3 px-3.5 font-mono">
+                    {formatAxisValueDisplay(effectiveColAxis, ck)}
                   </th>
                 ))}
               </tr>
@@ -348,13 +417,13 @@ export const AblationTable: React.FC<AblationTableProps> = ({
             <tbody className="divide-y divide-[var(--pb-border)] font-mono text-[13px] tabular-nums">
               {rowKeys.map((rk) => (
                 <tr key={rk}>
-                  <td className="py-3.5 px-3.5 font-bold">
-                    {formatRowKeyDisplay(rk, effectiveRowAxis)}
+                  <td className="py-3.5 px-3.5 font-bold" title={formatRowKeyDisplay(rk, true)}>
+                    {formatRowKeyDisplay(rk)}
                   </td>
                   {colKeys.map((ck) => {
                     const subset = trials.filter(
                       (tr) =>
-                        getAxisVal(tr, effectiveRowAxis) === rk &&
+                        getCompositeAxisKey(tr, effectiveRowAxes) === rk &&
                         getAxisVal(tr, effectiveColAxis) === ck
                     );
                     if (subset.length === 0) {

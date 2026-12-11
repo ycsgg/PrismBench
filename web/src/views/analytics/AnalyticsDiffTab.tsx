@@ -51,6 +51,9 @@ export const AnalyticsDiffTab: React.FC<AnalyticsDiffTabProps> = ({
   const sameTrial = Boolean(
     effectiveDiffA && effectiveDiffB && effectiveDiffA.id === effectiveDiffB.id
   );
+  const diffJobA = effectiveDiffA?.job_id || job.id;
+  const diffJobB = effectiveDiffB?.job_id || job.id;
+  const sameJobForCompare = diffJobA === diffJobB;
 
   const traceStateA = useTrialTraces({
     trialId: effectiveDiffA?.id ?? null,
@@ -82,9 +85,10 @@ export const AnalyticsDiffTab: React.FC<AnalyticsDiffTabProps> = ({
           {onOpenInPrismTraj && effectiveDiffA && effectiveDiffB && (
             <button
               type="button"
-              disabled={openingPrismTraj}
+              disabled={openingPrismTraj || !sameJobForCompare}
+              title={!sameJobForCompare ? t.analytics.crossJobPrismTrajDisabled : undefined}
               onClick={() =>
-                onOpenInPrismTraj(job.id, {
+                onOpenInPrismTraj(diffJobA, {
                   view: 'compare',
                   trial_a: effectiveDiffA.id,
                   trial_b: effectiveDiffB.id,
@@ -161,7 +165,7 @@ export const AnalyticsDiffTab: React.FC<AnalyticsDiffTabProps> = ({
                         className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-[var(--pb-surface)] border border-[var(--pb-border-strong)] font-mono text-[11.5px]"
                       >
                         <span className="text-[var(--pb-text-muted)]">
-                          {formatAxisLabel(k, { withPrefix: true })}:
+                          {formatAxisLabel(k, { withPrefix: true, locale })}:
                         </span>
                         <span className="font-semibold text-blue-700 dark:text-blue-400">
                           {effectiveDiffA.axes?.[k] || '—'}
@@ -186,7 +190,7 @@ export const AnalyticsDiffTab: React.FC<AnalyticsDiffTabProps> = ({
                       <React.Fragment key={k}>
                         {idx > 0 && <span>·</span>}
                         <span>
-                          {formatAxisLabel(k)}={effectiveDiffA.axes?.[k] || '—'}
+                          {formatAxisLabel(k, { locale })}={effectiveDiffA.axes?.[k] || '—'}
                         </span>
                       </React.Fragment>
                     ))}
@@ -315,7 +319,7 @@ export const AnalyticsDiffTab: React.FC<AnalyticsDiffTabProps> = ({
                   </div>
                   <div className="mt-1.5 font-mono text-[11.5px] text-[var(--pb-text-secondary)]">
                     {orderedAxisKeys([trial])
-                      .map((k) => `${formatAxisLabel(k)}=${trial.axes?.[k]}`)
+                      .map((k) => `${formatAxisLabel(k, { locale })}=${trial.axes?.[k]}`)
                       .join(' · ')}
                   </div>
                   <div className="mt-1.5 flex flex-wrap gap-2.5 font-mono text-[12px] text-[var(--pb-text-muted)] tabular-nums">
@@ -396,20 +400,38 @@ export const AnalyticsDiffTab: React.FC<AnalyticsDiffTabProps> = ({
                   )}
                 </div>
 
-                <div className="px-4 py-3 border-t border-[var(--pb-border)] bg-[var(--pb-surface-2)] flex items-center justify-between">
+                <div className="px-4 py-3 border-t border-[var(--pb-border)] bg-[var(--pb-surface-2)] flex items-center justify-between gap-2">
                   <button
                     onClick={() => onInspectTrialTrace(trial.id)}
                     className="text-[12.5px] font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
                   >
                     {t.analytics.btnOpenFlamegraph}
                   </button>
-                  <button
-                    onClick={() => downloadTrialAtif(trial.id)}
-                    className="inline-flex items-center gap-1 font-mono text-[11.5px] text-[var(--pb-text-muted)] hover:text-[var(--pb-text)] cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    ATIF
-                  </button>
+                  <div className="flex items-center gap-3">
+                    {onOpenInPrismTraj && (
+                      <button
+                        type="button"
+                        disabled={openingPrismTraj}
+                        onClick={() =>
+                          onOpenInPrismTraj(trial.job_id || job.id, {
+                            trial_id: trial.id,
+                            tab: 'trace',
+                          })
+                        }
+                        className="inline-flex items-center gap-1 text-[11.5px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline disabled:opacity-50 cursor-pointer"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        {t.prismTraj.btnShort}
+                      </button>
+                    )}
+                    <button
+                      onClick={() => downloadTrialAtif(trial.id)}
+                      className="inline-flex items-center gap-1 font-mono text-[11.5px] text-[var(--pb-text-muted)] hover:text-[var(--pb-text)] cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      ATIF
+                    </button>
+                  </div>
                 </div>
               </div>
             );

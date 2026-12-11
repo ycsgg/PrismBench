@@ -15,13 +15,54 @@ export function extractHarnessParamName(axisKey: string): string {
 
 export function formatAxisLabel(
   axisKey: string,
-  opts?: { withPrefix?: boolean }
+  opts?: { withPrefix?: boolean; locale?: 'zh' | 'en' }
 ): string {
+  if (axisKey === 'job') {
+    return opts?.locale === 'zh' ? '实验' : 'Experiment';
+  }
   if (isHarnessParamAxis(axisKey)) {
     const paramName = extractHarnessParamName(axisKey);
     return opts?.withPrefix ? `Harness: ${paramName}` : paramName;
   }
   return axisKey;
+}
+
+const MULTI_ITEM_PLUS_AXES = new Set(['toolset', 'mcp', 'context', 'prompt']);
+
+/**
+ * Formats an axis value compactly for UI display when it represents a `+`-joined
+ * multi-item list (such as `toolset`, `mcp`, `context`, `prompt`).
+ *
+ * - `<= 2` items: unabbreviated (`a + b`)
+ * - `> 2` items: compact (`first +N` by default, or `first, second +N` when `maxItems=2`)
+ * - Non-list axes or single values: returned unchanged.
+ *
+ * Always pair with `title={rawValue}` in UI elements so hovering reveals all items.
+ */
+export function formatAxisValueDisplay(
+  axis: string,
+  value: string,
+  opts?: { maxItems?: number }
+): string {
+  if (!value || !MULTI_ITEM_PLUS_AXES.has(axis) || !value.includes('+')) {
+    return value;
+  }
+  const items = value
+    .split('+')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (items.length <= 1) return items[0] ?? value;
+  if (items.length <= 2) return items.join(' + ');
+
+  const maxItems = Math.max(1, opts?.maxItems ?? 1);
+  if (maxItems >= items.length) return items.join(' + ');
+
+  const head = items.slice(0, maxItems);
+  const remaining = items.length - maxItems;
+  if (maxItems === 1) {
+    return `${head[0]} +${remaining}`;
+  }
+  return `${head.join(', ')} +${remaining}`;
 }
 
 export function extractTrialHarnessParams(
@@ -54,6 +95,7 @@ export const TRIAL_AXIS_PRIORITY = [
   'toolset',
   'mcp',
   'net_profile',
+  'job',
 ];
 
 export function orderedAxisKeys(allTrials: Trial[]): string[] {
@@ -96,7 +138,7 @@ export function formatTrialOptionLabel(
   fallbackCurrency: string | undefined,
   locale: 'zh' | 'en'
 ): string {
-  const keys = orderedAxisKeys(allTrials);
+  const keys = orderedAxisKeys(allTrials).filter((k) => k !== 'job');
   const varying = keys.filter((k) => {
     const vals = new Set(allTrials.map((x) => x.axes?.[k] || ''));
     return vals.size > 1;
@@ -143,9 +185,10 @@ export function formatTrialOptionLabel(
     tr.currency ?? fallbackCurrency
   );
   const repeatSuffix = tr.repeat_index > 1 ? ` r${tr.repeat_index}` : '';
+  const jobPrefix = tr.axes?.job ? `[${tr.axes.job}] ` : '';
   const lead = axisParts.length > 0 ? axisParts.join(' · ') : tr.id;
 
-  return `${lead}${repeatSuffix} — ${statusMark} ${turnsStr} · ${costStr} (${tr.id})`;
+  return `${jobPrefix}${lead}${repeatSuffix} — ${statusMark} ${turnsStr} · ${costStr} (${tr.id})`;
 }
 
 export function formatTracePreviewText(v: unknown): string {

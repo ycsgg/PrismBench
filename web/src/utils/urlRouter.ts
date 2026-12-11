@@ -9,6 +9,7 @@ const VALID_VIEWS: ReadonlySet<NavView> = new Set([
   'monitor',
   'analytics',
   'arena',
+  'assistant',
 ]);
 
 const VALID_DOCKS: ReadonlySet<DockKind> = new Set(DOCK_ORDER);
@@ -27,6 +28,7 @@ export interface AppUrlState {
   analyticsSubTab?: AnalyticsSubTab;
   selectedTrialId?: string | null;
   arenaJobId?: string | null;
+  assistantSessionId?: string | null;
 }
 
 /**
@@ -88,6 +90,11 @@ export function parseUrlState(pathname: string, search: string): AppUrlState {
     if (job) {
       out.arenaJobId = job;
     }
+  } else if (view === 'assistant') {
+    const session = params.get('session')?.trim();
+    if (session) {
+      out.assistantSessionId = session;
+    }
   }
 
   return out;
@@ -124,6 +131,10 @@ export function buildUrlFromState(state: AppUrlState): string {
   } else if (state.view === 'arena') {
     if (state.arenaJobId) {
       params.set('job', state.arenaJobId);
+    }
+  } else if (state.view === 'assistant') {
+    if (state.assistantSessionId) {
+      params.set('session', state.assistantSessionId);
     }
   }
 

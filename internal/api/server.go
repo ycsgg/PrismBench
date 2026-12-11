@@ -57,6 +57,7 @@ type Server struct {
 	prismTrajPublicURL string
 	prismTrajClient    *http.Client
 	liveSync           *liveMetadataSyncer
+	assistant          *assistantManager
 	oracleRunner       OracleRunnerFunc
 	mux                *http.ServeMux
 }
@@ -86,6 +87,7 @@ func NewServer(cfg ServerConfig) *Server {
 		prismTrajPublicURL: cfg.PrismTrajPublicURL,
 		prismTrajClient:    cfg.PrismTrajHTTPClient,
 		liveSync:           newLiveMetadataSyncer(cfg.Store, cfg.Artifacts),
+		assistant:          newAssistantManager(),
 		oracleRunner:       cfg.OracleRunner,
 		mux:                http.NewServeMux(),
 	}
@@ -164,6 +166,16 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/arena/next", s.handleJobArenaNext)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/arena/leaderboard", s.handleJobArenaLeaderboard)
 	s.registerJudgeRoutes(s.mux)
+
+	// AI Analysis & Operations Assistant (control-plane tools + PrismTraj bridge + high-risk approvals)
+	s.mux.HandleFunc("GET /api/v1/assistant/tools", s.handleListAssistantTools)
+	s.mux.HandleFunc("GET /api/v1/assistant/sessions", s.handleListAssistantSessions)
+	s.mux.HandleFunc("POST /api/v1/assistant/sessions", s.handleCreateAssistantSession)
+	s.mux.HandleFunc("GET /api/v1/assistant/sessions/{id}", s.handleGetAssistantSession)
+	s.mux.HandleFunc("PATCH /api/v1/assistant/sessions/{id}", s.handleUpdateAssistantSession)
+	s.mux.HandleFunc("DELETE /api/v1/assistant/sessions/{id}", s.handleDeleteAssistantSession)
+	s.mux.HandleFunc("POST /api/v1/assistant/sessions/{id}/chat", s.handleAssistantChat)
+	s.mux.HandleFunc("POST /api/v1/assistant/approvals/{id}", s.handleResolveAssistantApproval)
 
 	// Benchmarks Oracle self-check (Harbor solution/solve.sh + Isolated Grader)
 	s.mux.HandleFunc("POST /api/v1/benchmarks/{id}/oracle", s.handleBenchmarkOracle)

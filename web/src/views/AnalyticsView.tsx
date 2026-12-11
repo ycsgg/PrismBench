@@ -11,6 +11,7 @@ import {
   Flame,
   GitCompare,
   Loader2,
+  Sparkles,
   Upload,
   X,
 } from 'lucide-react';
@@ -53,6 +54,7 @@ interface AnalyticsViewProps {
   onOpenInPrismTraj?: (jobId: string, opts?: OpenPrismTrajPayload) => void;
   openingPrismTraj?: boolean;
   onOpenImportJob?: () => void;
+  onOpenInAssistant?: (jobIds: string[]) => void;
 }
 
 export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
@@ -71,6 +73,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   onOpenInPrismTraj,
   openingPrismTraj,
   onOpenImportJob,
+  onOpenInAssistant,
 }) => {
   const { t } = useI18n();
 
@@ -358,6 +361,17 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 <span>{openingPrismTraj ? t.prismTraj.opening : t.prismTraj.btnAnalyzeJob}</span>
+              </button>
+            )}
+
+            {onOpenInAssistant && effectiveSelectedJobIds.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onOpenInAssistant(effectiveSelectedJobIds)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/90 dark:bg-blue-950/50 hover:bg-blue-100 dark:hover:bg-blue-950/80 text-[12.5px] font-semibold text-blue-700 dark:text-blue-300 transition cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>{t.assistant.btnOpenAiAnalysis}</span>
               </button>
             )}
 

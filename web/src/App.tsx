@@ -1,11 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, Copy, Download, X } from 'lucide-react';
-import type { DockKind, NavView, ThemeMode } from './types/prism';
+import type {
+  AssistantDraftCard,
+  DockKind,
+  ExperimentConfig,
+  NavView,
+  ThemeMode,
+} from './types/prism';
 import {
   openJobInPrismTraj,
   PrismTrajUnavailableError,
   type OpenPrismTrajPayload,
 } from './utils/apiClient';
+import { makeInitialBuilderConfig } from './utils/builderDefaults';
 import { buildUrlFromState, parseUrlState } from './utils/urlRouter';
 import { useJobEvents } from './hooks/useJobEvents';
 import { useWorkspaceData } from './hooks/useWorkspaceData';
@@ -19,6 +26,7 @@ import { BuilderView } from './views/BuilderView';
 import { MonitorView } from './views/MonitorView';
 import { AnalyticsView, type AnalyticsSubTab } from './views/AnalyticsView';
 import { ArenaView } from './views/ArenaView';
+import { AssistantView } from './views/AssistantView';
 
 interface PrismTrajNotice {
   jobId: string;
@@ -62,6 +70,11 @@ export const App: React.FC = () => {
   const [selectedTrialId, setSelectedTrialId] = useState<string | null>(
     initialUrl.selectedTrialId ?? null
   );
+  const [assistantSessionId, setAssistantSessionId] = useState<string | null>(
+    initialUrl.assistantSessionId ?? null
+  );
+  const [assistantHandoffJobs, setAssistantHandoffJobs] = useState<string[]>([]);
+  const [draftLoadedBanner, setDraftLoadedBanner] = useState<string | null>(null);
 
   const pushNextUrlRef = useRef(false);
   const isPoppingHistoryRef = useRef(false);
@@ -130,6 +143,7 @@ export const App: React.FC = () => {
       analyticsSubTab,
       selectedTrialId,
       arenaJobId: workspace.jobs.length > 0 ? activeAnalyticsJobId : analyticsJobId,
+      assistantSessionId,
     });
     const currentUrl = window.location.pathname + window.location.search;
     if (currentUrl !== nextUrl) {
@@ -151,6 +165,7 @@ export const App: React.FC = () => {
     activeAnalyticsJobId,
     analyticsSubTab,
     selectedTrialId,
+    assistantSessionId,
     workspace.jobs.length,
   ]);
 
@@ -172,6 +187,9 @@ export const App: React.FC = () => {
       }
       if (parsed.analyticsSubTab) setAnalyticsSubTab(parsed.analyticsSubTab);
       if (parsed.selectedTrialId !== undefined) setSelectedTrialId(parsed.selectedTrialId);
+      if (parsed.assistantSessionId !== undefined) {
+        setAssistantSessionId(parsed.assistantSessionId);
+      }
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
@@ -335,6 +353,76 @@ export const App: React.FC = () => {
     []
   );
 
+  const handleLoadDraftIntoBuilder = useCallback(
+    (draft: AssistantDraftCard) => {
+      const base = makeInitialBuilderConfig(workspace.catalog);
+      const patch = draft.builder_config ?? {};
+      const next: ExperimentConfig = {
+        ...base,
+        ...patch,
+        name: typeof patch.name === 'string' ? patch.name : base.name,
+        description: typeof patch.description === 'string' ? patch.description : base.description,
+        repeats: typeof patch.repeats === 'number' ? patch.repeats : null,
+        concurrency: typeof patch.concurrency === 'number' ? patch.concurrency : null,
+        budget: { ...base.budget, ...(patch.budget ?? {}) },
+        job_budget: { ...base.job_budget, ...(patch.job_budget ?? {}) },
+        resources: { ...base.resources, ...(patch.resources ?? {}) },
+        preemption: { ...(base.preemption ?? {}), ...(patch.preemption ?? {}) },
+        sweep: { ...base.sweep, ...(patch.sweep ?? {}) },
+        compose: {
+          toolset: patch.compose?.toolset ?? base.compose.toolset,
+          mcp: patch.compose?.mcp ?? base.compose.mcp,
+          context: patch.compose?.context ?? base.compose.context,
+          prompt: patch.compose?.prompt ?? base.compose.prompt,
+        },
+        exclude: Array.isArray(patch.exclude) ? patch.exclude : [],
+      };
+      workspace.setBuilderConfig(next);
+      navigateToView('builder');
+      setDraftLoadedBanner(t.assistant.draftLoadedToast);
+      window.setTimeout(() => setDraftLoadedBanner(null), 6000);
+    },
+    [workspace.catalog, workspace.setBuilderConfig, navigateToView, t.assistant.draftLoadedToast]
+  );
+
+  const handleOpenAssistantWithJobs = useCallback(
+    (jobIds: string[]) => {
+      setAssistantHandoffJobs(jobIds);
+      navigateToView('assistant');
+    },
+    [navigateToView]
+  );
+
+  const handleInspectTrialById = useCallback(
+    (trialId: string) => {
+      for (const [jid, list] of Object.entries(workspace.trialsByJobId)) {
+        if (list.some((tr) => tr.id === trialId)) {
+          handleSelectAnalyticsJob(jid);
+          setSelectedTrialId(trialId);
+          setAnalyticsSubTab('trace');
+          navigateToView('analytics');
+          return;
+        }
+      }
+      // Fallback: match job suffix `tr_<8hex>_...` -> `job_<8hex>`
+      const m = trialId.match(/^tr_([a-zA-Z0-9]+?)_\d+$/);
+      if (m) {
+        const candidateJob = workspace.jobs.find((j) => j.id.endsWith(m[1]));
+        if (candidateJob) {
+          handleSelectAnalyticsJob(candidateJob.id);
+          setSelectedTrialId(trialId);
+          setAnalyticsSubTab('trace');
+          navigateToView('analytics');
+          return;
+        }
+      }
+      setSelectedTrialId(trialId);
+      setAnalyticsSubTab('trace');
+      navigateToView('analytics');
+    },
+    [workspace.trialsByJobId, workspace.jobs, handleSelectAnalyticsJob, navigateToView]
+  );
+
   const runningTrialsCount = useMemo(() => {
     let total = 0;
     for (const j of workspace.jobs) {
@@ -446,6 +534,19 @@ export const App: React.FC = () => {
                 aria-label={t.prismTraj.btnDismiss}
                 onClick={() => setPrismTrajNotice(null)}
                 className="p-1 rounded-md text-[var(--pb-text-muted)] hover:text-[var(--pb-text)] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {draftLoadedBanner && (
+            <div className="mb-4 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 px-4 py-2.5 text-[13px] text-emerald-800 dark:text-emerald-200 flex items-center justify-between gap-3">
+              <span>{draftLoadedBanner}</span>
+              <button
+                type="button"
+                onClick={() => setDraftLoadedBanner(null)}
+                className="p-0.5 hover:opacity-75 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -565,6 +666,7 @@ export const App: React.FC = () => {
               onOpenInPrismTraj={(jobId, opts) => void handleOpenInPrismTraj(jobId, opts)}
               openingPrismTraj={openingPrismTrajKey !== null}
               onOpenImportJob={() => setImportJobModalOpen(true)}
+              onOpenInAssistant={handleOpenAssistantWithJobs}
             />
           )}
 
@@ -577,6 +679,26 @@ export const App: React.FC = () => {
               onSelectJob={setAnalyticsJobId}
               onComparisonSubmitted={(jid) => {
                 void workspace.loadJobDetail(jid);
+                void workspace.refreshJobsList();
+              }}
+            />
+          )}
+
+          {activeView === 'assistant' && (
+            <AssistantView
+              jobs={workspace.jobs}
+              modelAssets={workspace.catalog.model}
+              activeSessionId={assistantSessionId}
+              onChangeSessionId={setAssistantSessionId}
+              initialContextJobIds={assistantHandoffJobs}
+              onConsumeInitialContext={() => setAssistantHandoffJobs([])}
+              onLoadDraftIntoBuilder={handleLoadDraftIntoBuilder}
+              onOpenJob={(jobId) => {
+                handleSelectMonitorJob(jobId);
+                navigateToView('monitor');
+              }}
+              onInspectTrial={handleInspectTrialById}
+              onJobsMutated={() => {
                 void workspace.refreshJobsList();
               }}
             />

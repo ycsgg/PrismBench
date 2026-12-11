@@ -25,7 +25,14 @@ export function isComposableDock(kind: DockKind): kind is ComposableDockKind {
 }
 
 export type ThemeMode = 'dark' | 'light';
-export type NavView = 'overview' | 'catalog' | 'builder' | 'monitor' | 'analytics' | 'arena';
+export type NavView =
+  | 'overview'
+  | 'catalog'
+  | 'builder'
+  | 'monitor'
+  | 'analytics'
+  | 'arena'
+  | 'assistant';
 export type RunMode = 'docker' | 'dry_run';
 
 export interface AssetEnvelope {
@@ -348,6 +355,77 @@ export interface ImportJobResponse {
   job: Job;
   trials: Trial[];
   summary: ImportJobSummary;
+}
+
+export interface AssistantSession {
+  id: string;
+  title: string;
+  model_id?: string;
+  context_job_ids?: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AssistantToolCall {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+export interface AssistantDraftCard {
+  name?: string;
+  description?: string;
+  trial_count: number;
+  estimated_max_cost_usd?: number;
+  warnings?: string[];
+  models?: string[];
+  model_slots?: Record<string, string[]>;
+  harnesses?: string[];
+  benchmarks_count?: number;
+  benchmarks?: string[];
+  toolsets?: string[];
+  yaml: string;
+  builder_config: Partial<ExperimentConfig>;
+}
+
+export interface AssistantApprovalInfo {
+  approval_id: string;
+  status: 'pending' | 'approved' | 'rejected' | 'timeout';
+  impact: string;
+  reason?: string;
+}
+
+export interface AssistantMessage {
+  id: string;
+  session_id: string;
+  seq: number;
+  role: 'user' | 'assistant' | 'tool';
+  content: string;
+  reasoning?: string;
+  tool_calls?: AssistantToolCall[];
+  tool_call_id?: string;
+  tool_name?: string;
+  tool_ok: boolean;
+  meta?: {
+    source?: 'prismbench' | 'prismtraj' | string;
+    category?: 'read' | 'draft' | 'ops' | 'high_risk' | string;
+    high_risk?: boolean;
+    summary?: string;
+    duration_ms?: number;
+    approx_tokens?: number;
+    draft_card?: AssistantDraftCard;
+    action_receipt?: Record<string, unknown>;
+    approval?: AssistantApprovalInfo;
+  };
+  created_at: string;
+}
+
+export interface AssistantToolInfo {
+  name: string;
+  source: 'prismbench' | 'prismtraj' | string;
+  category: 'read' | 'draft' | 'ops' | 'high_risk' | string;
+  high_risk: boolean;
+  description: string;
 }
 
 export interface ToolCallSummary {

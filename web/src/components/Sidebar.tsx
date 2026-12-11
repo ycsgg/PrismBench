@@ -5,6 +5,7 @@ import {
   Boxes,
   LayoutDashboard,
   Scale,
+  Sparkles,
   Wrench,
 } from 'lucide-react';
 import type { NavView } from '../types/prism';
@@ -24,9 +25,18 @@ const NAV_ICONS: Record<NavView, React.FC<{ className?: string }>> = {
   monitor: Activity,
   analytics: BarChart3,
   arena: Scale,
+  assistant: Sparkles,
 };
 
-const NAV_ORDER: NavView[] = ['overview', 'catalog', 'builder', 'monitor', 'analytics', 'arena'];
+const NAV_ORDER: NavView[] = [
+  'overview',
+  'catalog',
+  'builder',
+  'monitor',
+  'analytics',
+  'arena',
+  'assistant',
+];
 
 export const Sidebar: React.FC<SidebarProps> = ({
   activeView,

@@ -215,6 +215,33 @@ CREATE TABLE IF NOT EXISTS benchmark_groups (
 	updated_at   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_benchmark_groups_updated_at ON benchmark_groups(updated_at DESC, name ASC);
+
+CREATE TABLE IF NOT EXISTS assistant_sessions (
+	id                   TEXT PRIMARY KEY,
+	title                TEXT NOT NULL,
+	model_id             TEXT NOT NULL DEFAULT '',
+	context_job_ids_json TEXT NOT NULL DEFAULT '[]',
+	created_at           TEXT NOT NULL,
+	updated_at           TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_sessions_updated_at ON assistant_sessions(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS assistant_messages (
+	id              TEXT PRIMARY KEY,
+	session_id      TEXT NOT NULL,
+	seq             INTEGER NOT NULL,
+	role            TEXT NOT NULL,
+	content         TEXT NOT NULL DEFAULT '',
+	reasoning       TEXT NOT NULL DEFAULT '',
+	tool_calls_json TEXT NOT NULL DEFAULT '[]',
+	tool_call_id    TEXT NOT NULL DEFAULT '',
+	tool_name       TEXT NOT NULL DEFAULT '',
+	tool_ok         INTEGER NOT NULL DEFAULT 1,
+	meta_json       TEXT NOT NULL DEFAULT '{}',
+	created_at      TEXT NOT NULL,
+	FOREIGN KEY (session_id) REFERENCES assistant_sessions(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_messages_session_seq ON assistant_messages(session_id, seq ASC);
 `
 	if _, err := s.db.Exec(ddl); err != nil {
 		return fmt.Errorf("migrate sqlite schema: %w", err)

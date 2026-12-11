@@ -5,6 +5,10 @@ import type {
   AssetEnvelope,
   AssetsSyncResponse,
   AssetUploadResponse,
+  AssistantDraftCard,
+  AssistantMessage,
+  AssistantSession,
+  AssistantToolInfo,
   BenchmarkGroup,
   BenchmarkGroupInput,
   ComparisonRecord,
@@ -320,6 +324,175 @@ export async function importJobArchive(
     method: 'POST',
     body: form,
   });
+}
+
+// =========================================================================
+// AI Analysis & Operations Assistant API
+// =========================================================================
+
+export async function listAssistantTools(): Promise<AssistantToolInfo[]> {
+  const data = await apiJson<{ items?: AssistantToolInfo[] }>('/api/v1/assistant/tools');
+  return data.items ?? [];
+}
+
+export async function listAssistantSessions(): Promise<AssistantSession[]> {
+  const data = await apiJson<{ items?: AssistantSession[] }>('/api/v1/assistant/sessions');
+  return data.items ?? [];
+}
+
+export async function createAssistantSession(payload: {
+  title?: string;
+  model_id?: string;
+  context_job_ids?: string[];
+}): Promise<AssistantSession> {
+  return apiJson<AssistantSession>('/api/v1/assistant/sessions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getAssistantSession(sessionId: string): Promise<{
+  session: AssistantSession;
+  messages: AssistantMessage[];
+}> {
+  return apiJson<{ session: AssistantSession; messages: AssistantMessage[] }>(
+    `/api/v1/assistant/sessions/${encodeURIComponent(sessionId)}`
+  );
+}
+
+export async function updateAssistantSession(
+  sessionId: string,
+  patch: { title?: string; model_id?: string; context_job_ids?: string[] }
+): Promise<AssistantSession> {
+  return apiJson<AssistantSession>(
+    `/api/v1/assistant/sessions/${encodeURIComponent(sessionId)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }
+  );
+}
+
+export async function deleteAssistantSession(sessionId: string): Promise<{ deleted: boolean }> {
+  return apiJson<{ deleted: boolean }>(
+    `/api/v1/assistant/sessions/${encodeURIComponent(sessionId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export async function resolveAssistantApproval(
+  approvalId: string,
+  approved: boolean,
+  reason?: string
+): Promise<{ approval_id: string; approved: boolean }> {
+  return apiJson<{ approval_id: string; approved: boolean }>(
+    `/api/v1/assistant/approvals/${encodeURIComponent(approvalId)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approved, reason: reason ?? '' }),
+    }
+  );
+}
+
+export interface AssistantStreamEvent {
+  type:
+    | 'session'
+    | 'step_start'
+    | 'thinking_delta'
+    | 'text_delta'
+    | 'tool_start'
+    | 'tool_end'
+    | 'approval_required'
+    | 'approval_resolved'
+    | 'done'
+    | 'error';
+  session?: AssistantSession;
+  step?: number;
+  delta?: string;
+  call_id?: string;
+  name?: string;
+  tool_name?: string;
+  source?: string;
+  category?: string;
+  high_risk?: boolean;
+  args_preview?: string;
+  arguments?: string;
+  ok?: boolean;
+  duration_ms?: number;
+  approx_tokens?: number;
+  summary?: string;
+  result_preview?: string;
+  draft_card?: AssistantDraftCard;
+  action_receipt?: Record<string, unknown>;
+  approval_id?: string;
+  impact?: string;
+  approved?: boolean;
+  reason?: string;
+  error?: string;
+  aborted?: boolean;
+}
+
+export async function streamAssistantChat(
+  sessionId: string,
+  payload: {
+    message: string;
+    model_id: string;
+    context_job_ids?: string[];
+    language?: string;
+  },
+  onEvent: (ev: AssistantStreamEvent) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await fetch(`/api/v1/assistant/sessions/${encodeURIComponent(sessionId)}/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let msg = `HTTP ${res.status}`;
+    try {
+      const parsed = JSON.parse(errText) as { error?: string };
+      if (parsed.error) msg = parsed.error;
+    } catch {
+      if (errText.trim()) msg = errText.trim();
+    }
+    throw new Error(msg);
+  }
+  const reader = res.body?.getReader();
+  if (!reader) return;
+
+  const decoder = new TextDecoder();
+  let buffer = '';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let idx = buffer.indexOf('\n\n');
+    while (idx !== -1) {
+      const frame = buffer.slice(0, idx);
+      buffer = buffer.slice(idx + 2);
+      const dataLines: string[] = [];
+      for (const line of frame.split('\n')) {
+        if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+      if (dataLines.length > 0) {
+        try {
+          const parsed = JSON.parse(dataLines.join('\n')) as AssistantStreamEvent;
+          onEvent(parsed);
+        } catch {
+          // ignore malformed SSE chunk
+        }
+      }
+      idx = buffer.indexOf('\n\n');
+    }
+  }
 }
 
 export async function fetchTrialTraces(

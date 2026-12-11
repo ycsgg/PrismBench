@@ -178,7 +178,7 @@ func TestMaybeStartPrismTrajSkipsWhenAlreadyHealthy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	proc := maybeStartPrismTraj(srv.URL, fakeBin, tmp)
+	proc := maybeStartPrismTraj("127.0.0.1:8420", srv.URL, fakeBin, tmp)
 	if proc != nil {
 		proc.Stop()
 		t.Fatalf("expected nil managed process when prismtraj is already healthy")

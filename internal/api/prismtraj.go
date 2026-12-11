@@ -57,6 +57,10 @@ type prismTrajDatasetDTO struct {
 }
 
 func (s *Server) prismTrajEndpoints() (internalURL, publicURL string, enabled bool) {
+	return s.prismTrajEndpointsForRequest(nil)
+}
+
+func (s *Server) prismTrajEndpointsForRequest(r *http.Request) (internalURL, publicURL string, enabled bool) {
 	raw := strings.TrimSpace(s.prismTrajURL)
 	switch strings.ToLower(raw) {
 	case "off", "disabled", "none", "false":
@@ -68,9 +72,68 @@ func (s *Server) prismTrajEndpoints() (internalURL, publicURL string, enabled bo
 	internalURL = strings.TrimRight(raw, "/")
 	publicURL = strings.TrimRight(strings.TrimSpace(s.prismTrajPublicURL), "/")
 	if publicURL == "" {
-		publicURL = internalURL
+		publicURL = deriveBrowserPrismTrajURL(r, internalURL)
 	}
 	return internalURL, publicURL, true
+}
+
+// deriveBrowserPrismTrajURL rewrites a loopback PrismTraj URL (e.g. http://127.0.0.1:8430)
+// to match the browser's incoming host (e.g. http://yangchengshuo.dev.biasmoe.com:8430)
+// whenever PrismBench is accessed over a remote hostname/IP instead of localhost.
+func deriveBrowserPrismTrajURL(r *http.Request, internalURL string) string {
+	if r == nil {
+		return internalURL
+	}
+	iu, err := url.Parse(internalURL)
+	if err != nil || iu.Host == "" {
+		return internalURL
+	}
+	internalHost := strings.ToLower(iu.Hostname())
+	if internalHost != "127.0.0.1" && internalHost != "localhost" && internalHost != "::1" {
+		return internalURL
+	}
+	reqHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+	if idx := strings.Index(reqHost, ","); idx >= 0 {
+		reqHost = strings.TrimSpace(reqHost[:idx])
+	}
+	if reqHost == "" {
+		reqHost = strings.TrimSpace(r.Host)
+	}
+	if reqHost == "" {
+		return internalURL
+	}
+	hostOnly := reqHost
+	if strings.HasPrefix(hostOnly, "[") {
+		if end := strings.Index(hostOnly, "]"); end > 0 {
+			hostOnly = hostOnly[1:end]
+		}
+	} else if colon := strings.LastIndex(hostOnly, ":"); colon > 0 {
+		hostOnly = hostOnly[:colon]
+	}
+	lowerReqHost := strings.ToLower(strings.TrimSpace(hostOnly))
+	if lowerReqHost == "" || lowerReqHost == "127.0.0.1" || lowerReqHost == "localhost" || lowerReqHost == "::1" {
+		return internalURL
+	}
+	scheme := iu.Scheme
+	if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
+		if idx := strings.Index(proto, ","); idx >= 0 {
+			proto = strings.TrimSpace(proto[:idx])
+		}
+		if proto == "http" || proto == "https" {
+			scheme = proto
+		}
+	}
+	port := iu.Port()
+	outHost := hostOnly
+	if strings.Contains(outHost, ":") {
+		outHost = "[" + outHost + "]"
+	}
+	if port != "" {
+		outHost += ":" + port
+	}
+	iu.Scheme = scheme
+	iu.Host = outHost
+	return strings.TrimRight(iu.String(), "/")
 }
 
 func (s *Server) prismTrajHTTPClient(timeout time.Duration) *http.Client {
@@ -81,7 +144,7 @@ func (s *Server) prismTrajHTTPClient(timeout time.Duration) *http.Client {
 }
 
 func (s *Server) handlePrismTrajStatus(w http.ResponseWriter, r *http.Request) {
-	internalURL, publicURL, enabled := s.prismTrajEndpoints()
+	internalURL, publicURL, enabled := s.prismTrajEndpointsForRequest(r)
 	if !enabled {
 		writeJSON(w, http.StatusOK, prismTrajStatusResponse{
 			Enabled:   false,
@@ -158,7 +221,7 @@ func (s *Server) handleOpenJobInPrismTraj(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	internalURL, publicURL, enabled := s.prismTrajEndpoints()
+	internalURL, publicURL, enabled := s.prismTrajEndpointsForRequest(r)
 	if !enabled {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"error": "PrismTraj integration is disabled",

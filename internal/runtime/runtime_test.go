@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -869,7 +870,11 @@ func TestDockerTrialRunnerWallTimeoutZeroIsUnlimited(t *testing.T) {
 	})
 	_ = env.st.UpsertAsset(ctx, &domain.Asset{
 		ID: "smoke-agent", Kind: domain.AssetKindHarness,
-		Spec: map[string]any{"image": "prismbench/smoke-harness:local", "invoke": map[string]any{"cmd": []any{"/usr/local/bin/smoke"}}},
+		Spec: map[string]any{
+			"image":      "prismbench/smoke-harness:local",
+			"invoke":     map[string]any{"cmd": []any{"/usr/local/bin/smoke"}},
+			"resume_cmd": []any{"/usr/local/bin/smoke", "--resume"},
+		},
 	})
 	_ = env.st.UpsertAsset(ctx, &domain.Asset{
 		ID: "offline", Kind: domain.AssetKindNetProfile,
@@ -908,8 +913,20 @@ func TestDockerTrialRunnerWallTimeoutZeroIsUnlimited(t *testing.T) {
 		if !sawWait {
 			t.Fatalf("expected docker wait call for %s", trialID)
 		}
-		if waitHadDeadline != expectDeadline {
-			t.Fatalf("WallTimeoutSec=%d: waitHadDeadline=%v, want %v", wallTimeoutSec, waitHadDeadline, expectDeadline)
+		// Container wait must NEVER impose a premature wall deadline before the first LLM request starts billing.
+		if waitHadDeadline {
+			t.Fatalf("WallTimeoutSec=%d: waitHadDeadline=true before first LLM request, want false", wallTimeoutSec)
+		}
+		gwCfgBytes, err := os.ReadFile(filepath.Join(trial.ArtifactDir, "configs", "gateway", "config.yaml"))
+		if err != nil {
+			t.Fatalf("read gateway config.yaml: %v", err)
+		}
+		hasWallLine := strings.Contains(string(gwCfgBytes), fmt.Sprintf("wall_timeout_sec: %d", wallTimeoutSec))
+		if expectDeadline && !hasWallLine {
+			t.Fatalf("WallTimeoutSec=%d: expected wall_timeout_sec in gateway config, got:\n%s", wallTimeoutSec, string(gwCfgBytes))
+		}
+		if !expectDeadline && strings.Contains(string(gwCfgBytes), "wall_timeout_sec: 600") {
+			t.Fatalf("WallTimeoutSec=0 must NOT inherit DefaultWallTimeout (600s), got:\n%s", string(gwCfgBytes))
 		}
 	}
 

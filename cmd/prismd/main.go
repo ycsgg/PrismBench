@@ -127,7 +127,7 @@ func main() {
 		},
 	})
 
-	managedTraj := maybeStartPrismTraj(*prismTrajURL, *prismTrajBin, *workspace)
+	managedTraj := maybeStartPrismTraj(*addr, *prismTrajURL, *prismTrajBin, *workspace)
 
 	httpServer := &http.Server{
 		Addr:              *addr,

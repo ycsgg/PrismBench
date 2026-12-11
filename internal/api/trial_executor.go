@@ -26,19 +26,18 @@ func (s *Scheduler) runSingleTrial(
 	onSummary func(*domain.Job),
 ) bool {
 	bg := context.Background()
-	sliceStart := time.Now().UTC()
+	var billableSliceStart time.Time
 
 	liveMu.Lock()
 	priorDurationMS := trial.DurationMS
 	priorSnap := cloneTrialSnapshot(trial)
 	trial.Status = domain.StatusRunning
-	if trial.StartedAt == nil {
-		trial.StartedAt = &sliceStart
-	}
 	trial.FinishedAt = nil
 	trial.Error = ""
 	clearTrialPauseActiveMeta(trial)
-	trial.EnsureRuntime().SliceStartedAt = sliceStart.Format(time.RFC3339Nano)
+	// Leave StartedAt / SliceStartedAt unset until the first LLM request starts billing so
+	// benchmark image builds, compose startup, and ToolDock setup never eat into wall clock.
+	trial.EnsureRuntime().SliceStartedAt = ""
 	trial.ArtifactDir = s.artifacts.TrialDir(job.ID, trial.ID)
 	startSnap := cloneTrialSnapshot(trial)
 	liveMu.Unlock()
@@ -109,14 +108,34 @@ func (s *Scheduler) runSingleTrial(
 		trial.AvgTTFTMS = sum.AvgTTFTMS
 		trial.TPS = sum.TPS
 
-		activeSliceMS := time.Since(sliceStart).Milliseconds() - totalHotFrozenDur.Milliseconds()
-		if activeSliceMS < 0 {
-			activeSliceMS = 0
+		// Start the billable wall clock on the first LLM request (not during environment setup).
+		firstLLMJustStarted := false
+		if ev.Stream == domain.StreamLLM && billableSliceStart.IsZero() {
+			reqStart := ev.TS.UTC()
+			if ev.DurationMS > 0 {
+				reqStart = reqStart.Add(-time.Duration(ev.DurationMS) * time.Millisecond)
+			}
+			billableSliceStart = reqStart
+			firstLLMJustStarted = true
+			if trial.StartedAt == nil {
+				startedCopy := reqStart
+				trial.StartedAt = &startedCopy
+			}
+			trial.EnsureRuntime().SliceStartedAt = reqStart.Format(time.RFC3339Nano)
 		}
-		trial.DurationMS = priorDurationMS + activeSliceMS
+
+		if !billableSliceStart.IsZero() {
+			activeSliceMS := time.Since(billableSliceStart).Milliseconds() - totalHotFrozenDur.Milliseconds()
+			if activeSliceMS < 0 {
+				activeSliceMS = 0
+			}
+			trial.DurationMS = priorDurationMS + activeSliceMS
+		} else {
+			trial.DurationMS = priorDurationMS
+		}
 
 		now := time.Now()
-		shouldPersist := isLLMTurn || now.Sub(lastPersist) >= 800*time.Millisecond
+		shouldPersist := isLLMTurn || firstLLMJustStarted || now.Sub(lastPersist) >= 800*time.Millisecond
 		var snapshot domain.Trial
 		if shouldPersist {
 			lastPersist = now
@@ -180,12 +199,14 @@ func (s *Scheduler) runSingleTrial(
 		trial.EnsureRuntime().SliceStartedAt = ""
 		if res != nil && res.DurationMS > 0 {
 			trial.DurationMS = priorDurationMS + res.DurationMS
-		} else {
-			activeSliceMS := time.Since(sliceStart).Milliseconds() - totalHotFrozenDur.Milliseconds()
+		} else if !billableSliceStart.IsZero() {
+			activeSliceMS := time.Since(billableSliceStart).Milliseconds() - totalHotFrozenDur.Milliseconds()
 			if activeSliceMS < 0 {
 				activeSliceMS = 0
 			}
 			trial.DurationMS = priorDurationMS + activeSliceMS
+		} else {
+			trial.DurationMS = priorDurationMS
 		}
 		if res != nil {
 			if res.Turns > trial.Turns {
@@ -276,12 +297,14 @@ func (s *Scheduler) runSingleTrial(
 		}
 		if res.DurationMS > 0 {
 			trial.DurationMS = priorDurationMS + res.DurationMS
-		} else {
-			activeSliceMS := time.Since(sliceStart).Milliseconds() - totalHotFrozenDur.Milliseconds()
+		} else if !billableSliceStart.IsZero() {
+			activeSliceMS := time.Since(billableSliceStart).Milliseconds() - totalHotFrozenDur.Milliseconds()
 			if activeSliceMS < 0 {
 				activeSliceMS = 0
 			}
 			trial.DurationMS = priorDurationMS + activeSliceMS
+		} else {
+			trial.DurationMS = priorDurationMS
 		}
 		trial.AvgTTFTMS = res.AvgTTFTMS
 		trial.TPS = res.TPS

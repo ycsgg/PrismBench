@@ -42,10 +42,32 @@ func (s *trialSession) collectGradeAndFinalize(ctx context.Context, outcome sess
 	}
 	allEvents := readAllTraceEventsFromLogs(s.logsDir, s.trial.ID)
 
-	// Return ONLY this slice's active duration; runSingleTrial accumulates priorDurationMS + res.DurationMS once.
+	// Return ONLY this slice's active duration (starting from the first LLM request);
+	// runSingleTrial accumulates priorDurationMS + res.DurationMS once.
 	sliceDurationMS := outcome.activeDuration.Milliseconds()
 	if sliceDurationMS <= 0 {
-		sliceDurationMS = time.Since(s.startTime).Milliseconds()
+		// Fast single-turn trials may exit before liveTraceTailer ticks; derive from flushed LLM trace events.
+		var firstLLMStart, lastLLMEnd time.Time
+		for _, ev := range allEvents {
+			if ev.Stream != domain.StreamLLM || ev.TS.IsZero() {
+				continue
+			}
+			st := ev.TS
+			if ev.DurationMS > 0 {
+				st = st.Add(-time.Duration(ev.DurationMS) * time.Millisecond)
+			}
+			if firstLLMStart.IsZero() || st.Before(firstLLMStart) {
+				firstLLMStart = st
+			}
+			if lastLLMEnd.IsZero() || ev.TS.After(lastLLMEnd) {
+				lastLLMEnd = ev.TS
+			}
+		}
+		if !firstLLMStart.IsZero() && !lastLLMEnd.IsZero() {
+			if d := lastLLMEnd.Sub(firstLLMStart).Milliseconds(); d > 0 {
+				sliceDurationMS = d
+			}
+		}
 	}
 	res := &execution.TrialRunResult{
 		DurationMS:           sliceDurationMS,

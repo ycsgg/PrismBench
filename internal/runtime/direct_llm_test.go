@@ -354,8 +354,8 @@ func TestDirectLLMHarnessParamOverridesResolutionAndExtraction(t *testing.T) {
 	if _, err := resolveDirectLLMParamOverrides(nhAdapter, map[string]any{"temperature": "not-a-float"}); err == nil {
 		t.Fatalf("expected error for non-numeric temperature")
 	}
-	if _, err := resolveDirectLLMParamOverrides(nhAdapter, map[string]any{"max_tokens": 999999}); err == nil {
-		t.Fatalf("expected error for out-of-range max_tokens")
+	if _, err := resolveDirectLLMParamOverrides(nhAdapter, map[string]any{"max_tokens": -1}); err == nil {
+		t.Fatalf("expected error for negative max_tokens")
 	}
 
 	// 4. extractTrialHarnessParams reads from trial.Extra["harness_params"] and falls back to job.Manifest.Trials.

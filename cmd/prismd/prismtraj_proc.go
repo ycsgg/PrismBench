@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -134,9 +135,10 @@ type managedPrismTraj struct {
 }
 
 // maybeStartPrismTraj ensures a local PrismTraj server is running when rawURL
-// points to localhost/127.0.0.1. If an instance is already healthy or no binary
-// is available, it logs clearly and returns nil without failing prismd startup.
-func maybeStartPrismTraj(rawURL, explicitBin, workspaceDir string) *managedPrismTraj {
+// points to localhost/127.0.0.1. If prismd itself listens on all interfaces
+// (e.g. ":8420" or "0.0.0.0:8420"), PrismTraj also binds 0.0.0.0 so remote
+// browsers can jump directly to http://<remote-host>:<prismtraj-port>.
+func maybeStartPrismTraj(prismdAddr, rawURL, explicitBin, workspaceDir string) *managedPrismTraj {
 	ep, ok := parseLocalPrismTrajURL(rawURL)
 	if !ok {
 		return nil
@@ -162,11 +164,30 @@ func maybeStartPrismTraj(rawURL, explicitBin, workspaceDir string) *managedPrism
 		return nil
 	}
 
-	return startManagedPrismTraj(binPath, ep, httpClient, 3*time.Second)
+	bindHost := ep.Host
+	if isWildcardListenAddr(prismdAddr) {
+		bindHost = "0.0.0.0"
+	}
+	return startManagedPrismTraj(binPath, bindHost, ep, httpClient, 3*time.Second)
 }
 
-func startManagedPrismTraj(binPath string, ep prismTrajLocalEndpoint, httpClient *http.Client, readyTimeout time.Duration) *managedPrismTraj {
-	cmd := exec.Command(binPath, "--host", ep.Host, "--port", ep.Port)
+func isWildcardListenAddr(addr string) bool {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	return host == "" || host == "0.0.0.0" || host == "::"
+}
+
+func startManagedPrismTraj(binPath, bindHost string, ep prismTrajLocalEndpoint, httpClient *http.Client, readyTimeout time.Duration) *managedPrismTraj {
+	if strings.TrimSpace(bindHost) == "" {
+		bindHost = ep.Host
+	}
+	cmd := exec.Command(binPath, "--host", bindHost, "--port", ep.Port)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {

@@ -41,13 +41,21 @@ func (s *trialSession) startContainerWait(ctx context.Context, rem time.Duration
 }
 
 // waitWithPreemption waits for the Harness container to exit while cooperatively handling
-// wall timeouts, context cancellation, Path A cold-swap preemption, and Path B hot-freeze fallback.
+// wall timeouts (armed once the first LLM request starts billing), context cancellation,
+// Path A cold-swap preemption, and Path B hot-freeze fallback.
 func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult {
 	wallRemaining := s.wallTimeout
 	var activeDuration time.Duration
-	segmentStart := time.Now()
+	waitStart := time.Now()
+	var segmentStart time.Time
+	clockStarted := s.firstLLMCh == nil
+	if clockStarted {
+		segmentStart = waitStart
+	}
 
-	waitCancel, waitDone := s.startContainerWait(ctx, wallRemaining)
+	// Do not impose a premature container-wait deadline before the first LLM request begins;
+	// wallCh enforces wallRemaining accurately once clockStarted becomes true.
+	waitCancel, waitDone := s.startContainerWait(ctx, 0)
 	defer func() {
 		if waitCancel != nil {
 			waitCancel()
@@ -57,9 +65,17 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 	for {
 		var wallTimer *time.Timer
 		var wallCh <-chan time.Time
-		if wallRemaining > 0 {
-			wallTimer = time.NewTimer(wallRemaining)
+		if clockStarted && wallRemaining > 0 {
+			rem := wallRemaining - time.Since(segmentStart)
+			if rem < time.Millisecond {
+				rem = time.Millisecond
+			}
+			wallTimer = time.NewTimer(rem)
 			wallCh = wallTimer.C
+		}
+		var firstLLMCh <-chan time.Time
+		if !clockStarted {
+			firstLLMCh = s.firstLLMCh
 		}
 		var pauseCh <-chan struct{}
 		if s.ctrl != nil {
@@ -67,13 +83,28 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 		}
 
 		select {
+		case reqStart := <-firstLLMCh:
+			if wallTimer != nil {
+				wallTimer.Stop()
+			}
+			clockStarted = true
+			if reqStart.IsZero() || reqStart.Before(waitStart) {
+				segmentStart = waitStart
+			} else if reqStart.After(time.Now()) {
+				segmentStart = time.Now()
+			} else {
+				segmentStart = reqStart
+			}
+
 		case out := <-waitDone:
 			if wallTimer != nil {
 				wallTimer.Stop()
 			}
-			activeDuration += time.Since(segmentStart)
+			if clockStarted {
+				activeDuration += time.Since(segmentStart)
+			}
 			timedOut := false
-			if wallRemaining > 0 && errors.Is(out.err, context.DeadlineExceeded) && ctx.Err() == nil {
+			if clockStarted && wallRemaining > 0 && errors.Is(out.err, context.DeadlineExceeded) && ctx.Err() == nil {
 				timedOut = true
 				stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
 				_ = s.runner.docker.StopContainer(stopCtx, s.harnessName, 2)
@@ -87,7 +118,9 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 			}
 
 		case <-wallCh:
-			activeDuration += time.Since(segmentStart)
+			if clockStarted {
+				activeDuration += time.Since(segmentStart)
+			}
 			if waitCancel != nil {
 				waitCancel()
 				waitCancel = nil
@@ -117,7 +150,9 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 				waitCancel()
 				waitCancel = nil
 			}
-			activeDuration += time.Since(segmentStart)
+			if clockStarted {
+				activeDuration += time.Since(segmentStart)
+			}
 			return sessionWaitResult{
 				exitCode:       -1,
 				waitErr:        ctx.Err(),
@@ -131,7 +166,9 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 			// Non-blocking check: if the harness exited simultaneously with pauseCh, treat as natural completion!
 			select {
 			case out := <-waitDone:
-				activeDuration += time.Since(segmentStart)
+				if clockStarted {
+					activeDuration += time.Since(segmentStart)
+				}
 				return sessionWaitResult{
 					exitCode:       out.code,
 					waitErr:        out.err,
@@ -140,12 +177,14 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 			default:
 			}
 
-			segElapsed := time.Since(segmentStart)
-			activeDuration += segElapsed
-			if wallRemaining > 0 {
-				wallRemaining -= segElapsed
-				if wallRemaining < time.Second {
-					wallRemaining = time.Second
+			if clockStarted {
+				segElapsed := time.Since(segmentStart)
+				activeDuration += segElapsed
+				if wallRemaining > 0 {
+					wallRemaining -= segElapsed
+					if wallRemaining < time.Second {
+						wallRemaining = time.Second
+					}
 				}
 			}
 
@@ -175,8 +214,10 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 					activeDuration: activeDuration,
 				}
 			}
-			segmentStart = time.Now()
-			waitCancel, waitDone = s.startContainerWait(ctx, wallRemaining)
+			if clockStarted {
+				segmentStart = time.Now()
+			}
+			waitCancel, waitDone = s.startContainerWait(ctx, 0)
 		}
 	}
 }

@@ -90,6 +90,7 @@ type trialSession struct {
 	tdCleanup         func(context.Context) error
 	tailer            *liveTraceTailer
 	stopTailer        func()
+	firstLLMCh        chan time.Time
 }
 
 func (r *DockerTrialRunner) newTrialSession(
@@ -135,6 +136,7 @@ func (r *DockerTrialRunner) newTrialSession(
 			"prismbench.trial":     trial.ID,
 		},
 		prevCheckpointImg: prevCheckpointImg,
+		firstLLMCh:        make(chan time.Time, 1),
 	}
 }
 
@@ -779,7 +781,25 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 		s.ctrl.NotifyHarnessStarted()
 	}
 
-	s.tailer = newLiveTraceTailerWithOptions(s.logsDir, s.trial.ID, s.emit, s.isColdResume)
+	tailEmit := func(ev domain.TraceEvent) {
+		if ev.Stream == domain.StreamLLM && s.firstLLMCh != nil {
+			reqStart := ev.TS
+			if reqStart.IsZero() {
+				reqStart = time.Now().UTC()
+			}
+			if ev.DurationMS > 0 {
+				reqStart = reqStart.Add(-time.Duration(ev.DurationMS) * time.Millisecond)
+			}
+			select {
+			case s.firstLLMCh <- reqStart:
+			default:
+			}
+		}
+		if s.emit != nil {
+			s.emit(ev)
+		}
+	}
+	s.tailer = newLiveTraceTailerWithOptions(s.logsDir, s.trial.ID, tailEmit, s.isColdResume)
 	s.stopTailer = s.tailer.Start(ctx, 400*time.Millisecond)
 	return nil
 }

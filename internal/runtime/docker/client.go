@@ -223,9 +223,25 @@ func (c *Client) BuildImageWithOptions(ctx context.Context, opts BuildOptions) e
 	if opts.Target != "" {
 		args = append(args, "--target", opts.Target)
 	}
-	if len(opts.Args) > 0 {
-		for _, k := range sortedKeys(opts.Args) {
-			args = append(args, "--build-arg", fmt.Sprintf("%s=%s", k, opts.Args[k]))
+	mergedArgs := make(map[string]string, len(opts.Args)+6)
+	for _, pair := range [][2]string{
+		{"PRISM_BUILD_HTTP_PROXY", "http_proxy"},
+		{"PRISM_BUILD_HTTP_PROXY", "HTTP_PROXY"},
+		{"PRISM_BUILD_HTTPS_PROXY", "https_proxy"},
+		{"PRISM_BUILD_HTTPS_PROXY", "HTTPS_PROXY"},
+		{"PRISM_BUILD_NO_PROXY", "no_proxy"},
+		{"PRISM_BUILD_NO_PROXY", "NO_PROXY"},
+	} {
+		if v := strings.TrimSpace(os.Getenv(pair[0])); v != "" {
+			mergedArgs[pair[1]] = v
+		}
+	}
+	for k, v := range opts.Args {
+		mergedArgs[k] = v
+	}
+	if len(mergedArgs) > 0 {
+		for _, k := range sortedKeys(mergedArgs) {
+			args = append(args, "--build-arg", fmt.Sprintf("%s=%s", k, mergedArgs[k]))
 		}
 	}
 	args = append(args, opts.ContextDir)

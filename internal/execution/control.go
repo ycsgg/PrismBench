@@ -20,6 +20,11 @@ var ErrTrialPreemptedPreLaunch = errors.New("trial preempted before harness laun
 // hot-freeze (`docker pause`) but doing so would exceed `preemption.max_paused_memory_mb`.
 var ErrHotFreezeMemoryExceeded = errors.New("hot_freeze_memory_limit_exceeded")
 
+// ErrTrialDetachedForReload is returned by TrialRunner.RunTrial when prismd is performing
+// a zero-downtime hot-reload (SIGUSR2 / reload-exit): running Docker containers are left
+// completely untouched so the newly started prismd process can adopt and resume watching them.
+var ErrTrialDetachedForReload = errors.New("trial detached for prismd reload")
+
 // Preemption reasons and swap modes recorded on paused trials.
 const (
 	PauseReasonTimeSlice = "time_slice"
@@ -40,6 +45,11 @@ type TrialControl struct {
 	pauseReason        string
 	pauseCh            chan struct{}
 	pendingPauseReason string // captures a RequestPause arriving during unpause transition
+
+	// Zero-downtime reload detach/adopt coordination
+	detachRequested bool
+	detachCh        chan struct{}
+	adopt           bool
 
 	// Hot-freeze state (fallback when a Harness does not declare `resume_cmd`)
 	memReserved    bool
@@ -69,6 +79,7 @@ func NewTrialControl(
 		resumeCount:   resumeCount,
 		graceSec:      graceSec,
 		pauseCh:       make(chan struct{}),
+		detachCh:      make(chan struct{}),
 		unpauseCh:     make(chan struct{}),
 		tryReserveMem: tryReserveMem,
 		releaseMem:    releaseMem,
@@ -114,6 +125,64 @@ func (c *TrialControl) ResumeCount() int {
 // IsColdResume reports whether this RunTrial invocation is resuming from a prior cold-swap.
 func (c *TrialControl) IsColdResume() bool {
 	return c.ResumeCount() > 0
+}
+
+// SetAdopt marks this RunTrial invocation as adopting already-running Docker containers
+// left alive across a zero-downtime prismd reload.
+func (c *TrialControl) SetAdopt(v bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.adopt = v
+	c.mu.Unlock()
+}
+
+// IsAdopt reports whether this RunTrial invocation is adopting existing containers.
+func (c *TrialControl) IsAdopt() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.adopt
+}
+
+// DetachCh returns a channel closed when prismd requests a zero-downtime reload detach.
+func (c *TrialControl) DetachCh() <-chan struct{} {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.detachCh
+}
+
+// DetachRequested reports whether a zero-downtime reload detach has been requested.
+func (c *TrialControl) DetachRequested() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.detachRequested
+}
+
+// RequestDetach signals the running TrialRunner to stop observing without disturbing containers.
+func (c *TrialControl) RequestDetach() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.detachRequested {
+		return false
+	}
+	c.detachRequested = true
+	if c.detachCh != nil {
+		close(c.detachCh)
+	}
+	return true
 }
 
 // GraceSec returns the SIGTERM grace period (seconds) before force-stopping containers on cold-swap.

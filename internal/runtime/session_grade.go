@@ -16,6 +16,24 @@ import (
 )
 
 func (s *trialSession) collectGradeAndFinalize(ctx context.Context, outcome sessionWaitResult) (*execution.TrialRunResult, error) {
+	if outcome.detachedForReload {
+		if s.stopTailer != nil {
+			s.stopTailer()
+			s.stopTailer = nil
+		}
+		if s.tailer != nil {
+			_ = s.tailer.FlushFinal()
+		}
+		allEvents := readAllTraceEventsFromLogs(s.logsDir, s.trial.ID)
+		res := &execution.TrialRunResult{
+			DurationMS:        outcome.activeDuration.Milliseconds(),
+			ActiveSlices:      outcome.activeSlices,
+			DetachedForReload: true,
+		}
+		applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents))
+		return res, execution.ErrTrialDetachedForReload
+	}
+
 	// Capture Harness logs (appending slice divider on cold-resume). In Mode A, remove Harness immediately BEFORE grading;
 	// in Mode B, CommitAndGrade commits the stopped container first, then removes it BEFORE grading!
 	logCtx, logCancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -22,8 +22,8 @@ toolbus:
 # Each layer owns its own CLI `exports:` — pods mounting a layer automatically inherit them.
 #
 #                  rt-python312 (shared Python 3.12 runtime -> exports python3)
-#              /          |             |            \
-#      pkg-crypto-py  pkg-web-py   pkg-pwn-py   pkg-misc-py
+#         /          |             |            |                  \
+# pkg-crypto-py  pkg-web-py   pkg-pwn-py   pkg-misc-py     pkg-blockchain-py
 #
 #                    rt-jdk21 (shared JDK 21 runtime -> exports javac)
 #                       /                      \
@@ -93,6 +93,14 @@ layers:
     env:
       prepend:
         PYTHONPATH: /opt/pkgs/misc-py/site-packages
+
+  pkg-blockchain-py:
+    image: prismbench/tool-pkg-blockchain:local
+    mount_target: /opt/pkgs/blockchain-py
+    requires: [rt-python312]
+    env:
+      prepend:
+        PYTHONPATH: /opt/pkgs/blockchain-py/site-packages
 
   rt-jdk21:
     image: prismbench/tool-rt-jdk21:local
@@ -366,3 +374,43 @@ pods:
       - name: cpio
         bin: /usr/bin/cpio
         summary: "GNU cpio archive utility for unpacking/repacking Linux initramfs (rootfs.cpio.gz)"
+
+  # 7. Blockchain, Web3, Smart Contract Auditing & ZK Toolkit (lazy on-demand start, unprivileged)
+  blockchain:
+    image: prismbench/tool-pod-blockchain:local
+    lazy: true
+    idle_timeout_sec: 180
+    exports:
+      - name: forge
+        bin: /usr/local/bin/forge
+        summary: "Foundry Solidity build, test, fuzz, invariant & script runner"
+      - name: cast
+        bin: /usr/local/bin/cast
+        summary: "Foundry EVM CLI for RPC calls, transactions, ABI encode/decode, storage, keccak & wallets"
+      - name: anvil
+        bin: /usr/local/bin/anvil
+        summary: "Foundry local Ethereum devnet & RPC forking node"
+      - name: chisel
+        bin: /usr/local/bin/chisel
+        summary: "Foundry interactive Solidity REPL"
+      - name: solc
+        bin: /usr/local/bin/solc
+        summary: "Solidity compiler managed by solc-select (offline preloaded: 0.8.28 default, 0.8.24, 0.8.20, 0.7.6, 0.6.12)"
+      - name: solc-select
+        bin: /usr/local/bin/solc-select
+        summary: "Solidity multi-version compiler manager (list, install & switch solc versions)"
+      - name: slither
+        bin: /usr/local/bin/slither
+        summary: "Trail of Bits Slither Solidity static analyzer & vulnerability detector (with crytic-compile)"
+      - name: vyper
+        bin: /usr/local/bin/vyper
+        summary: "Vyper EVM smart contract compiler"
+      - name: circom
+        bin: /usr/local/bin/circom
+        summary: "Circom 2.2.3 ZK-SNARK arithmetic circuit compiler (R1CS/WASM/C++ witness generator)"
+      - name: snarkjs
+        bin: /usr/local/bin/snarkjs
+        summary: "SnarkJS Groth16/PLONK/FFLONK ZK proof, setup, witness, verify & Solidity verifier CLI"
+      - name: zk-node
+        bin: /usr/local/bin/zk-node
+        summary: "Node.js 22 LTS preloaded with NODE_PATH for snarkjs, circomlibjs & ethers (does not shadow harness node)"

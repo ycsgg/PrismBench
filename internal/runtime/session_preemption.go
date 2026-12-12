@@ -21,6 +21,7 @@ type sessionWaitResult struct {
 	waitErr           error
 	timedOut          bool
 	preemptedColdSwap bool
+	detachedForReload bool
 	hotFreezeErr      error
 	activeDuration    time.Duration
 	activeSlices      []domain.TimeInterval
@@ -97,11 +98,32 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 			firstLLMCh = s.firstLLMCh
 		}
 		var pauseCh <-chan struct{}
+		var detachCh <-chan struct{}
 		if s.ctrl != nil {
 			pauseCh = s.ctrl.PauseCh()
+			detachCh = s.ctrl.DetachCh()
 		}
 
 		select {
+		case <-detachCh:
+			if wallTimer != nil {
+				wallTimer.Stop()
+			}
+			if waitCancel != nil {
+				waitCancel()
+				waitCancel = nil
+			}
+			if clockStarted {
+				activeDuration += time.Since(segmentStart)
+				closeActiveSlice()
+			}
+			s.detachedForReload = true
+			return sessionWaitResult{
+				detachedForReload: true,
+				activeDuration:    activeDuration,
+				activeSlices:      activeSlices,
+			}
+
 		case reqStart := <-firstLLMCh:
 			if wallTimer != nil {
 				wallTimer.Stop()

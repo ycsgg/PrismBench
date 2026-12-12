@@ -720,6 +720,8 @@ type TrialRuntimeState struct {
 	AutoRetryCount       int            `json:"auto_retry_count,omitempty"`
 	TerminationReason    string         `json:"termination_reason,omitempty"`
 	ActiveSlices         []TimeInterval `json:"active_slices,omitempty"`
+	DetachedForReload    bool           `json:"detached_for_reload,omitempty"`
+	DetachedAt           string         `json:"detached_at,omitempty"` // RFC3339Nano
 }
 
 // Structured trial termination reasons distinguishing valid evaluable conclusions
@@ -750,7 +752,9 @@ func (s *TrialRuntimeState) IsZero() bool {
 		s.ModeBCheckpointImage == "" &&
 		s.AutoRetryCount == 0 &&
 		s.TerminationReason == "" &&
-		len(s.ActiveSlices) == 0
+		len(s.ActiveSlices) == 0 &&
+		!s.DetachedForReload &&
+		s.DetachedAt == ""
 }
 
 // Trial is the runtime state and aggregated telemetry of a single matrix cell execution.

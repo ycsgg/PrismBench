@@ -110,6 +110,14 @@ func main() {
 		reapCancel()
 	}
 
+	reloadCh := make(chan struct{}, 1)
+	triggerReload := func() {
+		select {
+		case reloadCh <- struct{}{}:
+		default:
+		}
+	}
+
 	srv := api.NewServer(api.ServerConfig{
 		Version:            version,
 		WebDistDir:         *webDist,
@@ -125,6 +133,7 @@ func main() {
 		OracleRunner: func(ctx context.Context, taskDir string) (any, error) {
 			return dockerRunner.BenchDock().RunOracle(ctx, taskDir)
 		},
+		OnReloadRequest: triggerReload,
 	})
 
 	managedTraj := maybeStartPrismTraj(*addr, *prismTrajURL, *prismTrajBin, *workspace)
@@ -143,14 +152,41 @@ func main() {
 		}
 	}()
 
+	// Adopt any running jobs cleanly detached by a previous prismd reload (containers stayed alive!).
+	if adoptedJobs, adoptedTrials, adoptErr := scheduler.AdoptDetachedJobs(context.Background()); adoptErr != nil {
+		log.Printf("warning: failed to adopt detached jobs: %v", adoptErr)
+	} else if adoptedJobs > 0 {
+		log.Printf("prismd adopted %d running job(s) and %d live trial(s) from zero-downtime reload", adoptedJobs, adoptedTrials)
+	}
+
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	sig := <-sigCh
-	log.Printf("received %s, shutting down prismd...", sig)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGUSR2)
+	isReload := false
+	select {
+	case sig := <-sigCh:
+		if sig == syscall.SIGUSR2 {
+			isReload = true
+			log.Printf("received SIGUSR2, detaching active trials for zero-downtime reload...")
+		} else {
+			log.Printf("received %s, shutting down prismd...", sig)
+		}
+	case <-reloadCh:
+		isReload = true
+		log.Printf("received reload-exit request, detaching active trials for zero-downtime reload...")
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(ctx)
+
+	if isReload {
+		detachedJobs := scheduler.DetachForReload()
+		srv.Close()
+		// Keep prismtraj running across zero-downtime reload so browser tabs stay connected.
+		log.Printf("prismd detached %d active job(s) cleanly for zero-downtime reload (containers left running)", detachedJobs)
+		return
+	}
+
 	srv.Close()
 	scheduler.Wait()
 	managedTraj.Stop()

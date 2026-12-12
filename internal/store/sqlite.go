@@ -970,6 +970,28 @@ func isDurableColdPausedJob(job *domain.Job, trials []domain.Trial) bool {
 	return hasResumable
 }
 
+// isDetachedForReloadJob reports whether a running job was cleanly detached by prismd
+// during a zero-downtime hot-reload (SIGUSR2 / reload-exit) so the new process can adopt
+// its live Docker containers rather than reaping them as zombies.
+func isDetachedForReloadJob(job *domain.Job, trials []domain.Trial) bool {
+	if job == nil || job.Status != domain.StatusRunning {
+		return false
+	}
+	hasDetached := false
+	for i := range trials {
+		tr := trials[i]
+		if tr.Status == domain.StatusRunning {
+			if tr.Runtime == nil || !tr.Runtime.DetachedForReload {
+				return false
+			}
+			hasDetached = true
+		} else if tr.Status == domain.StatusGrading {
+			return false
+		}
+	}
+	return hasDetached
+}
+
 // RecoverInterruptedRuns marks any jobs/trials left in running/grading/pending state from a
 // previous prismd crash or ungraceful restart as failed so they don't remain stuck forever,
 // allowing the user to resume them cleanly via POST /api/v1/jobs/{id}/retry-failed.
@@ -1025,7 +1047,7 @@ func (s *Store) RecoverInterruptedRuns(ctx context.Context) (*RecoverySummary, e
 		if err != nil {
 			return summary, err
 		}
-		if isDurableColdPausedJob(jobRec, trials) {
+		if isDurableColdPausedJob(jobRec, trials) || isDetachedForReloadJob(jobRec, trials) {
 			continue
 		}
 		for i := range trials {

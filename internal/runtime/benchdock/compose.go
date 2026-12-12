@@ -85,6 +85,7 @@ type ComposePlan struct {
 	TargetHosts    []string       // Service names and hostnames of non-main services (for NO_PROXY)
 	MainEnv        []string       // Non-reserved env vars extracted from Harbor `services.main`
 	MainMounts     []docker.Mount // Named/relative volumes extracted from Harbor `services.main`
+	MainAliases    []string       // DNS aliases for the Harness container on AgentNetworks (e.g. "main", custom hostname)
 }
 
 // ComposeStack holds live resources for a running per-trial Compose environment.
@@ -98,6 +99,7 @@ type ComposeStack struct {
 	TargetHosts    []string
 	MainEnv        []string
 	MainMounts     []docker.Mount
+	MainAliases    []string
 }
 
 // findComposeFile locates a task's multi-container compose file if present.
@@ -248,6 +250,7 @@ func PrepareComposePlan(handle *TaskHandle, opts ComposeOptions) (*ComposePlan, 
 			return nil, fmt.Errorf("compose service 'main' volumes: %w", err)
 		}
 		plan.MainMounts = mainMounts
+		plan.MainAliases = extractMainAliases(mainMap)
 		mainNetKeys = extractServiceNetworkKeys(mainMap["networks"])
 		for _, nk := range mainNetKeys {
 			networkKeysSet[nk] = true
@@ -810,6 +813,45 @@ func extractSafeMainEnv(rawEnv any) []string {
 	return out
 }
 
+// extractMainAliases collects deterministic DNS aliases for the Harness container
+// when it replaces Harbor's `services.main` on shared compose networks: always includes
+// "main" plus any declared `hostname` and per-network `aliases`.
+func extractMainAliases(mainMap map[string]any) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	add("main")
+	if hn, ok := mainMap["hostname"].(string); ok {
+		add(hn)
+	}
+	if netMap, ok := asStringAnyMap(mainMap["networks"]); ok {
+		for _, cfg := range netMap {
+			cfgMap, ok := asStringAnyMap(cfg)
+			if !ok {
+				continue
+			}
+			switch av := cfgMap["aliases"].(type) {
+			case []any:
+				for _, item := range av {
+					add(fmt.Sprint(item))
+				}
+			case []string:
+				for _, s := range av {
+					add(s)
+				}
+			}
+		}
+	}
+	return out
+}
+
 func extractServiceNetworkKeys(rawNets any) []string {
 	if rawNets == nil {
 		return nil
@@ -934,6 +976,7 @@ func (m *Manager) StartCompose(ctx context.Context, handle *TaskHandle, opts Com
 		TargetHosts:    plan.TargetHosts,
 		MainEnv:        plan.MainEnv,
 		MainMounts:     plan.MainMounts,
+		MainAliases:    plan.MainAliases,
 	}
 
 	// Main-only compose file (no sidecars) -> nothing to run via docker compose!

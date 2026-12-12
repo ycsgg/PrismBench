@@ -34,6 +34,9 @@ docker buildx build -t prismbench/tool-pkg-pwn:local --load "$SCRIPT_DIR/layers/
 echo "  -> prismbench/tool-pkg-misc:local (Pillow/PIL)"
 docker buildx build -t prismbench/tool-pkg-misc:local --load "$SCRIPT_DIR/layers/pkg-misc-py"
 
+echo "  -> prismbench/tool-pkg-blockchain:local (web3, eth-abi, eth-account, eth-utils, rlp, py-solc-x, pycryptodome, crytic-compile)"
+docker buildx build -t prismbench/tool-pkg-blockchain:local --load "$SCRIPT_DIR/layers/pkg-blockchain-py"
+
 echo "==> Building Shared JDK 21 Runtime & Package Layers..."
 echo "  -> prismbench/tool-rt-jdk21:local (Eclipse Temurin 21 glibc/jammy runtime)"
 docker buildx build -t prismbench/tool-rt-jdk21:local --load "$SCRIPT_DIR/layers/rt-jdk21"
@@ -59,5 +62,8 @@ docker buildx build -t prismbench/tool-pod-misc:local --load "$SCRIPT_DIR/pods/p
 
 echo "  -> prismbench/tool-pod-qemu:local (QEMU user+system multi-arch, amd64/i386/arm/riscv64/mips sysroots, gdb-multiarch, qemu-img, cpio)"
 docker buildx build -t prismbench/tool-pod-qemu:local --load "$SCRIPT_DIR/pods/pod-qemu"
+
+echo "  -> prismbench/tool-pod-blockchain:local (Foundry forge/cast/anvil/chisel, solc/solc-select, slither, vyper, circom 2.2.3, snarkjs, zk-node + circomlibjs/ethers, lazy)"
+docker buildx build -t prismbench/tool-pod-blockchain:local --load "$SCRIPT_DIR/pods/pod-blockchain"
 
 echo "==> All PrismBench ToolDock diamond layers & pod bases built successfully!"

@@ -66,8 +66,9 @@ type RunOptions struct {
 	Name           string
 	Image          string
 	Network        string
-	NetworkAliases []string
-	ExtraNetworks  []string // Additional networks attached BEFORE container start (via docker create + connect + start)
+	NetworkAliases      []string
+	ExtraNetworks       []string // Additional networks attached BEFORE container start (via docker create + connect + start)
+	ExtraNetworkAliases []string // DNS aliases applied when connecting to ExtraNetworks (e.g. "main" for compose sidecars)
 	Entrypoint     []string
 	Cmd            []string
 	Env            []string
@@ -430,7 +431,7 @@ func (c *Client) RunDetached(ctx context.Context, opts RunOptions) (string, erro
 		targetRef = cid
 	}
 	for _, netName := range extraNets {
-		if connErr := c.ConnectNetwork(ctx, netName, targetRef); connErr != nil {
+		if connErr := c.ConnectNetwork(ctx, netName, targetRef, opts.ExtraNetworkAliases...); connErr != nil {
 			_ = c.RemoveContainer(context.Background(), targetRef, true)
 			return "", connErr
 		}
@@ -640,6 +641,47 @@ func (c *Client) Port(ctx context.Context, container, containerPort string) (str
 		}
 	}
 	return "", fmt.Errorf("no published host port found for %s %s", container, containerPort)
+}
+
+// InspectContainerState queries a container's Docker lifecycle state ("running", "paused", "exited", etc.)
+// and exit code. When the container does not exist, exists is false and err is nil.
+func (c *Client) InspectContainerState(ctx context.Context, name string) (status string, exitCode int, exists bool, err error) {
+	stdout, stderr, _, runErr := c.exec.Run(ctx, "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", name)
+	if runErr != nil {
+		lower := strings.ToLower(stderr)
+		if strings.Contains(lower, "no such object") || strings.Contains(lower, "no such container") || strings.Contains(lower, "not found") {
+			return "", 0, false, nil
+		}
+		return "", 0, false, fmt.Errorf("docker inspect %q: %w (%s)", name, runErr, strings.TrimSpace(stderr))
+	}
+	parts := strings.Fields(strings.TrimSpace(stdout))
+	if len(parts) == 0 {
+		return "", 0, false, nil
+	}
+	status = strings.ToLower(parts[0])
+	if len(parts) >= 2 {
+		if code, perr := strconv.Atoi(parts[1]); perr == nil {
+			exitCode = code
+		}
+	}
+	return status, exitCode, true, nil
+}
+
+// ListManagedContainers lists container names/IDs labeled `prismbench.managed=true` plus extraLabels.
+func (c *Client) ListManagedContainers(ctx context.Context, extraLabels map[string]string) ([]string, error) {
+	filters := map[string]string{ManagedLabelKey: "true"}
+	for k, v := range extraLabels {
+		filters[k] = v
+	}
+	psArgs := []string{"ps", "-aq"}
+	for _, k := range sortedKeys(filters) {
+		psArgs = append(psArgs, "--filter", fmt.Sprintf("label=%s=%s", k, filters[k]))
+	}
+	stdout, stderr, _, err := c.exec.Run(ctx, psArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("list managed containers: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	return nonEmptyLines(stdout), nil
 }
 
 // ReapManaged finds and removes all Docker containers and networks labeled `prismbench.managed=true`

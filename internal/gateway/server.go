@@ -1000,14 +1000,27 @@ func (s *Server) acquireCoordinatorLease(ctx context.Context, coordURL, modelKey
 		"trial_id":  trialID,
 		"ttl_sec":   600,
 	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, coordURL+"/api/v1/runtime/model-leases/acquire", bytes.NewReader(body))
-	if err != nil {
-		return 0, nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := s.coordClient.Do(req)
-	if err != nil {
-		return 0, nil, err
+	var resp *http.Response
+	var lastErr error
+	backoffs := []time.Duration{200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond, 1200 * time.Millisecond}
+	for attempt := 0; attempt <= len(backoffs); attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, coordURL+"/api/v1/runtime/model-leases/acquire", bytes.NewReader(body))
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, lastErr = s.coordClient.Do(req)
+		if lastErr == nil {
+			break
+		}
+		if ctx.Err() != nil || attempt == len(backoffs) {
+			return 0, nil, lastErr
+		}
+		select {
+		case <-ctx.Done():
+			return 0, nil, ctx.Err()
+		case <-time.After(backoffs[attempt]):
+		}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

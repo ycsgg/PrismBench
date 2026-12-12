@@ -148,6 +148,9 @@ func (r *DockerTrialRunner) RunTrial(
 	if sess.adapter.IsDirectLLM() {
 		return sess.runDirectLLM(ctx)
 	}
+	if sess.isAdopt {
+		return sess.runAdopted(ctx)
+	}
 	if err := sess.prepareWorkspaceAndConfigs(ctx); err != nil {
 		return nil, err
 	}

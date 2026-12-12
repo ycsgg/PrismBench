@@ -28,9 +28,11 @@ type trialSession struct {
 	trial        *domain.Trial
 	ctrl         *execution.TrialControl
 	emit         func(domain.TraceEvent)
-	startTime    time.Time
-	isColdResume bool
-	resumeCount  int
+	startTime         time.Time
+	isColdResume      bool
+	isAdopt           bool
+	resumeCount       int
+	detachedForReload bool
 
 	// Resolved declarative assets
 	slotModels    map[string]*domain.Asset
@@ -100,6 +102,7 @@ func (r *DockerTrialRunner) newTrialSession(
 	emit func(domain.TraceEvent),
 ) *trialSession {
 	isColdResume := ctrl != nil && ctrl.IsColdResume()
+	isAdopt := ctrl != nil && ctrl.IsAdopt()
 	resumeCount := 0
 	if ctrl != nil {
 		resumeCount = ctrl.ResumeCount()
@@ -123,6 +126,7 @@ func (r *DockerTrialRunner) newTrialSession(
 		emit:         emit,
 		startTime:    time.Now(),
 		isColdResume: isColdResume,
+		isAdopt:      isAdopt,
 		resumeCount:  resumeCount,
 		slug:         slug,
 		netName:      fmt.Sprintf("prism-%s-net", slug),
@@ -143,6 +147,9 @@ func (r *DockerTrialRunner) newTrialSession(
 func (s *trialSession) cleanup() {
 	if s.stopTailer != nil {
 		s.stopTailer()
+	}
+	if s.detachedForReload {
+		return
 	}
 	cleanCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
@@ -755,9 +762,11 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 	}
 
 	var harnessExtraNets []string
+	var harnessExtraAliases []string
 	harnessEnv := append([]string(nil), inv.Env...)
 	if s.composeStack != nil {
 		harnessExtraNets = s.composeStack.AgentNetworks
+		harnessExtraAliases = s.composeStack.MainAliases
 		s.harnessMounts = append(s.harnessMounts, s.composeStack.MainMounts...)
 		harnessEnv = append(append([]string(nil), s.composeStack.MainEnv...), harnessEnv...)
 	}
@@ -768,10 +777,11 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 	}
 
 	if _, err := s.runner.docker.RunDetached(ctx, docker.RunOptions{
-		Name:          s.harnessName,
-		Image:         runImage,
-		Network:       s.netName, // ONLY the internal:true network!
-		ExtraNetworks: harnessExtraNets,
+		Name:                s.harnessName,
+		Image:               runImage,
+		Network:             s.netName, // ONLY the internal:true network!
+		ExtraNetworks:       harnessExtraNets,
+		ExtraNetworkAliases: harnessExtraAliases,
 		WorkDir:       inv.WorkDir,
 		Entrypoint:    runEntrypoint,
 		Cmd:           runCmd,

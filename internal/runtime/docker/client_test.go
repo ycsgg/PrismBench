@@ -413,3 +413,32 @@ func TestCreateInternalNetworkOverlapRetryAndRecycle(t *testing.T) {
 		t.Fatalf("expected 0 subnets in use after RemoveNetwork, got %d", cli.SubnetPool().InUseCount())
 	}
 }
+
+func TestRunDetachedPassesExtraNetworkAliases(t *testing.T) {
+	fx := &fakeExecutor{
+		fn: func(args []string) (string, string, int, error) {
+			if args[0] == "create" {
+				return "cid_alias_1\n", "", 0, nil
+			}
+			return "", "", 0, nil
+		},
+	}
+	cli := NewClientWithExecutor(fx)
+	cid, err := cli.RunDetached(context.Background(), RunOptions{
+		Name:                "prism-tr_01-harness",
+		Image:               "harness:local",
+		Network:             "prism-tr_01-net",
+		ExtraNetworks:       []string{"prism-tr_01-bench-target_net"},
+		ExtraNetworkAliases: []string{"main", "attacker"},
+	})
+	if err != nil || cid != "cid_alias_1" {
+		t.Fatalf("RunDetached: cid=%q err=%v", cid, err)
+	}
+	if len(fx.calls) != 3 {
+		t.Fatalf("expected 3 docker calls (create, connect, start), got %d", len(fx.calls))
+	}
+	wantConnect := []string{"network", "connect", "--alias", "main", "--alias", "attacker", "prism-tr_01-bench-target_net", "prism-tr_01-harness"}
+	if !reflect.DeepEqual(fx.calls[1].args, wantConnect) {
+		t.Fatalf("connect args = %v, want %v", fx.calls[1].args, wantConnect)
+	}
+}

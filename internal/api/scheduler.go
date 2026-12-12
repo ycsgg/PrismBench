@@ -40,6 +40,7 @@ type Scheduler struct {
 type scheduledTrial struct {
 	trial         domain.Trial
 	hotFrozenCtrl *execution.TrialControl // non-nil when trial is hot-frozen in-place and awaiting unpause
+	adopt         bool                    // true when adopting an already-running container across prismd reload
 }
 
 type runningTrialEntry struct {
@@ -53,8 +54,9 @@ type jobRuntimeState struct {
 	cond              *sync.Cond
 	jobID             string
 	jobCtx            context.Context
-	jobPaused         bool
-	reportedAllPaused bool
+	jobPaused          bool
+	detachingForReload bool
+	reportedAllPaused  bool
 	dispatchLoopTicks atomic.Int64
 	userPausedTrials  map[string]bool
 	cancelledTrials   map[string]bool
@@ -190,6 +192,160 @@ func (s *Scheduler) Enqueue(job *domain.Job, trials []domain.Trial) {
 		}()
 		s.executeJob(ctx, cancel, &jobCopy, jState, runner)
 	}()
+}
+
+// DetachForReload cleanly detaches all active jobs and running Docker trials so prismd
+// can exit and be replaced by a new binary without stopping or killing any running containers.
+// Returns the number of jobs detached.
+func (s *Scheduler) DetachForReload() int {
+	s.mu.Lock()
+	states := make([]*jobRuntimeState, 0, len(s.jobStates))
+	for _, st := range s.jobStates {
+		states = append(states, st)
+	}
+	s.mu.Unlock()
+
+	for _, jState := range states {
+		jState.mu.Lock()
+		jState.detachingForReload = true
+		for _, entry := range jState.running {
+			if entry != nil && entry.ctrl != nil {
+				entry.ctrl.RequestDetach()
+			}
+		}
+		jState.cond.Broadcast()
+		jState.mu.Unlock()
+	}
+	s.Wait()
+	return len(states)
+}
+
+// AdoptDetachedJobs scans SQLite on startup for running jobs that were detached during a
+// zero-downtime prismd reload, reattaching workers to their live containers and re-queueing
+// any remaining pending/paused trials.
+func (s *Scheduler) AdoptDetachedJobs(ctx context.Context) (adoptedJobs int, adoptedTrials int, err error) {
+	jobs, err := s.store.ListJobs(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	for i := range jobs {
+		j := jobs[i]
+		if j.Status != domain.StatusRunning {
+			continue
+		}
+		trials, lErr := s.store.ListTrialsByJob(ctx, j.ID)
+		if lErr != nil {
+			continue
+		}
+		var adopting, pending, paused []domain.Trial
+		allRunningDetached := true
+		for _, tr := range trials {
+			switch tr.Status {
+			case domain.StatusRunning:
+				if tr.Runtime == nil || !tr.Runtime.DetachedForReload {
+					allRunningDetached = false
+				} else {
+					adopting = append(adopting, tr)
+				}
+			case domain.StatusPending:
+				pending = append(pending, tr)
+			case domain.StatusPaused:
+				paused = append(paused, tr)
+			}
+		}
+		if !allRunningDetached || len(adopting) == 0 {
+			continue
+		}
+
+		// Build queue: adopting live trials FIRST, then time-slice paused trials, then pending trials.
+		// Individually user-paused trials stay in pausedQueue.
+		var runnable []domain.Trial
+		runnable = append(runnable, adopting...)
+		var userPaused []domain.Trial
+		for _, tr := range paused {
+			if tr.Runtime != nil && tr.Runtime.PausedReason == execution.PauseReasonUserTrial {
+				userPaused = append(userPaused, tr)
+			} else {
+				runnable = append(runnable, tr)
+			}
+		}
+		runnable = append(runnable, pending...)
+
+		allScheduled := make([]domain.Trial, 0, len(runnable)+len(userPaused))
+		allScheduled = append(allScheduled, runnable...)
+		allScheduled = append(allScheduled, userPaused...)
+
+		jobCopy := j
+		jobCtx, jobCancel := context.WithCancel(context.Background())
+		doneCh := make(chan struct{})
+		maxPausedMB := 0
+		if jobCopy.Manifest != nil {
+			maxPausedMB = jobCopy.Manifest.Preemption.MaxPausedMemoryMB
+		}
+		jState := newJobRuntimeState(jobCopy.ID, jobCtx, nil, maxPausedMB)
+		jState.remaining = len(allScheduled)
+		for _, tr := range adopting {
+			jState.pendingQueue = append(jState.pendingQueue, &scheduledTrial{trial: tr, adopt: true})
+		}
+		for _, tr := range runnable[len(adopting):] {
+			jState.pendingQueue = append(jState.pendingQueue, &scheduledTrial{trial: tr})
+		}
+		for _, tr := range userPaused {
+			jState.userPausedTrials[tr.ID] = true
+			jState.pausedQueue = append(jState.pausedQueue, &scheduledTrial{trial: tr})
+		}
+
+		s.mu.Lock()
+		s.cancels[jobCopy.ID] = jobCancel
+		s.jobStates[jobCopy.ID] = jState
+		s.jobDone[jobCopy.ID] = doneCh
+		for _, tr := range allScheduled {
+			tCtx, tCancel := context.WithCancel(jobCtx)
+			jState.trialCtxs[tr.ID] = tCtx
+			jState.trialCancels[tr.ID] = tCancel
+			s.trialCancels[tr.ID] = tCancel
+			s.trialToJob[tr.ID] = jobCopy.ID
+		}
+		runner := s.runners[jobCopy.Mode]
+		if runner == nil {
+			runner = s.runners[s.defaultOp]
+		}
+		s.mu.Unlock()
+
+		s.wg.Add(1)
+		go func(jc domain.Job, st *jobRuntimeState, r execution.TrialRunner, jCtx context.Context, jCancel context.CancelFunc, done chan struct{}) {
+			defer s.wg.Done()
+			defer func() {
+				st.mu.Lock()
+				cancelsCopy := make(map[string]context.CancelFunc, len(st.trialCancels))
+				for tid, tc := range st.trialCancels {
+					cancelsCopy[tid] = tc
+				}
+				st.mu.Unlock()
+				for tid, tc := range cancelsCopy {
+					tc()
+					s.mu.Lock()
+					delete(s.trialCancels, tid)
+					delete(s.trialToJob, tid)
+					s.mu.Unlock()
+				}
+				jCancel()
+				s.mu.Lock()
+				delete(s.cancels, jc.ID)
+				delete(s.jobStates, jc.ID)
+				if s.jobDone[jc.ID] == done {
+					delete(s.jobDone, jc.ID)
+				}
+				s.mu.Unlock()
+				close(done)
+			}()
+			s.executeJob(jCtx, jCancel, &jc, st, r)
+		}(jobCopy, jState, runner, jobCtx, jobCancel, doneCh)
+
+		adoptedJobs++
+		adoptedTrials += len(adopting)
+	}
+	return adoptedJobs, adoptedTrials, nil
 }
 
 // IsJobActive reports whether jobID currently has an in-flight execution goroutine.
@@ -912,7 +1068,11 @@ func (s *Scheduler) executeJob(
 		jState.dispatchLoopTicks.Add(1)
 		jState.mu.Lock()
 
-		// Exit when all trials finished, or job cancelled and no dispatch left.
+		// Exit when all trials finished, job cancelled, or detaching for zero-downtime reload.
+		if jState.detachingForReload {
+			jState.mu.Unlock()
+			break
+		}
 		if jState.remaining <= 0 || ctx.Err() != nil {
 			// Cancel any still-queued (non-in-flight) trials when job context was cancelled.
 			var cancelledQueued []domain.Trial
@@ -1008,7 +1168,7 @@ func (s *Scheduler) executeJob(
 
 		// Dispatch as many runnable trials as available concurrency slots allow.
 		dispatchedAny := false
-		for !jState.jobPaused && jState.activeSlots < concurrency && len(jState.pendingQueue) > 0 && ctx.Err() == nil {
+		for !jState.jobPaused && !jState.detachingForReload && jState.activeSlots < concurrency && len(jState.pendingQueue) > 0 && ctx.Err() == nil {
 			item := jState.pendingQueue[0]
 			jState.pendingQueue = jState.pendingQueue[1:]
 			if item == nil {
@@ -1117,6 +1277,9 @@ func (s *Scheduler) executeJob(
 				}
 				jState.mu.Unlock()
 			})
+			if item.adopt {
+				ctrl.SetAdopt(true)
+			}
 
 			jState.activeSlots++
 			jState.inFlight++
@@ -1190,13 +1353,21 @@ func (s *Scheduler) executeJob(
 			}
 		}
 
-		if jState.remaining > 0 && ctx.Err() == nil {
+		if jState.remaining > 0 && ctx.Err() == nil && !jState.detachingForReload {
 			jState.cond.Wait()
 		}
 		jState.mu.Unlock()
 	}
 
 	trialWG.Wait()
+
+	jState.mu.Lock()
+	detachedForReload := jState.detachingForReload
+	jState.mu.Unlock()
+	if detachedForReload {
+		// Zero-downtime reload: leave job.Status = running and all detached trials untouched in DB.
+		return
+	}
 
 	refreshed, err := s.store.RecalculateJobSummary(bg, job.ID)
 	if err != nil || refreshed == nil {

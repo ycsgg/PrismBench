@@ -29,6 +29,7 @@ func (s *Scheduler) runSingleTrial(
 	bg := context.Background()
 	var billableSliceStart time.Time
 
+	isAdopt := ctrl != nil && ctrl.IsAdopt()
 	liveMu.Lock()
 	priorDurationMS := trial.DurationMS
 	priorSnap := cloneTrialSnapshot(trial)
@@ -36,9 +37,20 @@ func (s *Scheduler) runSingleTrial(
 	trial.FinishedAt = nil
 	trial.Error = ""
 	clearTrialPauseActiveMeta(trial)
-	// Leave StartedAt / SliceStartedAt unset until the first LLM request starts billing so
-	// benchmark image builds, compose startup, and ToolDock setup never eat into wall clock.
-	trial.EnsureRuntime().SliceStartedAt = ""
+	rt := trial.EnsureRuntime()
+	rt.DetachedForReload = false
+	rt.DetachedAt = ""
+	if isAdopt && trial.StartedAt != nil {
+		// Adopting an already-billing trial: continue wall clock immediately.
+		billableSliceStart = time.Now()
+		if rt.SliceStartedAt == "" {
+			rt.SliceStartedAt = billableSliceStart.UTC().Format(time.RFC3339Nano)
+		}
+	} else {
+		// Leave StartedAt / SliceStartedAt unset until the first LLM request starts billing so
+		// benchmark image builds, compose startup, and ToolDock setup never eat into wall clock.
+		rt.SliceStartedAt = ""
+	}
 	trial.ArtifactDir = s.artifacts.TrialDir(job.ID, trial.ID)
 	startSnap := cloneTrialSnapshot(trial)
 	liveMu.Unlock()
@@ -47,10 +59,10 @@ func (s *Scheduler) runSingleTrial(
 	s.bus.Publish(job.ID, "trial.updated", startSnap)
 
 	// Unified streaming telemetry Accumulator guarantees live MonitorView metrics never drift
-	// from final AnalyzeTrial metrics. On cold-resume, seed with prior persisted trace events.
+	// from final AnalyzeTrial metrics. On cold-resume or adopt, seed with prior persisted trace events.
 	acc := telemetry.NewAccumulator()
 	usePriorBaseOffset := false
-	if ctrl != nil && ctrl.IsColdResume() {
+	if ctrl != nil && (ctrl.IsColdResume() || ctrl.IsAdopt()) {
 		var priorTraces []domain.TraceEvent
 		if s.artifacts != nil {
 			priorTraces, _ = s.artifacts.ReadMergedTraces(job.ID, trial.ID)
@@ -168,6 +180,67 @@ func (s *Scheduler) runSingleTrial(
 			trial.Runtime.ModeBCheckpointImage = ""
 		}
 		liveMu.Unlock()
+	}
+
+	// Handle Zero-Downtime Reload Detach: keep containers running untouched and keep
+	// trial.Status = StatusRunning with DetachedForReload = true so the new prismd adopts it.
+	if errors.Is(err, execution.ErrTrialDetachedForReload) {
+		liveMu.Lock()
+		trial.Status = domain.StatusRunning
+		trial.FinishedAt = nil
+		trial.Error = ""
+		if res != nil && res.DurationMS > 0 {
+			trial.DurationMS = priorDurationMS + res.DurationMS
+		} else if !billableSliceStart.IsZero() {
+			activeSliceMS := time.Since(billableSliceStart).Milliseconds() - totalHotFrozenDur.Milliseconds()
+			if activeSliceMS < 0 {
+				activeSliceMS = 0
+			}
+			trial.DurationMS = priorDurationMS + activeSliceMS
+		} else {
+			trial.DurationMS = priorDurationMS
+		}
+		if res != nil {
+			if res.Turns > trial.Turns {
+				trial.Turns = res.Turns
+			}
+			if res.InputTokens > trial.InputTokens {
+				trial.InputTokens = res.InputTokens
+			}
+			if res.OutputTokens > trial.OutputTokens {
+				trial.OutputTokens = res.OutputTokens
+			}
+			if res.CachedTokens > trial.CachedTokens {
+				trial.CachedTokens = res.CachedTokens
+			}
+			if res.CostNative > trial.CostNative {
+				trial.CostNative = res.CostNative
+			}
+			if res.Currency != "" {
+				trial.Currency = res.Currency
+			}
+			if res.CostUSD > trial.CostUSD {
+				trial.CostUSD = res.CostUSD
+			}
+			if res.ToolCalls > trial.ToolCalls {
+				trial.ToolCalls = res.ToolCalls
+			}
+			if res.NetRequests > trial.NetRequests {
+				trial.NetRequests = res.NetRequests
+			}
+			if len(res.ActiveSlices) > 0 {
+				rt := trial.EnsureRuntime()
+				rt.ActiveSlices = append(rt.ActiveSlices, res.ActiveSlices...)
+			}
+		}
+		rt := trial.EnsureRuntime()
+		rt.DetachedForReload = true
+		rt.DetachedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		snap := cloneTrialSnapshot(trial)
+		liveMu.Unlock()
+
+		_ = s.store.UpdateTrial(bg, &snap)
+		return false
 	}
 
 	// Handle clean Pre-Launch Preemption (paused during image/compose startup before Harness ran:

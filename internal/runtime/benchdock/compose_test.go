@@ -202,3 +202,35 @@ func TestPrepareComposePlanSecurityRejections(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractMainAliasesFromCompose(t *testing.T) {
+	taskDir := t.TempDir()
+	composePath := filepath.Join(taskDir, "environment", "docker-compose.yaml")
+	writeTempFile(t, composePath, `services:
+  main:
+    hostname: main
+    networks:
+      target_net:
+        aliases:
+          - solver-box
+  target:
+    image: alpine:3.20
+    hostname: target
+    networks:
+      - target_net
+networks:
+  target_net:
+    internal: true
+`)
+	plan, err := PrepareComposePlan(&TaskHandle{
+		Task:        &domain.HarborTask{ID: "web-bot-test"},
+		TaskDir:     taskDir,
+		ComposeFile: composePath,
+	}, ComposeOptions{ProjectName: "prism-tr_01-bench"})
+	if err != nil {
+		t.Fatalf("PrepareComposePlan: %v", err)
+	}
+	if len(plan.MainAliases) != 2 || plan.MainAliases[0] != "main" || plan.MainAliases[1] != "solver-box" {
+		t.Fatalf("MainAliases = %v, want [main solver-box]", plan.MainAliases)
+	}
+}

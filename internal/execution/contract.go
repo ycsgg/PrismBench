@@ -25,6 +25,7 @@ type TrialRunResult struct {
 	ModeBCheckpointImage string
 	TerminationReason    string
 	ActiveSlices         []domain.TimeInterval
+	DetachedForReload    bool
 }
 
 // TrialRunner is the pluggable execution seam between the Control Plane (internal/api)

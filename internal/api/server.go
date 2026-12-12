@@ -40,6 +40,7 @@ type ServerConfig struct {
 	PrismTrajPublicURL  string
 	PrismTrajHTTPClient *http.Client
 	OracleRunner        OracleRunnerFunc
+	OnReloadRequest     func()
 }
 
 // Server exposes the PrismBench v1 REST + SSE API and optional static WebUI assets.
@@ -61,6 +62,7 @@ type Server struct {
 	assistant          *assistantManager
 	analyticsSandbox   *AnalyticsSandbox
 	oracleRunner       OracleRunnerFunc
+	onReloadRequest    func()
 	mux                *http.ServeMux
 }
 
@@ -92,6 +94,7 @@ func NewServer(cfg ServerConfig) *Server {
 		assistant:          newAssistantManager(),
 		analyticsSandbox:   newAnalyticsSandbox(cfg.Store, cfg.DataDir),
 		oracleRunner:       cfg.OracleRunner,
+		onReloadRequest:    cfg.OnReloadRequest,
 		mux:                http.NewServeMux(),
 	}
 	if s.bus != nil && s.liveSync != nil {
@@ -122,8 +125,9 @@ func (s *Server) Close() {
 }
 
 func (s *Server) registerRoutes() {
-	// Health
+	// Health & zero-downtime hot-reload control
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("POST /api/v1/system/reload-exit", s.handleReloadExit)
 
 	// Assets (7 docks + MCP + archive upload + harness presets)
 	s.mux.HandleFunc("GET /api/v1/assets", s.handleListAssets)
@@ -231,6 +235,18 @@ func withCORS(next http.Handler) http.Handler {
 }
 
 // --- Handlers ---
+
+func (s *Server) handleReloadExit(w http.ResponseWriter, r *http.Request) {
+	if s.onReloadRequest == nil {
+		writeError(w, http.StatusNotImplemented, "zero-downtime reload-exit is not configured on this server")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":  "detaching",
+		"message": "prismd is detaching active trials without stopping containers and exiting for hot-reload",
+	})
+	go s.onReloadRequest()
+}
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	assetCount, _ := s.store.CountAssets(r.Context())

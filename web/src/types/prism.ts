@@ -436,6 +436,10 @@ export interface Job {
   status: string;
   mode: string;
   manifest_digest: string;
+  manifest?: {
+    concurrency?: number;
+    [key: string]: unknown;
+  };
   experiment_yaml?: string;
   total_trials: number;
   completed_trials: number;

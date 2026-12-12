@@ -328,6 +328,14 @@ export async function resumeJob(jobId: string): Promise<Job> {
   });
 }
 
+export async function updateJobConcurrency(jobId: string, concurrency: number): Promise<Job> {
+  return apiJson<Job>(`/api/v1/jobs/${encodeURIComponent(jobId)}/concurrency`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ concurrency }),
+  });
+}
+
 export interface ImportJobArchiveOptions {
   onConflict?: ImportJobConflictMode;
   name?: string;

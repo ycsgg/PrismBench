@@ -311,7 +311,8 @@ func (c *Client) ComposeProjectDown(ctx context.Context, projectName, composeFil
 }
 
 // CreateInternalNetwork creates a Docker bridge network with `--internal` (kernel-level zero external route)
-// and a dedicated /28 subnet from SubnetPool, automatically retrying up to 8 times on subnet overlap.
+// and a dedicated /28 subnet from SubnetPool, automatically retrying up to 8 times on subnet overlap
+// and auto-cleaning a stale PrismBench-managed network of the same name if left behind by a crashed/retried trial.
 func (c *Client) CreateInternalNetwork(ctx context.Context, name string, labels map[string]string) error {
 	const maxAttempts = 8
 	pool := c.SubnetPool()
@@ -322,6 +323,7 @@ func (c *Client) CreateInternalNetwork(ctx context.Context, name string, labels 
 		}
 	}()
 
+	cleanedStale := false
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		cidr, release, allocErr := pool.Allocate()
@@ -352,10 +354,61 @@ func (c *Client) CreateInternalNetwork(ctx context.Context, name string, labels 
 			collidedReleases = append(collidedReleases, release)
 			continue
 		}
+		if !cleanedStale && labels[ManagedLabelKey] == "true" && (isNetworkAlreadyExistsError(stderr) || isNetworkAlreadyExistsError(err.Error())) {
+			cleanedStale = true
+			release()
+			if cleanErr := c.cleanupStaleManagedNetwork(ctx, name); cleanErr == nil {
+				continue
+			}
+			return lastErr
+		}
 		release()
 		return lastErr
 	}
 	return lastErr
+}
+
+func isNetworkAlreadyExistsError(msg string) bool {
+	return strings.Contains(strings.ToLower(msg), "already exists")
+}
+
+// cleanupStaleManagedNetwork inspects an existing Docker network by name and removes it ONLY
+// if it carries `prismbench.managed=true`, first detaching/removing any orphaned `prism-*`
+// endpoints (e.g. leftover compose sidecars or ToolDock pods from an interrupted trial).
+func (c *Client) cleanupStaleManagedNetwork(ctx context.Context, name string) error {
+	stdout, stderr, _, err := c.exec.Run(ctx, "network", "inspect", name, "--format", "{{json .}}")
+	if err != nil {
+		lower := strings.ToLower(stderr)
+		if strings.Contains(lower, "not found") || strings.Contains(lower, "no such network") {
+			return nil
+		}
+		return fmt.Errorf("inspect stale network %q: %w (%s)", name, err, strings.TrimSpace(stderr))
+	}
+	var info struct {
+		Labels     map[string]string `json:"Labels"`
+		Containers map[string]struct {
+			Name string `json:"Name"`
+		} `json:"Containers"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &info); err != nil {
+		return fmt.Errorf("parse stale network inspect %q: %w", name, err)
+	}
+	if info.Labels[ManagedLabelKey] != "true" {
+		return fmt.Errorf("network %q is not managed by prismbench", name)
+	}
+	cids := make([]string, 0, len(info.Containers))
+	for cid := range info.Containers {
+		cids = append(cids, cid)
+	}
+	sort.Strings(cids)
+	for _, cid := range cids {
+		ep := info.Containers[cid]
+		_, _, _, _ = c.exec.Run(ctx, "network", "disconnect", "-f", name, cid)
+		if strings.HasPrefix(ep.Name, "prism-") {
+			_, _, _, _ = c.exec.Run(ctx, "rm", "-f", cid)
+		}
+	}
+	return c.RemoveNetwork(ctx, name)
 }
 
 // RemoveNetwork deletes a Docker network and recycles its allocated /28 subnet. Ignores not-found errors cleanly.

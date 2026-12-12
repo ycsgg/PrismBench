@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -15,8 +16,9 @@ import (
 )
 
 const (
-	assistantMaxToolSteps  = 20
-	assistantApprovalWait  = 10 * time.Minute
+	assistantMaxToolSteps     = 48
+	assistantApprovalWait     = 10 * time.Minute
+	assistantSSEKeepaliveTick = 15 * time.Second
 )
 
 type assistantApprovalDecision struct {
@@ -348,6 +350,7 @@ func (s *Server) handleAssistantChat(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
+	var sseMu sync.Mutex
 	emit := func(eventType string, payload map[string]any) {
 		if payload == nil {
 			payload = map[string]any{}
@@ -357,9 +360,33 @@ func (s *Server) handleAssistantChat(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
+		sseMu.Lock()
 		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventType, string(b))
 		flusher.Flush()
+		sseMu.Unlock()
 	}
+
+	// Periodic SSE comment keepalive prevents idle drops across proxies/browsers
+	// during slow LLM reasoning or long-running Python analytics steps.
+	keepaliveStop := make(chan struct{})
+	defer close(keepaliveStop)
+	go func() {
+		ticker := time.NewTicker(assistantSSEKeepaliveTick)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-keepaliveStop:
+				return
+			case <-ticker.C:
+				sseMu.Lock()
+				_, _ = io.WriteString(w, ": keepalive\n\n")
+				flusher.Flush()
+				sseMu.Unlock()
+			}
+		}
+	}()
 
 	emit("session", map[string]any{"session": sess})
 
@@ -378,7 +405,7 @@ func (s *Server) handleAssistantChat(w http.ResponseWriter, r *http.Request) {
 
 		emit("step_start", map[string]any{"step": step})
 
-		llmResp, callErr := s.streamAssistantTurn(ctx, endpoint, systemPrompt, history, tools, assistantTurnCallbacks{
+		llmResp, callErr := s.streamAssistantTurnWithRetry(ctx, sessionID, step, endpoint, systemPrompt, history, tools, assistantTurnCallbacks{
 			OnThinkingDelta: func(delta string) {
 				emit("thinking_delta", map[string]any{"step": step, "delta": delta})
 			},
@@ -388,9 +415,11 @@ func (s *Server) handleAssistantChat(w http.ResponseWriter, r *http.Request) {
 		})
 		if callErr != nil {
 			if ctx.Err() != nil {
+				log.Printf("assistant session=%s step=%d aborted by client context: %v", sessionID, step, ctx.Err())
 				emit("done", map[string]any{"aborted": true})
 				return
 			}
+			log.Printf("assistant session=%s step=%d llm error: %v", sessionID, step, callErr)
 			emit("error", map[string]any{"error": callErr.Error()})
 			return
 		}
@@ -583,6 +612,34 @@ func (s *Server) handleAssistantChat(w http.ResponseWriter, r *http.Request) {
 				"chart_card":     res.ChartCard,
 				"action_receipt": res.ActionReceipt,
 			})
+		}
+	}
+
+	// Reached max tool steps while the model still called tools: force one final
+	// tool-less synthesis turn so the user always receives a complete summary instead
+	// of stopping silently on a raw tool result.
+	if ctx.Err() == nil {
+		finalStep := assistantMaxToolSteps + 1
+		emit("step_start", map[string]any{"step": finalStep})
+		synthPrompt := systemPrompt + "\n\n[System Note] You have reached the maximum tool-call steps for this turn. Do NOT request any further tool calls; synthesize a clear, complete final report directly from all evidence already collected."
+		if finalResp, err := s.streamAssistantTurnWithRetry(ctx, sessionID, finalStep, endpoint, synthPrompt, history, nil, assistantTurnCallbacks{
+			OnThinkingDelta: func(delta string) {
+				emit("thinking_delta", map[string]any{"step": finalStep, "delta": delta})
+			},
+			OnTextDelta: func(delta string) {
+				emit("text_delta", map[string]any{"step": finalStep, "delta": delta})
+			},
+		}); err == nil && (strings.TrimSpace(finalResp.Content) != "" || strings.TrimSpace(finalResp.Reasoning) != "") {
+			asstMsg := &domain.AssistantMessage{
+				SessionID: sessionID,
+				Role:      "assistant",
+				Content:   finalResp.Content,
+				Reasoning: finalResp.Reasoning,
+				ToolOK:    true,
+			}
+			_ = s.store.AppendAssistantMessage(ctx, asstMsg)
+		} else if err != nil && ctx.Err() == nil {
+			log.Printf("assistant session=%s final synthesis error: %v", sessionID, err)
 		}
 	}
 

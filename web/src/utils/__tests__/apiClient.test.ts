@@ -19,6 +19,7 @@ import {
   pauseTrial,
   retryTrial,
   saveHarnessPreset,
+  updateJobConcurrency,
 } from '../apiClient';
 
 function mockJsonResponse(status: number, body: unknown): Response {
@@ -431,6 +432,25 @@ describe('harness presets API & spec extractors', () => {
       auto_compact_window: [120000],
       disable_auto_memory: [true, false],
       effort: ['low', 'high'],
+    });
+  });
+
+  it('updateJobConcurrency sends PATCH /api/v1/jobs/{id}/concurrency with integer payload', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      mockJsonResponse(200, {
+        id: 'job_live',
+        status: 'running',
+        manifest: { concurrency: 16 },
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const updated = await updateJobConcurrency('job_live', 16);
+    expect(updated.manifest?.concurrency).toBe(16);
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/jobs/job_live/concurrency', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ concurrency: 16 }),
     });
   });
 });

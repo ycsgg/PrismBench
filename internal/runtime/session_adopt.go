@@ -99,9 +99,13 @@ func (s *trialSession) prepareAdoptedHandles(ctx context.Context) error {
 	s.caDir = filepath.Join(absTrialDir, "ca")
 	s.verifierDir = filepath.Join(absTrialDir, "verifier")
 
-	// Resolve taskHandle & Mode B metadata (without re-seeding /workspace or rewriting configs).
+	// Resolve taskHandle & ensure cached ImageTag is populated (without re-seeding /workspace or rewriting configs)
+	// so post-trial isolated grading (`tests/test.sh`) runs inside the real task image instead of DefaultFallbackImage.
 	if s.runner.benchdock != nil && s.benchAsset != nil && s.benchAsset.SourcePath != "" {
 		if th, resolveErr := s.runner.benchdock.ResolveTask(s.benchAsset.SourcePath); resolveErr == nil {
+			if th.HasDockerfile {
+				_, _ = s.runner.benchdock.EnsureImage(ctx, th)
+			}
 			s.taskHandle = th
 			if th.BenchPodMode == benchdock.BenchPodModeInjectHarness && strings.TrimSpace(s.adapter.Spec.LayerImage) != "" {
 				s.useModeB = true

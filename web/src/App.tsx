@@ -631,6 +631,7 @@ export const App: React.FC = () => {
               onCancelJob={workspace.handleCancelJob}
               onPauseJob={workspace.handlePauseJob}
               onResumeJob={workspace.handleResumeJob}
+              onUpdateJobConcurrency={workspace.handleUpdateJobConcurrency}
               onCancelTrial={workspace.handleCancelTrial}
               onPauseTrial={workspace.handlePauseTrial}
               onResumeTrial={workspace.handleResumeTrial}

@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -171,6 +173,97 @@ func (s *Server) assistantHTTPClient() *http.Client {
 		return s.probeClient
 	}
 	return &http.Client{Timeout: 5 * time.Minute}
+}
+
+var errEmptyAssistantStream = errors.New("upstream LLM returned an empty response with no text or tool calls")
+
+func isRetryableAssistantLLMError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errEmptyAssistantStream) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, code := range []string{"http 408", "http 429", "http 500", "http 502", "http 503", "http 504", "http 520", "http 522", "http 524"} {
+		if strings.Contains(msg, code) {
+			return true
+		}
+	}
+	for _, pat := range []string{
+		"connection reset",
+		"broken pipe",
+		"unexpected eof",
+		"eof",
+		"timeout",
+		"temporarily unavailable",
+		"overloaded",
+		"rate limit",
+		"try again",
+		"bad gateway",
+		"service unavailable",
+	} {
+		if strings.Contains(msg, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+// streamAssistantTurnWithRetry wraps streamAssistantTurn with bounded exponential backoff
+// retries for transient upstream failures (5xx, 429, broken streams, empty responses)
+// as long as no visible text has been emitted to the client yet.
+func (s *Server) streamAssistantTurnWithRetry(
+	ctx context.Context,
+	sessionID string,
+	step int,
+	ep *assistantModelEndpoint,
+	systemPrompt string,
+	history []domain.AssistantMessage,
+	tools []assistantToolSpec,
+	cb assistantTurnCallbacks,
+) (*assistantLLMResponse, error) {
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		emittedText := false
+		wrappedCB := assistantTurnCallbacks{
+			OnThinkingDelta: cb.OnThinkingDelta,
+			OnTextDelta: func(delta string) {
+				if delta != "" {
+					emittedText = true
+				}
+				if cb.OnTextDelta != nil {
+					cb.OnTextDelta(delta)
+				}
+			},
+		}
+		resp, err := s.streamAssistantTurn(ctx, ep, systemPrompt, history, tools, wrappedCB)
+		if err == nil && resp != nil &&
+			strings.TrimSpace(resp.Content) == "" &&
+			len(resp.ToolCalls) == 0 {
+			err = errEmptyAssistantStream
+		}
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		if emittedText || ctx.Err() != nil || !isRetryableAssistantLLMError(err) || attempt == maxAttempts {
+			return nil, err
+		}
+		backoff := time.Duration(attempt) * time.Second
+		log.Printf("assistant session=%s step=%d attempt=%d/%d transient llm error (retrying in %s): %v",
+			sessionID, step, attempt, maxAttempts, backoff, err)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(backoff):
+		}
+	}
+	return nil, lastErr
 }
 
 func (s *Server) streamAssistantTurn(

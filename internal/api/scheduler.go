@@ -65,6 +65,7 @@ type jobRuntimeState struct {
 	pendingQueue      []*scheduledTrial
 	pausedQueue       []*scheduledTrial
 	running           map[string]*runningTrialEntry
+	concurrency       int // 0 = unlimited, >0 = max concurrent slots, <0 = uninitialized
 	activeSlots       int
 	inFlight          int
 	remaining         int
@@ -82,6 +83,7 @@ func newJobRuntimeState(jobID string, jobCtx context.Context, trials []domain.Tr
 		trialCancels:     make(map[string]context.CancelFunc, len(trials)),
 		pendingQueue:     make([]*scheduledTrial, 0, len(trials)),
 		running:          make(map[string]*runningTrialEntry),
+		concurrency:      -1,
 		remaining:        len(trials),
 		frozenMem:        execution.NewFrozenMemoryTracker(maxPausedMemMB),
 	}
@@ -788,6 +790,42 @@ func hasScheduledByID(queue []*scheduledTrial, trialID string) bool {
 	return false
 }
 
+// UpdateJobConcurrency updates a job's concurrency limit (0 = unlimited, >0 = max concurrent slots),
+// persisting it to the job manifest and immediately waking the scheduler if the job is currently active.
+// Scaling up immediately dispatches waiting trials; scaling down lets in-flight trials finish gracefully.
+func (s *Scheduler) UpdateJobConcurrency(ctx context.Context, jobID string, concurrency int) (*domain.Job, error) {
+	if concurrency < 0 {
+		return nil, fmt.Errorf("concurrency must be >= 0 (0 = unlimited)")
+	}
+	job, err := s.store.GetJob(ctx, jobID)
+	if err != nil {
+		return nil, err
+	}
+	if job == nil {
+		return nil, nil
+	}
+	if job.Manifest == nil {
+		job.Manifest = &domain.ManifestLock{}
+	}
+	job.Manifest.Concurrency = concurrency
+	if err := s.store.UpdateJobManifest(ctx, job.ID, job.Manifest); err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	jState := s.jobStates[jobID]
+	s.mu.Unlock()
+	if jState != nil {
+		jState.mu.Lock()
+		jState.concurrency = concurrency
+		jState.cond.Broadcast()
+		jState.mu.Unlock()
+	}
+
+	s.bus.Publish(job.ID, "job.updated", *job)
+	return job, nil
+}
+
 // CancelJob cancels an in-flight (running or paused) job.
 func (s *Scheduler) CancelJob(ctx context.Context, jobID string) (*domain.Job, error) {
 	s.mu.Lock()
@@ -953,15 +991,12 @@ func (s *Scheduler) executeJob(
 		return
 	}
 
-	totalQueued := jState.remaining
-	concurrency := 4
+	initialConcurrency := 4
 	var timeSlice time.Duration
 	graceSec := 10
 	if job.Manifest != nil {
-		if job.Manifest.Concurrency == 0 {
-			concurrency = totalQueued
-		} else if job.Manifest.Concurrency > 0 {
-			concurrency = job.Manifest.Concurrency
+		if job.Manifest.Concurrency >= 0 {
+			initialConcurrency = job.Manifest.Concurrency
 		}
 		if job.Manifest.Preemption.TimeSliceSec > 0 {
 			timeSlice = time.Duration(job.Manifest.Preemption.TimeSliceSec) * time.Second
@@ -970,12 +1005,11 @@ func (s *Scheduler) executeJob(
 			graceSec = job.Manifest.Preemption.ResumeGraceSec
 		}
 	}
-	if concurrency > totalQueued && totalQueued > 0 {
-		concurrency = totalQueued
+	jState.mu.Lock()
+	if jState.concurrency < 0 {
+		jState.concurrency = initialConcurrency
 	}
-	if concurrency < 1 {
-		concurrency = 1
-	}
+	jState.mu.Unlock()
 
 	var budgetMu sync.Mutex
 	budgetExceededReason := ""
@@ -1178,7 +1212,7 @@ func (s *Scheduler) executeJob(
 
 		// Dispatch as many runnable trials as available concurrency slots allow.
 		dispatchedAny := false
-		for !jState.jobPaused && !jState.detachingForReload && jState.activeSlots < concurrency && len(jState.pendingQueue) > 0 && ctx.Err() == nil {
+		for !jState.jobPaused && !jState.detachingForReload && (jState.concurrency == 0 || jState.activeSlots < jState.concurrency) && len(jState.pendingQueue) > 0 && ctx.Err() == nil {
 			item := jState.pendingQueue[0]
 			jState.pendingQueue = jState.pendingQueue[1:]
 			if item == nil {

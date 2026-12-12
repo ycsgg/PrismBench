@@ -414,6 +414,83 @@ func TestCreateInternalNetworkOverlapRetryAndRecycle(t *testing.T) {
 	}
 }
 
+func TestCreateInternalNetworkAutoCleansStaleManagedNetwork(t *testing.T) {
+	createAttempts := 0
+	var disconnected, removedContainers, removedNets []string
+	fx := &fakeExecutor{
+		fn: func(args []string) (string, string, int, error) {
+			if len(args) >= 2 && args[0] == "network" && args[1] == "create" {
+				createAttempts++
+				if createAttempts == 1 {
+					return "", "Error response from daemon: network with name prism-tr_stale-net already exists", 1, errors.New("exit status 1")
+				}
+				return "", "", 0, nil
+			}
+			if len(args) >= 3 && args[0] == "network" && args[1] == "inspect" {
+				return `{"Labels":{"prismbench.managed":"true"},"Containers":{"cid_orphan":{"Name":"prism-tr-stale-td-pod-web-1"}}}`, "", 0, nil
+			}
+			if len(args) >= 5 && args[0] == "network" && args[1] == "disconnect" {
+				disconnected = append(disconnected, args[4])
+				return "", "", 0, nil
+			}
+			if len(args) >= 3 && args[0] == "rm" && args[1] == "-f" {
+				removedContainers = append(removedContainers, args[2])
+				return "", "", 0, nil
+			}
+			if len(args) >= 3 && args[0] == "network" && args[1] == "rm" {
+				removedNets = append(removedNets, args[2])
+				return "", "", 0, nil
+			}
+			return "", "", 0, nil
+		},
+	}
+
+	cli := NewClientWithExecutor(fx)
+	ctx := context.Background()
+	if err := cli.CreateInternalNetwork(ctx, "prism-tr_stale-net", map[string]string{ManagedLabelKey: "true"}); err != nil {
+		t.Fatalf("CreateInternalNetwork should auto-clean stale managed network and succeed: %v", err)
+	}
+	if createAttempts != 2 {
+		t.Fatalf("expected 2 network create attempts, got %d", createAttempts)
+	}
+	if len(disconnected) != 1 || disconnected[0] != "cid_orphan" {
+		t.Fatalf("expected orphan disconnect, got %v", disconnected)
+	}
+	if len(removedContainers) != 1 || removedContainers[0] != "cid_orphan" {
+		t.Fatalf("expected orphan container rm -f, got %v", removedContainers)
+	}
+	if len(removedNets) != 1 || removedNets[0] != "prism-tr_stale-net" {
+		t.Fatalf("expected stale network rm, got %v", removedNets)
+	}
+}
+
+func TestCreateInternalNetworkRefusesToCleanUnmanagedNetwork(t *testing.T) {
+	removedAny := false
+	fx := &fakeExecutor{
+		fn: func(args []string) (string, string, int, error) {
+			if len(args) >= 2 && args[0] == "network" && args[1] == "create" {
+				return "", "Error response from daemon: network with name ext-net already exists", 1, errors.New("exit status 1")
+			}
+			if len(args) >= 2 && args[0] == "network" && args[1] == "inspect" {
+				return `{"Labels":{"owner":"other"},"Containers":{}}`, "", 0, nil
+			}
+			if len(args) >= 2 && (args[0] == "rm" || (args[0] == "network" && args[1] == "rm")) {
+				removedAny = true
+			}
+			return "", "", 0, nil
+		},
+	}
+
+	cli := NewClientWithExecutor(fx)
+	err := cli.CreateInternalNetwork(context.Background(), "ext-net", map[string]string{ManagedLabelKey: "true"})
+	if err == nil {
+		t.Fatal("expected error for unmanaged existing network")
+	}
+	if removedAny {
+		t.Fatal("must never remove unmanaged Docker networks or containers")
+	}
+}
+
 func TestRunDetachedPassesExtraNetworkAliases(t *testing.T) {
 	fx := &fakeExecutor{
 		fn: func(args []string) (string, string, int, error) {

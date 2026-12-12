@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Cpu,
   ExternalLink,
@@ -52,6 +52,7 @@ export interface JobHeaderBarProps {
   onChangeSubTab: (tab: MonitorSubTab) => void;
   onOpenInPrismTraj?: (jobId: string, opts?: OpenPrismTrajPayload) => void;
   onPauseOrResumeJob?: () => void;
+  onUpdateJobConcurrency?: (concurrency: number) => Promise<void>;
   onCancelJob: () => void;
   onRetryFailed: () => void;
   onRequestDeleteJob: () => void;
@@ -111,6 +112,7 @@ export const JobHeaderBar: React.FC<JobHeaderBarProps> = ({
   onChangeSubTab,
   onOpenInPrismTraj,
   onPauseOrResumeJob,
+  onUpdateJobConcurrency,
   onCancelJob,
   onRetryFailed,
   onRequestDeleteJob,
@@ -118,6 +120,48 @@ export const JobHeaderBar: React.FC<JobHeaderBarProps> = ({
   onCancelDeleteJob,
 }) => {
   const { t } = useI18n();
+  const serverConcurrency =
+    typeof job.manifest?.concurrency === 'number' ? job.manifest.concurrency : null;
+  const [concDraft, setConcDraft] = useState<string>(
+    serverConcurrency !== null ? String(serverConcurrency) : ''
+  );
+  const [updatingConc, setUpdatingConc] = useState(false);
+  const concEditingRef = useRef(false);
+  const lastJobIdRef = useRef(job.id);
+  const lastServerConcRef = useRef<number | null>(serverConcurrency);
+
+  useEffect(() => {
+    const jobChanged = lastJobIdRef.current !== job.id;
+    lastJobIdRef.current = job.id;
+    if (jobChanged) {
+      concEditingRef.current = false;
+      lastServerConcRef.current = serverConcurrency;
+      setConcDraft(serverConcurrency !== null ? String(serverConcurrency) : '');
+      return;
+    }
+    if (serverConcurrency !== null && serverConcurrency !== lastServerConcRef.current) {
+      lastServerConcRef.current = serverConcurrency;
+      if (!concEditingRef.current) {
+        setConcDraft(String(serverConcurrency));
+      }
+    }
+  }, [job.id, serverConcurrency]);
+
+  const parsedConc = concDraft.trim() === '' ? NaN : Number(concDraft);
+  const concValid = Number.isInteger(parsedConc) && parsedConc >= 0;
+  const concDirty =
+    concValid && (serverConcurrency === null || parsedConc !== serverConcurrency);
+
+  const handleApplyConcurrency = async () => {
+    if (!onUpdateJobConcurrency || !concDirty || updatingConc) return;
+    setUpdatingConc(true);
+    try {
+      await onUpdateJobConcurrency(parsedConc);
+      concEditingRef.current = false;
+    } finally {
+      setUpdatingConc(false);
+    }
+  };
 
   return (
     <>
@@ -366,12 +410,55 @@ export const JobHeaderBar: React.FC<JobHeaderBarProps> = ({
           </button>
         </div>
 
-        {sseConnected && (
-          <span className="inline-flex items-center gap-1.5 font-mono text-[11.5px] font-semibold px-2.5 py-1 rounded-md bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300">
-            <span className="w-2 h-2 rounded-full bg-blue-600 animate-pulse" />
-            {t.monitor.liveStreaming}
-          </span>
-        )}
+        <div className="flex flex-wrap items-center gap-2.5">
+          {onUpdateJobConcurrency && (
+            <div
+              title={t.monitor.concurrencyHint}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)] text-[12px]"
+            >
+              <span className="font-semibold text-[var(--pb-text-muted)]">
+                {t.monitor.concurrencyLabel}:
+              </span>
+              <input
+                type="number"
+                min={0}
+                step={1}
+                value={concDraft}
+                placeholder="—"
+                onFocus={() => {
+                  concEditingRef.current = true;
+                }}
+                onBlur={() => {
+                  concEditingRef.current = false;
+                }}
+                onChange={(e) => {
+                  concEditingRef.current = true;
+                  setConcDraft(e.target.value);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleApplyConcurrency();
+                }}
+                aria-label={t.monitor.concurrencyLabel}
+                className="w-14 px-1.5 py-0.5 rounded border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] font-mono text-[12px] font-semibold text-center tabular-nums text-[var(--pb-text)] focus:outline-none focus:border-blue-500"
+              />
+              <button
+                type="button"
+                disabled={!concDirty || updatingConc}
+                onClick={() => void handleApplyConcurrency()}
+                className="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 disabled:bg-[var(--pb-surface)] disabled:text-[var(--pb-text-muted)] disabled:border disabled:border-[var(--pb-border)] disabled:opacity-60 text-white text-[11.5px] font-semibold cursor-pointer disabled:cursor-default transition-colors"
+              >
+                {t.monitor.concurrencyApply}
+              </button>
+            </div>
+          )}
+
+          {sseConnected && (
+            <span className="inline-flex items-center gap-1.5 font-mono text-[11.5px] font-semibold px-2.5 py-1 rounded-md bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300">
+              <span className="w-2 h-2 rounded-full bg-blue-600 animate-pulse" />
+              {t.monitor.liveStreaming}
+            </span>
+          )}
+        </div>
       </div>
     </>
   );

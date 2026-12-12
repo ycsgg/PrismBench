@@ -32,6 +32,7 @@ interface MonitorViewProps {
   onCancelJob: (jobId: string) => Promise<void>;
   onPauseJob?: (jobId: string) => Promise<void>;
   onResumeJob?: (jobId: string) => Promise<void>;
+  onUpdateJobConcurrency?: (jobId: string, concurrency: number) => Promise<void>;
   onCancelTrial: (jobId: string, trialId: string) => Promise<void>;
   onPauseTrial?: (jobId: string, trialId: string) => Promise<void>;
   onResumeTrial?: (jobId: string, trialId: string) => Promise<void>;
@@ -56,6 +57,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   onCancelJob,
   onPauseJob,
   onResumeJob,
+  onUpdateJobConcurrency,
   onCancelTrial,
   onPauseTrial,
   onResumeTrial,
@@ -363,6 +365,11 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
         onOpenInPrismTraj={onOpenInPrismTraj}
         onPauseOrResumeJob={
           onPauseJob || onResumeJob ? () => void handlePauseOrResumeJob() : undefined
+        }
+        onUpdateJobConcurrency={
+          onUpdateJobConcurrency
+            ? (concurrency) => onUpdateJobConcurrency(job.id, concurrency)
+            : undefined
         }
         onCancelJob={() => void handleCancel()}
         onRetryFailed={() => void handleRetryFailedClick()}

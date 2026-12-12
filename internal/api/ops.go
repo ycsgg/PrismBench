@@ -22,6 +22,45 @@ type retryFailedRequest struct {
 	IncludeTimeout bool     `json:"include_timeout,omitempty"`
 }
 
+type updateJobConcurrencyRequest struct {
+	Concurrency *int `json:"concurrency"`
+}
+
+// handleUpdateJobConcurrency handles PATCH /api/v1/jobs/{id}/concurrency.
+// Dynamically adjusts a job's concurrency limit (0 = unlimited, >0 = max concurrent trials)
+// without interrupting already-running trials.
+func (s *Server) handleUpdateJobConcurrency(w http.ResponseWriter, r *http.Request) {
+	jobID := strings.TrimSpace(r.PathValue("id"))
+	if jobID == "" {
+		writeError(w, http.StatusBadRequest, "job id is required")
+		return
+	}
+	var req updateJobConcurrencyRequest
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "read request body: "+err.Error())
+		return
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
+		return
+	}
+	if req.Concurrency == nil || *req.Concurrency < 0 {
+		writeError(w, http.StatusBadRequest, "concurrency must be an integer >= 0 (0 = unlimited)")
+		return
+	}
+	job, err := s.scheduler.UpdateJobConcurrency(r.Context(), jobID, *req.Concurrency)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if job == nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("job %q not found", jobID))
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
 // handlePauseJob handles POST /api/v1/jobs/{id}/pause.
 // Cooperatively pauses all running trials (cold-swap if supported, else hot-freeze)
 // and halts dispatch of pending trials until resumed.

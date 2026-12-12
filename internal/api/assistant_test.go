@@ -564,3 +564,30 @@ print(json.dumps({"ro_blocked": ro_blocked, "net_blocked": net_blocked}))
 	}
 	t.Logf("Real Docker analytics sandbox verified! cold=%dms warm=%dms", out1.DurationMS, out2.DurationMS)
 }
+
+func TestAssistantLLMRetryClassification(t *testing.T) {
+	retryable := []error{
+		errEmptyAssistantStream,
+		fmt.Errorf("upstream LLM HTTP 429: rate limit exceeded"),
+		fmt.Errorf("upstream LLM HTTP 502: bad gateway"),
+		fmt.Errorf("upstream LLM HTTP 503: service unavailable"),
+		fmt.Errorf("read tcp: connection reset by peer"),
+		fmt.Errorf("unexpected EOF"),
+	}
+	for _, err := range retryable {
+		if !isRetryableAssistantLLMError(err) {
+			t.Fatalf("expected retryable for %v", err)
+		}
+	}
+	nonRetryable := []error{
+		nil,
+		fmt.Errorf("upstream LLM HTTP 400: invalid request"),
+		fmt.Errorf("upstream LLM HTTP 401: invalid api key"),
+		fmt.Errorf("upstream LLM HTTP 404: model not found"),
+	}
+	for _, err := range nonRetryable {
+		if isRetryableAssistantLLMError(err) {
+			t.Fatalf("expected non-retryable for %v", err)
+		}
+	}
+}

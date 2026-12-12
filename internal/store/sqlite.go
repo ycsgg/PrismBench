@@ -573,6 +573,13 @@ WHERE id = ?
 	return err
 }
 
+// UpdateJobManifest persists an updated ManifestLock (e.g. after live concurrency tuning)
+// without racing against summary/status columns written by UpdateJob.
+func (s *Store) UpdateJobManifest(ctx context.Context, jobID string, manifest *domain.ManifestLock) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET manifest_json = ? WHERE id = ?`, mustJSON(manifest, "{}"), jobID)
+	return err
+}
+
 func (s *Store) GetJob(ctx context.Context, id string) (*domain.Job, error) {
 	row := s.db.QueryRowContext(ctx, `
 SELECT id, name, description, status, mode, manifest_digest, experiment_yaml, manifest_json,

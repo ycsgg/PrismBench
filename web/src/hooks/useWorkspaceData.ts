@@ -44,6 +44,7 @@ import {
   syncWorkspaceAssets,
   updateAsset,
   updateBenchmarkGroup,
+  updateJobConcurrency,
   updateModelAsset,
   type ImportJobArchiveOptions,
   type SaveHarnessPresetPayload,
@@ -78,6 +79,20 @@ export function useWorkspaceData(options?: UseWorkspaceDataOptions) {
   const optsRef = useRef(options);
   optsRef.current = options;
 
+  const mergeJobsPreservingDetails = useCallback((prev: Job[], incoming: Job[]): Job[] => {
+    if (prev.length === 0) return incoming;
+    const prevById = new Map(prev.map((j) => [j.id, j]));
+    return incoming.map((next) => {
+      const existing = prevById.get(next.id);
+      if (!existing) return next;
+      return {
+        ...next,
+        manifest: next.manifest ?? existing.manifest,
+        experiment_yaml: next.experiment_yaml || existing.experiment_yaml,
+      };
+    });
+  }, []);
+
   const refreshAll = useCallback(async () => {
     setLoadingData(true);
     setLoadError(null);
@@ -94,7 +109,7 @@ export function useWorkspaceData(options?: UseWorkspaceDataOptions) {
         builderInitialized.current = true;
         setBuilderConfig(makeInitialBuilderConfig(assetsBundle.catalog));
       }
-      setJobs(jobsData);
+      setJobs((prev) => mergeJobsPreservingDetails(prev, jobsData));
       if (jobsData.length > 0) {
         optsRef.current?.onFirstJobsLoaded?.(jobsData[0].id);
       }
@@ -103,7 +118,7 @@ export function useWorkspaceData(options?: UseWorkspaceDataOptions) {
     } finally {
       setLoadingData(false);
     }
-  }, []);
+  }, [mergeJobsPreservingDetails]);
 
   useEffect(() => {
     void refreshAll();
@@ -112,11 +127,11 @@ export function useWorkspaceData(options?: UseWorkspaceDataOptions) {
   const refreshJobsList = useCallback(async () => {
     try {
       const jobsData = await fetchJobs();
-      setJobs(jobsData);
+      setJobs((prev) => mergeJobsPreservingDetails(prev, jobsData));
     } catch {
       // ignore transient background poll error
     }
-  }, []);
+  }, [mergeJobsPreservingDetails]);
 
   const loadJobDetail = useCallback(async (jobId: string) => {
     try {
@@ -133,7 +148,17 @@ export function useWorkspaceData(options?: UseWorkspaceDataOptions) {
   }, []);
 
   const applyJobUpdate = useCallback((updatedJob: Job) => {
-    setJobs((prev) => prev.map((j) => (j.id === updatedJob.id ? updatedJob : j)));
+    setJobs((prev) =>
+      prev.map((j) =>
+        j.id === updatedJob.id
+          ? {
+              ...updatedJob,
+              manifest: updatedJob.manifest ?? j.manifest,
+              experiment_yaml: updatedJob.experiment_yaml || j.experiment_yaml,
+            }
+          : j
+      )
+    );
   }, []);
 
   const applyTrialUpdate = useCallback((updatedTrial: Trial) => {
@@ -325,6 +350,14 @@ export function useWorkspaceData(options?: UseWorkspaceDataOptions) {
     [applyJobUpdate, loadJobDetail]
   );
 
+  const handleUpdateJobConcurrency = useCallback(
+    async (jobId: string, concurrency: number) => {
+      applyJobUpdate(await updateJobConcurrency(jobId, concurrency));
+      void loadJobDetail(jobId);
+    },
+    [applyJobUpdate, loadJobDetail]
+  );
+
   const handleCancelTrial = useCallback(
     async (jobId: string, trialId: string) => {
       await cancelTrial(trialId);
@@ -422,6 +455,7 @@ export function useWorkspaceData(options?: UseWorkspaceDataOptions) {
     handleCancelJob,
     handlePauseJob,
     handleResumeJob,
+    handleUpdateJobConcurrency,
     handleCancelTrial,
     handlePauseTrial,
     handleResumeTrial,

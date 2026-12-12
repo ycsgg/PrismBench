@@ -397,6 +397,11 @@ func (m *Manager) Grade(ctx context.Context, handle *TaskHandle, opts GradeOptio
 	}
 
 	image := handle.ImageTag
+	if image == "" && handle.HasDockerfile {
+		if ensured, ensureErr := m.EnsureImage(ctx, handle); ensureErr == nil && ensured != "" {
+			image = ensured
+		}
+	}
 	if image == "" {
 		image = DefaultFallbackImage
 	}

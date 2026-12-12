@@ -208,3 +208,64 @@ func TestModeBRunOracleCommitGradeAndCleanup(t *testing.T) {
 		t.Fatalf("expected commit < grader(on snapshot) < rmi, got commit=%d grader=%d rmi=%d", commitIdx, graderIdx, rmiIdx)
 	}
 }
+
+func TestGradeEnsuresTaskImageWhenImageTagEmpty(t *testing.T) {
+	taskDir := filepath.Join(t.TempDir(), "py-adopted")
+	for _, sub := range []string{"environment", "tests"} {
+		if err := os.MkdirAll(filepath.Join(taskDir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(taskDir, "task.toml"), []byte("version = \"1.0\"\n[metadata]\nid = \"py-adopted\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "environment", "Dockerfile"), []byte("FROM python:3.12-slim\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "tests", "test.sh"), []byte("#!/bin/sh\npython3 -c 'print(1)'\n"), 0o755)
+
+	fx := &fakeDockerExec{
+		onGraderRun: func(verifierDir string) {
+			_ = os.WriteFile(filepath.Join(verifierDir, "reward.json"), []byte(`{"passed":true,"score":1.0}`), 0o644)
+		},
+	}
+	mgr := NewManager(docker.NewClientWithExecutor(fx), "")
+	handle, err := mgr.ResolveTask(taskDir)
+	if err != nil {
+		t.Fatalf("ResolveTask: %v", err)
+	}
+	// Simulate an adopted trial handle where ResolveTask was called without EnsureImage.
+	if handle.ImageTag != "" {
+		t.Fatalf("expected empty ImageTag immediately after ResolveTask, got %q", handle.ImageTag)
+	}
+
+	wsDir := filepath.Join(t.TempDir(), "ws")
+	verDir := filepath.Join(t.TempDir(), "ver")
+	_ = os.MkdirAll(wsDir, 0o755)
+
+	rw, err := mgr.Grade(context.Background(), handle, GradeOptions{
+		TrialID:      "tr_adopted_01",
+		WorkspaceDir: wsDir,
+		VerifierDir:  verDir,
+	})
+	if err != nil {
+		t.Fatalf("Grade: %v", err)
+	}
+	if !rw.Passed || rw.Score != 1.0 {
+		t.Fatalf("expected passed reward, got %+v", rw)
+	}
+	if !strings.HasPrefix(handle.ImageTag, "prismbench/task-py-adopted:") {
+		t.Fatalf("expected handle.ImageTag to resolve to task image, got %q", handle.ImageTag)
+	}
+	usedTaskImage := false
+	for _, call := range fx.calls {
+		joined := strings.Join(call, " ")
+		if strings.Contains(joined, "isolated-grader") {
+			if strings.Contains(joined, DefaultFallbackImage) {
+				t.Fatalf("grader fell back to %s instead of task image: %s", DefaultFallbackImage, joined)
+			}
+			if strings.Contains(joined, handle.ImageTag) {
+				usedTaskImage = true
+			}
+		}
+	}
+	if !usedTaskImage {
+		t.Fatalf("expected grader container to run using %q, calls=%v", handle.ImageTag, fx.calls)
+	}
+}

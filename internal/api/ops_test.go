@@ -844,3 +844,102 @@ func TestRetrySingleTrialCompletedAndWhileSiblingRunning(t *testing.T) {
 		t.Fatalf("sibling trial should remain passed intact, got %+v", slowTr)
 	}
 }
+
+func TestUpdateJobConcurrencyLiveScaleUp(t *testing.T) {
+	started := make(chan string, 10)
+	release := make(chan struct{})
+
+	runner := newControllableTrialRunner(func(ctx context.Context, trial *domain.Trial, _ int, _ func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
+		started <- trial.ID
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return &execution.TrialRunResult{
+			Reward:     &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
+			Turns:      1,
+			DurationMS: 10,
+		}, nil
+	})
+
+	srv, sched, st, _, cleanup := newOpsTestServer(t, "", runner)
+	defer cleanup()
+	h := srv.Handler()
+
+	// Create a job with 4 trials and initial concurrency=1
+	jobID, _ := createOpsJob(t, h, []string{"t1", "t2", "t3", "t4"}, 1)
+
+	// Exactly 1 trial starts initially
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first trial to start")
+	}
+	select {
+	case id := <-started:
+		t.Fatalf("expected only 1 trial running at concurrency=1, but %s also started", id)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// Negative concurrency returns 400
+	rec400 := doReq(h, http.MethodPatch, "/api/v1/jobs/"+jobID+"/concurrency", strings.NewReader(`{"concurrency":-1}`), "application/json")
+	if rec400.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for negative concurrency, got %d body=%s", rec400.Code, rec400.Body.String())
+	}
+
+	// Unknown job returns 404
+	rec404 := doReq(h, http.MethodPatch, "/api/v1/jobs/job_missing/concurrency", strings.NewReader(`{"concurrency":4}`), "application/json")
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown job, got %d body=%s", rec404.Code, rec404.Body.String())
+	}
+
+	// Live scale-up: 1 -> 3 must immediately dispatch 2 more waiting trials while trial 1 is still blocked!
+	recUp := doReq(h, http.MethodPatch, "/api/v1/jobs/"+jobID+"/concurrency", strings.NewReader(`{"concurrency":3}`), "application/json")
+	if recUp.Code != http.StatusOK {
+		t.Fatalf("PATCH concurrency=3 failed: %d %s", recUp.Code, recUp.Body.String())
+	}
+	var updatedJob domain.Job
+	if err := json.Unmarshal(recUp.Body.Bytes(), &updatedJob); err != nil {
+		t.Fatalf("decode updated job: %v", err)
+	}
+	if updatedJob.Manifest == nil || updatedJob.Manifest.Concurrency != 3 {
+		t.Fatalf("expected updated manifest.concurrency=3, got %+v", updatedJob.Manifest)
+	}
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for scaled-up trial %d to dispatch", i+2)
+		}
+	}
+	// Trial 4 must still wait at concurrency=3
+	select {
+	case id := <-started:
+		t.Fatalf("expected at most 3 trials running at concurrency=3, but 4th (%s) started", id)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// Live scale to 0 (unlimited) must immediately dispatch trial 4!
+	recUnlim := doReq(h, http.MethodPatch, "/api/v1/jobs/"+jobID+"/concurrency", strings.NewReader(`{"concurrency":0}`), "application/json")
+	if recUnlim.Code != http.StatusOK {
+		t.Fatalf("PATCH concurrency=0 failed: %d %s", recUnlim.Code, recUnlim.Body.String())
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for 4th trial after scaling to unlimited (0)")
+	}
+
+	close(release)
+	sched.Wait()
+
+	persisted, err := st.GetJob(context.Background(), jobID)
+	if err != nil || persisted == nil || persisted.Manifest == nil || persisted.Manifest.Concurrency != 0 {
+		t.Fatalf("expected persisted manifest.concurrency=0, got %+v err=%v", persisted, err)
+	}
+	if persisted.Status != domain.StatusCompleted || persisted.PassedTrials != 4 {
+		t.Fatalf("expected 4/4 passed, got status=%s passed=%d", persisted.Status, persisted.PassedTrials)
+	}
+}

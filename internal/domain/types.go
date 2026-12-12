@@ -127,8 +127,10 @@ type BudgetPolicy struct {
 	TokenAccounting string         `json:"token_accounting,omitempty" yaml:"token_accounting,omitempty"` // "total" (default) | "billable"
 	MaxCost         float64        `json:"max_cost,omitempty" yaml:"max_cost,omitempty"`
 	MaxCostUSD      float64        `json:"max_cost_usd,omitempty" yaml:"max_cost_usd,omitempty"`
-	WallTimeoutSec  int            `json:"wall_timeout_sec,omitempty" yaml:"wall_timeout_sec,omitempty"`
-	Extra           map[string]any `json:"extra,omitempty" yaml:",inline"`
+	WallTimeoutSec   int            `json:"wall_timeout_sec,omitempty" yaml:"wall_timeout_sec,omitempty"`
+	BudgetNotices    bool           `json:"budget_notices,omitempty" yaml:"budget_notices,omitempty"`         // opt-in Model Gateway countdown notices (default false)
+	BudgetNoticePcts []int          `json:"budget_notice_pcts,omitempty" yaml:"budget_notice_pcts,omitempty"` // optional custom timeout notice percentage thresholds (e.g. [80, 90, 95])
+	Extra            map[string]any `json:"extra,omitempty" yaml:",inline"`
 }
 
 // JobBudgetPolicy defines cumulative job-wide hard limits enforced by the Scheduler.

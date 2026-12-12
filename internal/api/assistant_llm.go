@@ -266,6 +266,58 @@ func (s *Server) streamAssistantTurnWithRetry(
 	return nil, lastErr
 }
 
+// sanitizeAssistantHistoryForLLM repairs broken tool_call / tool_result sequences
+// (for example, when a previous turn was aborted mid-tool-execution or across a server reload)
+// so upstream OpenAI/Anthropic APIs never reject the session with HTTP 400.
+func sanitizeAssistantHistoryForLLM(history []domain.AssistantMessage) []domain.AssistantMessage {
+	if len(history) == 0 {
+		return history
+	}
+	out := make([]domain.AssistantMessage, 0, len(history))
+	for i := 0; i < len(history); i++ {
+		m := history[i]
+		switch m.Role {
+		case "assistant":
+			out = append(out, m)
+			if len(m.ToolCalls) == 0 {
+				continue
+			}
+			expected := make(map[string]struct{}, len(m.ToolCalls))
+			for _, tc := range m.ToolCalls {
+				if tc.ID != "" {
+					expected[tc.ID] = struct{}{}
+				}
+			}
+			seen := make(map[string]bool, len(m.ToolCalls))
+			for i+1 < len(history) && history[i+1].Role == "tool" {
+				i++
+				tm := history[i]
+				if _, ok := expected[tm.ToolCallID]; ok && !seen[tm.ToolCallID] {
+					seen[tm.ToolCallID] = true
+					out = append(out, tm)
+				}
+			}
+			for _, tc := range m.ToolCalls {
+				if tc.ID != "" && !seen[tc.ID] {
+					out = append(out, domain.AssistantMessage{
+						Role:       "tool",
+						ToolCallID: tc.ID,
+						ToolName:   tc.Name,
+						ToolOK:     false,
+						Content:    `{"error":"tool execution was interrupted before completion"}`,
+					})
+				}
+			}
+		case "tool":
+			// Orphaned tool message not immediately following a matching assistant tool_calls turn.
+			continue
+		default:
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
 func (s *Server) streamAssistantTurn(
 	ctx context.Context,
 	ep *assistantModelEndpoint,
@@ -274,10 +326,11 @@ func (s *Server) streamAssistantTurn(
 	tools []assistantToolSpec,
 	cb assistantTurnCallbacks,
 ) (*assistantLLMResponse, error) {
+	cleanHistory := sanitizeAssistantHistoryForLLM(history)
 	if ep.Protocol == gateway.ProtocolAnthropicMessages {
-		return s.streamAnthropicTurn(ctx, ep, systemPrompt, history, tools, cb)
+		return s.streamAnthropicTurn(ctx, ep, systemPrompt, cleanHistory, tools, cb)
 	}
-	return s.streamOpenAIChatTurn(ctx, ep, systemPrompt, history, tools, cb)
+	return s.streamOpenAIChatTurn(ctx, ep, systemPrompt, cleanHistory, tools, cb)
 }
 
 func (s *Server) streamOpenAIChatTurn(

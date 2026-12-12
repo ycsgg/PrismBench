@@ -657,7 +657,7 @@ func TestDockerTrialRunnerModeBInjectHarnessAndCommitGrade(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected tooldock-suffix.sh written: %v", err)
 	}
-	if !strings.Contains(string(suffixBytes), `export PATH="$PATH:/opt/prism-harness/bin:/opt/tool-shims/bin"`) {
+	if !strings.Contains(string(suffixBytes), `export PATH="/opt/app-venv/bin:/usr/local/bin:/usr/bin:/bin:$PATH:/opt/prism-harness/bin:/opt/tool-shims/bin"`) {
 		t.Fatalf("unexpected tooldock-suffix.sh content: %s", string(suffixBytes))
 	}
 

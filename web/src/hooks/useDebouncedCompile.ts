@@ -105,6 +105,10 @@ export function mergeRemoteCompileIntoLock(
         wall_timeout_sec: Number(tr.budget?.wall_timeout_sec ?? 0),
         token_accounting:
           tr.budget?.token_accounting === 'billable' ? 'billable' : 'total',
+        ...(tr.budget?.budget_notices ? { budget_notices: true } : {}),
+        ...(Array.isArray(tr.budget?.budget_notice_pcts) && tr.budget.budget_notice_pcts.length > 0
+          ? { budget_notice_pcts: tr.budget.budget_notice_pcts.map(Number) }
+          : {}),
       },
     };
   });

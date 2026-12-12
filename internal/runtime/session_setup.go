@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -594,6 +595,21 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 	if instruction == "" {
 		instruction = fmt.Sprintf("Complete benchmark task %s in /workspace.", s.trial.Axes[domain.AssetKindBenchmark])
 	}
+	maxTurns, maxTokens := 0, 0
+	if s.gwCfg != nil {
+		maxTurns = s.gwCfg.Budget.MaxTurns
+		maxTokens = s.gwCfg.Budget.MaxTokens
+	}
+	instruction = renderInstructionTemplate(instruction, instructionTemplateVars{
+		WallTimeoutSec: int(s.wallTimeout / time.Second),
+		MaxTurns:       maxTurns,
+		MaxTokens:      maxTokens,
+		CPUs:           s.effectiveResources.CPUs,
+		MemoryMB:       s.effectiveResources.MemoryMB,
+		TaskID:         s.trial.Axes[domain.AssetKindBenchmark],
+		TrialID:        s.trial.ID,
+		JobID:          s.job.ID,
+	})
 
 	slotAliases := make(map[string]string, len(s.slotModelIDs))
 	for slot := range s.slotModelIDs {
@@ -705,8 +721,7 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 		if toolDockActive {
 			suffixEntries = append(suffixEntries, "/opt/tool-shims/bin")
 		}
-		if len(suffixEntries) > 0 {
-			suffixScript := fmt.Sprintf("export PATH=\"$PATH:%s\"\n", strings.Join(suffixEntries, ":"))
+		if suffixScript := buildModeBProfileScript(nativePath, suffixEntries); suffixScript != "" {
 			suffixPath := filepath.Join(s.configsDir, "tooldock-suffix.sh")
 			if err := os.WriteFile(suffixPath, []byte(suffixScript), 0o644); err != nil {
 				return fmt.Errorf("write tooldock-suffix.sh: %w", err)
@@ -1128,4 +1143,84 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	}
 	cleanup = false
 	return nil
+}
+
+type instructionTemplateVars struct {
+	WallTimeoutSec int
+	MaxTurns       int
+	MaxTokens      int
+	CPUs           float64
+	MemoryMB       int
+	TaskID         string
+	TrialID        string
+	JobID          string
+}
+
+// renderInstructionTemplate performs safe literal substitution of known {{...}} trial
+// parameter placeholders in benchmark instructions without touching arbitrary template syntax.
+func renderInstructionTemplate(raw string, v instructionTemplateVars) string {
+	if !strings.Contains(raw, "{{") {
+		return raw
+	}
+	wallSec := "unlimited"
+	wallMin := "unlimited"
+	if v.WallTimeoutSec > 0 {
+		wallSec = strconv.Itoa(v.WallTimeoutSec)
+		if v.WallTimeoutSec%60 == 0 {
+			wallMin = strconv.Itoa(v.WallTimeoutSec / 60)
+		} else {
+			wallMin = strconv.FormatFloat(float64(v.WallTimeoutSec)/60.0, 'f', 1, 64)
+		}
+	}
+	maxTurns := "unlimited"
+	if v.MaxTurns > 0 {
+		maxTurns = strconv.Itoa(v.MaxTurns)
+	}
+	maxTokens := "unlimited"
+	if v.MaxTokens > 0 {
+		maxTokens = strconv.Itoa(v.MaxTokens)
+	}
+	cpus := "default"
+	if v.CPUs > 0 {
+		cpus = strconv.FormatFloat(v.CPUs, 'f', -1, 64)
+	}
+	memMB := "default"
+	if v.MemoryMB > 0 {
+		memMB = strconv.Itoa(v.MemoryMB)
+	}
+	replacer := strings.NewReplacer(
+		"{{wall_timeout_sec}}", wallSec,
+		"{{wall_timeout_min}}", wallMin,
+		"{{max_turns}}", maxTurns,
+		"{{max_tokens}}", maxTokens,
+		"{{cpus}}", cpus,
+		"{{memory_mb}}", memMB,
+		"{{task_id}}", v.TaskID,
+		"{{trial_id}}", v.TrialID,
+		"{{job_id}}", v.JobID,
+	)
+	return replacer.Replace(raw)
+}
+
+// buildModeBProfileScript builds /etc/profile.d/tooldock.sh for Mode B BenchPods.
+// Debian's /etc/profile overwrites PATH on login shells (`bash -lc`), which otherwise wipes out
+// Docker ENV PATH entries such as /usr/local/cargo/bin or /usr/local/go/bin and lets ToolDock
+// shims shadow the BenchPod's native toolchain. Prepending nativePath restores the image's own
+// PATH ahead of any appended harness/ToolDock shim directories.
+func buildModeBProfileScript(nativePath string, suffixEntries []string) string {
+	nativePath = strings.TrimSpace(nativePath)
+	if nativePath == "" && len(suffixEntries) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, 2+len(suffixEntries))
+	if nativePath != "" {
+		parts = append(parts, nativePath)
+	}
+	parts = append(parts, "$PATH")
+	for _, entry := range suffixEntries {
+		if e := strings.TrimSpace(entry); e != "" {
+			parts = append(parts, e)
+		}
+	}
+	return fmt.Sprintf("export PATH=\"%s\"\n", strings.Join(parts, ":"))
 }

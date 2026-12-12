@@ -128,6 +128,71 @@ func (p *SubnetPool) Capacity() int {
 	return p.total
 }
 
+// SkipCIDRs advances the allocation cursor past any pool slots that overlap
+// any IPv4 CIDR in liveCIDRs (for example, live Docker networks still running
+// after a prismd hot-reload or created outside this SubnetPool). It returns
+// the number of occupied slots matched within this pool.
+func (p *SubnetPool) SkipCIDRs(liveCIDRs []string) int {
+	if len(liveCIDRs) == 0 {
+		return 0
+	}
+	poolStart := uint64(p.base)
+	poolEnd := poolStart + uint64(p.total)*uint64(p.stride) - 1
+
+	occupied := make(map[int]bool)
+	for _, raw := range liveCIDRs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		_, ipNet, err := net.ParseCIDR(raw)
+		if err != nil {
+			continue
+		}
+		ip4 := ipNet.IP.To4()
+		if ip4 == nil {
+			continue
+		}
+		ones, bits := ipNet.Mask.Size()
+		if bits != 32 {
+			continue
+		}
+		netStart := uint64(binary.BigEndian.Uint32(ip4))
+		netSize := uint64(1) << uint(32-ones)
+		netEnd := netStart + netSize - 1
+
+		// Clamp to this pool's IPv4 range.
+		if netEnd < poolStart || netStart > poolEnd {
+			continue
+		}
+		if netStart < poolStart {
+			netStart = poolStart
+		}
+		if netEnd > poolEnd {
+			netEnd = poolEnd
+		}
+		firstIdx := int((netStart - poolStart) / uint64(p.stride))
+		lastIdx := int((netEnd - poolStart) / uint64(p.stride))
+		for idx := firstIdx; idx <= lastIdx && idx < p.total; idx++ {
+			occupied[idx] = true
+		}
+	}
+	if len(occupied) == 0 {
+		return 0
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := 0; i < p.total; i++ {
+		cand := (p.cursor + i) % p.total
+		if !p.inUse[cand] && !occupied[cand] {
+			p.cursor = cand
+			break
+		}
+	}
+	return len(occupied)
+}
+
 // IsSubnetOverlapError reports whether a Docker daemon error indicates an IPAM/subnet collision.
 func IsSubnetOverlapError(msg string) bool {
 	lower := strings.ToLower(msg)

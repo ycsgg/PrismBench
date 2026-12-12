@@ -96,6 +96,15 @@ export const CompileReviewPanel: React.FC<CompileReviewPanelProps> = ({
       value: `${config.budget.wall_timeout_sec}s`,
     });
   }
+  if (config.budget.budget_notices) {
+    const pcts = config.budget.budget_notice_pcts?.length
+      ? config.budget.budget_notice_pcts
+      : [80, 90, 95];
+    policyTags.push({
+      label: t.builder.budgetNoticesLabel,
+      value: pcts.map((p) => `${p}%`).join(' / '),
+    });
+  }
   if ((config.job_budget?.total_max_tokens ?? 0) > 0) {
     policyTags.push({
       label: t.builder.jobMaxTokensLabel,

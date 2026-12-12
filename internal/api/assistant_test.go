@@ -591,3 +591,57 @@ func TestAssistantLLMRetryClassification(t *testing.T) {
 		}
 	}
 }
+
+func TestSanitizeAssistantHistoryForLLM(t *testing.T) {
+	raw := []domain.AssistantMessage{
+		{Role: "user", Content: "analyze job"},
+		{Role: "tool", ToolCallID: "orphan_0", ToolName: "list_jobs", Content: "{}"},
+		{
+			Role: "assistant",
+			ToolCalls: []domain.AssistantToolCall{
+				{ID: "call_1", Name: "get_job_detail", Arguments: `{}`},
+				{ID: "call_2", Name: "run_analysis_python", Arguments: `{"code":"print(1)"}`},
+			},
+		},
+		// Only call_1 finished before abort/reload; call_2 is missing.
+		{Role: "tool", ToolCallID: "call_1", ToolName: "get_job_detail", ToolOK: true, Content: `{"ok":true}`},
+		{Role: "user", Content: "please continue"},
+	}
+
+	got := sanitizeAssistantHistoryForLLM(raw)
+	if len(got) != 5 {
+		t.Fatalf("expected 5 sanitized messages (user, assistant, tool call_1, synthetic tool call_2, user), got %d: %+v", len(got), got)
+	}
+	if got[0].Role != "user" || got[1].Role != "assistant" ||
+		got[2].Role != "tool" || got[2].ToolCallID != "call_1" ||
+		got[3].Role != "tool" || got[3].ToolCallID != "call_2" || got[3].ToolOK ||
+		got[4].Role != "user" {
+		t.Fatalf("unexpected sanitized sequence: %+v", got)
+	}
+}
+
+func TestIsSandboxContainerCompatible(t *testing.T) {
+	snap := "/tmp/prism/data"
+	if !isSandboxContainerCompatible(sandboxContainerInspection{
+		exists:    true,
+		running:   true,
+		image:     DefaultAnalyticsSandboxImage,
+		dataMount: "/tmp/prism/data/",
+	}, snap) {
+		t.Fatalf("expected compatible running container with matching mount")
+	}
+	if isSandboxContainerCompatible(sandboxContainerInspection{
+		exists:    true,
+		running:   false,
+		dataMount: snap,
+	}, snap) {
+		t.Fatalf("expected non-running container to be incompatible")
+	}
+	if isSandboxContainerCompatible(sandboxContainerInspection{
+		exists:    true,
+		running:   true,
+		dataMount: "/other/path",
+	}, snap) {
+		t.Fatalf("expected mismatched mount container to be incompatible")
+	}
+}

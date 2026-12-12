@@ -192,6 +192,8 @@ type BudgetConfig struct {
 	MaxCost             float64 `yaml:"max_cost,omitempty" json:"max_cost,omitempty"`
 	MaxCostUSD          float64 `yaml:"max_cost_usd,omitempty" json:"max_cost_usd,omitempty"`
 	WallTimeoutSec      int     `yaml:"wall_timeout_sec" json:"wall_timeout_sec"`
+	BudgetNotices       bool    `yaml:"budget_notices,omitempty" json:"budget_notices,omitempty"`         // opt-in tail-injected threshold countdown notices (default false)
+	BudgetNoticePcts    []int   `yaml:"budget_notice_pcts,omitempty" json:"budget_notice_pcts,omitempty"` // custom percentage thresholds (1..99), defaults to [80, 90, 95]
 	CountAuxiliaryTurns bool    `yaml:"count_auxiliary_turns" json:"count_auxiliary_turns"`
 
 	// Optional cumulative usage carried over from prior cold-swap slices so turn numbers

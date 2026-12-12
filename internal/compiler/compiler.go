@@ -487,6 +487,12 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 		if strings.TrimSpace(expTrialBudget.TokenAccounting) == "" && strings.TrimSpace(spec.Budget.TokenAccounting) != "" {
 			expTrialBudget.TokenAccounting = strings.TrimSpace(spec.Budget.TokenAccounting)
 		}
+		if !expTrialBudget.BudgetNotices && spec.Budget.BudgetNotices {
+			expTrialBudget.BudgetNotices = true
+		}
+		if len(expTrialBudget.BudgetNoticePcts) == 0 && len(spec.Budget.BudgetNoticePcts) > 0 {
+			expTrialBudget.BudgetNoticePcts = append([]int(nil), spec.Budget.BudgetNoticePcts...)
+		}
 		if len(spec.Budget.Extra) > 0 {
 			mergedExtra := make(map[string]any, len(spec.Budget.Extra)+len(expTrialBudget.Extra))
 			for k, v := range spec.Budget.Extra {
@@ -1217,6 +1223,12 @@ func mergeBudgetPolicies(base domain.BudgetPolicy, override *domain.BudgetPolicy
 	}
 	if override.WallTimeoutSec > 0 {
 		out.WallTimeoutSec = override.WallTimeoutSec
+	}
+	if override.BudgetNotices {
+		out.BudgetNotices = true
+	}
+	if len(override.BudgetNoticePcts) > 0 {
+		out.BudgetNoticePcts = append([]int(nil), override.BudgetNoticePcts...)
 	}
 	if len(override.Extra) > 0 {
 		if out.Extra == nil {

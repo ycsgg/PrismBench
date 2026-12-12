@@ -30,7 +30,7 @@ func (s *Server) buildAdvancedAnalyticsTools() []assistantToolSpec {
 					},
 					"timeout_sec": map[string]any{
 						"type":        "integer",
-						"description": "Execution timeout in seconds (1..45, default 20).",
+						"description": "Execution timeout in seconds (1..120, default 45).",
 					},
 				},
 			},

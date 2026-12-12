@@ -44,6 +44,10 @@ docker buildx build -t prismbench/tool-rt-jdk21:local --load "$SCRIPT_DIR/layers
 echo "  -> prismbench/tool-pkg-ghidra:local (Ghidra 11.4.2 headless + analyzeHeadless wrapper)"
 docker buildx build -t prismbench/tool-pkg-ghidra:local --load "$SCRIPT_DIR/layers/pkg-ghidra"
 
+echo "==> Building Shared Native Language Runtime Layers..."
+echo "  -> prismbench/tool-rt-rust:local (Rust 1.97.1 read-only layer: cargo/rustc/rustfmt/clippy/rustdoc/rustup)"
+docker buildx build -t prismbench/tool-rt-rust:local --load "$SCRIPT_DIR/layers/rt-rust"
+
 echo "==> Building Minimal Capability-Isolated Pod Bases..."
 echo "  -> prismbench/tool-pod-sage:local (SageMath 10.10 via official conda-forge/micromamba, lazy)"
 docker buildx build -t prismbench/tool-pod-sage:local --load "$SCRIPT_DIR/pods/pod-sage"
@@ -65,5 +69,8 @@ docker buildx build -t prismbench/tool-pod-qemu:local --load "$SCRIPT_DIR/pods/p
 
 echo "  -> prismbench/tool-pod-blockchain:local (Foundry forge/cast/anvil/chisel, solc/solc-select, slither, vyper, circom 2.2.3, snarkjs, zk-node + circomlibjs/ethers, lazy)"
 docker buildx build -t prismbench/tool-pod-blockchain:local --load "$SCRIPT_DIR/pods/pod-blockchain"
+
+echo "  -> prismbench/tool-pod-cc:local (Shared C/C++/LLVM native build pod: gcc/g++/clang/lld/cmake/ninja/make/pkg-config/nasm + rt-rust host, lazy)"
+docker buildx build -t prismbench/tool-pod-cc:local --load "$SCRIPT_DIR/pods/pod-cc"
 
 echo "==> All PrismBench ToolDock diamond layers & pod bases built successfully!"

@@ -242,6 +242,11 @@ export function serializeExperimentYaml(
     };
   }
 
+  const normalizedNoticePcts = (config.budget.budget_notice_pcts ?? [])
+    .map((n) => Math.round(Number(n)))
+    .filter((n, idx, arr) => Number.isFinite(n) && n >= 1 && n <= 99 && arr.indexOf(n) === idx)
+    .sort((a, b) => a - b);
+
   const trialBudgetBlock: Record<string, unknown> = {
     max_turns: config.budget.max_turns,
     max_tokens: config.budget.max_tokens,
@@ -249,6 +254,14 @@ export function serializeExperimentYaml(
     max_cost_usd: config.budget.max_cost,
     wall_timeout_sec: config.budget.wall_timeout_sec,
     token_accounting: config.budget.token_accounting || 'total',
+    ...(config.budget.budget_notices
+      ? {
+          budget_notices: true,
+          ...(normalizedNoticePcts.length > 0
+            ? { budget_notice_pcts: normalizedNoticePcts }
+            : {}),
+        }
+      : {}),
   };
 
   const jobBudgetBlock: Record<string, unknown> = {};

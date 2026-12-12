@@ -276,7 +276,12 @@ func (s *Scheduler) AdoptDetachedJobs(ctx context.Context) (adoptedJobs int, ado
 		allScheduled = append(allScheduled, runnable...)
 		allScheduled = append(allScheduled, userPaused...)
 
+		// ListJobs omits Manifest/ExperimentYAML for list-view lean payloads; reload full Job
+		// so adopted jobs preserve their Manifest.Concurrency, Preemption, and JobBudget.
 		jobCopy := j
+		if fullJob, gErr := s.store.GetJob(ctx, j.ID); gErr == nil && fullJob != nil {
+			jobCopy = *fullJob
+		}
 		jobCtx, jobCancel := context.WithCancel(context.Background())
 		doneCh := make(chan struct{})
 		maxPausedMB := 0

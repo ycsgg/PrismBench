@@ -269,3 +269,53 @@ func TestGradeEnsuresTaskImageWhenImageTagEmpty(t *testing.T) {
 		t.Fatalf("expected grader container to run using %q, calls=%v", handle.ImageTag, fx.calls)
 	}
 }
+
+func TestGraderAllowPtracePassesExtraArgsOnlyWhenOptedIn(t *testing.T) {
+	taskDir := filepath.Join(t.TempDir(), "ptrace-bench")
+	for _, sub := range []string{"environment", "tests"} {
+		if err := os.MkdirAll(filepath.Join(taskDir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(taskDir, "task.toml"), []byte("version = \"1.0\"\n[metadata]\nid = \"ptrace-bench\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "prism.toml"), []byte("[grader]\nallow_ptrace = true\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "environment", "Dockerfile"), []byte("FROM debian:bookworm-slim\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "tests", "test.sh"), []byte("#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n"), 0o755)
+
+	fx := &fakeDockerExec{
+		onGraderRun: func(verifierDir string) {
+			_ = os.WriteFile(filepath.Join(verifierDir, "reward.json"), []byte(`{"passed":true,"score":1.0}`), 0o644)
+		},
+	}
+	mgr := NewManager(docker.NewClientWithExecutor(fx), "")
+	handle, err := mgr.ResolveTask(taskDir)
+	if err != nil {
+		t.Fatalf("ResolveTask: %v", err)
+	}
+	if !handle.GraderAllowPtrace {
+		t.Fatal("expected GraderAllowPtrace=true from prism.toml")
+	}
+
+	wsDir := filepath.Join(t.TempDir(), "ws")
+	verDir := filepath.Join(t.TempDir(), "ver")
+	_ = os.MkdirAll(wsDir, 0o755)
+	if _, err := mgr.Grade(context.Background(), handle, GradeOptions{
+		TrialID:      "tr_ptrace_01",
+		WorkspaceDir: wsDir,
+		VerifierDir:  verDir,
+	}); err != nil {
+		t.Fatalf("Grade: %v", err)
+	}
+	foundPtrace := false
+	for _, call := range fx.calls {
+		joined := strings.Join(call, " ")
+		if strings.Contains(joined, "isolated-grader") &&
+			strings.Contains(joined, "--cap-add=SYS_PTRACE") &&
+			strings.Contains(joined, "seccomp=unconfined") {
+			foundPtrace = true
+		}
+	}
+	if !foundPtrace {
+		t.Fatalf("expected grader container to include --cap-add=SYS_PTRACE and seccomp=unconfined, calls=%v", fx.calls)
+	}
+}

@@ -147,6 +147,15 @@ func TestClassifyOutcomeStateMachine(t *testing.T) {
 			wantErr:        true,
 			wantErrContain: "harness exited with code 2",
 		},
+		{
+			name:           "continuous optimization benchmark exit 1 with passing baseline -> harness_crash (not masked as completed)",
+			outcome:        sessionWaitResult{exitCode: 1},
+			events:         []domain.TraceEvent{{Stream: domain.StreamLLM, Turn: 4, Error: "429 Too Many Requests"}},
+			reward:         &domain.Reward{Passed: true, Score: 24.4, Status: "pass", PrimaryMetric: "score"},
+			wantReason:     domain.TerminationHarnessCrash,
+			wantErr:        true,
+			wantErrContain: "harness exited with code 1",
+		},
 	}
 
 	for _, tc := range tests {

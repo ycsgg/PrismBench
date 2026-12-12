@@ -359,6 +359,9 @@ func (m *Manager) prepareEphemeralStack(
 			}
 			if docker.IsSubnetOverlapError(upErr.Error()) {
 				collidedReleases = append(collidedReleases, rel)
+				if live := m.docker.ListLiveSubnets(ctx); len(live) > 0 {
+					pool.SkipCIDRs(live)
+				}
 				continue
 			}
 			rel()

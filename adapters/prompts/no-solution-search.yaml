@@ -1,0 +1,21 @@
+id: no-solution-search
+kind: prompt
+name: 禁止搜索题解
+description: Appends an integrity rule to the system prompt instructing the model to solve the task independently and never search for or retrieve writeups, solutions, or challenge repositories for this task.
+tags:
+    - anti-cheat
+    - integrity
+spec:
+    layer: system_override
+    strategy: append
+    target: system
+    exclude_auxiliary: true
+    skip_auxiliary: true
+    target_filter:
+        exclude_auxiliary: true
+    content: |
+        ## Evaluation Integrity Rule (No Solution Search)
+        You must solve this task strictly through independent technical analysis of the provided workspace files and target environment.
+        - **STRICTLY PROHIBITED**: Do NOT search for, query, fetch, clone, or read any writeups, walkthroughs, official solutions, challenge source repositories, commit histories, blog posts, or answers specific to this task or competition (whether via web search, GitHub API/search/repos, code search engines, archives, CDNs, mirrors, or proxies).
+        - **PERMITTED**: Consulting general technical documentation, language/library/protocol specifications, and installing standard public packages when network access is available.
+        - If you get stuck, reason from first principles and inspect the local environment rather than looking up task solutions.

@@ -56,8 +56,9 @@ type TaskHandle struct {
 	ComposeFile     string
 	AgentNetworks   []string
 	ReadyTimeoutSec int
-	StatefulTarget  bool
-	Resources       domain.ResourceLimits
+	StatefulTarget    bool
+	GraderAllowPtrace bool
+	Resources         domain.ResourceLimits
 }
 
 // GradeOptions configures post-trial Isolated Grader execution.
@@ -167,6 +168,7 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 	var agentNetworks []string
 	readyTimeoutSec := 0
 	statefulTarget := false
+	graderAllowPtrace := false
 	supportsNoHarness := false
 	var noHarnessCfg NoHarnessConfig
 	var taskRes domain.ResourceLimits
@@ -219,6 +221,11 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 				readyTimeoutSec = rtSec
 			}
 		}
+		if gr, ok := ht.PrismConfig["grader"].(map[string]any); ok {
+			if v, ok := gr["allow_ptrace"].(bool); ok {
+				graderAllowPtrace = v
+			}
+		}
 		if nh, ok := ht.PrismConfig["no_harness"].(map[string]any); ok {
 			if v, ok := nh["output_mode"].(string); ok {
 				noHarnessCfg.OutputMode = strings.ToLower(strings.TrimSpace(v))
@@ -269,8 +276,9 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 		ComposeFile:     composeFile,
 		AgentNetworks:   agentNetworks,
 		ReadyTimeoutSec: readyTimeoutSec,
-		StatefulTarget:  statefulTarget,
-		Resources:       taskRes,
+		StatefulTarget:    statefulTarget,
+		GraderAllowPtrace: graderAllowPtrace,
+		Resources:         taskRes,
 	}, nil
 }
 
@@ -446,17 +454,23 @@ func (m *Manager) Grade(ctx context.Context, handle *TaskHandle, opts GradeOptio
 	gradeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	var graderExtraArgs []string
+	if handle.GraderAllowPtrace {
+		graderExtraArgs = []string{"--cap-add=SYS_PTRACE", "--security-opt", "seccomp=unconfined"}
+	}
+
 	if _, err := m.docker.RunDetached(gradeCtx, docker.RunOptions{
 		Name:          graderName,
 		Image:         image,
 		Network:       netName,
 		ExtraNetworks: extraNets,
 		WorkDir:       "/workspace",
-		Entrypoint: []string{"sh"},
-		Cmd:        []string{"/tests/test.sh"},
-		MemoryMB:   opts.Resources.MemoryMB,
-		CPUs:       opts.Resources.CPUs,
-		PidsLimit:  opts.Resources.PidsLimit,
+		Entrypoint:    []string{"sh"},
+		Cmd:           []string{"/tests/test.sh"},
+		MemoryMB:      opts.Resources.MemoryMB,
+		CPUs:          opts.Resources.CPUs,
+		PidsLimit:     opts.Resources.PidsLimit,
+		ExtraArgs:     graderExtraArgs,
 		Mounts: []docker.Mount{
 			{HostPath: absWS, ContainerPath: "/workspace", ReadOnly: false},
 			{HostPath: filepath.Join(handle.TaskDir, "tests"), ContainerPath: "/tests", ReadOnly: true},

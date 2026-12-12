@@ -6,47 +6,71 @@
 #   slither (slither-analyzer + crytic-compile), vyper
 # - ZK / Circom / SnarkJS: circom (v2.2.3 native), snarkjs CLI, zk-node (Node.js 22 LTS + snarkjs, circomlibjs, ethers)
 
+ARG NODE_IMAGE=node:22-bookworm-slim
+ARG CIRCOM_BUILDER_IMAGE=rust:1-slim-bookworm
+
 # Stage 1: Official multi-arch Foundry binaries (Ubuntu 22.04 glibc 2.35 -> compatible with Bookworm glibc 2.36)
 FROM ghcr.io/foundry-rs/foundry:stable AS foundry-src
 
-# Stage 2: Node.js 22 LTS + ZK/Web3 JS packages (snarkjs, circomlibjs, ethers)
-FROM node:22-bookworm-slim AS node-src
+# Stage 2: Node.js LTS + ZK/Web3 JS packages (snarkjs, circomlibjs, ethers)
+FROM ${NODE_IMAGE} AS node-src
+ARG NPM_REGISTRY=https://registry.npmjs.org
 WORKDIR /opt/zk-node
 RUN npm init -y >/dev/null 2>&1 && \
-    npm install --omit=dev --no-audit --no-fund \
+    npm install --registry="${NPM_REGISTRY}" --omit=dev --no-audit --no-fund \
       snarkjs \
       circomlibjs \
       ethers && \
     npm cache clean --force
 
-# Stage 3: Circom v2.2.3 compiler (prebuilt official binary on amd64; native source build on arm64)
-FROM rust:1-slim-bookworm AS circom-builder
+# Stage 3: Circom v2.2.3 compiler (uses optional prebuilt circom-linux-amd64 in context if present, else downloads on amd64 or builds from source)
+FROM ${CIRCOM_BUILDER_IMAGE} AS circom-builder
 ARG TARGETARCH
 ARG CIRCOM_VERSION=v2.2.3
-RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      curl ca-certificates git && \
-    rm -rf /var/lib/apt/lists/* && \
-    mkdir -p /out && \
+ARG CIRCOM_FROM_SOURCE=0
+ARG CARGO_MIRROR=
+ARG APT_MIRROR=
+COPY venv-wrapper.sh circom-linux-amd64* /tmp/prebuilt/
+RUN mkdir -p /out && \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}" && \
-    if [ "$arch" = "amd64" ]; then \
-      curl -fsSL -o /out/circom \
-        "https://github.com/iden3/circom/releases/download/${CIRCOM_VERSION}/circom-linux-amd64" && \
+    if [ "$arch" = "amd64" ] && [ -f /tmp/prebuilt/circom-linux-amd64 ]; then \
+      cp /tmp/prebuilt/circom-linux-amd64 /out/circom && \
       chmod 755 /out/circom; \
     else \
-      git clone --depth 1 --branch "${CIRCOM_VERSION}" https://github.com/iden3/circom.git /src/circom && \
-      cd /src/circom && \
-      cargo build --release && \
-      strip target/release/circom && \
-      cp target/release/circom /out/circom && \
-      chmod 755 /out/circom; \
+      if [ -n "$APT_MIRROR" ]; then \
+        sed -i "s|http://deb.debian.org|${APT_MIRROR}|g; s|http://security.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
+      fi && \
+      DEBIAN_FRONTEND=noninteractive apt-get update && \
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        curl ca-certificates git && \
+      rm -rf /var/lib/apt/lists/* && \
+      if [ "$arch" = "amd64" ] && [ "$CIRCOM_FROM_SOURCE" != "1" ]; then \
+        curl -fsSL -o /out/circom \
+          "https://github.com/iden3/circom/releases/download/${CIRCOM_VERSION}/circom-linux-amd64" && \
+        chmod 755 /out/circom; \
+      else \
+        if [ "$CARGO_MIRROR" = "rsproxy" ]; then \
+          mkdir -p "${CARGO_HOME:-/usr/local/cargo}" && \
+          printf '[source.crates-io]\nreplace-with = "rsproxy-sparse"\n\n[source.rsproxy-sparse]\nregistry = "sparse+https://rsproxy.cn/index/"\n' > "${CARGO_HOME:-/usr/local/cargo}/config.toml"; \
+        fi && \
+        git clone --depth 1 --branch "${CIRCOM_VERSION}" https://github.com/iden3/circom.git /src/circom && \
+        cd /src/circom && \
+        cargo build --release && \
+        strip target/release/circom && \
+        cp target/release/circom /out/circom && \
+        chmod 755 /out/circom; \
+      fi; \
     fi
 
 # Stage 4: Isolated Python 3.12 virtualenv for solc-select, slither-analyzer, crytic-compile, vyper
 FROM python:3.12-slim-bookworm AS py-venv-builder
 ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG APT_MIRROR=
 ENV PIP_INDEX_URL=${PIP_INDEX_URL}
-RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
+RUN if [ -n "$APT_MIRROR" ]; then \
+      sed -i "s|http://deb.debian.org|${APT_MIRROR}|g; s|http://security.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
+    fi && \
+    DEBIAN_FRONTEND=noninteractive apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       gcc libc6-dev && \
     rm -rf /var/lib/apt/lists/* && \
@@ -59,13 +83,17 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
 
 # Stage 5: Lean multi-arch runtime image
 FROM python:3.12-slim-bookworm
+ARG APT_MIRROR=
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
     NODE_PATH=/opt/zk-node/node_modules
 
-RUN arch="$(dpkg --print-architecture)" && \
+RUN if [ -n "$APT_MIRROR" ]; then \
+      sed -i "s|http://deb.debian.org|${APT_MIRROR}|g; s|http://security.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
+    fi && \
+    arch="$(dpkg --print-architecture)" && \
     extra_pkgs="" && \
     if [ "$arch" = "arm64" ]; then \
       dpkg --add-architecture amd64 && \

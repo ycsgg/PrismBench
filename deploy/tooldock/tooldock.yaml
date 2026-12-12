@@ -141,6 +141,34 @@ layers:
         bin: /opt/pkgs/ghidra/support/ghidra-headless
         summary: "Ghidra 11.4 Headless Analyzer & Decompiler (accepts args with or without leading analyzeHeadless; via shared glibc rt-jdk21)"
 
+  rt-rust:
+    image: prismbench/tool-rt-rust:local
+    mount_target: /opt/rt/rust
+    env:
+      set:
+        RUSTUP_HOME: /opt/rt/rust/rustup
+      prepend:
+        PATH: /opt/rt/rust/bin
+    exports:
+      - name: cargo
+        bin: /opt/rt/rust/bin/cargo
+        summary: "Rust Cargo package manager & build tool (via shared rt-rust layer on pod-cc)"
+      - name: rustc
+        bin: /opt/rt/rust/bin/rustc
+        summary: "Rust 1.97.1 compiler (via shared rt-rust layer)"
+      - name: rustfmt
+        bin: /opt/rt/rust/bin/rustfmt
+        summary: "Rust code formatter (via shared rt-rust layer)"
+      - name: cargo-clippy
+        bin: /opt/rt/rust/bin/cargo-clippy
+        summary: "Rust Clippy linter (via shared rt-rust layer)"
+      - name: rustdoc
+        bin: /opt/rt/rust/bin/rustdoc
+        summary: "Rust documentation generator (via shared rt-rust layer)"
+      - name: rustup
+        bin: /opt/rt/rust/bin/rustup
+        summary: "Rust toolchain inspector (via shared rt-rust layer)"
+
 pods:
   # Fallback unprivileged Python 3.12 layer host (bare debian:bookworm-slim).
   # Only activated automatically by ToolDock when --layers requests rt-python312 layers
@@ -414,3 +442,39 @@ pods:
       - name: zk-node
         bin: /usr/local/bin/zk-node
         summary: "Node.js 22 LTS preloaded with NODE_PATH for snarkjs, circomlibjs & ethers (does not shadow harness node)"
+
+  # 8. Shared Native C/C++/LLVM Build Pod (lazy on-demand start, unprivileged; also hosts rt-rust & future native runtime layers)
+  cc:
+    image: prismbench/tool-pod-cc:local
+    lazy: true
+    idle_timeout_sec: 180
+    accepts_layers: [rt-rust]
+    layer_host_priority: 20
+    exports:
+      - name: clang
+        bin: /usr/bin/clang
+        summary: "Clang C compiler (LLVM 14, with libclang-dev & standard Debian sysroot)"
+      - name: clang++
+        bin: /usr/bin/clang++
+        summary: "Clang++ C++ compiler (LLVM 14)"
+      - name: g++
+        bin: /usr/bin/g++
+        summary: "GNU G++ C++ compiler (gcc/cc also installed inside pod for FFI/build scripts)"
+      - name: lld
+        bin: /usr/bin/ld.lld
+        summary: "LLVM LLD fast ELF linker"
+      - name: cmake
+        bin: /usr/bin/cmake
+        summary: "CMake cross-platform build system generator"
+      - name: ninja
+        bin: /usr/bin/ninja
+        summary: "Ninja fast small build system"
+      - name: make
+        bin: /usr/bin/make
+        summary: "GNU Make build automation tool"
+      - name: pkg-config
+        bin: /usr/bin/pkg-config
+        summary: "pkg-config library compile/link flags helper"
+      - name: nasm
+        bin: /usr/bin/nasm
+        summary: "Netwide Assembler (x86/x86-64)"

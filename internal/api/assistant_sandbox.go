@@ -24,12 +24,15 @@ import (
 )
 
 const (
-	DefaultAnalyticsSandboxImage       = "prismbench/analytics-sandbox:local"
-	fallbackAnalyticsSandboxImage      = "python:3.12-slim"
-	defaultAnalyticsSandboxIdleTimeout = 10 * time.Minute
-	defaultAnalyticsPythonTimeout      = 20 * time.Second
-	maxAnalyticsPythonTimeout          = 45 * time.Second
-	maxSandboxStreamBytes              = 64 * 1024
+	DefaultAnalyticsSandboxImage        = "prismbench/analytics-sandbox:local"
+	fallbackAnalyticsSandboxImage       = "python:3.12-slim"
+	defaultAnalyticsSandboxIdleTimeout  = 30 * time.Minute
+	defaultAnalyticsSandboxStartTimeout = 60 * time.Second
+	defaultAnalyticsSandboxInspectWait  = 8 * time.Second
+	defaultAnalyticsSandboxRemoveWait   = 20 * time.Second
+	defaultAnalyticsPythonTimeout       = 45 * time.Second
+	maxAnalyticsPythonTimeout           = 120 * time.Second
+	maxSandboxStreamBytes               = 64 * 1024
 )
 
 // sandboxExecOutput holds bounded output from a single Python sandbox execution.
@@ -52,12 +55,16 @@ type AnalyticsSandbox struct {
 	snapshotDir   string
 	ownsTempDir   bool
 	image         string
+	sandboxKey    string
+	baseName      string
 	containerName string
 	idleTimeout   time.Duration
+	startTimeout  time.Duration
 
 	mu            sync.Mutex
 	resolvedImage string
 	running       bool
+	touchedDocker bool
 	inFlight      int
 	lastUsed      time.Time
 	reaperStarted bool
@@ -87,7 +94,8 @@ func newAnalyticsSandbox(st *store.Store, dataDir string) *AnalyticsSandbox {
 	}
 
 	sum := sha256.Sum256([]byte(snapDir))
-	containerName := "prismbench-analytics-" + hex.EncodeToString(sum[:4])
+	sandboxKey := hex.EncodeToString(sum[:4])
+	baseName := "prismbench-analytics-" + sandboxKey
 
 	img := strings.TrimSpace(os.Getenv("PRISM_ANALYTICS_SANDBOX_IMAGE"))
 	if img == "" {
@@ -99,8 +107,11 @@ func newAnalyticsSandbox(st *store.Store, dataDir string) *AnalyticsSandbox {
 		snapshotDir:   snapDir,
 		ownsTempDir:   ownsTmp,
 		image:         img,
-		containerName: containerName,
+		sandboxKey:    sandboxKey,
+		baseName:      baseName,
+		containerName: baseName,
 		idleTimeout:   defaultAnalyticsSandboxIdleTimeout,
+		startTimeout:  defaultAnalyticsSandboxStartTimeout,
 		stopCh:        make(chan struct{}),
 	}
 }
@@ -118,16 +129,23 @@ func (sb *AnalyticsSandbox) Close() {
 	sb.closed = true
 	close(sb.stopCh)
 	wasRunning := sb.running
+	touchedDocker := sb.touchedDocker
 	sb.running = false
 	name := sb.containerName
+	sandboxKey := sb.sandboxKey
 	ownsTmp := sb.ownsTempDir
 	snapDir := sb.snapshotDir
 	sb.mu.Unlock()
 
-	if wasRunning && sb.execOverride == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = exec.CommandContext(ctx, "docker", "rm", "-f", name).Run()
+	if sb.execOverride == nil && (wasRunning || touchedDocker) {
+		if wasRunning && name != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), defaultAnalyticsSandboxRemoveWait)
+			_ = exec.CommandContext(ctx, "docker", "rm", "-f", name).Run()
+			cancel()
+		}
+		if sandboxKey != "" {
+			reapLabeledSandboxContainers(sandboxKey)
+		}
 	}
 	if ownsTmp && snapDir != "" {
 		_ = os.RemoveAll(filepath.Dir(snapDir))
@@ -639,70 +657,244 @@ func (sb *AnalyticsSandbox) RunPython(ctx context.Context, code string, pinnedJo
 		var exitErr *exec.ExitError
 		if errors.As(runErr, &exitErr) {
 			out.ExitCode = exitErr.ExitCode()
+			// If docker exec itself failed because the container vanished or stopped,
+			// mark the sandbox as not running so the next invocation recovers cleanly.
+			lowErr := strings.ToLower(out.Stderr)
+			if strings.Contains(lowErr, "no such container") || strings.Contains(lowErr, "is not running") {
+				sb.mu.Lock()
+				if sb.containerName == containerName {
+					sb.running = false
+				}
+				sb.mu.Unlock()
+			}
 			return out, nil
 		}
+		sb.mu.Lock()
+		if sb.containerName == containerName {
+			sb.running = false
+		}
+		sb.mu.Unlock()
 		return out, fmt.Errorf("docker exec python sandbox: %w", runErr)
 	}
 	return out, nil
 }
 
-func (sb *AnalyticsSandbox) ensureContainerLocked(ctx context.Context) (coldStart bool, img string, err error) {
-	if sb.running {
-		// Quick health probe in case container was externally removed
-		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		out, probeErr := exec.CommandContext(probeCtx, "docker", "inspect", "-f", "{{.State.Running}}", sb.containerName).Output()
-		cancel()
-		if probeErr == nil && strings.TrimSpace(string(out)) == "true" {
-			return false, sb.resolvedImage, nil
-		}
-		sb.running = false
+type sandboxContainerInspection struct {
+	exists    bool
+	running   bool
+	image     string
+	dataMount string
+}
+
+func inspectSandboxContainer(ctx context.Context, name string) sandboxContainerInspection {
+	if strings.TrimSpace(name) == "" {
+		return sandboxContainerInspection{}
 	}
-
-	// Clean any stale container with same name
-	rmCtx, rmCancel := context.WithTimeout(ctx, 5*time.Second)
-	_ = exec.CommandContext(rmCtx, "docker", "rm", "-f", sb.containerName).Run()
-	rmCancel()
-
-	// Pick best locally available image
-	img = sb.resolveImageLocked(ctx)
-	absSnap, err := filepath.Abs(sb.snapshotDir)
+	probeCtx, cancel := context.WithTimeout(ctx, defaultAnalyticsSandboxInspectWait)
+	defer cancel()
+	const tpl = `{{.State.Running}}|{{.Config.Image}}|{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}`
+	out, err := exec.CommandContext(probeCtx, "docker", "inspect", "-f", tpl, name).Output()
 	if err != nil {
-		absSnap = sb.snapshotDir
+		return sandboxContainerInspection{}
 	}
-
-	runCtx, runCancel := context.WithTimeout(ctx, 15*time.Second)
-	defer runCancel()
-
-	args := []string{
-		"run", "-d",
-		"--name", sb.containerName,
-		"--label", "prismbench.managed=true",
-		"--label", "prismbench.role=analytics_sandbox",
-		"--network", "none",
-		"--read-only",
-		"--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
-		"--cap-drop", "ALL",
-		"--security-opt", "no-new-privileges",
-		"--pids-limit", "64",
-		"--memory", "512m",
-		"--cpus", "2",
-		"-v", absSnap + ":/data:ro",
-		img,
-		"sleep", "infinity",
+	parts := strings.SplitN(strings.TrimSpace(string(out)), "|", 3)
+	if len(parts) < 3 {
+		return sandboxContainerInspection{exists: true}
 	}
-	out, runErr := exec.CommandContext(runCtx, "docker", args...).CombinedOutput()
-	if runErr != nil {
-		return false, img, fmt.Errorf("start analytics sandbox container (%s): %w — %s", img, runErr, strings.TrimSpace(string(out)))
+	return sandboxContainerInspection{
+		exists:    true,
+		running:   parts[0] == "true",
+		image:     strings.TrimSpace(parts[1]),
+		dataMount: strings.TrimSpace(parts[2]),
 	}
+}
 
+func isSandboxContainerCompatible(info sandboxContainerInspection, absSnap string) bool {
+	if !info.exists || !info.running {
+		return false
+	}
+	if info.dataMount == "" {
+		return false
+	}
+	return filepath.Clean(info.dataMount) == filepath.Clean(absSnap)
+}
+
+func removeSandboxContainer(ctx context.Context, name string) error {
+	if strings.TrimSpace(name) == "" {
+		return nil
+	}
+	rmCtx, cancel := context.WithTimeout(ctx, defaultAnalyticsSandboxRemoveWait)
+	defer cancel()
+	out, err := exec.CommandContext(rmCtx, "docker", "rm", "-f", name).CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	low := strings.ToLower(string(out))
+	if strings.Contains(low, "no such container") {
+		return nil
+	}
+	return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+}
+
+// scheduleDetachedSandboxCleanup removes a container whose `docker run` timed out or was
+// canceled on the CLI side while dockerd may still be finishing creation/start.
+func scheduleDetachedSandboxCleanup(name string) {
+	if strings.TrimSpace(name) == "" {
+		return
+	}
+	go func() {
+		for _, delay := range []time.Duration{0, 3 * time.Second, 8 * time.Second} {
+			if delay > 0 {
+				time.Sleep(delay)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), defaultAnalyticsSandboxRemoveWait)
+			info := inspectSandboxContainer(ctx, name)
+			if !info.exists {
+				cancel()
+				return
+			}
+			// Do not kill a container if it was adopted/is running cleanly? We only call
+			// this for containers we are abandoning (timed out / rotated away from).
+			err := removeSandboxContainer(ctx, name)
+			cancel()
+			if err == nil {
+				return
+			}
+		}
+	}()
+}
+
+func reapLabeledSandboxContainers(sandboxKey string) {
+	if strings.TrimSpace(sandboxKey) == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultAnalyticsSandboxRemoveWait)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "docker", "ps", "-aq",
+		"--filter", "label=prismbench.role=analytics_sandbox",
+		"--filter", "label=prismbench.sandbox_key="+sandboxKey,
+	).Output()
+	if err != nil {
+		return
+	}
+	ids := strings.Fields(string(out))
+	if len(ids) == 0 {
+		return
+	}
+	args := append([]string{"rm", "-f"}, ids...)
+	_ = exec.CommandContext(ctx, "docker", args...).Run()
+}
+
+func (sb *AnalyticsSandbox) markRunningLocked(img string) {
 	sb.running = true
-	sb.resolvedImage = img
+	if img != "" {
+		sb.resolvedImage = img
+	}
 	sb.lastUsed = time.Now()
 	if !sb.reaperStarted {
 		sb.reaperStarted = true
 		go sb.idleReaperLoop()
 	}
-	return true, img, nil
+}
+
+func (sb *AnalyticsSandbox) ensureContainerLocked(ctx context.Context) (coldStart bool, img string, err error) {
+	sb.touchedDocker = true
+	absSnap, err := filepath.Abs(sb.snapshotDir)
+	if err != nil {
+		absSnap = sb.snapshotDir
+	}
+
+	// Always probe the current container name first (even when sb.running == false, e.g.
+	// after a hot-reload or if a previous timed-out CLI call finished starting in dockerd).
+	info := inspectSandboxContainer(ctx, sb.containerName)
+	if isSandboxContainerCompatible(info, absSnap) {
+		sb.markRunningLocked(nonEmptyOr(info.image, sb.resolvedImage))
+		return false, sb.resolvedImage, nil
+	}
+	sb.running = false
+
+	// Clean any stale/broken container occupying sb.containerName. If dockerd refuses removal
+	// (e.g. a previous start is still wedged inside dockerd), rotate to a fresh container name
+	// so the assistant is never permanently blocked on a name conflict.
+	if info.exists {
+		if rmErr := removeSandboxContainer(ctx, sb.containerName); rmErr != nil {
+			log.Printf("assistant analytics sandbox: failed to remove stale container %s (%v); rotating container name", sb.containerName, rmErr)
+			scheduleDetachedSandboxCleanup(sb.containerName)
+			sb.containerName = sb.baseName + "-" + shortRandHex(4)
+		}
+	}
+
+	// Pick best locally available image
+	img = sb.resolveImageLocked(ctx)
+	startTimeout := sb.startTimeout
+	if startTimeout <= 0 {
+		startTimeout = defaultAnalyticsSandboxStartTimeout
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			return false, img, fmt.Errorf("start analytics sandbox container (%s): %w", img, ctx.Err())
+		}
+		targetName := sb.containerName
+		runCtx, runCancel := context.WithTimeout(ctx, startTimeout)
+		args := []string{
+			"run", "-d",
+			"--name", targetName,
+			"--label", "prismbench.managed=true",
+			"--label", "prismbench.role=analytics_sandbox",
+			"--label", "prismbench.sandbox_key=" + sb.sandboxKey,
+			"--network", "none",
+			"--read-only",
+			"--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+			"--cap-drop", "ALL",
+			"--security-opt", "no-new-privileges",
+			"--pids-limit", "64",
+			"--memory", "512m",
+			"--cpus", "2",
+			"-v", absSnap + ":/data:ro",
+			img,
+			"sleep", "infinity",
+		}
+		out, runErr := exec.CommandContext(runCtx, "docker", args...).CombinedOutput()
+		timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded)
+		runCancel()
+
+		if runErr == nil {
+			sb.markRunningLocked(img)
+			return true, img, nil
+		}
+
+		outStr := strings.TrimSpace(string(out))
+		lowOut := strings.ToLower(outStr)
+
+		// Name conflict: check if the conflicting container actually just became healthy
+		// (adopt it!), otherwise schedule cleanup on the stuck name and retry once with a fresh name.
+		if strings.Contains(lowOut, "already in use") || strings.Contains(lowOut, "conflict") {
+			if existing := inspectSandboxContainer(ctx, targetName); isSandboxContainerCompatible(existing, absSnap) {
+				sb.markRunningLocked(nonEmptyOr(existing.image, img))
+				return false, sb.resolvedImage, nil
+			}
+			scheduleDetachedSandboxCleanup(targetName)
+			if attempt == 0 {
+				sb.containerName = sb.baseName + "-" + shortRandHex(4)
+				log.Printf("assistant analytics sandbox: container name %s busy/conflicting, retrying with %s", targetName, sb.containerName)
+				continue
+			}
+		}
+
+		// Timeout or cancellation: docker CLI was killed while dockerd may still finish
+		// creating the container in the background. Clean it up asynchronously and rotate
+		// away from the potentially wedged name so subsequent retries never hit name conflicts.
+		if timedOut || ctx.Err() != nil {
+			scheduleDetachedSandboxCleanup(targetName)
+			sb.containerName = sb.baseName + "-" + shortRandHex(4)
+			if timedOut {
+				return false, img, fmt.Errorf("start analytics sandbox container (%s) timed out after %s (host Docker I/O slow)", img, startTimeout)
+			}
+		}
+		return false, img, fmt.Errorf("start analytics sandbox container (%s): %w — %s", img, runErr, outStr)
+	}
+	return false, img, fmt.Errorf("start analytics sandbox container (%s): exhausted retries", img)
 }
 
 func (sb *AnalyticsSandbox) resolveImageLocked(ctx context.Context) string {
@@ -710,7 +902,7 @@ func (sb *AnalyticsSandbox) resolveImageLocked(ctx context.Context) string {
 		return sb.resolvedImage
 	}
 	check := func(candidate string) bool {
-		cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		cctx, cancel := context.WithTimeout(ctx, defaultAnalyticsSandboxInspectWait)
 		defer cancel()
 		return exec.CommandContext(cctx, "docker", "image", "inspect", candidate).Run() == nil
 	}
@@ -749,8 +941,8 @@ func (sb *AnalyticsSandbox) idleReaperLoop() {
 			sb.mu.Unlock()
 
 			if shouldStop {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_ = exec.CommandContext(ctx, "docker", "rm", "-f", name).Run()
+				ctx, cancel := context.WithTimeout(context.Background(), defaultAnalyticsSandboxRemoveWait)
+				_ = removeSandboxContainer(ctx, name)
 				cancel()
 			}
 		}

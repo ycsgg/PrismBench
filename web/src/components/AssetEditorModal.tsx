@@ -62,6 +62,7 @@ interface NetProfileFormState {
   domFilter: boolean;
   timeCutoff: boolean;
   contentGuard: boolean;
+  allowDomainsText: string;
   blockedText: string;
 }
 
@@ -199,12 +200,18 @@ function hydrateSpecSlice(
     };
   } else if (targetKind === 'net_profile') {
     const mods = asRecord(spec.modules);
+    const domMod = asRecord(mods.domain_url_filter);
+    const existingBlocked = [
+      ...asStringArray(domMod.block_url_patterns),
+      ...asStringArray(spec.blocked_patterns),
+    ];
     nextBase.netProfile = {
       mode: asString(spec.mode, 'offline'),
-      domFilter: asBool(asRecord(mods.domain_url_filter).enabled, true),
+      domFilter: asBool(domMod.enabled, true),
       timeCutoff: asBool(asRecord(mods.time_cutoff).enabled, false),
       contentGuard: asBool(asRecord(mods.content_guard).enabled, true),
-      blockedText: asStringArray(spec.blocked_patterns).join('\n'),
+      allowDomainsText: asStringArray(domMod.allow_domains).join('\n'),
+      blockedText: Array.from(new Set(existingBlocked)).join('\n'),
     };
   }
 
@@ -248,6 +255,7 @@ function createInitialState(
       domFilter: true,
       timeCutoff: false,
       contentGuard: true,
+      allowDomainsText: '',
       blockedText: '',
     },
     saving: false,
@@ -380,20 +388,30 @@ function buildSpecFromState(
   if (kind === 'net_profile') {
     const n = state.netProfile;
     next.mode = n.mode;
+    next.egress_sidecar = n.mode !== 'offline';
     if (n.mode === 'filtered_egress') {
       const existingMods = asRecord(next.modules);
-      next.modules = {
-        ...existingMods,
-        domain_url_filter: { ...asRecord(existingMods.domain_url_filter), enabled: n.domFilter },
-        time_cutoff: { ...asRecord(existingMods.time_cutoff), enabled: n.timeCutoff },
-        content_guard: { ...asRecord(existingMods.content_guard), enabled: n.contentGuard },
-      };
+      const existingDom = asRecord(existingMods.domain_url_filter);
+      const allowDomains = n.allowDomainsText
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
       const patterns = n.blockedText
         .split('\n')
         .map((s) => s.trim())
         .filter(Boolean);
-      if (patterns.length > 0) next.blocked_patterns = patterns;
-      else delete next.blocked_patterns;
+      next.modules = {
+        ...existingMods,
+        domain_url_filter: {
+          ...existingDom,
+          enabled: n.domFilter,
+          allow_domains: allowDomains,
+          block_url_patterns: patterns,
+        },
+        time_cutoff: { ...asRecord(existingMods.time_cutoff), enabled: n.timeCutoff },
+        content_guard: { ...asRecord(existingMods.content_guard), enabled: n.contentGuard },
+      };
+      delete next.blocked_patterns;
     }
     return { spec: next };
   }
@@ -1195,6 +1213,19 @@ const NetProfileSpecForm: React.FC<{
                 </span>
               </label>
             ))}
+          </div>
+
+          <div>
+            <label className="block text-[12px] font-semibold text-emerald-700 dark:text-emerald-300 mb-1">
+              {t.assetEditor.netAllowedDomainsLabel}
+            </label>
+            <textarea
+              rows={5}
+              value={form.allowDomainsText}
+              onChange={(e) => onPatch({ allowDomainsText: e.target.value })}
+              placeholder={'pypi.org\nfiles.pythonhosted.org\nregistry.npmjs.org\ndeveloper.mozilla.org'}
+              className="w-full p-2.5 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-[var(--pb-surface-2)] font-mono text-[12px]"
+            />
           </div>
 
           <div>

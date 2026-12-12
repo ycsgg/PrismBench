@@ -272,6 +272,99 @@ export const ExecutionPolicyPanel: React.FC<ExecutionPolicyPanelProps> = ({
             ))}
           </div>
         </div>
+
+        {/* Timeout / Budget Countdown Notice Toggle & Percentage Thresholds (opt-in, default off) */}
+        <div className="pt-2 border-t border-[var(--pb-border)]/70 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1 text-[11.5px] text-[var(--pb-text-muted)]">
+              <span>{t.builder.budgetNoticesLabel}</span>
+              <span
+                className="relative inline-flex items-center group cursor-help"
+                title={t.builder.budgetNoticesTooltip}
+                tabIndex={0}
+                aria-label={t.builder.budgetNoticesTooltip}
+              >
+                <HelpCircle className="w-3.5 h-3.5 text-[var(--pb-text-muted)] hover:text-blue-600 dark:hover:text-blue-400 transition" />
+                <span className="pointer-events-none opacity-0 group-hover:opacity-100 group-focus:opacity-100 transition-opacity duration-150 absolute bottom-full left-0 mb-1.5 w-64 p-2 rounded-lg border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] text-[11px] leading-relaxed text-[var(--pb-text-secondary)] shadow-lg z-30">
+                  {t.builder.budgetNoticesTooltip}
+                </span>
+              </span>
+            </span>
+            <div className="inline-flex items-center rounded-md p-0.5 border border-[var(--pb-border-strong)] bg-[var(--pb-surface-2)]">
+              {(
+                [
+                  { id: false, label: t.builder.budgetNoticesOff },
+                  { id: true, label: t.builder.budgetNoticesOn },
+                ]
+              ).map((opt) => (
+                <button
+                  key={String(opt.id)}
+                  type="button"
+                  onClick={() =>
+                    onChangeConfig({
+                      ...config,
+                      budget: {
+                        ...config.budget,
+                        budget_notices: opt.id,
+                        budget_notice_pcts:
+                          opt.id && !(config.budget.budget_notice_pcts?.length)
+                            ? [80, 90, 95]
+                            : config.budget.budget_notice_pcts,
+                      },
+                    })
+                  }
+                  className={`px-2 py-0.5 rounded text-[11.5px] font-semibold cursor-pointer transition ${
+                    Boolean(config.budget.budget_notices) === opt.id
+                      ? opt.id
+                        ? 'bg-blue-600 text-white'
+                        : 'bg-slate-600 text-white'
+                      : 'text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {config.budget.budget_notices && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pl-0.5">
+              <label className="text-[11.5px] text-[var(--pb-text-muted)]">
+                {t.builder.budgetNoticePctsLabel}
+              </label>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  defaultValue={(config.budget.budget_notice_pcts?.length
+                    ? config.budget.budget_notice_pcts
+                    : [80, 90, 95]
+                  ).join(', ')}
+                  key={(config.budget.budget_notice_pcts ?? [80, 90, 95]).join(',')}
+                  placeholder="80, 90, 95"
+                  onBlur={(e) => {
+                    const parsed = e.target.value
+                      .split(/[,，\s]+/)
+                      .map((s) => Math.round(Number(s.replace(/%/g, '').trim())))
+                      .filter((n, idx, arr) => Number.isFinite(n) && n >= 1 && n <= 99 && arr.indexOf(n) === idx)
+                      .sort((a, b) => a - b);
+                    const next = parsed.length > 0 ? parsed : [80, 90, 95];
+                    onChangeConfig({
+                      ...config,
+                      budget: { ...config.budget, budget_notice_pcts: next },
+                    });
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      (e.currentTarget as HTMLInputElement).blur();
+                    }
+                  }}
+                  className="w-36 px-2 py-1 text-[12px] font-mono rounded-md border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] text-[var(--pb-text)] focus:outline-none focus:border-blue-500"
+                />
+                <span className="text-[11px] font-mono text-[var(--pb-text-muted)]">%</span>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Tier 2: Job Total Budget */}

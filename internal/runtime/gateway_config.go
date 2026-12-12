@@ -199,6 +199,12 @@ func BuildMultiSlotGatewayConfigWithOpts(
 		if trial.Budget.WallTimeoutSec > 0 {
 			budget.WallTimeoutSec = trial.Budget.WallTimeoutSec
 		}
+		if trial.Budget.BudgetNotices {
+			budget.BudgetNotices = true
+		}
+		if len(trial.Budget.BudgetNoticePcts) > 0 {
+			budget.BudgetNoticePcts = append([]int(nil), trial.Budget.BudgetNoticePcts...)
+		}
 	}
 
 	trialID := "default"
@@ -225,7 +231,9 @@ func BuildMultiSlotGatewayConfigWithOpts(
 			TokenAccounting: budget.TokenAccounting,
 			MaxCost:         budget.MaxCost,
 			MaxCostUSD:      budget.MaxCostUSD,
-			WallTimeoutSec:  budget.WallTimeoutSec,
+			WallTimeoutSec:   budget.WallTimeoutSec,
+			BudgetNotices:    budget.BudgetNotices,
+			BudgetNoticePcts: append([]int(nil), budget.BudgetNoticePcts...),
 		},
 	}
 

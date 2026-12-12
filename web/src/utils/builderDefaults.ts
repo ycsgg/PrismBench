@@ -44,6 +44,8 @@ export function makeInitialBuilderConfig(
       max_cost_usd: 0,
       wall_timeout_sec: 0,
       token_accounting: 'billable',
+      budget_notices: false,
+      budget_notice_pcts: [80, 90, 95],
     },
     job_budget: {
       total_max_tokens: 0,

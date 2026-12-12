@@ -1,0 +1,51 @@
+# Read-only Mode B Harness Layer for Anthropic Claude Code CLI.
+# Builds 100% standalone from node:20-bookworm-slim into a pure FROM scratch layer
+# mounted at /opt/prism-harness:ro via Docker 28+ `--mount type=image,readonly`.
+#
+# Build:
+#   docker build -f deploy/Dockerfile.harness-layer-claude-code -t prismbench/harness-layer-claude-code:local .
+ARG SOURCE_IMAGE=node:20-bookworm-slim
+FROM ${SOURCE_IMAGE} AS source
+
+ARG NPM_REGISTRY=https://registry.npmjs.org
+ENV NPM_CONFIG_REGISTRY=${NPM_REGISTRY}
+
+RUN if [ ! -d /usr/local/lib/node_modules/@anthropic-ai/claude-code ]; then \
+      npm install -g @anthropic-ai/claude-code; \
+    fi
+
+RUN mkdir -p /layer/bin /layer/lib/node_modules/@anthropic-ai /layer/lib/native && \
+    cp /usr/local/bin/node /layer/bin/node && \
+    cp -a /usr/local/lib/node_modules/@anthropic-ai/claude-code /layer/lib/node_modules/@anthropic-ai/claude-code && \
+    # Bundle libstdc++/libgcc_s as fallback for ultra-minimal glibc BenchPods
+    for lib in libstdc++.so.6 libgcc_s.so.1; do \
+      found=$(find /lib /usr/lib -name "$lib" 2>/dev/null | head -n 1); \
+      if [ -n "$found" ]; then cp -L "$found" /layer/lib/native/; fi; \
+    done && \
+    cat <<'EOF' > /layer/bin/claude
+#!/bin/sh
+set -e
+HARNESS_ROOT="${PRISM_HARNESS_ROOT:-/opt/prism-harness}"
+if [ -n "${HOME:-}" ]; then
+  mkdir -p "$HOME" 2>/dev/null || true
+fi
+if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+  mkdir -p "$CLAUDE_CONFIG_DIR" 2>/dev/null || true
+fi
+export NODE_PATH="$HARNESS_ROOT/lib/node_modules${NODE_PATH:+:$NODE_PATH}"
+if [ -d "$HARNESS_ROOT/lib/native" ]; then
+  export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$HARNESS_ROOT/lib/native"
+fi
+PKG_DIR="$HARNESS_ROOT/lib/node_modules/@anthropic-ai/claude-code"
+if [ -x "$PKG_DIR/bin/claude.exe" ]; then
+  exec "$PKG_DIR/bin/claude.exe" "$@"
+elif [ -f "$PKG_DIR/cli.js" ]; then
+  exec "$HARNESS_ROOT/bin/node" "$PKG_DIR/cli.js" "$@"
+else
+  exec "$HARNESS_ROOT/bin/node" "$PKG_DIR/cli-wrapper.cjs" "$@"
+fi
+EOF
+RUN chmod 755 /layer/bin/claude /layer/bin/node
+
+FROM scratch
+COPY --from=source /layer/ /

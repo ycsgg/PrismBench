@@ -519,3 +519,79 @@ func TestRunDetachedPassesExtraNetworkAliases(t *testing.T) {
 		t.Fatalf("connect args = %v, want %v", fx.calls[1].args, wantConnect)
 	}
 }
+
+func TestSubnetPoolSkipCIDRs(t *testing.T) {
+	pool, err := NewSubnetPool("10.200.0.0/14", 28)
+	if err != nil {
+		t.Fatalf("NewSubnetPool: %v", err)
+	}
+	// Simulate an entire /24 (16 /28s: 10.200.0.0/28..10.200.0.240/28) plus 10.200.1.0/28
+	// plus an unrelated Docker network (172.17.0.0/16) already present in Docker.
+	matched := pool.SkipCIDRs([]string{"172.17.0.0/16", "10.200.0.0/24", "10.200.1.0/28"})
+	if matched != 17 {
+		t.Fatalf("matched = %d, want 17", matched)
+	}
+	got, rel, err := pool.Allocate()
+	if err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+	defer rel()
+	if got != "10.200.1.16/28" {
+		t.Fatalf("allocated %q after SkipCIDRs, want 10.200.1.16/28", got)
+	}
+}
+
+func TestCreateInternalNetworkSkipsLargeOccupiedBlockFromDocker(t *testing.T) {
+	// Simulate 50 contiguous /28 subnets already occupied in Docker (e.g. surviving detached
+	// trials after prismd hot-reload), which would exhaust 8 blind retries without SkipCIDRs.
+	occupied := map[string]bool{}
+	var liveList []string
+	tmpPool, _ := NewSubnetPool(DefaultSubnetPoolCIDR, DefaultSubnetPrefix)
+	for i := 0; i < 50; i++ {
+		cidr, _, _ := tmpPool.Allocate()
+		occupied[cidr] = true
+		liveList = append(liveList, cidr)
+	}
+
+	var createAttempts int
+	var chosenSubnet string
+	fx := &fakeExecutor{
+		fn: func(args []string) (string, string, int, error) {
+			if len(args) >= 2 && args[0] == "network" && args[1] == "create" {
+				createAttempts++
+				for i := 0; i < len(args)-1; i++ {
+					if args[i] == "--subnet" {
+						chosenSubnet = args[i+1]
+					}
+				}
+				if occupied[chosenSubnet] {
+					return "", "Error response from daemon: invalid pool request: Pool overlaps with other one on this address space", 1, errors.New("exit status 1")
+				}
+				return "", "", 0, nil
+			}
+			if len(args) >= 3 && args[0] == "network" && args[1] == "ls" && args[2] == "-q" {
+				return "net1\nnet2\n", "", 0, nil
+			}
+			if len(args) >= 2 && args[0] == "network" && args[1] == "inspect" {
+				// Simulate partial inspect (one network removed concurrently -> exit 1 but stdout still valid).
+				return strings.Join(liveList, " ") + "\n", "Error: No such network: net2", 1, errors.New("exit status 1")
+			}
+			return "", "", 0, nil
+		},
+	}
+
+	cli := NewClientWithExecutor(fx)
+	if err := cli.CreateInternalNetwork(context.Background(), "prism-tr_058-net", map[string]string{ManagedLabelKey: "true"}); err != nil {
+		t.Fatalf("CreateInternalNetwork should jump past 50 occupied /28s on attempt 2: %v", err)
+	}
+	if createAttempts != 2 {
+		t.Fatalf("createAttempts = %d, want 2", createAttempts)
+	}
+	if occupied[chosenSubnet] {
+		t.Fatalf("chosenSubnet %q was in occupied set", chosenSubnet)
+	}
+	// Slot 50 = 50 * 16 = 800 = 3*256 + 32 -> 10.200.3.32/28
+	if chosenSubnet != "10.200.3.32/28" {
+		t.Fatalf("chosenSubnet = %q, want 10.200.3.32/28", chosenSubnet)
+	}
+}

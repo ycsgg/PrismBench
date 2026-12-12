@@ -152,7 +152,7 @@ func classifyOutcome(outcome sessionWaitResult, events []domain.TraceEvent, rewa
 		return domain.TerminationBudgetTripped, nil
 	}
 	if outcome.waitErr != nil {
-		if reward != nil && (reward.Passed || reward.Status == "evaluated") {
+		if isBinaryGoalAchieved(reward) {
 			return domain.TerminationNormal, nil
 		}
 		return domain.TerminationHarnessCrash, outcome.waitErr
@@ -160,7 +160,7 @@ func classifyOutcome(outcome sessionWaitResult, events []domain.TraceEvent, rewa
 	if outcome.exitCode == 0 {
 		return domain.TerminationNormal, nil
 	}
-	if reward != nil && (reward.Passed || reward.Status == "evaluated") {
+	if isBinaryGoalAchieved(reward) {
 		return domain.TerminationNormal, nil
 	}
 	msg := fmt.Sprintf("harness exited with code %d", outcome.exitCode)
@@ -168,6 +168,23 @@ func classifyOutcome(outcome sessionWaitResult, events []domain.TraceEvent, rewa
 		msg += fmt.Sprintf(" (last LLM error: %s)", lastErr)
 	}
 	return domain.TerminationHarnessCrash, errors.New(msg)
+}
+
+// isBinaryGoalAchieved returns true only when a non-zero harness exit can safely be
+// treated as complete—namely a binary pass/fail task that passed, or an evaluated
+// non-primary-metric legacy reward. For continuous optimization tasks (primary_metric
+// set to a score/metric other than "passed"), a non-zero harness exit indicates a
+// premature crash (e.g. upstream 429 or max_output_tokens) even if the untouched
+// baseline passes all hard gates.
+func isBinaryGoalAchieved(reward *domain.Reward) bool {
+	if reward == nil {
+		return false
+	}
+	pm := strings.TrimSpace(reward.PrimaryMetric)
+	if pm != "" && pm != "passed" {
+		return false
+	}
+	return reward.Passed || reward.Status == "evaluated"
 }
 
 func hasBudgetTrippedEvent(events []domain.TraceEvent) bool {

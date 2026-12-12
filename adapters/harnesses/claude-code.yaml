@@ -1,10 +1,13 @@
 id: claude-code
 kind: harness
 name: Claude Code CLI
-description: Declarative HarnessDock adapter for Anthropic Claude Code CLI (non-interactive headless run via Model Gateway)
-tags: ["cli", "blackbox", "anthropic"]
+description: Declarative HarnessDock adapter for Anthropic Claude Code CLI (non-interactive headless run via Model Gateway; supports both Mode A external container and Mode B read-only OCI layer injection)
+tags: ["cli", "blackbox", "anthropic", "mode-b"]
 spec:
   image: "prismbench/harness-claude-code:v0"
+  layer_image: "prismbench/harness-layer-claude-code:local"
+  layer_mount: "/opt/prism-harness"
+  layer_bin_dir: "/opt/prism-harness/bin"
   env:
     IS_SANDBOX: "1"
     DISABLE_AUTOUPDATER: "1"
@@ -40,10 +43,22 @@ spec:
     - "printf '%s' \"$1\" > /tmp/.prism_inst && exec 0</tmp/.prism_inst && rm -f /tmp/.prism_inst && exec claude --print --dangerously-skip-permissions --output-format json {{harness_args}}"
     - "--"
     - "{{instruction}}"
+  layer_invoke_cmd:
+    - "/bin/sh"
+    - "-c"
+    - "printf '%s' \"$1\" > /tmp/.prism_inst && exec 0</tmp/.prism_inst && rm -f /tmp/.prism_inst && exec /opt/prism-harness/bin/claude --print --dangerously-skip-permissions --output-format json {{harness_args}}"
+    - "--"
+    - "{{instruction}}"
   resume_cmd:
     - "/bin/sh"
     - "-c"
     - "printf '%s' \"$1\" > /tmp/.prism_inst && exec 0</tmp/.prism_inst && rm -f /tmp/.prism_inst && exec claude --print --continue --dangerously-skip-permissions --output-format json {{harness_args}}"
+    - "--"
+    - "{{resume_prompt}}"
+  layer_resume_cmd:
+    - "/bin/sh"
+    - "-c"
+    - "printf '%s' \"$1\" > /tmp/.prism_inst && exec 0</tmp/.prism_inst && rm -f /tmp/.prism_inst && exec /opt/prism-harness/bin/claude --print --continue --dangerously-skip-permissions --output-format json {{harness_args}}"
     - "--"
     - "{{resume_prompt}}"
   params:

@@ -21,16 +21,22 @@ export const NetProfileInspector: React.FC<{ asset: AssetEnvelope }> = ({ asset 
   const cutMod = asRecord(modules.time_cutoff);
   const guardMod = asRecord(modules.content_guard);
 
+  const allowedDomains = asStringArray(domMod.allow_domains);
   const blockedDomains = [
     ...asStringArray(domMod.block_domains),
     ...asStringArray(domMod.block_url_patterns),
   ];
 
+  const domSummary =
+    allowedDomains.length > 0
+      ? `${t.catalog.allowlistTag} (${allowedDomains.length})`
+      : `${blockedDomains.length} rules`;
+
   const switchKeys: Array<{
     key: 'domain_url_filter' | 'time_cutoff' | 'content_guard';
     extra?: string;
   }> = [
-    { key: 'domain_url_filter', extra: `${blockedDomains.length} rules` },
+    { key: 'domain_url_filter', extra: domSummary },
     {
       key: 'time_cutoff',
       extra: asString(cutMod.default_before || cutMod.before, 'inherit_from_task'),
@@ -113,6 +119,24 @@ export const NetProfileInspector: React.FC<{ asset: AssetEnvelope }> = ({ asset 
           })}
         </div>
       </div>
+
+      {allowedDomains.length > 0 && (
+        <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/40 dark:bg-emerald-950/20 p-3.5">
+          <div className="text-[12px] font-semibold text-emerald-700 dark:text-emerald-300 mb-2">
+            {t.catalog.allowedDomains} ({allowedDomains.length})
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {allowedDomains.map((d) => (
+              <code
+                key={d}
+                className="font-mono text-[12px] px-2.5 py-0.5 rounded bg-emerald-100/80 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-800"
+              >
+                {d}
+              </code>
+            ))}
+          </div>
+        </div>
+      )}
 
       {blockedDomains.length > 0 && (
         <div className="rounded-lg border border-[var(--pb-border)] bg-[var(--pb-surface-2)] p-3.5">

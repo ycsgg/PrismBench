@@ -28,9 +28,11 @@ type Server struct {
 	budget        *BudgetTracker
 	lanes         *ConcurrencyLanes
 	tracer        *TraceWriter
-	faults        *FaultInjector
-	startedAt     time.Time
-	mux           *http.ServeMux
+	faults                     *FaultInjector
+	startedAt                  time.Time
+	mux                        *http.ServeMux
+	upstreamMaxRetriesOverride int
+	retrySleepFn               func(ctx context.Context, d time.Duration) bool
 }
 
 // NewServer constructs a ready-to-serve Model Gateway Sidecar from cfg.
@@ -63,9 +65,10 @@ func NewServer(cfg *Config) (*Server, error) {
 		budget:        NewBudgetTracker(cfg.Budget),
 		lanes:         NewConcurrencyLanes(),
 		tracer:        NewTraceWriter(cfg.TracePath, cfg.TraceDir),
-		faults:        NewFaultInjector(cfg.FaultInjection),
-		startedAt:     time.Now(),
-		mux:           http.NewServeMux(),
+		faults:                     NewFaultInjector(cfg.FaultInjection),
+		startedAt:                  time.Now(),
+		mux:                        http.NewServeMux(),
+		upstreamMaxRetriesOverride: -1,
 	}
 	s.registerRoutes()
 	return s, nil
@@ -295,6 +298,9 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 		)
 		passThrough := clientProto == upstreamProto
 
+		// Evaluate optional budget countdown notice (default off; zero KV-cache prefix impact).
+		noticeTags, budgetNotice := s.budget.NextNotice(trialID, isAuxiliary)
+
 		if passThrough {
 			rawMap, err := ensureJSONObjectMap(rawBody)
 			if err != nil {
@@ -306,6 +312,14 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 			_ = s.stripper.StripIR(reqIR)
 			promptMutations = s.rewriter.ApplyToRawMap(clientProto, rawMap, reqIR, isAuxiliary)
 			_ = s.rewriter.ApplyToIR(reqIR, isAuxiliary)
+			if budgetNotice != "" {
+				if injectNoticeIntoRawMap(clientProto, rawMap, budgetNotice) {
+					_ = injectNoticeIntoIR(reqIR, budgetNotice)
+					for _, tag := range noticeTags {
+						promptMutations = append(promptMutations, "budget_notice:"+tag)
+					}
+				}
+			}
 			if upstream.Model != "" {
 				rawMap["model"] = upstream.Model
 			}
@@ -333,6 +347,11 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 		} else {
 			strippedTools = s.stripper.StripIR(reqIR)
 			promptMutations = s.rewriter.ApplyToIR(reqIR, isAuxiliary)
+			if budgetNotice != "" && injectNoticeIntoIR(reqIR, budgetNotice) {
+				for _, tag := range noticeTags {
+					promptMutations = append(promptMutations, "budget_notice:"+tag)
+				}
+			}
 			if upstream.MaxOutputTokens > 0 {
 				if reqIR.MaxTokens <= 0 || reqIR.MaxTokens > upstream.MaxOutputTokens {
 					reqIR.MaxTokens = upstream.MaxOutputTokens
@@ -395,18 +414,7 @@ func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
 		defer upCancel()
 
 		upURL := upstreamEndpointURL(upstream.BaseURL, upstreamProto)
-		upReq, err := http.NewRequestWithContext(upCtx, http.MethodPost, upURL, bytes.NewReader(outboundBody))
-		if err != nil {
-			writeProtocolError(w, clientProto, http.StatusBadGateway, "server_error", "upstream_request_error", err.Error(), 0)
-			return
-		}
-		upReq.Header.Set("Content-Type", "application/json")
-		if reqIR.Stream {
-			upReq.Header.Set("Accept", "text/event-stream")
-		}
-		applyUpstreamAuthHeaders(upReq, r.Header, upstream, passThrough)
-
-		upResp, err := httpClient.Do(upReq)
+		upResp, err := s.doUpstreamWithRetry(upCtx, httpClient, upURL, outboundBody, reqIR.Stream, r.Header, upstream, passThrough)
 		if err != nil {
 			errMsg := fmt.Sprintf("upstream transport error: %v", err)
 			writeProtocolError(w, clientProto, http.StatusBadGateway, "server_error", "upstream_unreachable", errMsg, 0)

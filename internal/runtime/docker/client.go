@@ -350,8 +350,13 @@ func (c *Client) CreateInternalNetwork(ctx context.Context, name string, labels 
 
 		lastErr = fmt.Errorf("docker network create %q (subnet %s): %w (%s)", name, cidr, err, strings.TrimSpace(stderr))
 		if IsSubnetOverlapError(stderr) || IsSubnetOverlapError(err.Error()) {
-			// Hold collided subnet until retry loop ends so next attempt picks a distinct /28.
+			// Hold collided subnet until retry loop ends so next attempt picks a distinct /28,
+			// and sync live Docker subnets to jump past contiguous pre-existing /28 blocks
+			// (e.g. surviving detached trials after a hot-reload).
 			collidedReleases = append(collidedReleases, release)
+			if live := c.ListLiveSubnets(ctx); len(live) > 0 {
+				pool.SkipCIDRs(live)
+			}
 			continue
 		}
 		if !cleanedStale && labels[ManagedLabelKey] == "true" && (isNetworkAlreadyExistsError(stderr) || isNetworkAlreadyExistsError(err.Error())) {
@@ -366,6 +371,33 @@ func (c *Client) CreateInternalNetwork(ctx context.Context, name string, labels 
 		return lastErr
 	}
 	return lastErr
+}
+
+// ListLiveSubnets returns all IPAM subnet CIDRs currently allocated across live Docker networks.
+// Partial results are still returned if a network disappears concurrently between ls and inspect.
+func (c *Client) ListLiveSubnets(ctx context.Context) []string {
+	stdout, _, _, err := c.exec.Run(ctx, "network", "ls", "-q")
+	if err != nil {
+		return nil
+	}
+	ids := strings.Fields(stdout)
+	if len(ids) == 0 {
+		return nil
+	}
+	args := make([]string, 0, len(ids)+4)
+	args = append(args, "network", "inspect", "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}")
+	args = append(args, ids...)
+	inspOut, _, _, _ := c.exec.Run(ctx, args...)
+	if strings.TrimSpace(inspOut) == "" {
+		return nil
+	}
+	var cidrs []string
+	for _, tok := range strings.Fields(inspOut) {
+		if strings.Contains(tok, "/") {
+			cidrs = append(cidrs, tok)
+		}
+	}
+	return cidrs
 }
 
 func isNetworkAlreadyExistsError(msg string) bool {

@@ -134,6 +134,8 @@ export interface BudgetConfig {
   max_cost_usd?: number;
   wall_timeout_sec: number;
   token_accounting: TokenAccounting;
+  budget_notices?: boolean;
+  budget_notice_pcts?: number[];
 }
 
 export interface JobBudgetConfig {

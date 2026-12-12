@@ -160,6 +160,7 @@ type trialBudgetState struct {
 	costUSD          float64
 	lastTripped      string
 	rejectedRequests int
+	firedNotices     map[string]bool
 }
 
 // BudgetTracker enforces hard per-trial budgets (inspired by magpie's fail-closed gwbudget pattern).

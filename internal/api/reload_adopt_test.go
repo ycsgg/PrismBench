@@ -151,3 +151,97 @@ func TestZeroDowntimeReloadDetachAndAdopt(t *testing.T) {
 		t.Fatalf("expected tr_reload_1 accumulated DurationMS=2000 and DetachedForReload=false, got %+v", finalTr1)
 	}
 }
+
+func TestZeroDowntimeReloadPreservesHighConcurrency(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "test.db")
+	runsDir := filepath.Join(dir, "runs")
+
+	st1, err := store.OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite #1: %v", err)
+	}
+	art1, err := store.NewArtifactStore(runsDir)
+	if err != nil {
+		t.Fatalf("artifact store #1: %v", err)
+	}
+
+	const wantConc = 6 // strictly > default initialConcurrency (4)
+	startedCh := make(chan string, wantConc)
+	runner1 := &retentionStubRunner{
+		runFn: func(ctx context.Context, _ *domain.Job, trial *domain.Trial, ctrl *execution.TrialControl) (*execution.TrialRunResult, error) {
+			startedCh <- trial.ID
+			select {
+			case <-ctrl.DetachCh():
+				return &execution.TrialRunResult{DurationMS: 100, DetachedForReload: true}, execution.ErrTrialDetachedForReload
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	}
+
+	sched1 := NewScheduler(st1, art1, NewEventBus(), runner1)
+	ids := []string{"tr_hc_1", "tr_hc_2", "tr_hc_3", "tr_hc_4", "tr_hc_5", "tr_hc_6"}
+	job, trials := createJobWithTrials(t, st1, "job_reload_hc", wantConc, domain.PreemptionPolicy{TimeSliceSec: 1800}, ids)
+	sched1.Enqueue(job, trials)
+
+	for i := 0; i < wantConc; i++ {
+		select {
+		case <-startedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for trial %d/%d to start before reload", i+1, wantConc)
+		}
+	}
+	if n := sched1.DetachForReload(); n != 1 {
+		t.Fatalf("expected 1 detached job, got %d", n)
+	}
+	_ = st1.Close()
+
+	st2, err := store.OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite #2: %v", err)
+	}
+	defer st2.Close()
+	art2, err := store.NewArtifactStore(runsDir)
+	if err != nil {
+		t.Fatalf("artifact store #2: %v", err)
+	}
+
+	// Barrier requiring ALL 6 adopted trials to run simultaneously (fails if concurrency regressed to 4!).
+	var mu sync.Mutex
+	inFlight := 0
+	allArrived := make(chan struct{})
+	var seenManifestConc int
+	runner2 := &retentionStubRunner{
+		runFn: func(ctx context.Context, j *domain.Job, trial *domain.Trial, ctrl *execution.TrialControl) (*execution.TrialRunResult, error) {
+			mu.Lock()
+			if j.Manifest != nil {
+				seenManifestConc = j.Manifest.Concurrency
+			}
+			inFlight++
+			if inFlight == wantConc {
+				close(allArrived)
+			}
+			mu.Unlock()
+			select {
+			case <-allArrived:
+			case <-time.After(3 * time.Second):
+				t.Errorf("concurrency barrier timed out for %s (only %d/%d ran simultaneously)", trial.ID, inFlight, wantConc)
+			}
+			return &execution.TrialRunResult{
+				DurationMS: 50,
+				Reward:     &domain.Reward{Passed: true, Score: 1.0, Status: "pass"},
+			}, nil
+		},
+	}
+
+	sched2 := NewScheduler(st2, art2, NewEventBus(), runner2)
+	adoptedJobs, adoptedTrials, err := sched2.AdoptDetachedJobs(context.Background())
+	if err != nil || adoptedJobs != 1 || adoptedTrials != wantConc {
+		t.Fatalf("AdoptDetachedJobs: jobs=%d trials=%d err=%v", adoptedJobs, adoptedTrials, err)
+	}
+	sched2.Wait()
+	if seenManifestConc != wantConc {
+		t.Fatalf("adopted job Manifest.Concurrency = %d, want %d", seenManifestConc, wantConc)
+	}
+}

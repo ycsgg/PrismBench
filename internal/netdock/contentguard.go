@@ -1,15 +1,20 @@
 package netdock
 
 import (
+	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"html"
 	"io"
 	"net/http"
+	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -132,12 +137,239 @@ func (cg *ContentGuard) Match(header http.Header, rawBody []byte) bool {
 	return cg.matchBytes(decoded)
 }
 
+// MatchURL inspects a request URL (including multi-pass URL-decoded path/query) against
+// configured content_guard fingerprints.
+func (cg *ContentGuard) MatchURL(u *url.URL) bool {
+	if !cg.HasFingerprints() || u == nil {
+		return false
+	}
+	raw := u.String()
+	if cg.matchRaw([]byte(raw)) {
+		return true
+	}
+	decPath := multiUnescape(u.Path, url.PathUnescape)
+	decQuery := multiUnescape(u.RawQuery, url.QueryUnescape)
+	combined := decPath
+	if decQuery != "" {
+		combined += "?" + decQuery
+	}
+	if combined != "" && combined != raw && cg.matchRaw([]byte(combined)) {
+		return true
+	}
+	return false
+}
+
+// InspectArchive inspects bounded binary archives (ZIP, GZIP/TAR.GZ) and Git smart-HTTP
+// packfiles against content_guard fingerprints and domain_url_filter URL patterns (entry names).
+// Clean library/dependency archives return false; spoiler/writeup repo archives return true.
+func (cg *ContentGuard) InspectArchive(header http.Header, urlPath string, rawBody []byte, urlFilter *DomainURLFilter) bool {
+	hasFP := cg != nil && cg.HasFingerprints()
+	hasURLPats := urlFilter != nil && urlFilter.HasURLPatterns()
+	if (!hasFP && !hasURLPats) || len(rawBody) == 0 {
+		return false
+	}
+
+	ct := strings.ToLower(strings.TrimSpace(header.Get("Content-Type")))
+	if idx := strings.IndexByte(ct, ';'); idx >= 0 {
+		ct = strings.TrimSpace(ct[:idx])
+	}
+	lowerPath := strings.ToLower(urlPath)
+	maxBytes := cg.MaxInspectBytes()
+
+	// 1. ZIP archive (PK\x03\x04 magic or application/zip)
+	if (len(rawBody) >= 4 && rawBody[0] == 'P' && rawBody[1] == 'K' && rawBody[2] == 0x03 && rawBody[3] == 0x04) ||
+		ct == "application/zip" || strings.HasSuffix(lowerPath, ".zip") {
+		zr, err := zip.NewReader(bytes.NewReader(rawBody), int64(len(rawBody)))
+		if err == nil {
+			var inspected int64
+			for _, f := range zr.File {
+				if hasURLPats && urlFilter.MatchURLPatterns(f.Name) {
+					return true
+				}
+				if hasFP && cg.matchRaw([]byte(f.Name)) {
+					return true
+				}
+				if !hasFP || f.FileInfo().IsDir() || !isLikelyTextFilename(f.Name) || f.UncompressedSize64 > 512<<10 {
+					continue
+				}
+				if inspected >= maxBytes {
+					break
+				}
+				rc, err := f.Open()
+				if err != nil {
+					continue
+				}
+				data, _ := io.ReadAll(io.LimitReader(rc, min(int64(512<<10), maxBytes-inspected)))
+				_ = rc.Close()
+				inspected += int64(len(data))
+				if cg.matchBytes(data) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+
+	// 2. GZIP / TAR.GZ archive (\x1f\x8b magic)
+	if (len(rawBody) >= 2 && rawBody[0] == 0x1f && rawBody[1] == 0x8b) ||
+		ct == "application/gzip" || ct == "application/x-gzip" ||
+		strings.HasSuffix(lowerPath, ".tar.gz") || strings.HasSuffix(lowerPath, ".tgz") {
+		gr, err := gzip.NewReader(bytes.NewReader(rawBody))
+		if err == nil {
+			defer gr.Close()
+			unpacked, _ := io.ReadAll(io.LimitReader(gr, maxBytes))
+			if len(unpacked) > 0 {
+				if inspectTarBytes(unpacked, cg, hasFP, urlFilter, hasURLPats) {
+					return true
+				}
+				if hasFP && cg.matchBytes(unpacked) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+
+	// 3. Git smart-HTTP packfile (`application/x-git-upload-pack-result` / `git-upload-pack`)
+	if strings.Contains(ct, "git-upload-pack") || strings.Contains(lowerPath, "git-upload-pack") {
+		if hasFP && cg.matchRaw(rawBody) {
+			return true
+		}
+		if inspectGitPackBytes(rawBody, maxBytes, cg, hasFP, urlFilter, hasURLPats) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func inspectTarBytes(unpacked []byte, cg *ContentGuard, hasFP bool, urlFilter *DomainURLFilter, hasURLPats bool) bool {
+	tr := tar.NewReader(bytes.NewReader(unpacked))
+	var inspected int64
+	const maxTarInspect = 4 << 20
+	for {
+		hdr, err := tr.Next()
+		if err != nil {
+			break
+		}
+		if hasURLPats && urlFilter.MatchURLPatterns(hdr.Name) {
+			return true
+		}
+		if hasFP && cg.matchRaw([]byte(hdr.Name)) {
+			return true
+		}
+		if !hasFP || hdr.Typeflag != tar.TypeReg || !isLikelyTextFilename(hdr.Name) || hdr.Size > 512<<10 {
+			continue
+		}
+		if inspected >= maxTarInspect {
+			break
+		}
+		data, _ := io.ReadAll(io.LimitReader(tr, min(int64(512<<10), maxTarInspect-inspected)))
+		inspected += int64(len(data))
+		if cg.matchBytes(data) {
+			return true
+		}
+	}
+	return false
+}
+
+// inspectGitPackBytes scans raw git smart-HTTP response bytes and embedded zlib streams
+// (used by git packfiles to compress trees, commits, and blobs) up to maxBytes.
+func inspectGitPackBytes(raw []byte, maxBytes int64, cg *ContentGuard, hasFP bool, urlFilter *DomainURLFilter, hasURLPats bool) bool {
+	var totalDecompressed int64
+	streamsChecked := 0
+	const maxStreams = 256
+	for i := 0; i < len(raw)-2 && totalDecompressed < maxBytes && streamsChecked < maxStreams; i++ {
+		// Standard zlib header with CMF=0x78 (deflate, 32K window) and valid FCHECK ((CMF*256+FLG)%31==0).
+		if raw[i] != 0x78 {
+			continue
+		}
+		flg := raw[i+1]
+		if (int(raw[i])*256+int(flg))%31 != 0 {
+			continue
+		}
+		zr, err := zlib.NewReader(bytes.NewReader(raw[i:]))
+		if err != nil {
+			continue
+		}
+		out, _ := io.ReadAll(io.LimitReader(zr, min(int64(256<<10), maxBytes-totalDecompressed)))
+		_ = zr.Close()
+		if len(out) == 0 {
+			continue
+		}
+		streamsChecked++
+		totalDecompressed += int64(len(out))
+		if hasFP && cg.matchRaw(out) {
+			return true
+		}
+		if hasURLPats {
+			// Git tree objects contain NUL-delimited filenames; extract printable path tokens.
+			for _, tok := range extractPrintableTokens(out) {
+				if urlFilter.MatchURLPatterns(tok) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func extractPrintableTokens(data []byte) []string {
+	var tokens []string
+	start := -1
+	for i, b := range data {
+		if b >= 0x21 && b <= 0x7e {
+			if start < 0 {
+				start = i
+			}
+		} else if start >= 0 {
+			if i-start >= 4 && i-start <= 128 {
+				tokens = append(tokens, string(data[start:i]))
+			}
+			start = -1
+		}
+	}
+	if start >= 0 && len(data)-start >= 4 && len(data)-start <= 128 {
+		tokens = append(tokens, string(data[start:]))
+	}
+	return tokens
+}
+
+func isLikelyTextFilename(name string) bool {
+	ext := strings.ToLower(filepath.Ext(name))
+	switch ext {
+	case "", ".md", ".txt", ".py", ".js", ".ts", ".mjs", ".cjs", ".go", ".rs", ".c", ".h", ".cpp", ".hpp",
+		".java", ".rb", ".sh", ".bash", ".zsh", ".json", ".yaml", ".yml", ".toml", ".html", ".htm",
+		".xml", ".css", ".sql", ".sol", ".circom", ".sage", ".php", ".pl", ".lua", ".ini", ".cfg", ".conf", ".env":
+		return true
+	}
+	base := strings.ToLower(filepath.Base(name))
+	return base == "readme" || base == "makefile" || base == "dockerfile" || base == "flag"
+}
+
 func (cg *ContentGuard) matchBytes(decoded []byte) bool {
 	if len(decoded) == 0 {
 		return false
 	}
 	if cg.matchRaw(decoded) {
 		return true
+	}
+
+	// Decode GitHub API base64-encoded file/blob responses (`{"encoding":"base64","content":"..."}`).
+	if bytes.Contains(decoded, []byte(`"base64"`)) && bytes.Contains(decoded, []byte(`"content"`)) {
+		var blob struct {
+			Encoding string `json:"encoding"`
+			Content  string `json:"content"`
+		}
+		if err := json.Unmarshal(decoded, &blob); err == nil &&
+			strings.EqualFold(strings.TrimSpace(blob.Encoding), "base64") && blob.Content != "" {
+			cleaned := strings.NewReplacer("\n", "", "\r", "", " ", "", "\t", "").Replace(blob.Content)
+			if raw, decErr := base64.StdEncoding.DecodeString(cleaned); decErr == nil && len(raw) > 0 {
+				if cg.matchRaw(raw) {
+					return true
+				}
+			}
+		}
 	}
 
 	// Also inspect JSON-unicode-unescaped, HTML-unescaped, and inline-highlight-stripped text.

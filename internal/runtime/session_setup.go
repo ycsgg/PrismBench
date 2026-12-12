@@ -448,11 +448,15 @@ func (s *trialSession) startSidecars(ctx context.Context) error {
 	}
 
 	ndLabels := cloneLabels(s.labels, "prismbench.role", "netdock-proxy")
+	var ndExtraHosts []string
+	if s.ndCfg.UsesLLMReviewer() && strings.Contains(strings.ToLower(s.ndCfg.ReviewerLLM.BaseURL), "host.docker.internal") {
+		ndExtraHosts = []string{"host.docker.internal:host-gateway"}
+	}
 	if _, err := s.runner.docker.RunDetached(ctx, docker.RunOptions{
 		Name:         s.ndName,
 		Image:        s.runner.netDockImage,
 		PublishPorts: []string{"127.0.0.1:0:8081"},
-		ExtraHosts:   []string{"host.docker.internal:host-gateway"},
+		ExtraHosts:   ndExtraHosts,
 		Labels:       ndLabels,
 		Env:          s.ndSecretEnv,
 		Mounts: []docker.Mount{

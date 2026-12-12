@@ -42,10 +42,11 @@ type Config struct {
 	Modules     ModulesConfig     `yaml:"modules" json:"modules"`
 
 	// Test/programmatic hooks (ignored by YAML/JSON serialization).
-	UpstreamTransport     http.RoundTripper                                                 `yaml:"-" json:"-"`
-	DialContext           func(ctx context.Context, network, addr string) (net.Conn, error) `yaml:"-" json:"-"`
-	ReviewerLLMHTTPClient *http.Client                                                      `yaml:"-" json:"-"`
-	Now                   func() time.Time                                                  `yaml:"-" json:"-"`
+	UpstreamTransport        http.RoundTripper                                                 `yaml:"-" json:"-"`
+	DialContext              func(ctx context.Context, network, addr string) (net.Conn, error) `yaml:"-" json:"-"`
+	ReviewerLLMHTTPClient    *http.Client                                                      `yaml:"-" json:"-"`
+	Now                      func() time.Time                                                  `yaml:"-" json:"-"`
+	AllowPrivateDestinations bool                                                              `yaml:"-" json:"-"`
 }
 
 // ReviewerLLMConfig configures the shared OpenAI-compatible small-model backend

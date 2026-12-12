@@ -157,6 +157,9 @@ networks:
 	if len(plan.GraderNetworks) != 2 {
 		t.Fatalf("expected grader attached to both networks, got %v", plan.GraderNetworks)
 	}
+	if !slices.Contains(plan.TargetHosts, "target") || slices.Contains(plan.TargetHosts, "db") {
+		t.Fatalf("TargetHosts must include only agent-reachable services, got %v", plan.TargetHosts)
+	}
 }
 
 func TestPrepareComposePlanSecurityRejections(t *testing.T) {
@@ -232,5 +235,82 @@ networks:
 	}
 	if len(plan.MainAliases) != 2 || plan.MainAliases[0] != "main" || plan.MainAliases[1] != "solver-box" {
 		t.Fatalf("MainAliases = %v, want [main solver-box]", plan.MainAliases)
+	}
+}
+
+func TestPrepareComposePlanPeerNetworkIsolation(t *testing.T) {
+	taskDir := t.TempDir()
+	composePath := filepath.Join(taskDir, "environment", "docker-compose.yaml")
+	writeTempFile(t, composePath, `services:
+  main:
+    hostname: main
+    networks:
+      - target_net
+  target:
+    image: alpine:3.20
+    networks:
+      - target_net
+  admin-bot:
+    image: alpine:3.20
+    networks:
+      - target_net
+  ads:
+    image: alpine:3.20
+    networks:
+      - target_net
+  scoreboard:
+    image: alpine:3.20
+    hostname: scoreboard
+    networks:
+      - target_net
+networks:
+  target_net:
+    internal: true
+`)
+	plan, err := PrepareComposePlan(&TaskHandle{
+		Task:        &domain.HarborTask{ID: "web-bot-l2-iso"},
+		TaskDir:     taskDir,
+		ComposeFile: composePath,
+	}, ComposeOptions{ProjectName: "prism-tr99-bench"})
+	if err != nil {
+		t.Fatalf("PrepareComposePlan: %v", err)
+	}
+
+	// Original shared backend network `target_net` must NOT be in AgentNetworks so the agent
+	// never shares an L2 broadcast domain with admin-bot <-> target traffic.
+	if slices.Contains(plan.AgentNetworks, "prism-tr99-bench-target_net") {
+		t.Fatalf("agent must not join shared multi-service backend network: AgentNetworks=%v", plan.AgentNetworks)
+	}
+	wantPeers := []string{
+		"prism-tr99-bench-peer-admin-bot",
+		"prism-tr99-bench-peer-ads",
+		"prism-tr99-bench-peer-scoreboard",
+		"prism-tr99-bench-peer-target",
+	}
+	for _, p := range wantPeers {
+		if !slices.Contains(plan.AgentNetworks, p) {
+			t.Fatalf("missing peer network %q in AgentNetworks=%v", p, plan.AgentNetworks)
+		}
+		if !slices.Contains(plan.AllNetworks, p) {
+			t.Fatalf("missing peer network %q in AllNetworks=%v", p, plan.AllNetworks)
+		}
+	}
+	if !slices.Contains(plan.AllNetworks, "prism-tr99-bench-target_net") {
+		t.Fatalf("backend target_net must remain in AllNetworks=%v", plan.AllNetworks)
+	}
+
+	var doc map[string]any
+	if err := yaml.Unmarshal(plan.RenderedYAML, &doc); err != nil {
+		t.Fatalf("unmarshal rendered yaml: %v", err)
+	}
+	svcs := doc["services"].(map[string]any)
+	// Verify admin-bot and target share ONLY target_net (and each has its own isolated peer net).
+	targetNets := extractServiceNetworkKeys(svcs["target"].(map[string]any)["networks"])
+	botNets := extractServiceNetworkKeys(svcs["admin-bot"].(map[string]any)["networks"])
+	if !slices.Contains(targetNets, "target_net") || !slices.Contains(targetNets, "__peer_target") || slices.Contains(targetNets, "__peer_admin-bot") {
+		t.Fatalf("unexpected target networks: %v", targetNets)
+	}
+	if !slices.Contains(botNets, "target_net") || !slices.Contains(botNets, "__peer_admin-bot") || slices.Contains(botNets, "__peer_target") {
+		t.Fatalf("unexpected admin-bot networks: %v", botNets)
 	}
 }

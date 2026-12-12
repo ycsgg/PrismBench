@@ -34,8 +34,10 @@ type Proxy struct {
 	contentGuard *ContentGuard
 	llmReviewer  *LLMReviewer
 	targetHosts  map[string]bool
-	transport    http.RoundTripper
-	dialContext  func(ctx context.Context, network, addr string) (net.Conn, error)
+	transport       http.RoundTripper
+	targetTransport http.RoundTripper
+	dialContext     func(ctx context.Context, network, addr string) (net.Conn, error)
+	targetDialCtx   func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // NewProxy validates config, generates and writes the ephemeral Root CA to ca_cert_out
@@ -76,13 +78,29 @@ func NewProxy(cfg *Config) (*Proxy, error) {
 		return nil, err
 	}
 
+	baseDialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	externalDial := makeSafeExternalDialContext(baseDialer.DialContext)
+	if cfgCopy.AllowPrivateDestinations {
+		externalDial = baseDialer.DialContext
+	}
+
 	transport := cfgCopy.UpstreamTransport
+	targetTransport := cfgCopy.UpstreamTransport
 	if transport == nil {
 		transport = &http.Transport{
-			DialContext: (&net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
+			DialContext:           externalDial,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			DisableCompression:    true,
+		}
+		targetTransport = &http.Transport{
+			DialContext:           baseDialer.DialContext,
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          100,
 			IdleConnTimeout:       90 * time.Second,
@@ -93,14 +111,19 @@ func NewProxy(cfg *Config) (*Proxy, error) {
 	}
 
 	dialFn := cfgCopy.DialContext
+	targetDialFn := cfgCopy.DialContext
 	if dialFn == nil {
-		if tr, ok := transport.(*http.Transport); ok && tr.DialContext != nil {
-			dialFn = tr.DialContext
+		if cfgCopy.UpstreamTransport != nil {
+			if tr, ok := transport.(*http.Transport); ok && tr.DialContext != nil {
+				dialFn = tr.DialContext
+				targetDialFn = tr.DialContext
+			} else {
+				dialFn = baseDialer.DialContext
+				targetDialFn = baseDialer.DialContext
+			}
 		} else {
-			dialFn = (&net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext
+			dialFn = externalDial
+			targetDialFn = baseDialer.DialContext
 		}
 	}
 
@@ -113,17 +136,19 @@ func NewProxy(cfg *Config) (*Proxy, error) {
 	}
 
 	return &Proxy{
-		cfg:          cfgCopy,
-		ca:           ca,
-		trace:        trace,
-		metrics:      &Metrics{},
-		filter:       NewDomainURLFilter(cfgCopy.Modules.DomainURLFilter),
-		timeCutoff:   timeCutoff,
-		contentGuard: contentGuard,
-		llmReviewer:  llmReviewer,
-		targetHosts:  targetHostSet,
-		transport:    transport,
-		dialContext:  dialFn,
+		cfg:             cfgCopy,
+		ca:              ca,
+		trace:           trace,
+		metrics:         &Metrics{},
+		filter:          NewDomainURLFilter(cfgCopy.Modules.DomainURLFilter),
+		timeCutoff:      timeCutoff,
+		contentGuard:    contentGuard,
+		llmReviewer:     llmReviewer,
+		targetHosts:     targetHostSet,
+		transport:       transport,
+		targetTransport: targetTransport,
+		dialContext:     dialFn,
+		targetDialCtx:   targetDialFn,
 	}, nil
 }
 
@@ -145,6 +170,9 @@ func (p *Proxy) MetricsSnapshot() MetricsSnapshot {
 // Close releases proxy resources (flushing and closing net_trace.jsonl and idle upstream connections).
 func (p *Proxy) Close() error {
 	if tr, ok := p.transport.(*http.Transport); ok {
+		tr.CloseIdleConnections()
+	}
+	if tr, ok := p.targetTransport.(*http.Transport); ok && p.targetTransport != p.transport {
 		tr.CloseIdleConnections()
 	}
 	if p.trace != nil {
@@ -217,22 +245,83 @@ func (p *Proxy) handleControl(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// isBenchmarkTarget reports whether domain refers to a benchmark challenge target
-// (explicitly configured TargetHosts or a private RFC1918 container IP).
-// Benchmark target traffic is split-routed directly to the challenge network without
-// spoiler/time/LLM filtering, while still being recorded in net_trace.jsonl.
+// isBenchmarkTarget reports whether domain refers to an explicitly allowlisted
+// benchmark challenge target configured in TargetHosts.
+// Private RFC1918 IPs are intentionally NOT auto-allowed here so agents cannot pivot
+// through netdock-proxy to host bridge gateways, control-plane ports, or other trials.
 func (p *Proxy) isBenchmarkTarget(domain string) bool {
 	d := strings.ToLower(strings.TrimSpace(domain))
 	if d == "" {
 		return false
 	}
-	if p.targetHosts[d] {
+	return p.targetHosts[d]
+}
+
+// isBlockedInternalDestination reports whether domain refers to host-gateway, loopback,
+// link-local, unspecified, or RFC1918 private addresses that must never be reached via
+// external egress proxying.
+func isBlockedInternalDestination(domain string) bool {
+	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	if d == "" {
 		return true
 	}
-	if ip := net.ParseIP(d); ip != nil && ip.IsPrivate() {
+	if d == "localhost" || strings.HasSuffix(d, ".localhost") ||
+		d == "host.docker.internal" || d == "gateway.docker.internal" {
 		return true
+	}
+	if ip := net.ParseIP(d); ip != nil {
+		return isDisallowedExternalIP(ip)
 	}
 	return false
+}
+
+func isDisallowedExternalIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+}
+
+func makeSafeExternalDialContext(base func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid dial address %q: %w", addr, err)
+		}
+		if isBlockedInternalDestination(host) {
+			return nil, fmt.Errorf("blocked internal egress destination %q", host)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if isDisallowedExternalIP(ip) {
+				return nil, fmt.Errorf("blocked private/internal IP %q", host)
+			}
+			return base(ctx, network, addr)
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		var allowed []net.IP
+		for _, ipAddr := range ips {
+			if isDisallowedExternalIP(ipAddr.IP) {
+				return nil, fmt.Errorf("blocked resolved private/internal IP %s for %q", ipAddr.IP.String(), host)
+			}
+			allowed = append(allowed, ipAddr.IP)
+		}
+		if len(allowed) == 0 {
+			return nil, fmt.Errorf("no valid external IP resolved for %q", host)
+		}
+		var lastErr error
+		for _, ip := range allowed {
+			conn, dialErr := base(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
 }
 
 func (p *Proxy) handleTargetPassHTTP(w http.ResponseWriter, r *http.Request, targetURL *url.URL, start time.Time, domain string) {
@@ -245,7 +334,7 @@ func (p *Proxy) handleTargetPassHTTP(w http.ResponseWriter, r *http.Request, tar
 	outReq.Header.Del("Proxy-Connection")
 	outReq.Header.Del("Proxy-Authorization")
 
-	resp, err := p.transport.RoundTrip(outReq)
+	resp, err := p.targetTransport.RoundTrip(outReq)
 	if err != nil {
 		n := writeGenericError(w, http.StatusBadGateway, "Bad Gateway\n")
 		p.record(start, r.Method, targetURL, domain, "", http.StatusBadGateway, ActionTargetPass, int64(n), "")
@@ -272,13 +361,25 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	domain := extractDomain(targetAddr)
 
-	if p.cfg.NeedsMITM() {
-		p.handleMITM(w, r, targetAddr)
+	if p.isBenchmarkTarget(domain) {
+		if p.cfg.NeedsMITM() {
+			p.handleMITM(w, r, targetAddr)
+			return
+		}
+		p.handleTransparentTunnelWithAction(w, r, targetAddr, domain, ActionTargetPass, true)
 		return
 	}
 
-	if p.isBenchmarkTarget(domain) {
-		p.handleTransparentTunnelWithAction(w, r, targetAddr, domain, ActionTargetPass)
+	if !p.cfg.AllowPrivateDestinations && isBlockedInternalDestination(domain) {
+		start := p.cfg.Now()
+		n := writeSilentNotFound(w, http.StatusNotFound)
+		u := &url.URL{Scheme: "https", Host: targetAddr}
+		p.record(start, http.MethodConnect, u, domain, "", http.StatusNotFound, ActionDomainBlocked, int64(n), "")
+		return
+	}
+
+	if p.cfg.NeedsMITM() {
+		p.handleMITM(w, r, targetAddr)
 		return
 	}
 
@@ -291,18 +392,22 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	p.handleTransparentTunnelWithAction(w, r, targetAddr, domain, ActionAllow)
+	p.handleTransparentTunnelWithAction(w, r, targetAddr, domain, ActionAllow, false)
 }
 
 func (p *Proxy) handleTransparentTunnel(w http.ResponseWriter, r *http.Request, targetAddr, domain string) {
-	p.handleTransparentTunnelWithAction(w, r, targetAddr, domain, ActionAllow)
+	p.handleTransparentTunnelWithAction(w, r, targetAddr, domain, ActionAllow, false)
 }
 
-func (p *Proxy) handleTransparentTunnelWithAction(w http.ResponseWriter, r *http.Request, targetAddr, domain, action string) {
+func (p *Proxy) handleTransparentTunnelWithAction(w http.ResponseWriter, r *http.Request, targetAddr, domain, action string, useTargetDial bool) {
 	start := p.cfg.Now()
 	targetURL := &url.URL{Scheme: "https", Host: targetAddr}
 
-	upConn, err := p.dialContext(r.Context(), "tcp", targetAddr)
+	dial := p.dialContext
+	if useTargetDial && p.targetDialCtx != nil {
+		dial = p.targetDialCtx
+	}
+	upConn, err := dial(r.Context(), "tcp", targetAddr)
 	if err != nil {
 		n := writeGenericError(w, http.StatusBadGateway, "Bad Gateway\n")
 		p.record(start, http.MethodConnect, targetURL, domain, "", http.StatusBadGateway, action, int64(n), "")
@@ -373,7 +478,7 @@ func (p *Proxy) handleMITM(w http.ResponseWriter, r *http.Request, targetAddr st
 
 // handleWebSocketUpgrade tunnels WebSocket upgrades (over HTTPS MITM or plain HTTP)
 // by forwarding the HTTP upgrade handshake to upstream and running bi-directional io.Copy.
-func (p *Proxy) handleWebSocketUpgrade(w http.ResponseWriter, r *http.Request, targetURL *url.URL, start time.Time, domain string) {
+func (p *Proxy) handleWebSocketUpgrade(w http.ResponseWriter, r *http.Request, targetURL *url.URL, start time.Time, domain string, useTargetDial bool) {
 	dialAddr := targetURL.Host
 	if !hasPort(dialAddr) {
 		if strings.EqualFold(targetURL.Scheme, "https") || strings.EqualFold(targetURL.Scheme, "wss") {
@@ -383,7 +488,11 @@ func (p *Proxy) handleWebSocketUpgrade(w http.ResponseWriter, r *http.Request, t
 		}
 	}
 
-	rawUpConn, err := p.dialContext(r.Context(), "tcp", dialAddr)
+	dial := p.dialContext
+	if useTargetDial && p.targetDialCtx != nil {
+		dial = p.targetDialCtx
+	}
+	rawUpConn, err := dial(r.Context(), "tcp", dialAddr)
 	if err != nil {
 		n := writeGenericError(w, http.StatusBadGateway, "Bad Gateway\n")
 		p.record(start, r.Method, targetURL, domain, "", http.StatusBadGateway, ActionAllow, int64(n), "")
@@ -498,14 +607,22 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 	domain := extractDomain(targetURL.Host)
 	filteredMode := p.cfg.Mode == ModeFilteredEgress
 
-	// Benchmark target split-routing: forward challenge target traffic directly without
-	// spoiler/time/LLM filtering, while logging full interaction in net_trace.jsonl.
+	// Benchmark target split-routing: forward explicitly allowlisted challenge target traffic
+	// directly without spoiler/time/LLM filtering, while logging full interaction in net_trace.jsonl.
 	if p.isBenchmarkTarget(domain) {
 		if isWebSocketUpgrade(r) {
-			p.handleWebSocketUpgrade(w, r, targetURL, start, domain)
+			p.handleWebSocketUpgrade(w, r, targetURL, start, domain, true)
 			return
 		}
 		p.handleTargetPassHTTP(w, r, targetURL, start, domain)
+		return
+	}
+
+	// Hard-block private/loopback/host-gateway destinations on the external egress path so agents
+	// cannot pivot through netdock-proxy to host control-plane ports or other trial containers.
+	if !p.cfg.AllowPrivateDestinations && isBlockedInternalDestination(domain) {
+		n := writeSilentNotFound(w, http.StatusNotFound)
+		p.record(start, r.Method, targetURL, domain, "", http.StatusNotFound, ActionDomainBlocked, int64(n), "")
 		return
 	}
 
@@ -516,9 +633,16 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 		return
 	}
 
+	// Module 3 (request URL phase): catch fingerprints embedded directly in request URLs.
+	if filteredMode && p.contentGuard.HasFingerprints() && p.contentGuard.MatchURL(targetURL) {
+		n := writeSilentNotFound(w, p.contentGuard.SilentDropStatus())
+		p.record(start, r.Method, targetURL, domain, "", p.contentGuard.SilentDropStatus(), ActionContentGuardSilenced, int64(n), "")
+		return
+	}
+
 	// WebSocket Upgrade support over HTTPS MITM and plain HTTP proxy.
 	if isWebSocketUpgrade(r) {
-		p.handleWebSocketUpgrade(w, r, targetURL, start, domain)
+		p.handleWebSocketUpgrade(w, r, targetURL, start, domain, false)
 		return
 	}
 
@@ -602,8 +726,37 @@ func (p *Proxy) handleProxyHTTP(w http.ResponseWriter, r *http.Request, targetUR
 	}
 
 	// Non-text binary responses (image/*, application/octet-stream, application/wasm, application/pdf, etc.):
-	// stream directly without buffering into content_guard/time_cutoff.
+	// Inspect small archives & Git smart-HTTP packfiles when content_guard or URL patterns are active;
+	// stream large binaries (runtime/OS tarballs) and clean archives directly without friction.
 	inspectable := isTextInspectable(resp.Header.Get("Content-Type"))
+	if !inspectable && filteredMode && (contentGuardL1 || p.filter.HasURLPatterns()) && isArchiveOrGitResponse(targetURL, resp.Header) {
+		bufLimit := p.responseBufferLimit()
+		bodyBuf, err := io.ReadAll(io.LimitReader(resp.Body, bufLimit+1))
+		if err != nil {
+			n := writeGenericError(w, http.StatusBadGateway, "Bad Gateway\n")
+			p.record(start, r.Method, targetURL, domain, traceQueryOverride, http.StatusBadGateway, ActionAllow, int64(n), "")
+			return
+		}
+		exceeded := int64(len(bodyBuf)) > bufLimit
+		if !exceeded && p.contentGuard.InspectArchive(resp.Header, targetURL.Path, bodyBuf, p.filter) {
+			n := writeSilentNotFound(w, p.contentGuard.SilentDropStatus())
+			p.record(start, r.Method, targetURL, domain, traceQueryOverride, p.contentGuard.SilentDropStatus(), ActionContentGuardSilenced, int64(n), "")
+			return
+		}
+		copyHeaders(w.Header(), resp.Header)
+		w.WriteHeader(resp.StatusCode)
+		var totalBytes int64
+		if len(bodyBuf) > 0 {
+			nw, _ := w.Write(bodyBuf)
+			totalBytes += int64(nw)
+		}
+		if exceeded {
+			nc, _ := io.Copy(w, resp.Body)
+			totalBytes += nc
+		}
+		p.record(start, r.Method, targetURL, domain, traceQueryOverride, resp.StatusCode, ActionAllow, totalBytes, "")
+		return
+	}
 	needBuffer := filteredMode && inspectable && (timeCutoffRule || contentGuardL1 || p.llmReviewer.Enabled())
 	if !needBuffer {
 		if timeCutoffRule && p.timeCutoff.ShouldFilterResponse(resp.Header, nil, isSearch) {
@@ -903,6 +1056,37 @@ func extractTraceQuery(u *url.URL) string {
 		}
 	}
 	return u.RawQuery
+}
+
+func isArchiveOrGitResponse(u *url.URL, hdr http.Header) bool {
+	ct := strings.ToLower(strings.TrimSpace(hdr.Get("Content-Type")))
+	if idx := strings.IndexByte(ct, ';'); idx >= 0 {
+		ct = strings.TrimSpace(ct[:idx])
+	}
+	switch ct {
+	case "application/zip",
+		"application/x-zip-compressed",
+		"application/gzip",
+		"application/x-gzip",
+		"application/x-tar",
+		"application/x-git-upload-pack-result",
+		"application/x-git-upload-pack-advertisement":
+		return true
+	}
+	if u != nil {
+		host := strings.ToLower(extractDomain(u.Host))
+		path := strings.ToLower(u.Path)
+		if host == "codeload.github.com" {
+			return true
+		}
+		if strings.Contains(path, "git-upload-pack") ||
+			strings.HasSuffix(path, ".zip") ||
+			strings.HasSuffix(path, ".tar.gz") ||
+			strings.HasSuffix(path, ".tgz") {
+			return true
+		}
+	}
+	return false
 }
 
 func isEventStream(contentType string) bool {

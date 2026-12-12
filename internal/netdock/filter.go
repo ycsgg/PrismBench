@@ -97,31 +97,64 @@ func (f *DomainURLFilter) CheckURL(u *url.URL) bool {
 	}
 	pathQueryLower := strings.ToLower(pathQuery)
 
-	unescapedPath, err1 := url.PathUnescape(u.Path)
-	unescapedQuery, err2 := url.QueryUnescape(u.RawQuery)
-	decoded := ""
-	if err1 == nil || err2 == nil {
-		if err1 != nil {
-			unescapedPath = u.Path
-		}
-		if err2 != nil {
-			unescapedQuery = u.RawQuery
-		}
-		decoded = strings.ToLower(unescapedPath)
-		if unescapedQuery != "" {
-			decoded += "?" + strings.ToLower(unescapedQuery)
-		}
+	unescapedPath := multiUnescape(u.Path, url.PathUnescape)
+	unescapedQuery := multiUnescape(u.RawQuery, url.QueryUnescape)
+	decoded := strings.ToLower(unescapedPath)
+	if unescapedQuery != "" {
+		decoded += "?" + strings.ToLower(unescapedQuery)
 	}
+	fullDecoded := strings.ToLower(u.Scheme + "://" + u.Host) + decoded
+	collapsed := collapseSeparators(fullDecoded)
 
 	for _, pat := range f.blockURLPatterns {
 		if wildcardMatch(pat, fullRaw) || wildcardMatch(pat, pathQueryLower) {
 			return false
 		}
-		if decoded != "" && wildcardMatch(pat, decoded) {
+		if decoded != "" && (wildcardMatch(pat, decoded) || wildcardMatch(pat, fullDecoded)) {
+			return false
+		}
+		if collapsedPat := collapseSeparators(pat); collapsedPat != "" && collapsed != "" && wildcardMatch(collapsedPat, collapsed) {
 			return false
 		}
 	}
 	return true
+}
+
+// MatchURLPatterns reports whether an arbitrary path or filename matches any configured
+// block_url_patterns (used for inspecting archive entry paths inside git/zip/tar downloads).
+func (f *DomainURLFilter) MatchURLPatterns(text string) bool {
+	if !f.HasURLPatterns() || strings.TrimSpace(text) == "" {
+		return false
+	}
+	lower := strings.ToLower(text)
+	collapsed := collapseSeparators(lower)
+	for _, pat := range f.blockURLPatterns {
+		if wildcardMatch(pat, lower) {
+			return true
+		}
+		if collapsedPat := collapseSeparators(pat); collapsedPat != "" && wildcardMatch(collapsedPat, collapsed) {
+			return true
+		}
+	}
+	return false
+}
+
+func multiUnescape(s string, fn func(string) (string, error)) string {
+	cur := s
+	for i := 0; i < 3; i++ {
+		next, err := fn(cur)
+		if err != nil || next == cur {
+			break
+		}
+		cur = next
+	}
+	return cur
+}
+
+var sepCollapser = strings.NewReplacer("-", "", "_", "", "+", "", " ", "")
+
+func collapseSeparators(s string) string {
+	return sepCollapser.Replace(s)
 }
 
 func normalizeDomainPattern(p string) string {

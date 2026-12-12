@@ -414,9 +414,10 @@ func TestFullModePassThroughAndAuditTrace(t *testing.T) {
 	defer tlsUpstream.Close()
 
 	p, err := NewProxy(&Config{
-		TrialID:   "tr_full_01",
-		Mode:      ModeFull,
-		TracePath: tracePath,
+		TrialID:                  "tr_full_01",
+		Mode:                     ModeFull,
+		TracePath:                tracePath,
+		AllowPrivateDestinations: true,
 		Modules: ModulesConfig{
 			DomainURLFilter: DomainURLFilterConfig{
 				Enabled:      true,

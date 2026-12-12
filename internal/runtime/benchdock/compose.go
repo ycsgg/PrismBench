@@ -302,32 +302,6 @@ func PrepareComposePlan(handle *TaskHandle, opts ComposeOptions) (*ComposePlan, 
 	}
 	plan.GraderNetworks = append([]string(nil), plan.AllNetworks...)
 
-	// Resolve AgentNetworks priority:
-	// 1) Explicit prism.toml [benchpod].agent_networks
-	// 2) Explicit networks declared on Harbor `services.main`
-	// 3) Default network if present, else all compose networks
-	var agentNetKeys []string
-	if len(handle.AgentNetworks) > 0 {
-		agentNetKeys = handle.AgentNetworks
-	} else if len(mainNetKeys) > 0 {
-		agentNetKeys = mainNetKeys
-	} else if networkKeysSet["default"] {
-		agentNetKeys = []string{"default"}
-	} else {
-		agentNetKeys = networkKeys
-	}
-	seenAgentNet := map[string]bool{}
-	for _, nk := range agentNetKeys {
-		dockerName, ok := netKeyToDockerName[nk]
-		if !ok {
-			return nil, fmt.Errorf("agent network %q not found in compose networks (%v)", nk, networkKeys)
-		}
-		if !seenAgentNet[dockerName] {
-			seenAgentNet[dockerName] = true
-			plan.AgentNetworks = append(plan.AgentNetworks, dockerName)
-		}
-	}
-
 	// 3. Sanitize every sidecar service deterministically.
 	svcNames := make([]string, 0, len(rawServices))
 	for name := range rawServices {
@@ -341,24 +315,11 @@ func PrepareComposePlan(handle *TaskHandle, opts ComposeOptions) (*ComposePlan, 
 		taskID = handle.Task.ID
 	}
 
-	targetHostSeen := map[string]bool{}
-	addTargetHost := func(h string) {
-		h = strings.TrimSpace(h)
-		if h == "" || targetHostSeen[h] {
-			return
-		}
-		targetHostSeen[h] = true
-		plan.TargetHosts = append(plan.TargetHosts, h)
-	}
-
+	svcNetSets := make(map[string]map[string]bool, len(svcNames))
 	for _, svcName := range svcNames {
 		svcMap, ok := asStringAnyMap(rawServices[svcName])
 		if !ok {
 			return nil, fmt.Errorf("compose service %q must be a mapping", svcName)
-		}
-		addTargetHost(svcName)
-		if hn, ok := svcMap["hostname"].(string); ok {
-			addTargetHost(hn)
 		}
 		sanitized, buildSpec, err := sanitizeComposeService(
 			svcName,
@@ -377,6 +338,108 @@ func PrepareComposePlan(handle *TaskHandle, opts ComposeOptions) (*ComposePlan, 
 			plan.Builds = append(plan.Builds, *buildSpec)
 		}
 		renderedServices[svcName] = sanitized
+		nset := map[string]bool{}
+		for _, nk := range extractServiceNetworkKeys(sanitized["networks"]) {
+			nset[nk] = true
+		}
+		svcNetSets[svcName] = nset
+	}
+
+	// 4. Resolve AgentNetworks and isolate multi-service challenge L2 broadcast domains.
+	// Priority for agent-accessible compose network keys:
+	// 1) Explicit prism.toml [benchpod].agent_networks
+	// 2) Explicit networks declared on Harbor `services.main`
+	// 3) Default network if present, else all compose networks
+	//
+	// When an agent-accessible network hosts >= 2 non-scoreboard challenge services
+	// (e.g., `target` + `admin-bot` + `ads` + `redis`), keep those sidecars together on
+	// the original compose network as a challenge-only backend L2 domain, and give the
+	// agent a dedicated point-to-point internal network per exposed service so inter-service
+	// challenge traffic can never be L2/ARP-intercepted by the agent container.
+	var agentNetKeys []string
+	if len(handle.AgentNetworks) > 0 {
+		agentNetKeys = handle.AgentNetworks
+	} else if len(mainNetKeys) > 0 {
+		agentNetKeys = mainNetKeys
+	} else if networkKeysSet["default"] {
+		agentNetKeys = []string{"default"}
+	} else {
+		agentNetKeys = networkKeys
+	}
+	for _, nk := range agentNetKeys {
+		if _, ok := netKeyToDockerName[nk]; !ok {
+			return nil, fmt.Errorf("agent network %q not found in compose networks (%v)", nk, networkKeys)
+		}
+	}
+
+	seenAgentNet := map[string]bool{}
+	seenPeerNet := map[string]bool{}
+	agentReachableSvcs := map[string]bool{}
+	for _, nk := range agentNetKeys {
+		var svcsOnNet []string
+		nonScoreboard := 0
+		for _, svcName := range svcNames {
+			if svcNetSets[svcName][nk] {
+				svcsOnNet = append(svcsOnNet, svcName)
+				agentReachableSvcs[svcName] = true
+				if !strings.EqualFold(svcName, "scoreboard") {
+					nonScoreboard++
+				}
+			}
+		}
+
+		if nonScoreboard >= 2 {
+			for _, svcName := range svcsOnNet {
+				peerKey := "__peer_" + sanitizeImageName(svcName)
+				peerDockerName := fmt.Sprintf("%s-peer-%s", projectName, sanitizeImageName(svcName))
+				if !seenPeerNet[peerKey] {
+					seenPeerNet[peerKey] = true
+					renderedNetworks[peerKey] = map[string]any{
+						"external": true,
+						"name":     peerDockerName,
+					}
+					plan.AllNetworks = append(plan.AllNetworks, peerDockerName)
+					plan.GraderNetworks = append(plan.GraderNetworks, peerDockerName)
+				}
+				if svcMap, ok := renderedServices[svcName].(map[string]any); ok {
+					attachServicePeerNetwork(svcMap, nk, peerKey)
+				}
+				if !seenAgentNet[peerDockerName] {
+					seenAgentNet[peerDockerName] = true
+					plan.AgentNetworks = append(plan.AgentNetworks, peerDockerName)
+				}
+			}
+			continue
+		}
+
+		dockerName := netKeyToDockerName[nk]
+		if !seenAgentNet[dockerName] {
+			seenAgentNet[dockerName] = true
+			plan.AgentNetworks = append(plan.AgentNetworks, dockerName)
+		}
+	}
+
+	// Only register agent-reachable sidecars in TargetHosts so backend-only services
+	// (e.g., `flag` or `db` on `internal_net`) are never allowlisted for NetDock target_pass.
+	targetHostSeen := map[string]bool{}
+	addTargetHost := func(h string) {
+		h = strings.TrimSpace(h)
+		if h == "" || targetHostSeen[h] {
+			return
+		}
+		targetHostSeen[h] = true
+		plan.TargetHosts = append(plan.TargetHosts, h)
+	}
+	for _, svcName := range svcNames {
+		if !agentReachableSvcs[svcName] {
+			continue
+		}
+		addTargetHost(svcName)
+		if svcMap, ok := renderedServices[svcName].(map[string]any); ok {
+			if hn, ok := svcMap["hostname"].(string); ok {
+				addTargetHost(hn)
+			}
+		}
 	}
 	sort.Strings(plan.TargetHosts)
 
@@ -850,6 +913,46 @@ func extractMainAliases(mainMap map[string]any) []string {
 		}
 	}
 	return out
+}
+
+func attachServicePeerNetwork(svc map[string]any, srcNetKey, peerNetKey string) {
+	rawNets := svc["networks"]
+	switch n := rawNets.(type) {
+	case map[string]any:
+		cp := make(map[string]any, len(n)+1)
+		for k, v := range n {
+			cp[k] = v
+		}
+		if srcCfg, ok := asStringAnyMap(n[srcNetKey]); ok && len(srcCfg) > 0 {
+			peerCfg := make(map[string]any, len(srcCfg))
+			for k, v := range srcCfg {
+				if k == "ipv4_address" || k == "ipv6_address" {
+					continue
+				}
+				peerCfg[k] = v
+			}
+			cp[peerNetKey] = peerCfg
+		} else {
+			cp[peerNetKey] = nil
+		}
+		svc["networks"] = cp
+	case []string:
+		for _, existing := range n {
+			if existing == peerNetKey {
+				return
+			}
+		}
+		svc["networks"] = append(append([]string(nil), n...), peerNetKey)
+	case []any:
+		for _, item := range n {
+			if strings.TrimSpace(fmt.Sprint(item)) == peerNetKey {
+				return
+			}
+		}
+		svc["networks"] = append(append([]any(nil), n...), peerNetKey)
+	default:
+		svc["networks"] = []string{srcNetKey, peerNetKey}
+	}
 }
 
 func extractServiceNetworkKeys(rawNets any) []string {

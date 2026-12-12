@@ -76,15 +76,22 @@ func TestBenchmarkTargetSplitRoutingBypassesFiltersAndLogsTrace(t *testing.T) {
 		t.Fatalf("expected target_pass 200 with flag, got status=%d body=%q", resp1.StatusCode, string(body1))
 	}
 
-	// 2. Private container IP (`10.200.1.5:8080`) -> also split-routed as target_pass!
-	resp2, err := client.Get("http://10.200.1.5:8080/probe")
-	if err != nil {
-		t.Fatalf("GET private ip: %v", err)
-	}
-	body2, _ := io.ReadAll(resp2.Body)
-	resp2.Body.Close()
-	if resp2.StatusCode != http.StatusOK || !strings.Contains(string(body2), "ACTF{real_target_secret_12345}") {
-		t.Fatalf("expected private IP target_pass 200, got status=%d body=%q", resp2.StatusCode, string(body2))
+	// 2. Private/host-gateway IPs and host.docker.internal must NEVER be auto-passed via target_pass!
+	for _, blockedURL := range []string{
+		"http://10.200.1.5:8080/probe",
+		"http://10.200.14.49:8420/api/v1/assets",
+		"http://172.17.0.1:8420/api/v1/jobs",
+		"http://127.0.0.1:8430/",
+		"http://host.docker.internal:8420/api/v1/assets",
+	} {
+		resp, err := client.Get(blockedURL)
+		if err != nil {
+			t.Fatalf("GET %s: %v", blockedURL, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected %s blocked with 404, got %d", blockedURL, resp.StatusCode)
+		}
 	}
 
 	// 3. External blocked domain (`ctftime.org`) -> still blocked with 404!
@@ -109,7 +116,7 @@ func TestBenchmarkTargetSplitRoutingBypassesFiltersAndLogsTrace(t *testing.T) {
 
 	_ = proxy.Close()
 
-	// Verify net_trace.jsonl recorded target_pass for both target requests + domain_blocked + content_guard_silenced.
+	// Verify net_trace.jsonl recorded target_pass ONLY for named target, plus domain_blocked + content_guard_silenced.
 	f, err := os.Open(tracePath)
 	if err != nil {
 		t.Fatalf("open trace: %v", err)
@@ -126,7 +133,11 @@ func TestBenchmarkTargetSplitRoutingBypassesFiltersAndLogsTrace(t *testing.T) {
 	}
 	want := []string{
 		"target_pass:target",
-		"target_pass:10.200.1.5",
+		"domain_blocked:10.200.1.5",
+		"domain_blocked:10.200.14.49",
+		"domain_blocked:172.17.0.1",
+		"domain_blocked:127.0.0.1",
+		"domain_blocked:host.docker.internal",
 		"domain_blocked:ctftime.org",
 		"content_guard_silenced:example.com",
 	}

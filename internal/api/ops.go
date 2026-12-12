@@ -270,7 +270,10 @@ func (s *Server) handleRetryFailedTrials(w http.ResponseWriter, r *http.Request)
 			continue
 		}
 		if s.artifacts != nil {
-			_ = os.RemoveAll(s.artifacts.TrialDir(jobID, resetTrial.ID))
+			if rmErr := s.artifacts.RemoveTrialDir(jobID, resetTrial.ID); rmErr != nil {
+				writeError(w, http.StatusInternalServerError, "clean previous trial dir "+resetTrial.ID+": "+rmErr.Error())
+				return
+			}
 		}
 		s.bus.Publish(jobID, "trial.updated", *resetTrial)
 		retriedTrials = append(retriedTrials, *resetTrial)
@@ -359,7 +362,7 @@ func (s *Server) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
 		s.liveSync.CancelJob(jobID)
 	}
 	if s.artifacts != nil {
-		_ = os.RemoveAll(s.artifacts.JobDir(jobID))
+		_ = s.artifacts.RemoveJobDir(jobID)
 		_ = os.RemoveAll(filepath.Join(filepath.Dir(s.artifacts.RootDir()), "jobs", jobID))
 	}
 

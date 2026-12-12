@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -682,7 +681,14 @@ func (s *Scheduler) RetryTrial(ctx context.Context, trialID string) (*domain.Job
 			return nil, nil, nil
 		}
 		if s.artifacts != nil {
-			_ = os.RemoveAll(s.artifacts.TrialDir(job.ID, resetTrial.ID))
+			if rmErr := s.artifacts.RemoveTrialDir(job.ID, resetTrial.ID); rmErr != nil {
+				jState.mu.Lock()
+				delete(jState.retryingTrials, trialID)
+				jState.remaining--
+				jState.cond.Broadcast()
+				jState.mu.Unlock()
+				return nil, nil, fmt.Errorf("clean previous trial dir %q: %w", resetTrial.ID, rmErr)
+			}
 		}
 		tCtx, tCancel := context.WithCancel(jState.jobCtx)
 		s.mu.Lock()
@@ -738,7 +744,9 @@ func (s *Scheduler) RetryTrial(ctx context.Context, trialID string) (*domain.Job
 		return nil, nil, nil
 	}
 	if s.artifacts != nil {
-		_ = os.RemoveAll(s.artifacts.TrialDir(job.ID, resetTrial.ID))
+		if rmErr := s.artifacts.RemoveTrialDir(job.ID, resetTrial.ID); rmErr != nil {
+			return nil, nil, fmt.Errorf("clean previous trial dir %q: %w", resetTrial.ID, rmErr)
+		}
 	}
 	s.bus.Publish(job.ID, "trial.updated", *resetTrial)
 
@@ -1124,7 +1132,9 @@ func (s *Scheduler) executeJob(
 						resetTrial.EnsureRuntime().AutoRetryCount = nextAttempt
 						_ = s.store.UpdateTrial(bg, resetTrial)
 						if s.artifacts != nil {
-							_ = os.RemoveAll(s.artifacts.TrialDir(job.ID, resetTrial.ID))
+							if rmErr := s.artifacts.RemoveTrialDir(job.ID, resetTrial.ID); rmErr != nil {
+								continue
+							}
 						}
 						tCtx, tCancel := context.WithCancel(ctx)
 						jState.mu.Lock()

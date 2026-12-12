@@ -1408,7 +1408,9 @@ func (s *Server) toolRetryFailedTrials(ctx context.Context, raw json.RawMessage)
 			continue
 		}
 		if s.artifacts != nil {
-			_ = os.RemoveAll(s.artifacts.TrialDir(jobID, resetTrial.ID))
+			if rmErr := s.artifacts.RemoveTrialDir(jobID, resetTrial.ID); rmErr != nil {
+				return errToolResult("clean previous trial dir " + resetTrial.ID + ": " + rmErr.Error())
+			}
 		}
 		s.bus.Publish(jobID, "trial.updated", *resetTrial)
 		retriedTrials = append(retriedTrials, *resetTrial)

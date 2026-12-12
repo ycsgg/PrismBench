@@ -3,13 +3,17 @@ package store
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/prismbench/prismbench/internal/domain"
 )
@@ -52,6 +56,88 @@ func (a *ArtifactStore) JobDir(jobID string) string {
 // TrialDir returns the directory for a given trial inside a job.
 func (a *ArtifactStore) TrialDir(jobID, trialID string) string {
 	return filepath.Join(a.rootDir, jobID, "trials", trialID)
+}
+
+// RemoveTrialDir completely removes a trial's artifact directory (workspace, harness-state,
+// logs, traces, etc.). When host os.RemoveAll fails on Linux due to root-owned files written
+// by Docker containers, it falls back to a scoped ephemeral container cleanup before retrying
+// os.RemoveAll so retried trials NEVER inherit stale workspace files (such as an old flag.txt).
+func (a *ArtifactStore) RemoveTrialDir(jobID, trialID string) error {
+	return a.removeManagedDir(a.TrialDir(jobID, trialID))
+}
+
+// RemoveJobDir completely removes a job's artifact directory under rootDir.
+func (a *ArtifactStore) RemoveJobDir(jobID string) error {
+	return a.removeManagedDir(a.JobDir(jobID))
+}
+
+func (a *ArtifactStore) removeManagedDir(dir string) error {
+	if a == nil || strings.TrimSpace(dir) == "" {
+		return nil
+	}
+	if _, statErr := os.Stat(dir); os.IsNotExist(statErr) {
+		return nil
+	}
+	err := os.RemoveAll(dir)
+	if err == nil {
+		return nil
+	}
+	if _, statErr := os.Stat(dir); os.IsNotExist(statErr) {
+		return nil
+	}
+
+	// Containment guard before invoking Docker root cleanup: target must be strictly inside rootDir.
+	absRoot, rErr := filepath.Abs(a.rootDir)
+	absDir, dErr := filepath.Abs(dir)
+	if rErr != nil || dErr != nil {
+		return fmt.Errorf("remove artifact dir %q: %w", dir, err)
+	}
+	rel, relErr := filepath.Rel(absRoot, absDir)
+	if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return fmt.Errorf("refusing container cleanup outside artifact root %q: %w", dir, err)
+	}
+
+	if dockerErr := cleanDirViaDocker(absDir); dockerErr == nil {
+		if retryErr := os.RemoveAll(absDir); retryErr == nil {
+			return nil
+		}
+		if _, statErr := os.Stat(absDir); os.IsNotExist(statErr) {
+			return nil
+		}
+	}
+	return fmt.Errorf("remove artifact dir %q (likely root-owned container files): %w", dir, err)
+}
+
+var cleanupHelperImages = []string{
+	"alpine:3.20",
+	"alpine:latest",
+	"busybox:latest",
+	"debian:bookworm-slim",
+	"ubuntu:latest",
+	"prismbench/ctf-scoreboard:local",
+}
+
+func cleanDirViaDocker(absDir string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	helper := ""
+	for _, img := range cleanupHelperImages {
+		if exec.CommandContext(ctx, "docker", "image", "inspect", img).Run() == nil {
+			helper = img
+			break
+		}
+	}
+	if helper == "" {
+		return fmt.Errorf("no local docker helper image available for root-owned artifact cleanup")
+	}
+	cmd := exec.CommandContext(ctx, "docker", "run", "--rm",
+		"-v", absDir+":/cleanup",
+		"--entrypoint", "sh",
+		helper, "-c", "rm -rf /cleanup/* /cleanup/.[!.]* /cleanup/..?*")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("docker cleanup %s: %w (%s)", absDir, err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // AppendComparisonJSONL appends a single Arena comparison record to

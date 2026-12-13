@@ -33,13 +33,15 @@ Each trial runs inside an isolated Docker environment (`internal: true` network 
 
 ## Key Platform Capabilities
 
-- **v2 Level-Triggered Reconciler, Immutable Attempts & Decoupled `prism-shim` Isolation**:
-  - **Desired/Actual Reconciliation**: `jobs` and `trials` persist pure desired intent (`desired_state`, live-mutable `concurrency`, `abort_reason`), while `prismd`'s single-loop `Reconciler` derives job/trial status, counters, and exact billable `duration_ms` deterministically from immutable `Attempt` + `AttemptSlice` records.
-  - **Immutable Attempt History (`attempts/<attempt_id>/`)**: Every retry creates a brand-new `Attempt` (`att_<8hex>`) with its own unified `events.jsonl`, per-slice immutable `state.<slice_no>.json`, `deliverables/`, and `observations` — preserving full retry trajectories (`GET /api/v1/trials/{id}/attempts`) without overwriting prior runs.
-  - **Decoupled `prism-shim` Supervisor & Zero-Downtime Restarts**: Each Docker attempt runs under a detached `prism-shim` supervisor (`cmd/prism-shim`) controlled over a Unix domain socket (`/tmp/ps-<hash8>/<attempt_id>.sock`), reporting authoritative `AttemptStatus.desired_mode` (eliminating in-memory Reconciler transition caches) with zero SQLite access outside `prismd`. Stopping or restarting `prismd` (`POST /api/v1/system/reload-exit` or unexpected crash) leaves active shims and containers completely untouched; the next `prismd` reconciles live shims and adopts attempts that finished while `prismd` was offline without any `DetachForReload`/`AdoptDetachedJobs` handoff, and SSE clients seamlessly catch up via `Last-Event-ID` / `?last_event_id=`.
+- **Simplified Single-Process v2 Architecture, Level-Triggered Reconciler & Immutable Attempts**:
+  - **Single-Binary Control Plane & Executor (`prismd`)**: One `prismd` binary runs both the desired/actual `Reconciler` and the direct in-process `InProcessExecutor` (for both `docker` and `dry_run` modes) — zero external supervisor processes and zero Unix domain socket IPC.
+  - **Desired/Actual Reconciliation & Pure SQLite Projections (`user_version = 5`)**: `jobs` and `trials` persist pure desired intent (`desired_state`, live-mutable `concurrency`, `abort_reason`), while `prismd`'s single-actor `Reconciler` derives job/trial status, counters, and exact billable `duration_ms` deterministically from immutable `Attempt` + `AttemptSlice` records across a clean **7-state Attempt model** (`pending` → `running` ↔ `paused` → `grading` → `completed` | `failed` | `cancelled`).
+  - **Immutable Attempt History (`attempts/<attempt_id>/`)**: Every full retry creates a brand-new `Attempt` (`att_<8hex>`) with its own unified `events.jsonl`, `deliverables/`, `observations`, `workspace/`, and `harness-state/` — preserving full retry trajectories (`GET /api/v1/trials/{id}/attempts`) without overwriting prior runs. `InProcessExecutor` appends `events.jsonl` directly in-process and broadcasts `trace.event` onto `EventBus` (`id: <ts_nano>` on `trace.event` frames only, supporting lossless SSE reconnect via `Last-Event-ID` or `?last_event_id=`).
+  - **Startup Recovery (`RecoverInterrupted`)**: When `prismd` starts after an unexpected shutdown or restart, `RecoverInterrupted` marks any interrupted `running`/`grading` attempts as `failed` (`interrupted`) and reaps leftover Docker resources in parallel.
+  - **Resume Failed/Cancelled vs. Full Retry**: Supports both **in-place cold-resume** (`POST /api/v1/trials/{id}/resume` and `POST /api/v1/jobs/{id}/resume-failed`, which continue from preserved `workspace/` + `harness-state/` on the same `Attempt` with `SliceNo++`) and **full retry** (`POST /api/v1/trials/{id}/retry` and `POST /api/v1/jobs/{id}/retry-failed`, which start a brand-new immutable `Attempt #N+1` from turn 0).
   - **Preemption & Resource Safety**: Fair slice-based round-robin preemption with **Cold-Swap** (0 RAM held, cross-slice trace reference remapping) and **Hot-Freeze** (serialized `max_paused_memory_mb` enforcement), cross-process Docker image build locks & subnet overlap retry, configurable workspace artifact retention, and **billable wall-clock alignment** tracked strictly via `attempt_slices`.
   - Full Docker Compose `services.main` hostname & network alias projection (`main`, custom `hostname`, and `aliases` forwarded via `--alias` on shared internal target networks so target-side admin bots can reach agent-hosted callback servers).
-  - Clean separation of **execution validity** (`normal`, `wall_timeout`, `budget_tripped`, `harness_crash`, `shim_crash`, `grader_error`, `setup_error`, `cancelled`) from **grading outcome** (`passed`, `failed`, `evaluated`, `pending_evaluation`).
+  - Clean separation of **execution validity** (`normal`, `wall_timeout`, `budget_tripped`, `harness_crash`, `interrupted`, `grader_error`, `setup_error`, `hot_freeze_oom`, `cancelled`) from **grading outcome** (`passed`, `failed`, `evaluated`, `pending_evaluation`).
 - **3-Layer Model Gateway**:
   - Stateless **Ingress Codecs** (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`) → protocol-agnostic **IR Middleware** (`BudgetGuard.PreCheck` → `ConcurrencySemaphore` FIFO queues → unified `TraceRecorder` → `BudgetGuard.BeginTurn` → `RequestMutator` with raw pass-through preservation → `RetryPolicy`) → 3-family **Egress Drivers** (`AnthropicDriver`, `OpenAIResponsesDriver`, `OpenAIChatDriver`) with native KV-cache, thinking/reasoning, and tool-calling fidelity.
 - **Backend-Unified Single- & Multi-Experiment Analytics**:
@@ -76,13 +78,13 @@ make build-tooldock
 ### 2. Build PrismBench, PrismTraj, WebUI, and Sidecar / Harness Images
 
 ```bash
-# Build Go control plane & shim supervisor (bin/prismd, bin/prism-shim, bin/prism) + PrismTraj (bin/prismtraj)
+# Build PrismBench binaries (bin/prismd, bin/prism, bin/smoke-harness) + PrismTraj (bin/prismtraj)
 make build
 
-# Or build prismd and prism-shim directly:
+# Or build PrismBench binaries directly:
 go build -o bin/prismd ./cmd/prismd
-go build -o bin/prism-shim ./cmd/prism-shim
 go build -o bin/prism ./cmd/prism
+go build -o bin/smoke-harness ./cmd/smoke-harness
 
 # Build WebUI static bundle
 make build-web
@@ -111,14 +113,13 @@ docker build -f deploy/Dockerfile.harness-layer-codex -t prismbench/harness-laye
 make up
 ```
 
-Or run `prismd` directly (it auto-starts `./bin/prismtraj` if `--prismtraj-url` is configured and not already listening, and discovers `prism-shim` via `--shim-bin` / `PRISM_SHIM_BIN` → sibling of `prismd` executable → `PATH`):
+Or run `prismd` directly (it auto-starts `./bin/prismtraj` if `--prismtraj-url` is configured and not already listening):
 ```bash
 ./bin/prismd \
   --addr 127.0.0.1:8420 \
   --data-dir ./data \
   --workspace . \
   --web-dist ./web/dist \
-  --shim-bin ./bin/prism-shim \
   --tooldock-bin ../ToolDock/bin/tooldock \
   --prismtraj-url http://127.0.0.1:8430
 ```
@@ -129,7 +130,7 @@ Open `http://127.0.0.1:8420` in your browser (all subpages support direct URL ro
 - **Overview (`总览`)**: Global KPI cards (binary Pass Rate separated cleanly from non-binary evaluated jobs), active jobs, and quick experiment ZIP import.
 - **Catalog (`资产库`)**: Add models with one-click `/models` discovery, 3-protocol auto-detection & TTFT probe, `strip_server_tools`, `max_concurrency` / `max_output_tokens` / native pricing; create/edit all declarative adapters & `harness_preset` assets directly in the browser; drag-and-drop upload `.zip` / `.tar` / `.tar.gz` / `.tgz` packages; manage Benchmark Groups; and hot-sync workspace assets.
 - **Experiment Builder (`实验编排`)**: Two-step workflow (**Compile → Inspect Assembly & Parameters → Run**) with required name/repeats/concurrency validation, `sweep` / `compose` (`mount` / `ablate` / `variants`) matrices, `harness_params` sweeps, multi-role `model_slots`, dual-tier budgets, and time-slice preemption policies.
-- **Monitor (`运行监控`)**: Live per-model concurrency pool bar (`busy / limit · queued`), real-time per-trial status & primary metric chips, live trace viewer with lossless SSE `Last-Event-ID` resume and immutable **Attempt History** switcher for retried trials, slide-over Deliverables / Metrics / Milestones / Multi-Evaluator Observations & Human Grading drawer, single-trial pause/resume/cancel/retry, retry-failed, and one-click jump into live [PrismTraj](https://github.com/ycsgg/PrismTraj).
+- **Monitor (`运行监控`)**: Live per-model concurrency pool bar (`busy / limit · queued`), real-time per-trial status & primary metric chips, live trace viewer with lossless SSE `Last-Event-ID` resume and immutable **Attempt History** switcher for retried trials, slide-over Deliverables / Metrics / Milestones / Multi-Evaluator Observations & Human Grading drawer, single-trial pause/resume/cancel/retry, job-level resume-failed & retry-failed, and one-click jump into live [PrismTraj](https://github.com/ycsgg/PrismTraj).
 - **Human & AI Evaluation (`人工测评`)**: Single-blind 1v1 & listwise ranking Arena with **Deliverables + Blind-Safe Trajectory Digest** preview tabs, Elo leaderboard, dynamic task rubric forms, and trajectory-aware multi-dimension LLM-as-a-Judge.
 - **Results Analysis (`结果分析`)**: Backend-unified single- & multi-experiment analysis with composable row/column axes, split per-metric columns (`Pass@k`, `Pass^k`, `Best@k`, `GeoMean`, `Gate Pass Rate`, `Elo`, Wall Clock, Native Cost, Tokens/Cache%, TTFT/TPS), Table/Chart toggle, Milestone Funnel & Active-Time Curves, side-by-side Trial Diff, Execution Trace, lossless `.zip` / `.csv` / `.json` export, and one-click deep-link jump to PrismTraj.
 - **AI Analysis (`AI 分析`)**: Conversational analytics, custom Python sandbox execution, interactive chart generation, trajectory forensics, read-only asset file inspection, and compiler-validated experiment drafting.
@@ -182,7 +183,7 @@ PrismBench ships with a full-featured `prism` CLI (every command supports `--jso
   - [skills/prismbench-author/SKILL.md](skills/prismbench-author/SKILL.md) — authoring, validating, and hot-syncing all asset types (`model`, `harness`, `harness_preset`, `prompt`, `context`, `toolset`, `mcp`, `net_profile`, `benchmark`)
   - [skills/prismbench-operator/SKILL.md](skills/prismbench-operator/SKILL.md) — writing `experiment.yaml`, compiling, launching, monitoring, pausing/resuming, retrying failed trials, running LLM-as-a-Judge, and exporting datasets
 - **Reference Docs**:
-  - [docs/architecture-v2.md](docs/architecture-v2.md) — PrismBench v2 architecture: Level-Triggered Reconciler, immutable `Attempt`/`AttemptSlice` model, decoupled `prism-shim` supervisor, and 3-layer Model Gateway
+  - [docs/architecture-v2.md](docs/architecture-v2.md) — PrismBench v2 simplified single-process architecture: Level-Triggered Reconciler, 7-state `Attempt`/`AttemptSlice` model, direct `InProcessExecutor`, `RecoverInterrupted`, Resume vs. Retry, and 3-layer Model Gateway
   - [docs/contracts.md](docs/contracts.md) — v2 contract specification for all 7+1 layers, Attempt/Slice lifecycle, grading primitives, and `prismbench.export.v1`
   - [docs/model-gateway-design.md](docs/model-gateway-design.md) — v2 3-layer Model Gateway (Ingress Codecs → IR Middleware → 3-Family Egress Drivers)
 

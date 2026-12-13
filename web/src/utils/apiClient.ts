@@ -954,6 +954,20 @@ export async function retryFailedTrials(
   );
 }
 
+export async function resumeFailedTrials(
+  jobId: string,
+  opts?: { trial_ids?: string[] }
+): Promise<{ job: Job; resumed_trial_ids: string[]; skipped_trial_ids?: string[] }> {
+  return apiJson<{ job: Job; resumed_trial_ids: string[]; skipped_trial_ids?: string[] }>(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/resume-failed`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(opts ?? {}),
+    }
+  );
+}
+
 export async function deleteJob(
   jobId: string,
   force?: boolean

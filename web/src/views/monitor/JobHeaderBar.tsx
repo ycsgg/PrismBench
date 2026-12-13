@@ -41,9 +41,11 @@ export interface JobHeaderBarProps {
   isJobActive: boolean;
   isJobPaused: boolean;
   hasRetryableTrials: boolean;
+  hasResumableFailedTrials?: boolean;
   cancelling: boolean;
   pausingJob: boolean;
   retryingFailed: boolean;
+  resumingFailed?: boolean;
   confirmDeleteJob: boolean;
   deletingJob: boolean;
   openingPrismTraj?: boolean;
@@ -55,6 +57,7 @@ export interface JobHeaderBarProps {
   onUpdateJobConcurrency?: (concurrency: number) => Promise<void>;
   onCancelJob: () => void;
   onRetryFailed: () => void;
+  onResumeFailed?: () => void;
   onRequestDeleteJob: () => void;
   onConfirmDeleteJob: () => void;
   onCancelDeleteJob: () => void;
@@ -101,9 +104,11 @@ export const JobHeaderBar: React.FC<JobHeaderBarProps> = ({
   isJobActive,
   isJobPaused,
   hasRetryableTrials,
+  hasResumableFailedTrials,
   cancelling,
   pausingJob,
   retryingFailed,
+  resumingFailed,
   confirmDeleteJob,
   deletingJob,
   openingPrismTraj,
@@ -115,6 +120,7 @@ export const JobHeaderBar: React.FC<JobHeaderBarProps> = ({
   onUpdateJobConcurrency,
   onCancelJob,
   onRetryFailed,
+  onResumeFailed,
   onRequestDeleteJob,
   onConfirmDeleteJob,
   onCancelDeleteJob,
@@ -231,6 +237,18 @@ export const JobHeaderBar: React.FC<JobHeaderBarProps> = ({
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 {t.prismTraj.btnOpen}
+              </button>
+            )}
+
+            {!isJobPaused && hasResumableFailedTrials && onResumeFailed && (
+              <button
+                type="button"
+                disabled={resumingFailed}
+                onClick={onResumeFailed}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 disabled:opacity-40 text-emerald-700 dark:text-emerald-300 text-[12.5px] font-semibold transition cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5" />
+                {resumingFailed ? t.monitor.resumingFailed : t.monitor.btnResumeFailed}
               </button>
             )}
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -345,5 +348,114 @@ func TestPrismTrajIncrementalMetadataSync(t *testing.T) {
 	}
 	if !obsInfoAfter.ModTime().Equal(obsInfoBefore.ModTime()) {
 		t.Fatalf("expected observations.jsonl mtime untouched during live progress sync, before=%v after=%v", obsInfoBefore.ModTime(), obsInfoAfter.ModTime())
+	}
+}
+
+func TestLiveMetadataSyncerSingleFlightCoalescing(t *testing.T) {
+	srv, _ := newTestUploadServer(t)
+	srv.liveSync.debounce = 50 * time.Millisecond
+
+	ctx := context.Background()
+	const numTrials = 16
+	jobID := "job_coalesce_16"
+	job := &domain.Job{
+		ID:          jobID,
+		Name:        "Coalesce 16",
+		Status:      domain.StatusRunning,
+		TotalTrials: numTrials,
+		CreatedAt:   time.Now().UTC(),
+	}
+	trials := make([]domain.Trial, numTrials)
+	for i := 0; i < numTrials; i++ {
+		trials[i] = domain.Trial{
+			ID:              fmt.Sprintf("tr_coal_%02d", i+1),
+			JobID:           jobID,
+			ActiveAttemptID: fmt.Sprintf("att_coal_%02d", i+1),
+			Status:          domain.StatusRunning,
+		}
+	}
+	if err := srv.store.CreateJob(ctx, job, trials); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+
+	// Finalize all 16 attempts in SQLite before firing the simultaneous event burst.
+	for i := 0; i < numTrials; i++ {
+		if _, err := srv.store.FinalizeAttempt(ctx, fmt.Sprintf("att_coal_%02d", i+1), store.AttemptFinalization{
+			State:      domain.AttemptStateCompleted,
+			Turns:      i + 1,
+			FinishedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("FinalizeAttempt %d: %v", i, err)
+		}
+	}
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var totalFlushes atomic.Int32
+	srv.liveSync.onFlush = func(jid string) {
+		if jid != jobID {
+			return
+		}
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		totalFlushes.Add(1)
+		// Hold flush briefly so all 16 concurrent events coalesce into dirty flag.
+		time.Sleep(40 * time.Millisecond)
+		inFlight.Add(-1)
+	}
+
+	updatedTrials, err := srv.store.ListTrialsByJob(ctx, jobID)
+	if err != nil {
+		t.Fatalf("ListTrialsByJob: %v", err)
+	}
+
+	// Fire 16 simultaneous trial.updated status transitions concurrently.
+	var burstWG sync.WaitGroup
+	for _, tr := range updatedTrials {
+		burstWG.Add(1)
+		go func(tr domain.Trial) {
+			defer burstWG.Done()
+			srv.liveSync.HandleEvent(SSEEvent{
+				JobID: jobID,
+				Type:  "trial.updated",
+				Data:  tr,
+			})
+		}(tr)
+	}
+	burstWG.Wait()
+
+	// Wait for the single-flight worker to finish flushing trials.jsonl to disk (without aborting via Close).
+	trialsPath := filepath.Join(srv.artifacts.JobDir(jobID), "trials.jsonl")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(trialsPath); err == nil && strings.Contains(string(raw), `"id":"tr_coal_16"`) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	// Let any coalesced follow-up pass finish cleanly before closing.
+	srv.liveSync.wg.Wait()
+
+	if peak := maxInFlight.Load(); peak != 1 {
+		t.Fatalf("expected strict single-flight peak concurrency=1 per job, got %d", peak)
+	}
+	if flushes := totalFlushes.Load(); flushes < 1 || flushes > 3 {
+		t.Fatalf("expected 16 simultaneous trial transitions to coalesce into 1-3 flushes, got %d", flushes)
+	}
+
+	trialsRaw, err := os.ReadFile(trialsPath)
+	if err != nil {
+		t.Fatalf("read trials.jsonl: %v", err)
+	}
+	for i := 0; i < numTrials; i++ {
+		wantID := fmt.Sprintf(`"id":"tr_coal_%02d"`, i+1)
+		if !strings.Contains(string(trialsRaw), wantID) {
+			t.Fatalf("missing %s in coalesced trials.jsonl", wantID)
+		}
 	}
 }

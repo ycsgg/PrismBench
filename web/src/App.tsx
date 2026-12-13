@@ -637,6 +637,7 @@ export const App: React.FC = () => {
               onResumeTrial={workspace.handleResumeTrial}
               onRetryTrial={workspace.handleRetryTrial}
               onRetryFailed={workspace.handleRetryFailedTrials}
+              onResumeFailed={workspace.handleResumeFailedTrials}
               onDeleteJob={workspace.handleDeleteJob}
               liveTraceEvents={liveTraceEvents}
               benchmarkAssets={workspace.catalog.benchmark}

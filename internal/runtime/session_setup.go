@@ -1,8 +1,11 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -332,7 +335,7 @@ func (s *trialSession) cleanup() {
 		s.stopIngester()
 		s.stopIngester = nil
 	}
-	cleanCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	cleanCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	// Remove in reverse order (harness -> sidecars -> single target -> tooldock pods -> benchmark compose -> internal network).
 	for i := len(s.createdContainers) - 1; i >= 0; i-- {
@@ -667,25 +670,8 @@ func (s *trialSession) startSidecars(ctx context.Context) error {
 	if err := s.runner.docker.ConnectNetwork(ctx, s.netName, s.gwName, "model-gateway"); err != nil {
 		return fmt.Errorf("attach model-gateway to internal net: %w", err)
 	}
-	gwHostAddr, err := s.runner.docker.Port(ctx, s.gwName, "8080/tcp")
-	if err != nil {
-		gwLogs, _ := s.runner.docker.Logs(context.Background(), s.gwName)
-		_ = os.WriteFile(filepath.Join(s.logsDir, "gateway.log"), []byte(gwLogs), 0o644)
-		if snippet := strings.TrimSpace(gwLogs); snippet != "" {
-			if len(snippet) > 512 {
-				snippet = snippet[len(snippet)-512:]
-			}
-			return fmt.Errorf("lookup model-gateway port: %w (gateway logs: %s)", err, snippet)
-		}
-		return fmt.Errorf("lookup model-gateway port: %w", err)
-	}
-	readyCtx, readyCancel := context.WithTimeout(ctx, s.runner.sidecarReadyTimeout)
-	err = docker.WaitForHTTPHealth(readyCtx, s.runner.healthClient, "http://"+gwHostAddr+"/healthz", 100*time.Millisecond)
-	readyCancel()
-	if err != nil {
-		gwLogs, _ := s.runner.docker.Logs(context.Background(), s.gwName)
-		_ = os.WriteFile(filepath.Join(s.logsDir, "gateway.log"), []byte(gwLogs), 0o644)
-		return fmt.Errorf("model-gateway failed healthz: %w", err)
+	if _, err := s.waitForSidecarReady(ctx, s.gwName, "8080/tcp", "gateway.log", "model-gateway"); err != nil {
+		return err
 	}
 
 	s.harnessMounts = []docker.Mount{
@@ -751,42 +737,226 @@ func (s *trialSession) startSidecars(ctx context.Context) error {
 			}
 		}
 	}
-	ndHostAddr, err := s.runner.docker.Port(ctx, s.ndName, "8081/tcp")
+	ndHostAddr, err := s.waitForSidecarReady(ctx, s.ndName, "8081/tcp", "netdock.log", "netdock-proxy")
 	if err != nil {
-		ndLogs, _ := s.runner.docker.Logs(context.Background(), s.ndName)
-		_ = os.WriteFile(filepath.Join(s.logsDir, "netdock.log"), []byte(ndLogs), 0o644)
-		if snippet := strings.TrimSpace(ndLogs); snippet != "" {
-			if len(snippet) > 512 {
-				snippet = snippet[len(snippet)-512:]
-			}
-			return fmt.Errorf("lookup netdock-proxy port: %w (netdock logs: %s)", err, snippet)
-		}
-		return fmt.Errorf("lookup netdock-proxy port: %w", err)
-	}
-	ndReadyCtx, ndReadyCancel := context.WithTimeout(ctx, s.runner.sidecarReadyTimeout)
-	err = docker.WaitForHTTPHealth(ndReadyCtx, s.runner.healthClient, "http://"+ndHostAddr+"/healthz", 100*time.Millisecond)
-	ndReadyCancel()
-	if err != nil {
-		ndLogs, _ := s.runner.docker.Logs(context.Background(), s.ndName)
-		_ = os.WriteFile(filepath.Join(s.logsDir, "netdock.log"), []byte(ndLogs), 0o644)
-		return fmt.Errorf("netdock-proxy failed healthz: %w", err)
+		return err
 	}
 	s.proxyURL = "http://netdock-proxy:8081"
 
 	caHostPath := filepath.Join(s.caDir, "netdock-ca.crt")
-	caCtx, caCancel := context.WithTimeout(ctx, 3*time.Second)
-	caErr := docker.WaitForFile(caCtx, caHostPath, 100*time.Millisecond)
-	caCancel()
-	if caErr == nil {
-		s.caHostPath = caHostPath
-		s.caContainerPath = "/etc/prismbench/netdock-ca.crt"
-		s.harnessMounts = append(s.harnessMounts, docker.Mount{
-			HostPath:      s.caHostPath,
-			ContainerPath: s.caContainerPath,
-			ReadOnly:      true,
-		})
+	if err := s.ensureNetDockCA(ctx, ndHostAddr, caHostPath); err != nil {
+		return err
 	}
+	s.caHostPath = caHostPath
+	s.caContainerPath = "/etc/prismbench/netdock-ca.crt"
+	s.harnessMounts = append(s.harnessMounts, docker.Mount{
+		HostPath:      s.caHostPath,
+		ContainerPath: s.caContainerPath,
+		ReadOnly:      true,
+	})
 	return nil
+}
+
+// waitForSidecarReady retries docker.Port lookup and HTTP /healthz polling within sidecarReadyTimeout,
+// failing fast if InspectContainerState shows the sidecar container has exited or died.
+func (s *trialSession) waitForSidecarReady(
+	ctx context.Context,
+	containerName string,
+	containerPort string,
+	logFilename string,
+	label string,
+) (string, error) {
+	readyCtx, readyCancel := context.WithTimeout(ctx, s.runner.sidecarReadyTimeout)
+	defer readyCancel()
+
+	httpClient := s.runner.healthClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 2 * time.Second}
+	}
+
+	saveLogsAndSnippet := func() string {
+		lCtx, lCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		logs, _ := s.runner.docker.Logs(lCtx, containerName)
+		lCancel()
+		if logFilename != "" && s.logsDir != "" {
+			_ = os.WriteFile(filepath.Join(s.logsDir, logFilename), []byte(logs), 0o644)
+		}
+		snippet := strings.TrimSpace(logs)
+		if len(snippet) > 512 {
+			snippet = snippet[len(snippet)-512:]
+		}
+		return snippet
+	}
+
+	checkExited := func() error {
+		iCtx, iCancel := context.WithTimeout(readyCtx, 3*time.Second)
+		status, exitCode, exists, err := s.runner.docker.InspectContainerState(iCtx, containerName)
+		iCancel()
+		if err == nil && exists && (status == "exited" || status == "dead") {
+			if snippet := saveLogsAndSnippet(); snippet != "" {
+				return fmt.Errorf("%s exited prematurely (status=%s exit_code=%d; logs: %s)", label, status, exitCode, snippet)
+			}
+			return fmt.Errorf("%s exited prematurely (status=%s exit_code=%d)", label, status, exitCode)
+		}
+		return nil
+	}
+
+	var hostAddr string
+	var lastErr error
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	probeOnce := func() (bool, error) {
+		if hostAddr == "" {
+			pCtx, pCancel := context.WithTimeout(readyCtx, 5*time.Second)
+			addr, err := s.runner.docker.Port(pCtx, containerName, containerPort)
+			pCancel()
+			if err != nil || strings.TrimSpace(addr) == "" {
+				if err != nil {
+					lastErr = fmt.Errorf("lookup %s port: %w", label, err)
+				} else {
+					lastErr = fmt.Errorf("lookup %s port: empty host address", label)
+				}
+				if exitErr := checkExited(); exitErr != nil {
+					return false, exitErr
+				}
+				return false, nil
+			}
+			hostAddr = strings.TrimSpace(addr)
+		}
+
+		healthURL := "http://" + hostAddr + "/healthz"
+		reqCtx, reqCancel := context.WithTimeout(readyCtx, 3*time.Second)
+		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, healthURL, nil)
+		if reqErr != nil {
+			reqCancel()
+			lastErr = reqErr
+			return false, nil
+		}
+		resp, doErr := httpClient.Do(req)
+		reqCancel()
+		if doErr == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				return true, nil
+			}
+			lastErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, healthURL)
+		} else {
+			lastErr = doErr
+		}
+		if exitErr := checkExited(); exitErr != nil {
+			return false, exitErr
+		}
+		return false, nil
+	}
+
+	if ok, fatalErr := probeOnce(); ok {
+		return hostAddr, nil
+	} else if fatalErr != nil {
+		return "", fatalErr
+	}
+	for {
+		select {
+		case <-readyCtx.Done():
+			snippet := saveLogsAndSnippet()
+			if lastErr != nil {
+				if snippet != "" {
+					return "", fmt.Errorf("%s failed healthz: %w (last error: %v; logs: %s)", label, readyCtx.Err(), lastErr, snippet)
+				}
+				return "", fmt.Errorf("%s failed healthz: %w (last error: %v)", label, readyCtx.Err(), lastErr)
+			}
+			if snippet != "" {
+				return "", fmt.Errorf("%s failed healthz: %w (logs: %s)", label, readyCtx.Err(), snippet)
+			}
+			return "", fmt.Errorf("%s failed healthz: %w", label, readyCtx.Err())
+		case <-ticker.C:
+			if ok, fatalErr := probeOnce(); ok {
+				return hostAddr, nil
+			} else if fatalErr != nil {
+				return "", fatalErr
+			}
+		}
+	}
+}
+
+// ensureNetDockCA waits up to 15s for netdock-ca.crt to appear on the host bind mount,
+// falling back to fetching http://<ndHostAddr>/ca.crt if bind-mount visibility lags,
+// and returns an error if the CA remains unavailable rather than silently running without CA.
+func (s *trialSession) ensureNetDockCA(ctx context.Context, ndHostAddr, caHostPath string) error {
+	fileReady := func() bool {
+		info, err := os.Stat(caHostPath)
+		return err == nil && !info.IsDir() && info.Size() > 0
+	}
+	if fileReady() {
+		return nil
+	}
+
+	caTimeout := 15 * time.Second
+	if s.runner.sidecarReadyTimeout > 0 && s.runner.sidecarReadyTimeout < caTimeout {
+		caTimeout = s.runner.sidecarReadyTimeout
+	}
+	caCtx, caCancel := context.WithTimeout(ctx, caTimeout)
+	defer caCancel()
+
+	httpClient := s.runner.healthClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 3 * time.Second}
+	}
+
+	fetchFromHTTP := func() error {
+		if strings.TrimSpace(ndHostAddr) == "" {
+			return fmt.Errorf("empty netdock host address")
+		}
+		reqCtx, cancel := context.WithTimeout(caCtx, 3*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://"+ndHostAddr+"/ca.crt", nil)
+		if err != nil {
+			return err
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("GET /ca.crt HTTP %d", resp.StatusCode)
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if err != nil {
+			return err
+		}
+		if len(bytes.TrimSpace(body)) == 0 {
+			return fmt.Errorf("GET /ca.crt returned empty body")
+		}
+		return writeFileAtomic(caHostPath, body, 0o644)
+	}
+
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	var lastHTTPErr error
+	attempt := 0
+	for {
+		select {
+		case <-caCtx.Done():
+			if lastHTTPErr != nil {
+				return fmt.Errorf("netdock CA cert %q unavailable after %s: %w (HTTP /ca.crt fallback: %v)", caHostPath, caTimeout, caCtx.Err(), lastHTTPErr)
+			}
+			return fmt.Errorf("netdock CA cert %q unavailable after %s: %w", caHostPath, caTimeout, caCtx.Err())
+		case <-ticker.C:
+			if fileReady() {
+				return nil
+			}
+			attempt++
+			// After 500ms of waiting on the host bind mount (and every 1s thereafter), fall back to HTTP /ca.crt.
+			if attempt == 5 || (attempt > 5 && attempt%10 == 0) {
+				if err := fetchFromHTTP(); err == nil {
+					return nil
+				} else {
+					lastHTTPErr = err
+				}
+			}
+		}
+	}
 }
 
 func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {

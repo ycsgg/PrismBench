@@ -101,7 +101,12 @@ func (g *sliceTraceIngester) poll(includePartial bool) {
 		committed = append(committed, g.pollFileLocked(fs, includePartial)...)
 	}
 	cb := g.onEvent
+	events := g.events
 	g.mu.Unlock()
+
+	if len(committed) > 0 && events != nil {
+		_ = events.Sync()
+	}
 
 	if cb != nil {
 		for _, ev := range committed {

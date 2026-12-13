@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -14,18 +15,27 @@ import (
 const (
 	upstreamMaxRetries    = 6
 	upstreamBaseBackoff   = 250 * time.Millisecond
-	upstreamMaxBackoff    = 15 * time.Second
+	upstreamMaxBackoff    = 60 * time.Second
 	upstreamRetryBodyPeek = 4096
 )
 
 var retryInHintRe = regexp.MustCompile(`(?i)try again in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s|m)\b`)
 
 func isRetryableUpstreamStatus(code int) bool {
-	return code == http.StatusTooManyRequests ||
-		code == http.StatusBadGateway ||
-		code == http.StatusServiceUnavailable ||
-		code == http.StatusGatewayTimeout ||
-		code == 529 // Anthropic overloaded_error
+	switch code {
+	case http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+		520, // Cloudflare unknown error
+		522, // Cloudflare connection timed out
+		524, // Cloudflare timeout occurred
+		529: // Anthropic overloaded_error
+		return true
+	default:
+		return false
+	}
 }
 
 func parseUpstreamRetryDelay(resp *http.Response, bodySnippet []byte, attempt int) time.Duration {
@@ -60,9 +70,28 @@ func parseUpstreamRetryDelay(resp *http.Response, bodySnippet []byte, attempt in
 			}
 		}
 	}
-	// 3. Exponential backoff: 250ms, 500ms, 1s, 2s, 4s, 8s.
+	// 3. Exponential backoff with ±25% random jitter: ~250ms, 500ms, 1s, 2s, 4s, 8s.
+	return jitteredExponentialBackoff(attempt)
+}
+
+func jitteredExponentialBackoff(attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt > 10 {
+		attempt = 10
+	}
 	d := upstreamBaseBackoff << attempt
-	return clampRetryDelay(d)
+	return clampRetryDelay(jitterDuration(d, 0.25))
+}
+
+// jitterDuration applies uniform random jitter of ±fraction (e.g. 0.25 for ±25%) to d.
+func jitterDuration(d time.Duration, fraction float64) time.Duration {
+	if d <= 0 || fraction <= 0 {
+		return d
+	}
+	scale := 1.0 + (rand.Float64()*2.0-1.0)*fraction
+	return time.Duration(float64(d) * scale)
 }
 
 func clampRetryDelay(d time.Duration) time.Duration {
@@ -76,7 +105,7 @@ func clampRetryDelay(d time.Duration) time.Duration {
 }
 
 // doUpstreamWithRetry executes an upstream LLM POST request and transparently retries transient
-// 429 / 502 / 503 / 504 / 529 responses before any response bytes are committed to the client.
+// 429 / 500 / 502 / 503 / 504 / 520 / 522 / 524 / 529 responses before any response bytes are committed to the client.
 func (s *Server) doUpstreamWithRetry(
 	ctx context.Context,
 	httpClient *http.Client,
@@ -113,7 +142,7 @@ func (s *Server) doUpstreamWithRetry(
 			if attempt >= maxRetries || ctx.Err() != nil {
 				return nil, err
 			}
-			delay := clampRetryDelay(upstreamBaseBackoff << attempt)
+			delay := jitteredExponentialBackoff(attempt)
 			if s.retrySleepFn != nil {
 				if !s.retrySleepFn(ctx, delay) {
 					return nil, ctx.Err()

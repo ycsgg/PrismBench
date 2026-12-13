@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -24,6 +25,8 @@ type preemptionMockDocker struct {
 	waitStarted  chan string
 	waitUnblock  chan struct{}
 	statsMemLine string
+	statsErr     error
+	pauseErr     error
 }
 
 func (m *preemptionMockDocker) Run(ctx context.Context, args ...string) (string, string, int, error) {
@@ -31,6 +34,8 @@ func (m *preemptionMockDocker) Run(ctx context.Context, args ...string) (string,
 	m.mu.Lock()
 	m.cmds = append(m.cmds, joined)
 	memLine := m.statsMemLine
+	statsErr := m.statsErr
+	pauseErr := m.pauseErr
 	m.mu.Unlock()
 
 	if len(args) == 0 {
@@ -50,10 +55,18 @@ func (m *preemptionMockDocker) Run(ctx context.Context, args ...string) (string,
 		}
 		return "", "", 0, nil
 	case "stats":
+		if statsErr != nil {
+			return "", statsErr.Error(), 1, statsErr
+		}
 		if memLine == "" {
 			memLine = "180.5MiB / 8GiB\n20.0MiB / 8GiB\n"
 		}
 		return memLine, "", 0, nil
+	case "pause":
+		if pauseErr != nil {
+			return "", pauseErr.Error(), 1, pauseErr
+		}
+		return "", "", 0, nil
 	case "wait":
 		name := ""
 		if len(args) > 1 {
@@ -483,6 +496,82 @@ func TestDockerTrialRunnerHotFreezeFallbackAndMemoryLimit(t *testing.T) {
 			if strings.HasPrefix(c, "pause ") {
 				t.Fatalf("must NOT call docker pause when over MaxFreezeBudgetMB, cmds=%v", mockExec.recorded())
 			}
+		}
+	})
+
+	t.Run("transient_stats_error_aborts_freeze_without_killing_trial", func(t *testing.T) {
+		runner, mockExec, spec, _ := setupRuntimePreemptionEnv(t, false, false, false)
+		mockExec.statsErr = errors.New("docker daemon timeout")
+
+		events, err := shim.NewEventLogWriter(spec.EventsPath, spec.AttemptID, spec.TrialID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer events.Close()
+
+		ctrl := shim.NewControlState()
+		done := make(chan shim.AttemptStatus, 1)
+		go func() {
+			st, _ := runner.RunAttempt(context.Background(), spec, ctrl, events, nil, nil)
+			done <- st
+		}()
+
+		// Initial container wait.
+		<-mockExec.waitStarted
+		mockExec.resetWait()
+		ctrl.Apply(shim.ControlCmd{Mode: shim.ModePause, PauseReason: shim.PauseReasonTimeSlice, MaxFreezeBudgetMB: 300})
+
+		// After aborting hot-freeze on transient stats failure, waitWithPreemption must restart
+		// WaitContainer and keep the trial running cleanly (NEVER StopContainer!).
+		select {
+		case <-mockExec.waitStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("expected waitWithPreemption to keep trial running and restart WaitContainer after transient stats error")
+		}
+
+		// Harness exits cleanly -> trial completes normally!
+		close(mockExec.waitUnblock)
+		st := <-done
+		if st.State != domain.AttemptStateCompleted || st.TerminationReason != domain.TerminationNormal {
+			t.Fatalf("expected completed/normal after transient stats failure, got %+v", st)
+		}
+		for _, c := range mockExec.recorded() {
+			if strings.HasPrefix(c, "stop ") && strings.Contains(c, "harness") {
+				t.Fatalf("must NOT StopContainer harness on transient stats error, cmds=%v", mockExec.recorded())
+			}
+			if strings.HasPrefix(c, "pause ") {
+				t.Fatalf("must NOT call docker pause when stats failed transiently, cmds=%v", mockExec.recorded())
+			}
+		}
+	})
+
+	t.Run("daemon_pause_error_not_classified_as_hot_freeze_oom", func(t *testing.T) {
+		runner, mockExec, spec, _ := setupRuntimePreemptionEnv(t, false, false, false)
+		mockExec.statsMemLine = "100MiB / 8GiB\n"
+		mockExec.pauseErr = errors.New("cgroup freezer error")
+
+		events, err := shim.NewEventLogWriter(spec.EventsPath, spec.AttemptID, spec.TrialID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer events.Close()
+
+		ctrl := shim.NewControlState()
+		done := make(chan shim.AttemptStatus, 1)
+		go func() {
+			st, _ := runner.RunAttempt(context.Background(), spec, ctrl, events, nil, nil)
+			done <- st
+		}()
+
+		<-mockExec.waitStarted
+		ctrl.Apply(shim.ControlCmd{Mode: shim.ModePause, PauseReason: shim.PauseReasonTimeSlice, MaxFreezeBudgetMB: 300})
+
+		st := <-done
+		if st.State != domain.AttemptStateFailed {
+			t.Fatalf("expected failed state on docker pause error, got %+v", st)
+		}
+		if st.TerminationReason == domain.TerminationHotFreezeOOM {
+			t.Fatalf("generic docker pause error MUST NOT set TerminationHotFreezeOOM, got %+v", st)
 		}
 	})
 }

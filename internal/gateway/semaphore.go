@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"sort"
 	"strings"
@@ -258,6 +259,17 @@ func (s *ConcurrencySemaphore) Snapshot() []LaneStatus {
 	return out
 }
 
+const (
+	defaultCoordinatorLeaseTTL = 600 * time.Second
+	defaultAcquireRetryWindow  = 20 * time.Second
+	defaultAcquireBaseBackoff  = 200 * time.Millisecond
+	defaultAcquireMaxBackoff   = 3 * time.Second
+	defaultReleaseMaxRetries   = 3
+	defaultReleaseBaseBackoff  = 200 * time.Millisecond
+	defaultReleaseBudget       = 6 * time.Second
+	defaultReleaseReqTimeout   = 2 * time.Second
+)
+
 // coordinatorLimiter implements Limiter using the remote coordinator lease endpoint
 // when configured, falling back gracefully to a local ConcurrencySemaphore.
 type coordinatorLimiter struct {
@@ -266,15 +278,36 @@ type coordinatorLimiter struct {
 	local    *ConcurrencySemaphore
 	mu       sync.Mutex
 	seeded   map[string]bool
+
+	leaseTTL           time.Duration
+	acquireRetryWindow time.Duration
+	acquireBaseBackoff time.Duration
+	acquireMaxBackoff  time.Duration
+	releaseMaxRetries  int
+	releaseBaseBackoff time.Duration
+	releaseBudget      time.Duration
+	releaseReqTimeout  time.Duration
 }
 
 func newCoordinatorLimiter(coordURL string, client *http.Client, local *ConcurrencySemaphore) *coordinatorLimiter {
 	return &coordinatorLimiter{
-		coordURL: strings.TrimRight(strings.TrimSpace(coordURL), "/"),
-		client:   client,
-		local:    local,
-		seeded:   make(map[string]bool),
+		coordURL:           strings.TrimRight(strings.TrimSpace(coordURL), "/"),
+		client:             client,
+		local:              local,
+		seeded:             make(map[string]bool),
+		leaseTTL:           defaultCoordinatorLeaseTTL,
+		acquireRetryWindow: defaultAcquireRetryWindow,
+		acquireBaseBackoff: defaultAcquireBaseBackoff,
+		acquireMaxBackoff:  defaultAcquireMaxBackoff,
+		releaseMaxRetries:  defaultReleaseMaxRetries,
+		releaseBaseBackoff: defaultReleaseBaseBackoff,
+		releaseBudget:      defaultReleaseBudget,
+		releaseReqTimeout:  defaultReleaseReqTimeout,
 	}
+}
+
+func isRetryableCoordinatorStatus(code int) bool {
+	return code >= 500 || code == http.StatusRequestTimeout
 }
 
 func (c *coordinatorLimiter) Acquire(ctx context.Context, key string, limit int, trialID string) (int64, func(), error) {
@@ -301,62 +334,223 @@ func (c *coordinatorLimiter) Acquire(ctx context.Context, key string, limit int,
 }
 
 func (c *coordinatorLimiter) acquireCoordinatorLease(ctx context.Context, modelKey string, limit int, trialID string) (int64, func(), error) {
+	leaseTTL := c.leaseTTL
+	if leaseTTL <= 0 {
+		leaseTTL = defaultCoordinatorLeaseTTL
+	}
+	ttlSec := int(math.Ceil(leaseTTL.Seconds()))
+	if ttlSec <= 0 {
+		ttlSec = 1
+	}
+	retryWindow := c.acquireRetryWindow
+	if retryWindow <= 0 {
+		retryWindow = defaultAcquireRetryWindow
+	}
+	baseBackoff := c.acquireBaseBackoff
+	if baseBackoff <= 0 {
+		baseBackoff = defaultAcquireBaseBackoff
+	}
+	maxBackoff := c.acquireMaxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = defaultAcquireMaxBackoff
+	}
+
 	body, _ := json.Marshal(map[string]any{
 		"model_key": modelKey,
 		"limit":     limit,
 		"trial_id":  trialID,
-		"ttl_sec":   600,
+		"ttl_sec":   ttlSec,
 	})
-	var resp *http.Response
+
+	deadline := time.Now().Add(retryWindow)
+	var out struct {
+		LeaseID  string `json:"lease_id"`
+		QueuedMS int64  `json:"queued_ms"`
+	}
 	var lastErr error
-	backoffs := []time.Duration{200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond, 1200 * time.Millisecond}
-	for attempt := 0; attempt <= len(backoffs); attempt++ {
+
+	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.coordURL+"/api/v1/runtime/model-leases/acquire", bytes.NewReader(body))
 		if err != nil {
 			return 0, nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
-		resp, lastErr = c.client.Do(req)
-		if lastErr == nil {
-			break
+		resp, err := c.client.Do(req)
+		if err == nil {
+			if resp.StatusCode == http.StatusOK {
+				decErr := json.NewDecoder(resp.Body).Decode(&out)
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				if decErr != nil || out.LeaseID == "" {
+					return 0, nil, fmt.Errorf("invalid coordinator lease response")
+				}
+				break
+			}
+			statusCode := resp.StatusCode
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("coordinator lease acquire HTTP %d", statusCode)
+			if !isRetryableCoordinatorStatus(statusCode) {
+				return 0, nil, lastErr
+			}
+		} else {
+			lastErr = err
 		}
-		if ctx.Err() != nil || attempt == len(backoffs) {
+
+		if ctx.Err() != nil {
+			return 0, nil, ctx.Err()
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
 			return 0, nil, lastErr
 		}
-		select {
-		case <-ctx.Done():
+
+		shift := min(attempt, 6)
+		backoff := baseBackoff << shift
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+		delay := jitterDuration(backoff, 0.25)
+		if delay > remaining {
+			delay = remaining
+		}
+		if !sleepWithContext(ctx, delay) {
 			return 0, nil, ctx.Err()
-		case <-time.After(backoffs[attempt]):
 		}
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return 0, nil, fmt.Errorf("coordinator lease acquire HTTP %d", resp.StatusCode)
+
+	// Start periodic lease renewal heartbeat every TTL/3 so long-reasoning LLM calls
+	// (>600s) never lose their global concurrency slot.
+	renewInterval := leaseTTL / 3
+	if renewInterval < 10*time.Millisecond {
+		renewInterval = 10 * time.Millisecond
 	}
-	var out struct {
-		LeaseID  string `json:"lease_id"`
-		QueuedMS int64  `json:"queued_ms"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || out.LeaseID == "" {
-		return 0, nil, fmt.Errorf("invalid coordinator lease response")
-	}
+	heartbeatCtx, stopHeartbeat := context.WithCancel(context.Background())
+	heartbeatDone := make(chan struct{})
+	go func(leaseID string) {
+		defer close(heartbeatDone)
+		ticker := time.NewTicker(renewInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-heartbeatCtx.Done():
+				return
+			case <-ticker.C:
+				if !c.renewCoordinatorLease(heartbeatCtx, leaseID, ttlSec, renewInterval) {
+					return
+				}
+			}
+		}
+	}(out.LeaseID)
 
 	var once sync.Once
 	release := func() {
 		once.Do(func() {
-			relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			relBody, _ := json.Marshal(map[string]any{"lease_id": out.LeaseID})
-			relReq, err := http.NewRequestWithContext(relCtx, http.MethodPost, c.coordURL+"/api/v1/runtime/model-leases/release", bytes.NewReader(relBody))
-			if err != nil {
-				return
-			}
-			relReq.Header.Set("Content-Type", "application/json")
-			if rResp, err := c.client.Do(relReq); err == nil {
-				_, _ = io.Copy(io.Discard, rResp.Body)
-				_ = rResp.Body.Close()
-			}
+			stopHeartbeat()
+			<-heartbeatDone
+			c.releaseCoordinatorLease(out.LeaseID)
 		})
 	}
 	return out.QueuedMS, release, nil
+}
+
+// renewCoordinatorLease sends a single lease renewal heartbeat. It returns false only when
+// the heartbeat context is cancelled or the coordinator reports the lease is gone (4xx).
+func (c *coordinatorLimiter) renewCoordinatorLease(ctx context.Context, leaseID string, ttlSec int, renewInterval time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	reqTimeout := 5 * time.Second
+	if renewInterval > 0 && renewInterval < reqTimeout {
+		reqTimeout = max(renewInterval, 250*time.Millisecond)
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, reqTimeout)
+	defer cancel()
+
+	body, _ := json.Marshal(map[string]any{
+		"lease_id": leaseID,
+		"ttl_sec":  ttlSec,
+	})
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.coordURL+"/api/v1/runtime/model-leases/renew", bytes.NewReader(body))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return ctx.Err() == nil
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		return true
+	}
+	// Retry on transient 5xx/408 next tick; stop on 404/400/405 (lease expired or route absent).
+	return isRetryableCoordinatorStatus(resp.StatusCode)
+}
+
+// releaseCoordinatorLease releases leaseID with up to releaseMaxRetries short jittered retries
+// bounded by releaseBudget (~6s) so a transient timeout never leaks a model slot for 600s.
+func (c *coordinatorLimiter) releaseCoordinatorLease(leaseID string) {
+	maxRetries := c.releaseMaxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	baseBackoff := c.releaseBaseBackoff
+	if baseBackoff <= 0 {
+		baseBackoff = defaultReleaseBaseBackoff
+	}
+	budget := c.releaseBudget
+	if budget <= 0 {
+		budget = defaultReleaseBudget
+	}
+	reqTimeout := c.releaseReqTimeout
+	if reqTimeout <= 0 {
+		reqTimeout = defaultReleaseReqTimeout
+	}
+
+	relBody, _ := json.Marshal(map[string]any{"lease_id": leaseID})
+	deadline := time.Now().Add(budget)
+
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return
+		}
+		perAttempt := reqTimeout
+		if remaining < perAttempt {
+			perAttempt = remaining
+		}
+		relCtx, cancel := context.WithTimeout(context.Background(), perAttempt)
+		relReq, err := http.NewRequestWithContext(relCtx, http.MethodPost, c.coordURL+"/api/v1/runtime/model-leases/release", bytes.NewReader(relBody))
+		if err != nil {
+			cancel()
+			return
+		}
+		relReq.Header.Set("Content-Type", "application/json")
+		rResp, err := c.client.Do(relReq)
+		cancel()
+		if err == nil {
+			statusCode := rResp.StatusCode
+			_, _ = io.Copy(io.Discard, io.LimitReader(rResp.Body, 4096))
+			_ = rResp.Body.Close()
+			if statusCode == http.StatusOK || !isRetryableCoordinatorStatus(statusCode) {
+				return
+			}
+		}
+
+		if attempt == maxRetries {
+			return
+		}
+		remaining = time.Until(deadline)
+		if remaining <= 0 {
+			return
+		}
+		delay := jitterDuration(baseBackoff<<min(attempt, 4), 0.25)
+		if delay > remaining {
+			delay = remaining
+		}
+		t := time.NewTimer(delay)
+		<-t.C
+	}
 }

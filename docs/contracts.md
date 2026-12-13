@@ -1,6 +1,6 @@
 # PrismBench Orthogonal Contracts (v2)
 
-This document is the authoritative specification for PrismBench's **7+1 orthogonal asset layers**, **Experiment Matrix v0.2**, **v2 Attempt & Slice Execution Model**, **Layer 7 Grading Primitives**, and **Lossless Export Format (`prismbench.export.v1`)**. See [docs/architecture-v2.md](architecture-v2.md) for the v2 Reconciler, `prism-shim`, and 3-layer Gateway architecture.
+This document is the authoritative specification for PrismBench's **7+1 orthogonal asset layers**, **Experiment Matrix v0.2**, **v2 Attempt & Slice Execution Model**, **Layer 7 Grading Primitives**, and **Lossless Export Format (`prismbench.export.v1`)**. See [docs/architecture-v2.md](architecture-v2.md) for the single-process v2 Reconciler, `InProcessExecutor`, and 3-layer Gateway architecture.
 
 ---
 
@@ -30,7 +30,11 @@ spec:
     tiers: []                        # optional tiered pricing by prompt length
 ```
 
-- **Cross-trial Concurrency**: Model Gateway acquires global FIFO leases via `prismd` (`/api/v1/runtime/model-leases/acquire|release`, backed by `ConcurrencySemaphore` with independent `SetLimit` / `Acquire`) when `max_concurrency > 0`. Queue wait time is logged as `queued_ms` separately from upstream `ttft_ms` and `duration_ms`; requests cancelled while queued burn zero turns and emit no trace.
+- **Cross-trial Concurrency & Resilient Lease Renewal**: When `max_concurrency > 0`, Model Gateway coordinates global FIFO leases with `prismd` (backed by `ConcurrencySemaphore` with independent `SetLimit` / `Acquire`):
+  - `POST /api/v1/runtime/model-leases/acquire` (`{"model_key", "limit", "trial_id", "ttl_sec"}` → `{"lease_id", "queued_ms"}`): Enqueues in strict FIFO order and acquires a safety-TTL lease (default `600s`) with jittered retry backoff on transient coordinator errors. Queue wait time is logged as `queued_ms` separately from upstream `ttft_ms` and `duration_ms`; requests cancelled while queued burn zero turns and emit no trace.
+  - `POST /api/v1/runtime/model-leases/renew` (`{"lease_id", "ttl_sec"}` → `{"renewed": true, "lease_id"}`, or `404` if expired/unknown): Extends an active lease's safety TTL. Model Gateway runs a periodic heartbeat every `TTL/3` (tolerating transient 5xx/network errors) so long-running LLM or reasoning turns never lose their concurrency slot.
+  - `POST /api/v1/runtime/model-leases/release` (`{"lease_id"}` → `{"released": bool, "lease_id"}`): Immediately releases the slot with bounded short retries; `prismd` also automatically releases all trial leases on attempt exit or cancellation.
+  - `GET /api/v1/runtime/model-leases/status`: Returns live `busy` / `limit` / `queued` counts across all active or queued model lanes.
 - **Discovery & Probing**: `POST /api/v1/models/discover` fetches upstream `/models`; `POST /api/v1/models/probe` probes `openai_chat`, `openai_responses`, and `anthropic_messages` in parallel with streaming support.
 
 ---
@@ -73,7 +77,7 @@ spec:
   layer_invoke_cmd: ["/opt/prism-harness/bin/codex", "exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "{{instruction}}"]
 ```
 
-- **Writable Runtime State**: `<attemptDir>/harness-state` is bind-mounted to `/run/prism-harness-home:rw` (`HOME`, `XDG_*`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`). Harness state never pollutes `/workspace` or `docker commit` snapshots.
+- **Writable Runtime State & Cold-Resume**: `<attemptDir>/harness-state` is bind-mounted to `/run/prism-harness-home:rw` (`HOME`, `XDG_*`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`). Harness state never pollutes `/workspace` or `docker commit` snapshots. Harnesses that declare `resume_cmd` (or `layer_resume_cmd`) support both cold-swap pause/resume and in-place cold-resume of failed/cancelled trials from preserved `workspace/` + `harness-state/`.
 - **Implicit ToolBus Defaults**: `toolbus_attach` defaults to `/run/toolbus`, `/opt/tool-shims/bin`, and `/etc/profile.d/tooldock.sh`.
 
 ---
@@ -145,8 +149,12 @@ Harbor-compatible task directory:
 
 ### Attempt & Trial State Machine (v2)
 - **Desired Intent**: `jobs.desired_state` (`active` | `paused` | `cancelled`) and `trials.desired_state` (`run` | `pause` | `cancel`).
-- **Attempt Lifecycle**: `pending` → `starting` → `running` ↔ `paused` (`cold_swap` | `hot_freeze`) → `grading` → `completed` | `failed` | `cancelled`. Each retry creates a brand-new immutable `Attempt` (`att_<8hex>`, `attempt_no = 1, 2, ...`) and points `trials.active_attempt_id` to it; full history is exposed via `GET /api/v1/trials/{id}/attempts`.
-- **Billable Slices (`attempt_slices`)**: Every execution window records `started_at`, `ended_at`, `pause_reason`, and `swap_mode`; each slice persists its own immutable `<attemptDir>/state.<slice_no>.json` snapshot and reports authoritative `desired_mode` via `AttemptStatus` (eliminating in-memory Reconciler transition caches). `duration_ms` is deterministically summed from slices (open slice ticks only while `running`).
+- **Clean 7-State Attempt Lifecycle**: `pending` → `running` ↔ `paused` (`cold_swap` | `hot_freeze`) → `grading` → `completed` | `failed` | `cancelled`.
+- **Billable Slices (`attempt_slices`)**: Every execution window records `started_at`, `ended_at`, `pause_reason`, and `swap_mode` in SQLite. `duration_ms` is deterministically summed from slices (open slice ticks live only while `running`).
+- **Startup Recovery (`RecoverInterrupted`)**: When `prismd` starts, any attempt left in `running` or `grading` from a prior stop/crash is marked `failed` with `termination_reason = "interrupted"` (closing open slices) while leftover Docker resources are reaped in parallel.
+- **Resume Failed/Cancelled vs. Full Retry**:
+  - **In-Place Cold-Resume** (`POST /api/v1/trials/{id}/resume`, `POST /api/v1/jobs/{id}/resume-failed`): Resumes a paused trial, OR reopens a `failed`/`cancelled` (including `interrupted`) trial on the **same `Attempt`** with `SliceNo++` using its preserved `workspace/` + `harness-state/` (requires `resume_cmd`/`layer_resume_cmd` and preserved state in `docker` mode). `resume-failed` accepts optional `{"trial_ids": [...]}` and works even while sibling trials are running, returning `{"job", "resumed_trial_ids", "skipped_trial_ids"}`.
+  - **Full Retry** (`POST /api/v1/trials/{id}/retry`, `POST /api/v1/jobs/{id}/retry-failed`): Atomically creates a **brand-new immutable `Attempt #N+1`** (`att_<8hex>`) starting from turn 0 and updates `trials.active_attempt_id`, keeping prior attempts' traces, deliverables, and observations intact (`GET /api/v1/trials/{id}/attempts`). `retry-failed` operates on finished jobs with optional `{"trial_ids": [...], "include_timeout": bool}` and returns `{"job", "retried_trial_ids"}`.
 - **Evaluation Display State on `completed`**:
   - `pending_evaluation`: subjective / no `tests/test.sh` task (excluded from objective `Pass@1` failure denominator).
   - `evaluated`: non-binary metric/milestone evaluation without a binary pass/fail gate.
@@ -162,11 +170,11 @@ Harbor-compatible task directory:
   - `trial_budget`: `max_turns`, `max_tokens`, `max_cost`, `wall_timeout_sec`, `token_accounting: total | billable`. Authoritative over task `prism.toml` defaults when explicitly provided.
   - `job_budget`: `total_max_tokens`, `total_max_cost` (enforced by the v2 `Reconciler`, calling `AbortJob` to set `desired_state = 'cancelled'` on breach).
 - **Unified Lossless O(N) Telemetry (`attempts/<attempt_id>/events.jsonl`)**:
-  - Each attempt has a single unified JSONL log written exclusively by `prism-shim`, storing flat `TraceEvent` records across `llm`, `tool`, and `net` streams with monotonic `seq`, `attempt_id`, and UTC commit `ts`.
+  - Each attempt has a single unified JSONL log appended directly in-process by `InProcessExecutor` (and simultaneously broadcast onto `EventBus`), storing flat `TraceEvent` records across `llm`, `tool`, and `net` streams with monotonic `seq`, `attempt_id`, and UTC commit `ts`.
   - Records full untruncated `request` and `response` (`text`, `thinking`, `tool_calls[]` with full `arguments`), `ttft_ms`, `queued_ms`, `duration_ms`, `tps`, `input_tokens`, `output_tokens`, `cached_tokens`, `cache_write_tokens`, `cache_write_1h_tokens`, `reasoning_tokens`, `cost_native`, and `currency`.
-  - To keep multi-turn trace size strictly **O(N)** instead of **O(N²)** while staying 100% byte-for-byte lossless across linear turns, interleaved subagent branches, mid-session compactions, and cold-swap pauses (with automatic cross-slice sequence remapping):
+  - To keep multi-turn trace size strictly **O(N)** instead of **O(N²)** while staying 100% byte-for-byte lossless across linear turns, interleaved subagent branches, mid-session compactions, and cold-swap pauses/resumes (with automatic cross-slice sequence remapping):
     - Unchanged `request.system` is stored as `"system_ref_seq": <first_seq>`.
     - Unchanged `request.tools[]` schema is stored as `"tools_ref_seq": <first_seq>`.
     - Shared `request.messages[]` prefixes are stored as `"messages_prefix_ref": {"seq": <prev_seq>, "count": <k>}` + `"messages_delta": msgs[k:]` (when `k == 0`, full `"messages"` is written).
-  - Queryable via `GET /api/v1/trials/{id}/traces?attempt_id=<id>&after_seq=<n>&stream=...&include_raw=...&expand_refs=...`. Live SSE (`GET /api/v1/jobs/{id}/events`) emits `id: <commit_ts_unix_nano>` on `trace.event` frames and replays missed events on `Last-Event-ID` or `?last_event_id=`.
+  - Queryable via `GET /api/v1/trials/{id}/traces?attempt_id=<id>&after_seq=<n>&stream=...&include_raw=...&expand_refs=...`. Live SSE (`GET /api/v1/jobs/{id}/events`) emits `id: <commit_ts_unix_nano>` exclusively on `trace.event` frames and replays missed events on `Last-Event-ID` or `?last_event_id=`.
 - **Export (`prismbench.export.v1`)**: `GET /api/v1/jobs/{id}/export?format=zip|csv|json` packages `schema.json`, `job.json`, `manifest.lock.json`, `experiment.yaml`, `trials.csv`, `trials.jsonl`, `ablation.json`, `arena_leaderboard.json`, `observations.jsonl`, `comparisons.jsonl`, `deliverables.jsonl`, and per-trial `traces/<trial_id>/events.jsonl` alongside compatibility split `{llm,tool,net}_trace.jsonl` synthesized on the fly. `POST /api/v1/jobs/import` ingests either `events.jsonl` or legacy `{llm,tool,net}_trace.jsonl`.

@@ -123,7 +123,8 @@ func (w *EventLogWriter) ResetSliceSeqMap() {
 }
 
 // Append normalizes ev, remaps LLM dedupe references, assigns the next monotonic Seq and
-// commit TS, appends one JSONL line to events.jsonl, flushes to disk, and updates metrics.
+// commit TS, appends one JSONL line to events.jsonl, and updates metrics.
+// Call Sync() after a batch (or Close() on exit) to fsync to durable storage.
 func (w *EventLogWriter) Append(ev domain.TraceEvent) (domain.TraceEvent, error) {
 	if w == nil {
 		return ev, nil
@@ -170,7 +171,6 @@ func (w *EventLogWriter) Append(ev domain.TraceEvent) (domain.TraceEvent, error)
 			w.mu.Unlock()
 			return ev, fmt.Errorf("write events.jsonl: %w", err)
 		}
-		_ = w.file.Sync()
 	}
 
 	w.acc.Add(ev)
@@ -209,6 +209,19 @@ func (w *EventLogWriter) ReadAllEvents() ([]domain.TraceEvent, error) {
 		return nil, nil
 	}
 	return ReadEventsFile(w.path)
+}
+
+// Sync flushes the underlying events.jsonl file handle to durable storage.
+func (w *EventLogWriter) Sync() error {
+	if w == nil {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return nil
+	}
+	return w.file.Sync()
 }
 
 // Close flushes and closes the underlying events.jsonl file handle.

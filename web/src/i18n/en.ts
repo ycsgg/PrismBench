@@ -362,6 +362,8 @@ export const en: I18nDict = {
     terminationTimeoutTag: 'Timeout',
     terminationBudgetTag: 'Budget Cap',
     btnRetryFailed: 'Retry Errors',
+    btnResumeFailed: 'Resume Failed',
+    resumingFailed: 'Resuming…',
     btnRetryTrial: 'Retry',
     confirmRetryTrial: 'Retry trial?',
     retryingFailed: 'Retrying…',

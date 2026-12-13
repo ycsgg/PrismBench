@@ -1366,3 +1366,60 @@ done
 	}
 	t.Logf("TEST 7 PASS (%s): 0 leaked containers, 0 leaked networks, 0 leaked volumes!", t7Dur.Round(time.Millisecond))
 }
+
+func TestWaitForBrokerReadyRetriesListAndNeverSilentlyPasses(t *testing.T) {
+	t.Run("retries_transient_list_error_and_empty_then_succeeds", func(t *testing.T) {
+		origTimeout := brokerReadyTimeout
+		brokerReadyTimeout = 2 * time.Second
+		defer func() { brokerReadyTimeout = origTimeout }()
+
+		psCalls := 0
+		logCalls := 0
+		fx := &fakeDockerExec{
+			fn: func(args []string) (string, string, int, error) {
+				if len(args) > 0 && args[0] == "ps" {
+					psCalls++
+					switch psCalls {
+					case 1:
+						return "", "daemon busy", 1, fmt.Errorf("transient ps error")
+					case 2:
+						return "", "", 0, nil // empty result while compose is starting
+					default:
+						return "prism-tr1-td-tooldock-broker-1\n", "", 0, nil
+					}
+				}
+				if len(args) > 0 && args[0] == "logs" {
+					logCalls++
+					if logCalls == 1 {
+						return "booting...\n", "", 0, nil
+					}
+					return "tool-broker: ready on /run/toolbus\n", "", 0, nil
+				}
+				return "", "", 0, nil
+			},
+		}
+		mgr := NewManager(Config{Docker: docker.NewClientWithExecutor(fx)})
+		if err := mgr.waitForBrokerReady(context.Background(), "prism-tr1-td"); err != nil {
+			t.Fatalf("waitForBrokerReady should retry and succeed, got: %v", err)
+		}
+		if psCalls < 3 || logCalls < 2 {
+			t.Fatalf("expected retries on ps (%d) and logs (%d)", psCalls, logCalls)
+		}
+	})
+
+	t.Run("returns_error_when_broker_never_appears", func(t *testing.T) {
+		origTimeout := brokerReadyTimeout
+		brokerReadyTimeout = 300 * time.Millisecond
+		defer func() { brokerReadyTimeout = origTimeout }()
+
+		fx := &fakeDockerExec{
+			fn: func(args []string) (string, string, int, error) {
+				return "", "", 0, nil
+			},
+		}
+		mgr := NewManager(Config{Docker: docker.NewClientWithExecutor(fx)})
+		if err := mgr.waitForBrokerReady(context.Background(), "prism-missing-td"); err == nil {
+			t.Fatalf("expected error when tooldock-broker container never appears (must NOT silently return nil)")
+		}
+	})
+}

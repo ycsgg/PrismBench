@@ -507,28 +507,77 @@ func (m *Manager) cleanupEphemeralStack(
 	return err
 }
 
+var brokerReadyTimeout = 45 * time.Second
+
 func (m *Manager) waitForBrokerReady(ctx context.Context, projectName string) error {
-	containers, err := m.docker.ListContainersByLabel(ctx, map[string]string{
+	readyCtx, cancel := context.WithTimeout(ctx, brokerReadyTimeout)
+	defer cancel()
+
+	labels := map[string]string{
 		"com.docker.compose.project": projectName,
 		"com.docker.compose.service": "tooldock-broker",
-	})
-	if err != nil || len(containers) == 0 {
-		return nil
 	}
-	brokerName := containers[0]
-	deadline := time.Now().Add(10 * time.Second)
+
+	var brokerName string
+	var lastErr error
+	var lastLogs string
+
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	checkOnce := func() (bool, error) {
+		if brokerName == "" {
+			containers, err := m.docker.ListContainersByLabel(readyCtx, labels)
+			if err != nil {
+				lastErr = fmt.Errorf("list tooldock-broker container: %w", err)
+				return false, nil
+			}
+			if len(containers) == 0 {
+				lastErr = fmt.Errorf("no running tooldock-broker container found for project %q", projectName)
+				return false, nil
+			}
+			brokerName = containers[0]
+		}
+		logs, logErr := m.docker.Logs(readyCtx, brokerName)
+		if logErr == nil {
+			lastLogs = logs
+			if strings.Contains(logs, "tool-broker: ready on ") {
+				return true, nil
+			}
+		} else {
+			lastErr = logErr
+		}
+		status, exitCode, exists, inspErr := m.docker.InspectContainerState(readyCtx, brokerName)
+		if inspErr == nil && exists && (status == "exited" || status == "dead") {
+			return false, fmt.Errorf("tooldock-broker %s exited prematurely (status=%s exit_code=%d; logs: %s)", brokerName, status, exitCode, strings.TrimSpace(lastLogs))
+		}
+		return false, nil
+	}
+
+	if ok, fatalErr := checkOnce(); ok {
+		return nil
+	} else if fatalErr != nil {
+		return fatalErr
+	}
 	for {
-		logs, logErr := m.docker.Logs(ctx, brokerName)
-		if logErr == nil && strings.Contains(logs, "tool-broker: ready on ") {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out waiting for %s to become ready (logs: %s)", brokerName, strings.TrimSpace(logs))
-		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(100 * time.Millisecond):
+		case <-readyCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if brokerName == "" {
+				return fmt.Errorf("timed out waiting for tooldock-broker container in project %q (%v)", projectName, lastErr)
+			}
+			if lastErr != nil {
+				return fmt.Errorf("timed out waiting for %s to become ready (%v; logs: %s)", brokerName, lastErr, strings.TrimSpace(lastLogs))
+			}
+			return fmt.Errorf("timed out waiting for %s to become ready (logs: %s)", brokerName, strings.TrimSpace(lastLogs))
+		case <-ticker.C:
+			if ok, fatalErr := checkOnce(); ok {
+				return nil
+			} else if fatalErr != nil {
+				return fatalErr
+			}
 		}
 	}
 }

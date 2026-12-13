@@ -19,6 +19,7 @@ type activeModelLease struct {
 	modelKey string
 	release  func()
 	timer    *time.Timer
+	gen      uint64
 }
 
 // LeaseManager enforces cross-trial global per-model FIFO concurrency limits across
@@ -54,39 +55,101 @@ func (m *LeaseManager) Acquire(ctx context.Context, modelKey string, limit int, 
 	}
 
 	leaseID := "lease_" + randomHex(8)
+	return leaseID, queuedMS, m.registerLease(leaseID, strings.TrimSpace(trialID), modelKey, rel, time.Duration(ttlSec)*time.Second)
+}
+
+func (m *LeaseManager) registerLease(leaseID, trialID, modelKey string, rel func(), ttl time.Duration) error {
+	m.mu.Lock()
 	lease := &activeModelLease{
 		id:       leaseID,
-		trialID:  strings.TrimSpace(trialID),
+		trialID:  trialID,
 		modelKey: modelKey,
 		release:  rel,
+		gen:      1,
 	}
-	lease.timer = time.AfterFunc(time.Duration(ttlSec)*time.Second, func() {
-		m.Release(leaseID)
+	lease.timer = time.AfterFunc(ttl, func() {
+		m.releaseIfGen(leaseID, 1)
 	})
-
-	m.mu.Lock()
 	m.leases[leaseID] = lease
 	m.mu.Unlock()
-	return leaseID, queuedMS, nil
+	return nil
+}
+
+// Renew extends the safety TTL of an active lease so long-running LLM calls do not lose
+// their concurrency slot. Returns false if leaseID is unknown or already expired/released.
+func (m *LeaseManager) Renew(leaseID string, ttlSec int) bool {
+	if ttlSec <= 0 {
+		ttlSec = defaultLeaseTTLSec
+	}
+	return m.renewDuration(leaseID, time.Duration(ttlSec)*time.Second)
+}
+
+func (m *LeaseManager) renewDuration(leaseID string, ttl time.Duration) bool {
+	if ttl <= 0 {
+		ttl = time.Duration(defaultLeaseTTLSec) * time.Second
+	}
+	m.mu.Lock()
+	lease, ok := m.leases[leaseID]
+	if !ok {
+		m.mu.Unlock()
+		return false
+	}
+	oldTimer := lease.timer
+	lease.gen++
+	nextGen := lease.gen
+	lease.timer = time.AfterFunc(ttl, func() {
+		m.releaseIfGen(leaseID, nextGen)
+	})
+	m.mu.Unlock()
+
+	if oldTimer != nil {
+		oldTimer.Stop()
+	}
+	return true
+}
+
+func (m *LeaseManager) releaseIfGen(leaseID string, expectedGen uint64) bool {
+	m.mu.Lock()
+	lease, ok := m.leases[leaseID]
+	if !ok || lease.gen != expectedGen {
+		m.mu.Unlock()
+		return false
+	}
+	delete(m.leases, leaseID)
+	timer := lease.timer
+	rel := lease.release
+	m.mu.Unlock()
+
+	if timer != nil {
+		timer.Stop()
+	}
+	if rel != nil {
+		rel()
+	}
+	return true
 }
 
 // Release immediately frees the concurrency slot associated with leaseID.
 func (m *LeaseManager) Release(leaseID string) bool {
 	m.mu.Lock()
 	lease, ok := m.leases[leaseID]
+	var timer *time.Timer
+	var rel func()
 	if ok {
 		delete(m.leases, leaseID)
+		timer = lease.timer
+		rel = lease.release
 	}
 	m.mu.Unlock()
 
 	if !ok {
 		return false
 	}
-	if lease.timer != nil {
-		lease.timer.Stop()
+	if timer != nil {
+		timer.Stop()
 	}
-	if lease.release != nil {
-		lease.release()
+	if rel != nil {
+		rel()
 	}
 	return true
 }
@@ -98,22 +161,26 @@ func (m *LeaseManager) ReleaseTrialLeases(trialID string) int {
 	if trialID == "" {
 		return 0
 	}
-	var toRelease []*activeModelLease
+	type releaseItem struct {
+		timer   *time.Timer
+		release func()
+	}
+	var toRelease []releaseItem
 	m.mu.Lock()
 	for id, lease := range m.leases {
 		if lease.trialID == trialID {
-			toRelease = append(toRelease, lease)
+			toRelease = append(toRelease, releaseItem{timer: lease.timer, release: lease.release})
 			delete(m.leases, id)
 		}
 	}
 	m.mu.Unlock()
 
-	for _, lease := range toRelease {
-		if lease.timer != nil {
-			lease.timer.Stop()
+	for _, item := range toRelease {
+		if item.timer != nil {
+			item.timer.Stop()
 		}
-		if lease.release != nil {
-			lease.release()
+		if item.release != nil {
+			item.release()
 		}
 	}
 	return len(toRelease)
@@ -187,6 +254,29 @@ func (s *Server) handleReleaseModelLease(w http.ResponseWriter, r *http.Request)
 	released := s.leases.Release(req.LeaseID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"released": released,
+		"lease_id": req.LeaseID,
+	})
+}
+
+func (s *Server) handleRenewModelLease(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		LeaseID string `json:"lease_id"`
+		TTLSec  int    `json:"ttl_sec"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(req.LeaseID) == "" {
+		writeError(w, http.StatusBadRequest, "lease_id is required")
+		return
+	}
+	if !s.leases.Renew(req.LeaseID, req.TTLSec) {
+		writeError(w, http.StatusNotFound, "lease not found or expired")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"renewed":  true,
 		"lease_id": req.LeaseID,
 	})
 }

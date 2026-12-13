@@ -10,8 +10,11 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -116,7 +119,7 @@ func TestDockerClientNetworkAndDualNIC(t *testing.T) {
 }
 
 func TestReapManagedCLIArgs(t *testing.T) {
-	runCase := func(t *testing.T, extra map[string]string, wantCalls [][]string) {
+	runCase := func(t *testing.T, extra map[string]string, wantPS, wantNetLS []string) {
 		t.Helper()
 		fx := &fakeExecutor{
 			fn: func(args []string) (string, string, int, error) {
@@ -137,35 +140,100 @@ func TestReapManagedCLIArgs(t *testing.T) {
 		if !reflect.DeepEqual(res.RemovedContainers, []string{"c1", "c2"}) || !reflect.DeepEqual(res.RemovedNetworks, []string{"net1"}) {
 			t.Fatalf("unexpected reap result: %+v", res)
 		}
-		if len(fx.calls) != len(wantCalls) {
-			t.Fatalf("call count = %d, want %d; calls=%v", len(fx.calls), len(wantCalls), fx.calls)
+		if len(fx.calls) != 5 {
+			t.Fatalf("call count = %d, want 5; calls=%v", len(fx.calls), fx.calls)
 		}
-		for i, want := range wantCalls {
-			if !reflect.DeepEqual(fx.calls[i].args, want) {
-				t.Fatalf("call[%d] = %v, want %v", i, fx.calls[i].args, want)
-			}
+		if !reflect.DeepEqual(fx.calls[0].args, wantPS) {
+			t.Fatalf("call[0] = %v, want %v", fx.calls[0].args, wantPS)
+		}
+		// Container removals execute in parallel BEFORE network ls.
+		rmCalls := []string{strings.Join(fx.calls[1].args, " "), strings.Join(fx.calls[2].args, " ")}
+		sort.Strings(rmCalls)
+		if !reflect.DeepEqual(rmCalls, []string{"rm -f c1", "rm -f c2"}) {
+			t.Fatalf("rm calls = %v, want [rm -f c1, rm -f c2]", rmCalls)
+		}
+		if !reflect.DeepEqual(fx.calls[3].args, wantNetLS) {
+			t.Fatalf("call[3] = %v, want %v", fx.calls[3].args, wantNetLS)
+		}
+		if !reflect.DeepEqual(fx.calls[4].args, []string{"network", "rm", "net1"}) {
+			t.Fatalf("call[4] = %v, want [network rm net1]", fx.calls[4].args)
 		}
 	}
 
 	t.Run("default_managed_filter", func(t *testing.T) {
-		runCase(t, nil, [][]string{
-			{"ps", "-aq", "--filter", "label=prismbench.managed=true"},
-			{"rm", "-f", "c1"},
-			{"rm", "-f", "c2"},
-			{"network", "ls", "-q", "--filter", "label=prismbench.managed=true"},
-			{"network", "rm", "net1"},
-		})
+		runCase(t, nil,
+			[]string{"ps", "-aq", "--filter", "label=prismbench.managed=true"},
+			[]string{"network", "ls", "-q", "--filter", "label=prismbench.managed=true"},
+		)
 	})
 
 	t.Run("custom_job_label_filter", func(t *testing.T) {
-		runCase(t, map[string]string{"prismbench.job": "job_42"}, [][]string{
-			{"ps", "-aq", "--filter", "label=prismbench.job=job_42", "--filter", "label=prismbench.managed=true"},
-			{"rm", "-f", "c1"},
-			{"rm", "-f", "c2"},
-			{"network", "ls", "-q", "--filter", "label=prismbench.job=job_42", "--filter", "label=prismbench.managed=true"},
-			{"network", "rm", "net1"},
-		})
+		runCase(t, map[string]string{"prismbench.job": "job_42"},
+			[]string{"ps", "-aq", "--filter", "label=prismbench.job=job_42", "--filter", "label=prismbench.managed=true"},
+			[]string{"network", "ls", "-q", "--filter", "label=prismbench.job=job_42", "--filter", "label=prismbench.managed=true"},
+		)
 	})
+}
+
+func TestReapManagedParallelBoundedConcurrency(t *testing.T) {
+	const totalContainers = 40
+	var ids []string
+	for i := 0; i < totalContainers; i++ {
+		ids = append(ids, "c-"+strconv.Itoa(i))
+	}
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var rmFinished atomic.Int32
+	var netLSBeforeRM atomic.Bool
+
+	fx := &fakeExecutor{
+		fn: func(args []string) (string, string, int, error) {
+			switch args[0] {
+			case "ps":
+				return strings.Join(ids, "\n") + "\n", "", 0, nil
+			case "rm":
+				cur := inFlight.Add(1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(10 * time.Millisecond)
+				inFlight.Add(-1)
+				rmFinished.Add(1)
+				return "", "", 0, nil
+			case "network":
+				if len(args) > 1 && args[1] == "ls" {
+					if rmFinished.Load() != totalContainers {
+						netLSBeforeRM.Store(true)
+					}
+					return "net1\nnet2\n", "", 0, nil
+				}
+				return "", "", 0, nil
+			}
+			return "", "", 0, nil
+		},
+	}
+
+	cli := NewClientWithExecutor(fx)
+	res, err := cli.ReapManaged(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ReapManaged: %v", err)
+	}
+	if len(res.RemovedContainers) != totalContainers {
+		t.Fatalf("RemovedContainers = %d, want %d", len(res.RemovedContainers), totalContainers)
+	}
+	if len(res.RemovedNetworks) != 2 {
+		t.Fatalf("RemovedNetworks = %d, want 2", len(res.RemovedNetworks))
+	}
+	if netLSBeforeRM.Load() {
+		t.Fatalf("network ls executed before all containers finished removing")
+	}
+	if peak := maxInFlight.Load(); peak < 2 || peak > 16 {
+		t.Fatalf("peak parallel container rm concurrency = %d, want in [2, 16]", peak)
+	}
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -13,7 +12,7 @@ import (
 )
 
 // InProcessRunFunc executes one attempt slice inside InProcessExecutor.
-// Implementations update lifecycle state via updateStatus (persisting state.<slice_no>.json) and
+// Implementations update lifecycle state in memory via updateStatus and
 // append flat TraceEvents via events.Append.
 type InProcessRunFunc func(
 	ctx context.Context,
@@ -26,23 +25,28 @@ type InProcessRunFunc func(
 // InProcessExecutorConfig configures InProcessExecutor.
 type InProcessExecutorConfig struct {
 	RunFunc  InProcessRunFunc
+	ReapFunc func(ctx context.Context, handle AttemptHandle) error
+	OnEvent  func(domain.TraceEvent)
 	OnNotify func(attemptID string)
 }
 
 type inProcessRun struct {
-	mu      sync.RWMutex
-	sliceNo int
-	status  AttemptStatus
-	ctrl    *ControlState
-	cancel  context.CancelFunc
-	done    chan struct{}
-	killed  bool
+	mu       sync.RWMutex
+	sliceNo  int
+	status   AttemptStatus
+	ctrl     *ControlState
+	cancel   context.CancelFunc
+	done     chan struct{}
+	finished bool
+	killed   bool
 }
 
-// InProcessExecutor implements the exact AttemptExecutor contract in-process for
-// dry_run jobs and fast unit/chaos tests without spawning external processes.
+// InProcessExecutor implements AttemptExecutor purely in-memory inside prismd
+// for Docker, dry_run, and test runners with zero state.<slice_no>.json files.
 type InProcessExecutor struct {
 	runFunc  InProcessRunFunc
+	reapFunc func(ctx context.Context, handle AttemptHandle) error
+	onEvent  func(domain.TraceEvent)
 	onNotify func(attemptID string)
 
 	mu   sync.Mutex
@@ -59,13 +63,16 @@ func NewInProcessExecutor(cfg InProcessExecutorConfig) *InProcessExecutor {
 	}
 	return &InProcessExecutor{
 		runFunc:  fn,
+		reapFunc: cfg.ReapFunc,
+		onEvent:  cfg.OnEvent,
 		onNotify: cfg.OnNotify,
 		runs:     make(map[string]*inProcessRun),
 	}
 }
 
-// Start launches an attempt slice asynchronously in a goroutine, persisting state.<slice_no>.json
-// and flat TraceEvents to events.jsonl identically to prism-shim.
+// Start launches an attempt slice asynchronously in a goroutine, maintaining live
+// lifecycle status purely in memory and streaming TraceEvents both to events.jsonl
+// and to OnEvent directly in-process.
 func (e *InProcessExecutor) Start(_ context.Context, spec AttemptSpec) (AttemptHandle, error) {
 	if strings.TrimSpace(spec.AttemptID) == "" {
 		return AttemptHandle{}, fmt.Errorf("attempt_id is required")
@@ -76,9 +83,6 @@ func (e *InProcessExecutor) Start(_ context.Context, spec AttemptSpec) (AttemptH
 	spec.ResolvePaths()
 	if err := os.MkdirAll(spec.AttemptDir, 0o755); err != nil {
 		return AttemptHandle{}, fmt.Errorf("mkdir attempt dir: %w", err)
-	}
-	if err := WriteSpecFile(filepath.Join(spec.AttemptDir, "spec.json"), spec); err != nil {
-		return AttemptHandle{}, fmt.Errorf("write spec.json: %w", err)
 	}
 
 	events, err := NewEventLogWriter(spec.EventsPath, spec.AttemptID, spec.TrialID, spec.PriorLastSeq)
@@ -104,10 +108,6 @@ func (e *InProcessExecutor) Start(_ context.Context, spec AttemptSpec) (AttemptH
 		t := initial.Slices[0].StartedAt
 		initial.StartedAt = &t
 	}
-	if err := WriteStateFile(spec.StatePath, initial); err != nil {
-		_ = events.Close()
-		return AttemptHandle{}, fmt.Errorf("write initial state file: %w", err)
-	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	run := &inProcessRun{
@@ -123,6 +123,8 @@ func (e *InProcessExecutor) Start(_ context.Context, spec AttemptSpec) (AttemptH
 	e.mu.Unlock()
 
 	updateStatus := func(fn func(*AttemptStatus)) {
+		lastSeq := events.LastSeq()
+		sum := events.Summary()
 		run.mu.Lock()
 		if run.killed {
 			run.mu.Unlock()
@@ -132,27 +134,32 @@ func (e *InProcessExecutor) Start(_ context.Context, spec AttemptSpec) (AttemptH
 			fn(&run.status)
 		}
 		run.status.DesiredMode = run.ctrl.Mode()
-		run.status.LastEventSeq = events.LastSeq()
-		run.status.ApplyTelemetry(events.Summary())
+		run.status.LastEventSeq = lastSeq
+		run.status.ApplyTelemetry(sum)
 		run.status.UpdatedAt = time.Now().UTC()
-		snap := run.status.Clone()
 		run.mu.Unlock()
 
-		_ = WriteStateFile(spec.StatePath, snap)
 		if e.onNotify != nil {
 			e.onNotify(spec.AttemptID)
 		}
 	}
 
-	events.SetOnEvent(func(_ domain.TraceEvent) {
+	events.SetOnEvent(func(ev domain.TraceEvent) {
+		lastSeq := events.LastSeq()
+		sum := events.Summary()
 		run.mu.Lock()
 		if !run.killed {
 			run.status.DesiredMode = run.ctrl.Mode()
-			run.status.LastEventSeq = events.LastSeq()
-			run.status.ApplyTelemetry(events.Summary())
+			run.status.LastEventSeq = lastSeq
+			run.status.ApplyTelemetry(sum)
 			run.status.UpdatedAt = time.Now().UTC()
 		}
 		run.mu.Unlock()
+		if e.onEvent != nil {
+			e.onEvent(ev)
+		} else if spec.OnEvent != nil {
+			spec.OnEvent(ev)
+		}
 		if e.onNotify != nil {
 			e.onNotify(spec.AttemptID)
 		}
@@ -194,60 +201,46 @@ func (e *InProcessExecutor) Start(_ context.Context, spec AttemptSpec) (AttemptH
 		run.status.LastEventSeq = events.LastSeq()
 		run.status.ApplyTelemetry(events.Summary())
 		run.status.UpdatedAt = time.Now().UTC()
-		snap := run.status.Clone()
+		run.finished = true
 		run.mu.Unlock()
 
-		_ = WriteStateFile(spec.StatePath, snap)
-		// Evict finished/cold-paused run from memory after state.<slice_no>.json is atomically persisted
-		// so long-running prismd processes do not accumulate unbounded map entries across jobs;
-		// Status() falls back seamlessly to readAcceptableStateFile.
-		e.mu.Lock()
-		if e.runs[spec.AttemptID] == run {
-			delete(e.runs, spec.AttemptID)
-		}
-		e.mu.Unlock()
+		// Retain finished/cold-paused snapshot in e.runs until Reconciler observes & commits it
+		// and calls Forget(handle) (or Start replaces it on the next slice).
 		if e.onNotify != nil {
 			e.onNotify(spec.AttemptID)
 		}
 	}()
 
 	return AttemptHandle{
-		AttemptID:     spec.AttemptID,
-		TrialID:       spec.TrialID,
-		JobID:         spec.JobID,
-		SliceNo:       spec.SliceNo,
-		PID:           os.Getpid(),
-		AttemptDir:    spec.AttemptDir,
-		StartingSince: now,
+		AttemptID:  spec.AttemptID,
+		TrialID:    spec.TrialID,
+		JobID:      spec.JobID,
+		SliceNo:    spec.SliceNo,
+		AttemptDir: spec.AttemptDir,
 	}, nil
 }
 
-// Status returns the current slice-fenced AttemptStatus from memory or persisted state.<slice_no>.json.
+// Status returns the current slice-fenced AttemptStatus directly from memory.
 func (e *InProcessExecutor) Status(_ context.Context, handle AttemptHandle) (AttemptStatus, error) {
 	e.mu.Lock()
 	run := e.runs[handle.AttemptID]
 	e.mu.Unlock()
 
-	if run != nil {
-		run.mu.RLock()
-		killed := run.killed
-		sliceNo := run.sliceNo
-		snap := run.status.Clone()
-		run.mu.RUnlock()
-
-		if killed && sliceNo == handle.SliceNo {
-			return AttemptStatus{}, ErrShimDead
-		}
-		if sliceNo == handle.SliceNo {
-			snap.DesiredMode = run.ctrl.Mode()
-			return snap, nil
-		}
+	if run == nil {
+		return AttemptStatus{}, ErrShimDead
 	}
 
-	if st, ok := readAcceptableStateFile(handle); ok {
-		return st, nil
+	run.mu.RLock()
+	killed := run.killed
+	sliceNo := run.sliceNo
+	snap := run.status.Clone()
+	run.mu.RUnlock()
+
+	if killed || sliceNo != handle.SliceNo {
+		return AttemptStatus{}, ErrShimDead
 	}
-	return AttemptStatus{}, ErrShimDead
+	snap.DesiredMode = run.ctrl.Mode()
+	return snap, nil
 }
 
 // Control pushes a level-triggered ControlCmd to an active in-process attempt slice.
@@ -257,20 +250,20 @@ func (e *InProcessExecutor) Control(_ context.Context, handle AttemptHandle, cmd
 	e.mu.Unlock()
 
 	if run == nil {
-		// If this slice already persisted a clean terminal or cold-paused state.<slice_no>.json and exited
-		// (evicted from e.runs) between the caller's Status probe and Control push, it is NOT a crash;
-		// the caller's next Status() probe will observe the persisted state from state.<slice_no>.json.
-		if _, ok := readAcceptableStateFile(handle); ok {
-			return nil
-		}
 		return fmt.Errorf("%w: attempt %q not active", ErrShimDead, handle.AttemptID)
 	}
 	run.mu.RLock()
 	killed := run.killed
+	finished := run.finished
 	sliceNo := run.sliceNo
 	run.mu.RUnlock()
+
 	if killed || sliceNo != handle.SliceNo {
 		return fmt.Errorf("%w: slice %d not active", ErrShimDead, handle.SliceNo)
+	}
+	if finished {
+		// Slice already exited cleanly into terminal or cold-paused state; next Status() observes it.
+		return nil
 	}
 	run.ctrl.Apply(cmd)
 	mode := run.ctrl.Mode()
@@ -280,42 +273,56 @@ func (e *InProcessExecutor) Control(_ context.Context, handle AttemptHandle, cmd
 	return nil
 }
 
-// Reap forcefully terminates an in-process attempt slice and waits briefly for cleanup.
+// Forget evicts a finished or cold-paused slice snapshot from memory after the caller
+// has durably committed it (slice-fenced so a stale Forget never removes a newer slice).
+func (e *InProcessExecutor) Forget(handle AttemptHandle) {
+	e.mu.Lock()
+	run := e.runs[handle.AttemptID]
+	if run != nil && (handle.SliceNo <= 0 || run.sliceNo == handle.SliceNo) {
+		delete(e.runs, handle.AttemptID)
+	}
+	e.mu.Unlock()
+}
+
+// Reap forcefully terminates an in-process attempt slice, waits briefly for goroutine cleanup,
+// and invokes the optional ReapFunc (e.g. Docker container/network cleanup).
 func (e *InProcessExecutor) Reap(ctx context.Context, handle AttemptHandle) error {
 	e.mu.Lock()
 	run := e.runs[handle.AttemptID]
-	if run != nil && run.sliceNo == handle.SliceNo {
+	if run != nil && (handle.SliceNo <= 0 || run.sliceNo == handle.SliceNo) {
 		delete(e.runs, handle.AttemptID)
 	}
 	e.mu.Unlock()
 
-	if run == nil {
-		return nil
-	}
-	run.mu.Lock()
-	run.killed = true
-	run.mu.Unlock()
-	run.ctrl.Apply(ControlCmd{Mode: ModeCancel})
-	run.cancel()
+	if run != nil {
+		run.mu.Lock()
+		run.killed = true
+		run.mu.Unlock()
+		run.ctrl.Apply(ControlCmd{Mode: ModeCancel})
+		run.cancel()
 
-	waitCtx, cancel := withBoundedTimeout(ctx, 2*time.Second)
-	defer cancel()
-	select {
-	case <-run.done:
-	case <-waitCtx.Done():
+		waitCtx, cancel := withBoundedTimeout(ctx, 5*time.Second)
+		defer cancel()
+		select {
+		case <-run.done:
+		case <-waitCtx.Done():
+		}
+	}
+	if e.reapFunc != nil {
+		return e.reapFunc(ctx, handle)
 	}
 	return nil
 }
 
-// ActiveCount returns the number of currently active in-process runs tracked in memory.
+// ActiveCount returns the number of runs currently tracked in memory (active or awaiting Forget).
 func (e *InProcessExecutor) ActiveCount() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return len(e.runs)
 }
 
-// SimulateCrash kills an active in-process attempt without writing a terminal state.<slice_no>.json,
-// allowing tests to exercise the exact ErrShimDead crash recovery path.
+// SimulateCrash kills an active in-process attempt without preserving a terminal status,
+// allowing tests to exercise the ErrShimDead crash recovery path.
 func (e *InProcessExecutor) SimulateCrash(attemptID string) {
 	e.mu.Lock()
 	run := e.runs[attemptID]
@@ -330,8 +337,33 @@ func (e *InProcessExecutor) SimulateCrash(attemptID string) {
 	<-run.done
 }
 
-// RunSimulatedAttempt is the reusable pure-Go execution state machine shared by
-// InProcessExecutor (dry_run / tests) and `prism-shim --mode test_shim`.
+func cloneAttemptSlices(in []domain.AttemptSlice) []domain.AttemptSlice {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]domain.AttemptSlice, len(in))
+	for i, sl := range in {
+		if sl.EndedAt != nil {
+			et := *sl.EndedAt
+			sl.EndedAt = &et
+		}
+		out[i] = sl
+	}
+	return out
+}
+
+func withBoundedTimeout(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		return context.WithTimeout(context.Background(), limit)
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < limit {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, limit)
+}
+
+// RunSimulatedAttempt is the reusable pure-Go execution state machine used for
+// dry_run jobs and deterministic unit/chaos tests.
 //
 // Supported spec.Extra options:
 //   - duration_ms (int, default 30): total run time split across events

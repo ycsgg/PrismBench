@@ -38,6 +38,7 @@ import {
   pauseTrial,
   resumeJob,
   resumeTrial,
+  resumeFailedTrials,
   retryFailedTrials,
   retryTrial,
   saveHarnessPreset,
@@ -400,6 +401,14 @@ export function useWorkspaceData(options?: UseWorkspaceDataOptions) {
     [loadJobDetail]
   );
 
+  const handleResumeFailedTrials = useCallback(
+    async (jobId: string) => {
+      await resumeFailedTrials(jobId);
+      await loadJobDetail(jobId);
+    },
+    [loadJobDetail]
+  );
+
   const handleDeleteJob = useCallback(async (jobId: string, force?: boolean) => {
     await deleteJob(jobId, force);
     setJobs((prev) => {
@@ -461,6 +470,7 @@ export function useWorkspaceData(options?: UseWorkspaceDataOptions) {
     handleResumeTrial,
     handleRetryTrial,
     handleRetryFailedTrials,
+    handleResumeFailedTrials,
     handleDeleteJob,
     handleImportJobArchive,
   };

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -16,11 +17,13 @@ import (
 )
 
 const (
-	defaultActivePollInterval  = 200 * time.Millisecond
-	defaultIdlePollInterval    = 2 * time.Second
-	defaultCancelGraceTimeout  = 30 * time.Second
-	defaultMaxProbeConcurrency = 16
-	minDynamicPollInterval     = 20 * time.Millisecond
+	defaultActivePollInterval = 200 * time.Millisecond
+	defaultIdlePollInterval   = 2 * time.Second
+	defaultCancelGraceTimeout = 30 * time.Second
+	defaultReapTimeout        = 60 * time.Second
+	defaultReapWorkers        = 8
+	minDynamicPollInterval    = 20 * time.Millisecond
+	terminationInterrupted    = "interrupted"
 )
 
 // EventPublisher broadcasts job, trial, and live trace events to SSE subscribers.
@@ -36,22 +39,25 @@ type AutoJudgeHook func(job *domain.Job, trial *domain.Trial, evalSpec *domain.E
 // DockerReaperFunc reaps all Docker resources associated with a jobID.
 type DockerReaperFunc func(ctx context.Context, jobID string) error
 
+type sliceForgetter interface {
+	Forget(handle shim.AttemptHandle)
+}
+
 // Config configures a single-actor level-triggered Reconciler.
 type Config struct {
-	Store               *store.Store
-	Artifacts           *store.ArtifactStore
-	Bus                 EventPublisher
-	DataDir             string
-	WorkspaceDir        string
-	DefaultMode         string
-	DefaultExecutor     shim.AttemptExecutor
-	Executors           map[string]shim.AttemptExecutor
-	ActivePollInterval  time.Duration
-	IdlePollInterval    time.Duration
-	CancelGraceTimeout  time.Duration
-	MaxProbeConcurrency int
+	Store              *store.Store
+	Artifacts          *store.ArtifactStore
+	Bus                EventPublisher
+	DataDir            string
+	WorkspaceDir       string
+	DefaultMode        string
+	DefaultExecutor    shim.AttemptExecutor
+	Executors          map[string]shim.AttemptExecutor
+	ActivePollInterval time.Duration
+	IdlePollInterval   time.Duration
+	CancelGraceTimeout time.Duration
 
-	// Runtime config copied onto self-contained AttemptSpecs for prism-shim.
+	// Runtime config copied onto AttemptSpecs for the in-process Docker runner.
 	GatewayImage           string
 	NetDockImage           string
 	ToolDockBin            string
@@ -68,22 +74,6 @@ type Config struct {
 	SpecMutator    func(spec *shim.AttemptSpec)
 }
 
-type probeTarget struct {
-	jobMode    string
-	attempt    domain.Attempt
-	handle     shim.AttemptHandle
-	eventsPath string
-	prevOffset int64
-}
-
-type probeResult struct {
-	target     probeTarget
-	status     shim.AttemptStatus
-	err        error
-	newEvents  []domain.TraceEvent
-	nextOffset int64
-}
-
 type reapOutcome struct {
 	attemptID  string
 	trialID    string
@@ -94,9 +84,9 @@ type reapOutcome struct {
 }
 
 // Reconciler is the single-goroutine level-triggered desired/actual control loop
-// for PrismBench v2. It observes live attempts via AttemptExecutor.Status + incremental
-// events.jsonl tailing, commits progress & finalizations serially to SQLite, pushes
-// non-blocking Control commands, and spawns/unfreezes attempts up to job.Concurrency.
+// for PrismBench v2. All attempt executors run in-process inside prismd: Status()
+// and Control() are instant in-memory operations, live TraceEvents stream directly
+// through HandleTraceEvent to the EventBus, and SQLite remains the single source of truth.
 type Reconciler struct {
 	cfg Config
 
@@ -124,9 +114,12 @@ type Reconciler struct {
 	reapResults []reapOutcome
 	reapWG      sync.WaitGroup
 
+	// Live in-process trace event tracking (shared between executor callbacks and actor).
+	eventMu      sync.Mutex
+	attemptJobs  map[string]string // attemptID -> jobID
+	eventLastSeq map[string]int64  // attemptID -> highest observed seq
+
 	// Single-actor-owned state (accessed ONLY inside run() / reconcileOnce()).
-	eventOffsets map[string]int64
-	eventLastSeq map[string]int64
 	cancelSentAt map[string]time.Time
 	lastTrialSig map[string]string
 	lastJobSig   map[string]string
@@ -146,9 +139,6 @@ func New(cfg Config) *Reconciler {
 	if cfg.CancelGraceTimeout <= 0 {
 		cfg.CancelGraceTimeout = defaultCancelGraceTimeout
 	}
-	if cfg.MaxProbeConcurrency <= 0 {
-		cfg.MaxProbeConcurrency = defaultMaxProbeConcurrency
-	}
 	execs := make(map[string]shim.AttemptExecutor, len(cfg.Executors))
 	for k, v := range cfg.Executors {
 		if v != nil {
@@ -164,7 +154,7 @@ func New(cfg Config) *Reconciler {
 		pokeCh:         make(chan struct{}, 1),
 		notifyCh:       make(chan struct{}),
 		reaping:        make(map[string]string),
-		eventOffsets:   make(map[string]int64),
+		attemptJobs:    make(map[string]string),
 		eventLastSeq:   make(map[string]int64),
 		cancelSentAt:   make(map[string]time.Time),
 		lastTrialSig:   make(map[string]string),
@@ -199,7 +189,7 @@ func (r *Reconciler) SetAutoJudgeHook(fn AutoJudgeHook) {
 	r.mu.Unlock()
 }
 
-// SetDockerReaper registers a job-level Docker cleanup hook used by ReapJobNow.
+// SetDockerReaper registers a job-level Docker cleanup hook used by ReapJobNow and RecoverInterrupted.
 func (r *Reconciler) SetDockerReaper(fn DockerReaperFunc) {
 	r.mu.Lock()
 	r.dockerReaper = fn
@@ -234,6 +224,145 @@ func (r *Reconciler) executorFor(mode string) shim.AttemptExecutor {
 	return nil
 }
 
+// HandleTraceEvent streams a committed TraceEvent directly from an in-process executor
+// to the EventBus (stripping heavy raw Request/Response blobs for SSE) and updates
+// monotonic per-attempt sequence tracking without disk polling.
+func (r *Reconciler) HandleTraceEvent(ev domain.TraceEvent) {
+	if r == nil || ev.AttemptID == "" {
+		return
+	}
+	r.eventMu.Lock()
+	jobID := r.attemptJobs[ev.AttemptID]
+	lastSeq := r.eventLastSeq[ev.AttemptID]
+	if ev.Seq > 0 && ev.Seq <= lastSeq {
+		r.eventMu.Unlock()
+		return
+	}
+	if ev.Seq > lastSeq {
+		r.eventLastSeq[ev.AttemptID] = ev.Seq
+	}
+	r.eventMu.Unlock()
+
+	if r.cfg.Bus != nil && jobID != "" {
+		pub := ev
+		pub.Request = nil
+		pub.Response = nil
+		r.cfg.Bus.Publish(jobID, "trace.event", pub)
+	}
+}
+
+func (r *Reconciler) registerAttemptJob(attemptID, jobID string, priorLastSeq int64) {
+	r.eventMu.Lock()
+	r.attemptJobs[attemptID] = jobID
+	if priorLastSeq > r.eventLastSeq[attemptID] {
+		r.eventLastSeq[attemptID] = priorLastSeq
+	}
+	r.eventMu.Unlock()
+}
+
+func (r *Reconciler) getEventLastSeq(attemptID string) int64 {
+	r.eventMu.Lock()
+	seq := r.eventLastSeq[attemptID]
+	r.eventMu.Unlock()
+	return seq
+}
+
+// RecoverInterrupted finalizes any attempts left in an active state (starting, running, grading,
+// or hot-frozen paused) from a prior prismd process or shutdown, marking them failed with
+// termination_reason="interrupted" and reaping any associated Docker containers/networks.
+// Cleanly cold-swapped paused attempts are preserved untouched.
+func (r *Reconciler) RecoverInterrupted(ctx context.Context) (int, error) {
+	if r == nil || r.cfg.Store == nil {
+		return 0, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultReapTimeout)
+		defer cancel()
+	}
+
+	attempts, err := r.cfg.Store.ListActiveAttempts(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("list active attempts for recovery: %w", err)
+	}
+
+	var interrupted []domain.Attempt
+	for _, att := range attempts {
+		if att.State.IsActive() || (att.State == domain.AttemptStatePaused && att.SwapMode == shim.SwapModeHotFreeze) {
+			interrupted = append(interrupted, att)
+		}
+	}
+	if len(interrupted) == 0 {
+		return 0, nil
+	}
+
+	jobModes := make(map[string]string)
+	affectedJobs := make(map[string]bool)
+	now := time.Now().UTC()
+	recovered := 0
+	var firstErr error
+
+	for _, att := range interrupted {
+		jobMode, ok := jobModes[att.JobID]
+		if !ok {
+			if job, jErr := r.cfg.Store.GetJob(ctx, att.JobID); jErr == nil && job != nil {
+				jobMode = job.Mode
+			}
+			jobModes[att.JobID] = jobMode
+		}
+		if exec := r.executorFor(jobMode); exec != nil {
+			if rErr := exec.Reap(ctx, attemptHandleFromRow(att)); rErr != nil && firstErr == nil {
+				firstErr = rErr
+			}
+		}
+		_, finErr := r.cfg.Store.FinalizeAttempt(ctx, att.ID, store.AttemptFinalization{
+			State:             domain.AttemptStateFailed,
+			Turns:             att.Turns,
+			InputTokens:       att.InputTokens,
+			OutputTokens:      att.OutputTokens,
+			CachedTokens:      att.CachedTokens,
+			CostNative:        att.CostNative,
+			Currency:          att.Currency,
+			CostUSD:           att.CostUSD,
+			AvgTTFTMS:         att.AvgTTFTMS,
+			TPS:               att.TPS,
+			ToolCalls:         att.ToolCalls,
+			NetRequests:       att.NetRequests,
+			LastEventSeq:      max(att.LastEventSeq, r.getEventLastSeq(att.ID)),
+			Reward:            att.Reward,
+			TerminationReason: terminationInterrupted,
+			Error:             "prismd restarted while attempt was active",
+			StartedAt:         att.StartedAt,
+			FinishedAt:        now,
+		})
+		if finErr != nil && !errors.Is(finErr, store.ErrInvalidTransition) {
+			log.Printf("[reconciler] RecoverInterrupted FinalizeAttempt(%s) failed: %v", att.ID, finErr)
+			if firstErr == nil {
+				firstErr = finErr
+			}
+		} else {
+			recovered++
+		}
+		r.cleanupAttemptTracking(att.ID, att.TrialID)
+		affectedJobs[att.JobID] = true
+	}
+
+	r.mu.RLock()
+	dockerReaper := r.dockerReaper
+	r.mu.RUnlock()
+	if dockerReaper != nil {
+		for jobID := range affectedJobs {
+			if dErr := dockerReaper(ctx, jobID); dErr != nil && firstErr == nil {
+				firstErr = dErr
+			}
+		}
+	}
+	return recovered, firstErr
+}
+
 // Start launches the single-goroutine Reconciler loop. Idempotent if already running.
 func (r *Reconciler) Start(ctx context.Context) {
 	r.lifeMu.Lock()
@@ -253,7 +382,7 @@ func (r *Reconciler) Start(ctx context.Context) {
 	go r.run(runCtx)
 }
 
-// Stop stops the Reconciler loop cleanly WITHOUT touching live detached prism-shim processes.
+// Stop stops the Reconciler loop and waits for any in-flight async reaps/prunes to finish.
 func (r *Reconciler) Stop() {
 	r.lifeMu.Lock()
 	if !r.started {
@@ -392,7 +521,6 @@ func (r *Reconciler) WaitIdle(ctx context.Context) bool {
 		if err == nil && len(jobs) == 0 && !r.hasAnyReaping() {
 			return true
 		}
-		// Even if jobs exist, check if all remaining jobs are purely paused (no active/runnable work).
 		if err == nil && !r.hasAnyReaping() && r.allJobsStablePaused(ctx, jobs) {
 			return true
 		}
@@ -451,42 +579,75 @@ func (r *Reconciler) ReapJobNow(ctx context.Context, jobID string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultReapTimeout)
+		defer cancel()
+	}
 	var firstErr error
 	job, err := r.cfg.Store.GetJob(ctx, jobID)
 	if err == nil && job != nil {
 		exec := r.executorFor(job.Mode)
 		attempts, aErr := r.cfg.Store.ListActiveAttemptsByJob(ctx, jobID)
 		if aErr == nil && exec != nil {
+			var live []domain.Attempt
 			for _, att := range attempts {
-				if att.State.IsTerminal() {
-					continue
+				if !att.State.IsTerminal() {
+					live = append(live, att)
 				}
-				handle := attemptHandleFromRow(att)
-				if rErr := exec.Reap(ctx, handle); rErr != nil && firstErr == nil {
-					firstErr = rErr
+			}
+			if len(live) > 0 {
+				reapErrs := make([]error, len(live))
+				workers := defaultReapWorkers
+				if len(live) < workers {
+					workers = len(live)
 				}
+				idxCh := make(chan int, len(live))
+				for i := range live {
+					idxCh <- i
+				}
+				close(idxCh)
+				var wg sync.WaitGroup
+				for w := 0; w < workers; w++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for idx := range idxCh {
+							reapErrs[idx] = exec.Reap(ctx, attemptHandleFromRow(live[idx]))
+						}
+					}()
+				}
+				wg.Wait()
 				now := time.Now().UTC()
-				_, _ = r.cfg.Store.FinalizeAttempt(ctx, att.ID, store.AttemptFinalization{
-					State:             domain.AttemptStateCancelled,
-					Turns:             att.Turns,
-					InputTokens:       att.InputTokens,
-					OutputTokens:      att.OutputTokens,
-					CachedTokens:      att.CachedTokens,
-					CostNative:        att.CostNative,
-					Currency:          att.Currency,
-					CostUSD:           att.CostUSD,
-					AvgTTFTMS:         att.AvgTTFTMS,
-					TPS:               att.TPS,
-					ToolCalls:         att.ToolCalls,
-					NetRequests:       att.NetRequests,
-					LastEventSeq:      att.LastEventSeq,
-					Reward:            att.Reward,
-					TerminationReason: domain.TerminationCancelled,
-					Error:             "cancelled",
-					StartedAt:         att.StartedAt,
-					FinishedAt:        now,
-				})
-				r.callTrialCleanup(att.TrialID)
+				for i, att := range live {
+					if reapErrs[i] != nil && firstErr == nil {
+						firstErr = reapErrs[i]
+					}
+					_, finErr := r.cfg.Store.FinalizeAttempt(ctx, att.ID, store.AttemptFinalization{
+						State:             domain.AttemptStateCancelled,
+						Turns:             att.Turns,
+						InputTokens:       att.InputTokens,
+						OutputTokens:      att.OutputTokens,
+						CachedTokens:      att.CachedTokens,
+						CostNative:        att.CostNative,
+						Currency:          att.Currency,
+						CostUSD:           att.CostUSD,
+						AvgTTFTMS:         att.AvgTTFTMS,
+						TPS:               att.TPS,
+						ToolCalls:         att.ToolCalls,
+						NetRequests:       att.NetRequests,
+						LastEventSeq:      max(att.LastEventSeq, r.getEventLastSeq(att.ID)),
+						Reward:            att.Reward,
+						TerminationReason: domain.TerminationCancelled,
+						Error:             "cancelled",
+						StartedAt:         att.StartedAt,
+						FinishedAt:        now,
+					})
+					if finErr != nil && !errors.Is(finErr, store.ErrInvalidTransition) {
+						log.Printf("[reconciler] ReapJobNow FinalizeAttempt(%s) failed: %v", att.ID, finErr)
+					}
+					r.cleanupAttemptTracking(att.ID, att.TrialID)
+				}
 			}
 		}
 	}
@@ -551,12 +712,11 @@ func (r *Reconciler) broadcastNotify() {
 	r.notifyMu.Unlock()
 }
 
-// reconcileOnce performs one non-blocking desired/actual reconciliation pass:
+// reconcileOnce performs one desired/actual reconciliation pass:
 //  1. Drain completed async Reap results.
-//  2. Parallel bounded fan-out (cap 16) for Status() + incremental events.jsonl tail.
-//  3. Serial SQLite commits (progress, slices, finalizations, rewards, auto-judge hooks).
-//  4. Per-job reconciliation: job_budget, cancel/pause/time-slice controls, auto-retry, round-robin dispatch.
-//  5. Publish changed trial.updated / job.updated diffs to EventBus.
+//  2. Observe live in-process attempts via instant in-memory Status() and commit progress/finalizations to SQLite.
+//  3. Per-job reconciliation: job_budget, cancel/pause/time-slice controls, auto-retry, fair round-robin dispatch.
+//  4. Publish changed trial.updated / job.updated diffs to EventBus.
 func (r *Reconciler) reconcileOnce(ctx context.Context) time.Duration {
 	if r.cfg.Store == nil {
 		return r.cfg.IdlePollInterval
@@ -566,13 +726,11 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) time.Duration {
 	dirtyJobs := make(map[string]bool)
 	r.drainReapResults(ctx, dirtyJobs)
 
-	// Load jobs needing reconciliation.
 	jobs, err := r.cfg.Store.ListJobsNeedingReconcile(ctx)
 	if err != nil {
 		return r.cfg.ActivePollInterval
 	}
 
-	// Track active job set for IsJobActive.
 	nextActiveJobs := make(map[string]bool, len(jobs))
 	for _, j := range jobs {
 		nextActiveJobs[j.ID] = true
@@ -593,75 +751,51 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) time.Duration {
 		return r.cfg.IdlePollInterval
 	}
 
-	// Phase 1: Collect live probe targets across all jobs.
-	type jobSnapshot struct {
-		job      domain.Job
-		attempts []domain.Attempt
-	}
-	snaps := make([]jobSnapshot, 0, len(jobs))
-	var targets []probeTarget
+	// Phase 1: Observe live & hot-frozen in-process attempts and commit status updates to SQLite.
+	observedDesiredMode := make(map[string]shim.DesiredMode)
 	for _, job := range jobs {
 		attempts, aErr := r.cfg.Store.ListActiveAttemptsByJob(ctx, job.ID)
 		if aErr != nil {
 			continue
 		}
-		snaps = append(snaps, jobSnapshot{job: job, attempts: attempts})
+		exec := r.executorFor(job.Mode)
 		for _, att := range attempts {
 			needsProbe := att.State.IsActive() || (att.State == domain.AttemptStatePaused && att.SwapMode == shim.SwapModeHotFreeze)
 			if !needsProbe || r.isReaping(att.ID) {
 				continue
 			}
-			// Seed eventLastSeq from SQLite on first observation (e.g. after prismd restart).
-			if _, seen := r.eventLastSeq[att.ID]; !seen {
-				r.eventLastSeq[att.ID] = att.LastEventSeq
+			dirtyJobs[att.JobID] = true
+			if exec == nil {
+				continue
 			}
-			targets = append(targets, probeTarget{
-				jobMode:    job.Mode,
-				attempt:    att,
-				handle:     attemptHandleFromRow(att),
-				eventsPath: r.attemptEventsPath(att),
-				prevOffset: r.eventOffsets[att.ID],
-			})
+			st, sErr := exec.Status(ctx, attemptHandleFromRow(att))
+			if sErr != nil {
+				if errors.Is(sErr, shim.ErrShimDead) {
+					r.handleDeadShim(ctx, job.Mode, att)
+				}
+				continue
+			}
+			observedDesiredMode[att.ID] = st.DesiredMode
+			r.commitProbeStatus(ctx, job.Mode, att, st)
 		}
 	}
 
-	// Bounded parallel fan-out (cap 16) for Status() probes & events.jsonl tailing.
-	probeResults := r.runProbesParallel(ctx, targets)
-
-	// Phase 2: Serial SQLite commit phase for all probe results.
-	// Record authoritative shim-reported DesiredMode per attempt for this pass (zero cross-tick shadow caches).
-	observedDesiredMode := make(map[string]shim.DesiredMode, len(probeResults))
-	for _, pr := range probeResults {
-		att := pr.target.attempt
-		dirtyJobs[att.JobID] = true
-		r.publishIncrementalEvents(att, pr.newEvents, pr.nextOffset)
-
-		if pr.err != nil {
-			if errors.Is(pr.err, shim.ErrShimDead) {
-				r.handleDeadShim(ctx, att, pr.target)
-			}
-			continue
-		}
-		observedDesiredMode[att.ID] = pr.status.DesiredMode
-		r.commitProbeStatus(ctx, att, pr.status)
-	}
-
-	// Phase 3: Per-job desired/actual reconciliation.
+	// Phase 2: Per-job desired/actual reconciliation.
 	hasActiveWork := r.hasAnyReaping()
 	minNextWait := r.cfg.IdlePollInterval
 
-	for _, snap := range snaps {
-		jobActive, sliceWait := r.reconcileJob(ctx, snap.job.ID, observedDesiredMode)
+	for _, job := range jobs {
+		jobActive, sliceWait := r.reconcileJob(ctx, job.ID, observedDesiredMode)
 		if jobActive {
 			hasActiveWork = true
 		}
 		if sliceWait > 0 && sliceWait < minNextWait {
 			minNextWait = sliceWait
 		}
-		delete(dirtyJobs, snap.job.ID)
+		delete(dirtyJobs, job.ID)
 	}
 
-	// Publish final diffs for any jobs that finished during Phase 0/2 and left ListJobsNeedingReconcile,
+	// Publish final diffs for any jobs that finished during Phase 0/1 and left ListJobsNeedingReconcile,
 	// then prune signature caches for inactive jobs so maps remain bounded.
 	for jid := range dirtyJobs {
 		r.publishJobDiffs(ctx, jid)
@@ -684,90 +818,24 @@ func (r *Reconciler) reconcileOnce(ctx context.Context) time.Duration {
 	return r.cfg.IdlePollInterval
 }
 
-func (r *Reconciler) runProbesParallel(ctx context.Context, targets []probeTarget) []probeResult {
-	if len(targets) == 0 {
-		return nil
-	}
-	results := make([]probeResult, len(targets))
-	workers := r.cfg.MaxProbeConcurrency
-	if len(targets) < workers {
-		workers = len(targets)
-	}
-
-	idxCh := make(chan int, len(targets))
-	for i := range targets {
-		idxCh <- i
-	}
-	close(idxCh)
-
-	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for idx := range idxCh {
-				t := targets[idx]
-				res := probeResult{target: t, nextOffset: t.prevOffset}
-				if t.eventsPath != "" {
-					if evs, nextOff, err := store.ReadAttemptEventsFromOffset(t.eventsPath, t.prevOffset); err == nil {
-						res.newEvents = evs
-						res.nextOffset = nextOff
-					}
-				}
-				exec := r.executorFor(t.jobMode)
-				if exec == nil {
-					res.err = fmt.Errorf("no executor registered for mode %q", t.jobMode)
-				} else {
-					st, err := exec.Status(ctx, t.handle)
-					res.status = st
-					res.err = err
-				}
-				results[idx] = res
-			}
-		}()
-	}
-	wg.Wait()
-	return results
-}
-
-func (r *Reconciler) publishIncrementalEvents(att domain.Attempt, events []domain.TraceEvent, nextOffset int64) {
-	if nextOffset > r.eventOffsets[att.ID] {
-		r.eventOffsets[att.ID] = nextOffset
-	}
-	if len(events) == 0 {
+func (r *Reconciler) launchAsyncPrune(artifactDir string, policy string) {
+	if strings.TrimSpace(artifactDir) == "" {
 		return
 	}
-	lastSeq := r.eventLastSeq[att.ID]
-	for _, ev := range events {
-		if ev.Seq > 0 && ev.Seq <= lastSeq {
-			continue
+	r.reapWG.Add(1)
+	go func() {
+		defer r.reapWG.Done()
+		if _, err := runtime.PruneTrialArtifacts(artifactDir, policy); err != nil {
+			log.Printf("[reconciler] async PruneTrialArtifacts(%s) failed: %v", artifactDir, err)
 		}
-		if ev.Seq > lastSeq {
-			lastSeq = ev.Seq
-		}
-		if ev.AttemptID == "" {
-			ev.AttemptID = att.ID
-		}
-		if ev.TrialID == "" {
-			ev.TrialID = att.TrialID
-		}
-		if r.cfg.Bus != nil {
-			// Strip heavy raw Request/Response blobs from live SSE payloads.
-			pub := ev
-			pub.Request = nil
-			pub.Response = nil
-			r.cfg.Bus.Publish(att.JobID, "trace.event", pub)
-		}
-	}
-	r.eventLastSeq[att.ID] = lastSeq
+	}()
 }
 
-func (r *Reconciler) handleDeadShim(ctx context.Context, att domain.Attempt, target probeTarget) {
+func (r *Reconciler) handleDeadShim(ctx context.Context, jobMode string, att domain.Attempt) {
 	finalState := domain.AttemptStateFailed
 	termReason := domain.TerminationShimCrash
-	errMsg := "prism-shim exited unexpectedly"
+	errMsg := "attempt worker exited unexpectedly"
 
-	// If cancel was already requested on this attempt, classify death as cancelled.
 	if _, cancelled := r.cancelSentAt[att.ID]; cancelled {
 		finalState = domain.AttemptStateCancelled
 		termReason = domain.TerminationCancelled
@@ -784,31 +852,24 @@ func (r *Reconciler) handleDeadShim(ctx context.Context, att domain.Attempt, tar
 		}
 	}
 
-	exec := r.executorFor(target.jobMode)
-	r.launchAsyncReap(exec, target.handle, finalState, termReason, errMsg)
+	exec := r.executorFor(jobMode)
+	r.launchAsyncReap(exec, attemptHandleFromRow(att), finalState, termReason, errMsg)
 }
 
-func (r *Reconciler) commitProbeStatus(ctx context.Context, att domain.Attempt, st shim.AttemptStatus) {
-	if st.PID > 0 && st.PID != att.ShimPID {
-		_ = r.cfg.Store.SetAttemptShimPID(ctx, att.ID, st.PID)
+func (r *Reconciler) forgetExecutorAttempt(jobMode string, att domain.Attempt) {
+	exec := r.executorFor(jobMode)
+	if f, ok := exec.(sliceForgetter); ok {
+		f.Forget(attemptHandleFromRow(att))
 	}
+}
 
+func (r *Reconciler) commitProbeStatus(ctx context.Context, jobMode string, att domain.Attempt, st shim.AttemptStatus) {
 	lastSeq := st.LastEventSeq
-	if seen := r.eventLastSeq[att.ID]; seen > lastSeq {
+	if seen := r.getEventLastSeq(att.ID); seen > lastSeq {
 		lastSeq = seen
 	}
 
 	if st.State.IsTerminal() {
-		// Final tail pass so events flushed right before state.<slice_no>.json exit are never missed.
-		if eventsPath := r.attemptEventsPath(att); eventsPath != "" {
-			if evs, nextOff, err := store.ReadAttemptEventsFromOffset(eventsPath, r.eventOffsets[att.ID]); err == nil && len(evs) > 0 {
-				r.publishIncrementalEvents(att, evs, nextOff)
-				if seen := r.eventLastSeq[att.ID]; seen > lastSeq {
-					lastSeq = seen
-				}
-			}
-		}
-
 		finAt := time.Now().UTC()
 		if st.FinishedAt != nil && !st.FinishedAt.IsZero() {
 			finAt = st.FinishedAt.UTC()
@@ -846,15 +907,20 @@ func (r *Reconciler) commitProbeStatus(ctx context.Context, att domain.Attempt, 
 		_, err := r.cfg.Store.FinalizeAttempt(ctx, att.ID, fin)
 		if err == nil {
 			r.afterAttemptFinalized(ctx, att, st)
+			r.forgetExecutorAttempt(jobMode, att)
+			r.cleanupAttemptTracking(att.ID, att.TrialID)
+		} else if errors.Is(err, store.ErrInvalidTransition) {
+			r.forgetExecutorAttempt(jobMode, att)
+			r.cleanupAttemptTracking(att.ID, att.TrialID)
+		} else {
+			log.Printf("[reconciler] FinalizeAttempt(%s) failed (retaining tracking for retry): %v", att.ID, err)
 		}
-		r.cleanupAttemptTracking(att.ID, att.TrialID)
 		return
 	}
 
 	// Non-terminal progress commit.
 	prog := store.AttemptProgress{
 		State:           st.State,
-		ShimPID:         st.PID,
 		SwapMode:        st.SwapMode,
 		PausedReason:    st.PausedReason,
 		FrozenMemoryMB:  st.FrozenMemoryMB,
@@ -874,9 +940,9 @@ func (r *Reconciler) commitProbeStatus(ctx context.Context, att domain.Attempt, 
 		StartedAt:       st.StartedAt,
 		Slices:          st.Slices,
 	}
-	_ = r.cfg.Store.UpdateAttemptProgress(ctx, att.ID, prog)
+	progErr := r.cfg.Store.UpdateAttemptProgress(ctx, att.ID, prog)
 
-	// If shim reports SliceStartedAt without explicit Slices, ensure slice row exists.
+	// If executor reports SliceStartedAt without explicit Slices, ensure slice row exists.
 	if len(st.Slices) == 0 && st.State == domain.AttemptStateRunning && st.SliceStartedAt != nil {
 		sliceNo := st.SliceNo
 		if sliceNo <= 0 {
@@ -892,7 +958,8 @@ func (r *Reconciler) commitProbeStatus(ctx context.Context, att domain.Attempt, 
 		_ = r.cfg.Store.CloseAttemptSlice(ctx, att.ID, 0, endAt, st.PausedReason, st.SwapMode)
 	}
 
-	if st.State == domain.AttemptStatePaused && st.SwapMode == shim.SwapModeColdSwap {
+	if progErr == nil && st.State == domain.AttemptStatePaused && st.SwapMode == shim.SwapModeColdSwap {
+		r.forgetExecutorAttempt(jobMode, att)
 		r.callTrialCleanup(att.TrialID)
 	}
 }
@@ -978,7 +1045,7 @@ func (r *Reconciler) reconcileJob(ctx context.Context, jobID string, observedDes
 		attByTrial[att.TrialID] = att
 	}
 
-	// Compute live resource counters strictly from SQLite + authoritative shim DesiredMode.
+	// Compute live resource counters strictly from SQLite + authoritative observed DesiredMode.
 	now := time.Now().UTC()
 	activeCount := 0
 	hotFrozenMemMB := 0
@@ -994,7 +1061,6 @@ func (r *Reconciler) reconcileJob(ctx context.Context, jobID string, observedDes
 		}
 	}
 
-	// Derive any currently pausing attempt directly from shim-reported DesiredMode (zero shadow cache).
 	var pausingAttemptID string
 	for _, tr := range trials {
 		att, ok := attByTrial[tr.ID]
@@ -1044,17 +1110,21 @@ func (r *Reconciler) reconcileJob(ctx context.Context, jobID string, observedDes
 		case shim.ModeCancel:
 			hasActiveWork = true
 			if att.State == domain.AttemptStatePending {
-				_, _ = r.cfg.Store.FinalizeAttempt(ctx, att.ID, store.AttemptFinalization{
+				_, finErr := r.cfg.Store.FinalizeAttempt(ctx, att.ID, store.AttemptFinalization{
 					State:             domain.AttemptStateCancelled,
 					TerminationReason: domain.TerminationCancelled,
 					Error:             "cancelled",
 					FinishedAt:        now,
 				})
-				r.cleanupAttemptTracking(att.ID, att.TrialID)
+				if finErr == nil || errors.Is(finErr, store.ErrInvalidTransition) {
+					r.cleanupAttemptTracking(att.ID, att.TrialID)
+				} else {
+					log.Printf("[reconciler] FinalizeAttempt(%s, pending->cancelled) failed: %v", att.ID, finErr)
+				}
 				continue
 			}
 			if att.State == domain.AttemptStatePaused && att.SwapMode == shim.SwapModeColdSwap {
-				_, _ = r.cfg.Store.FinalizeAttempt(ctx, att.ID, store.AttemptFinalization{
+				_, finErr := r.cfg.Store.FinalizeAttempt(ctx, att.ID, store.AttemptFinalization{
 					State:             domain.AttemptStateCancelled,
 					Turns:             att.Turns,
 					InputTokens:       att.InputTokens,
@@ -1067,24 +1137,32 @@ func (r *Reconciler) reconcileJob(ctx context.Context, jobID string, observedDes
 					TPS:               att.TPS,
 					ToolCalls:         att.ToolCalls,
 					NetRequests:       att.NetRequests,
-					LastEventSeq:      att.LastEventSeq,
+					LastEventSeq:      max(att.LastEventSeq, r.getEventLastSeq(att.ID)),
 					TerminationReason: domain.TerminationCancelled,
 					Error:             "cancelled",
 					StartedAt:         att.StartedAt,
 					FinishedAt:        now,
 				})
-				if att.ArtifactDir != "" {
-					_, _ = runtime.PruneTrialArtifacts(att.ArtifactDir, runtime.ResolveWorkspaceRetentionPolicy(job))
+				if finErr == nil {
+					if att.ArtifactDir != "" {
+						r.launchAsyncPrune(att.ArtifactDir, runtime.ResolveWorkspaceRetentionPolicy(job))
+					}
+					r.forgetExecutorAttempt(job.Mode, att)
+					r.cleanupAttemptTracking(att.ID, att.TrialID)
+				} else if errors.Is(finErr, store.ErrInvalidTransition) {
+					r.forgetExecutorAttempt(job.Mode, att)
+					r.cleanupAttemptTracking(att.ID, att.TrialID)
+				} else {
+					log.Printf("[reconciler] FinalizeAttempt(%s, cold-paused->cancelled) failed: %v", att.ID, finErr)
 				}
-				r.cleanupAttemptTracking(att.ID, att.TrialID)
 				continue
 			}
 			if exec != nil {
-				handle := attemptHandleFromRow(att)
 				if _, sent := r.cancelSentAt[att.ID]; !sent {
 					r.cancelSentAt[att.ID] = now
 				}
-				if err := exec.Control(ctx, handle, shim.ControlCmd{Mode: shim.ModeCancel}); errors.Is(err, shim.ErrShimDead) {
+				handle := attemptHandleFromRow(att)
+				if cErr := exec.Control(ctx, handle, shim.ControlCmd{Mode: shim.ModeCancel}); errors.Is(cErr, shim.ErrShimDead) {
 					r.launchAsyncReap(exec, handle, domain.AttemptStateCancelled, domain.TerminationCancelled, "cancelled")
 				} else if time.Since(r.cancelSentAt[att.ID]) >= r.cfg.CancelGraceTimeout {
 					r.launchAsyncReap(exec, handle, domain.AttemptStateCancelled, domain.TerminationCancelled, "cancelled (reaped after grace timeout)")
@@ -1101,9 +1179,7 @@ func (r *Reconciler) reconcileJob(ctx context.Context, jobID string, observedDes
 				if job.DesiredState == domain.JobDesiredPaused {
 					reason = shim.PauseReasonUserJob
 				}
-				if r.maybeInitiatePause(ctx, exec, att, reason, maxPausedMemMB, hotFrozenMemMB, &pausingAttemptID) {
-					observedDesiredMode[att.ID] = shim.ModePause
-				}
+				r.issuePauseControl(ctx, exec, att, reason, maxPausedMemMB, hotFrozenMemMB, &pausingAttemptID, observedDesiredMode)
 			}
 
 		case shim.ModeRun:
@@ -1114,8 +1190,7 @@ func (r *Reconciler) reconcileJob(ctx context.Context, jobID string, observedDes
 				if openStart := openSliceStartedAt(att); !openStart.IsZero() {
 					elapsed := now.Sub(openStart)
 					if elapsed >= timeSlice {
-						if r.maybeInitiatePause(ctx, exec, att, shim.PauseReasonTimeSlice, maxPausedMemMB, hotFrozenMemMB, &pausingAttemptID) {
-							observedDesiredMode[att.ID] = shim.ModePause
+						if r.issuePauseControl(ctx, exec, att, shim.PauseReasonTimeSlice, maxPausedMemMB, hotFrozenMemMB, &pausingAttemptID, observedDesiredMode) {
 							timeSliceBudget--
 						}
 					} else {
@@ -1213,21 +1288,24 @@ func (r *Reconciler) reconcileJob(ctx context.Context, jobID string, observedDes
 			break
 		}
 		if exec == nil {
-			_, _ = r.cfg.Store.FinalizeAttempt(ctx, cand.attempt.ID, store.AttemptFinalization{
+			_, finErr := r.cfg.Store.FinalizeAttempt(ctx, cand.attempt.ID, store.AttemptFinalization{
 				State:             domain.AttemptStateFailed,
 				TerminationReason: domain.TerminationSetupError,
 				Error:             fmt.Sprintf("no attempt executor registered for mode %q", job.Mode),
 				FinishedAt:        time.Now().UTC(),
 			})
+			if finErr != nil && !errors.Is(finErr, store.ErrInvalidTransition) {
+				log.Printf("[reconciler] FinalizeAttempt(%s, no-executor) failed: %v", cand.attempt.ID, finErr)
+			}
 			continue
 		}
 
-		// Case A: Hot-frozen attempt -> non-blocking Control(ModeRun) to unfreeze in place.
+		// Case A: Hot-frozen attempt -> Control(ModeRun) to unfreeze in place.
 		if cand.attempt.State == domain.AttemptStatePaused && cand.attempt.SwapMode == shim.SwapModeHotFreeze {
 			handle := attemptHandleFromRow(cand.attempt)
-			if err := exec.Control(ctx, handle, shim.ControlCmd{Mode: shim.ModeRun}); err != nil {
-				if errors.Is(err, shim.ErrShimDead) {
-					r.launchAsyncReap(exec, handle, domain.AttemptStateFailed, domain.TerminationShimCrash, "hot-frozen prism-shim died before resume")
+			if cErr := exec.Control(ctx, handle, shim.ControlCmd{Mode: shim.ModeRun}); cErr != nil {
+				if errors.Is(cErr, shim.ErrShimDead) {
+					r.launchAsyncReap(exec, handle, domain.AttemptStateFailed, domain.TerminationShimCrash, "hot-frozen worker died before resume")
 				}
 				continue
 			}
@@ -1242,18 +1320,17 @@ func (r *Reconciler) reconcileJob(ctx context.Context, jobID string, observedDes
 		if attemptDir == "" && r.cfg.Artifacts != nil {
 			attemptDir = r.cfg.Artifacts.AttemptDir(job.ID, cand.attempt.ID)
 		}
-		sockPath := shim.SocketPath(r.cfg.DataDir, cand.attempt.ID)
-
-		claimed, cErr := r.cfg.Store.ClaimAttemptStarting(ctx, cand.attempt.ID, attemptDir, sockPath)
+		claimed, cErr := r.cfg.Store.ClaimAttemptStarting(ctx, cand.attempt.ID, attemptDir, "")
 		if cErr != nil {
 			continue
 		}
 		isResume := cand.attempt.State == domain.AttemptStatePaused
-		spec := r.buildAttemptSpec(ctx, job, &cand.trial, claimed, isResume)
+		spec := r.buildAttemptSpec(job, &cand.trial, claimed, isResume)
+		r.registerAttemptJob(claimed.ID, job.ID, claimed.LastEventSeq)
 
-		handle, sErr := exec.Start(ctx, spec)
-		if sErr != nil {
-			_, _ = r.cfg.Store.FinalizeAttempt(ctx, claimed.ID, store.AttemptFinalization{
+		if _, sErr := exec.Start(ctx, spec); sErr != nil {
+			r.cleanupAttemptTracking(claimed.ID, claimed.TrialID)
+			_, finErr := r.cfg.Store.FinalizeAttempt(ctx, claimed.ID, store.AttemptFinalization{
 				State:             domain.AttemptStateFailed,
 				Turns:             claimed.Turns,
 				InputTokens:       claimed.InputTokens,
@@ -1272,10 +1349,10 @@ func (r *Reconciler) reconcileJob(ctx context.Context, jobID string, observedDes
 				StartedAt:         claimed.StartedAt,
 				FinishedAt:        time.Now().UTC(),
 			})
+			if finErr != nil && !errors.Is(finErr, store.ErrInvalidTransition) {
+				log.Printf("[reconciler] FinalizeAttempt(%s, start-failed) failed: %v", claimed.ID, finErr)
+			}
 			continue
-		}
-		if handle.PID > 0 {
-			_ = r.cfg.Store.SetAttemptShimPID(ctx, claimed.ID, handle.PID)
 		}
 		activeCount++
 		hasActiveWork = true
@@ -1290,7 +1367,7 @@ func (r *Reconciler) reconcileJob(ctx context.Context, jobID string, observedDes
 	return hasActiveWork, minSliceWait
 }
 
-func (r *Reconciler) maybeInitiatePause(
+func (r *Reconciler) issuePauseControl(
 	ctx context.Context,
 	exec shim.AttemptExecutor,
 	att domain.Attempt,
@@ -1298,6 +1375,7 @@ func (r *Reconciler) maybeInitiatePause(
 	maxPausedMemMB int,
 	hotFrozenMemMB int,
 	pausingAttemptID *string,
+	observedDesiredMode map[string]shim.DesiredMode,
 ) bool {
 	if exec == nil {
 		return false
@@ -1312,6 +1390,9 @@ func (r *Reconciler) maybeInitiatePause(
 		if remBudget <= 0 {
 			remBudget = -1 // Disallow hot-freeze (fail-closed OOM); cold-swap ignores this.
 		}
+		if att.State == domain.AttemptStateStarting || att.State == domain.AttemptStateRunning {
+			*pausingAttemptID = att.ID
+		}
 	}
 
 	handle := attemptHandleFromRow(att)
@@ -1321,20 +1402,17 @@ func (r *Reconciler) maybeInitiatePause(
 		MaxFreezeBudgetMB: remBudget,
 	})
 	if errors.Is(err, shim.ErrShimDead) {
-		r.launchAsyncReap(exec, handle, domain.AttemptStateFailed, domain.TerminationShimCrash, "prism-shim died during pause")
+		r.launchAsyncReap(exec, handle, domain.AttemptStateFailed, domain.TerminationShimCrash, "attempt worker died during pause")
 		return false
 	}
-	if err != nil {
-		return false
+	if err == nil {
+		observedDesiredMode[att.ID] = shim.ModePause
+		return true
 	}
-	if maxPausedMemMB > 0 && (att.State == domain.AttemptStateStarting || att.State == domain.AttemptStateRunning) {
-		*pausingAttemptID = att.ID
-	}
-	return true
+	return false
 }
 
 func (r *Reconciler) buildAttemptSpec(
-	ctx context.Context,
 	job *domain.Job,
 	trial *domain.Trial,
 	claimed *domain.Attempt,
@@ -1370,11 +1448,9 @@ func (r *Reconciler) buildAttemptSpec(
 		PriorDurationMS:        store.ComputeAttemptDurationMS(domain.AttemptStatePaused, claimed.Slices, time.Time{}),
 		PriorSlices:            append([]domain.AttemptSlice(nil), claimed.Slices...),
 		AttemptDir:             claimed.ArtifactDir,
-		SockPath:               claimed.ShimSock,
 		Mode:                   job.Mode,
 		Job:                    &jobCopy,
 		Trial:                  &trialCopy,
-		Assets:                 r.resolveSpecAssets(ctx, job, trial),
 		CheckpointImage:        claimed.CheckpointImage,
 		WorkspaceRetention:     string(runtime.ResolveWorkspaceRetentionPolicy(job)),
 		Workspace:              r.cfg.WorkspaceDir,
@@ -1387,8 +1463,8 @@ func (r *Reconciler) buildAttemptSpec(
 		ResumeGraceSec:         resumeGrace,
 		DefaultWallTimeoutSec:  r.cfg.DefaultWallTimeoutSec,
 		SidecarReadyTimeoutSec: r.cfg.SidecarReadyTimeoutSec,
+		OnEvent:                r.HandleTraceEvent,
 	}
-	// Copy optional trial/job Extra keys for test_shim / custom executors.
 	if len(trial.Extra) > 0 || len(job.Extra) > 0 {
 		extra := make(map[string]any, len(job.Extra)+len(trial.Extra))
 		for k, v := range job.Extra {
@@ -1404,72 +1480,6 @@ func (r *Reconciler) buildAttemptSpec(
 		r.cfg.SpecMutator(&spec)
 	}
 	return spec
-}
-
-// resolveSpecAssets pre-resolves all referenced SQLite assets onto AttemptSpec.Assets
-// (including model strategy slots, mounted assets, and any NetDock reviewer LLM model)
-// so detached prism-shim processes NEVER open SQLite.
-func (r *Reconciler) resolveSpecAssets(ctx context.Context, job *domain.Job, trial *domain.Trial) map[string]domain.Asset {
-	if r.cfg.Store == nil || trial == nil {
-		return nil
-	}
-	assets := make(map[string]domain.Asset)
-	addAsset := func(kind, id string) *domain.Asset {
-		kind = strings.TrimSpace(kind)
-		id = strings.TrimSpace(id)
-		if kind == "" || id == "" {
-			return nil
-		}
-		key := shim.AssetKey(kind, id)
-		if existing, ok := assets[key]; ok {
-			return &existing
-		}
-		a, err := r.cfg.Store.GetAsset(ctx, kind, id)
-		if err != nil || a == nil {
-			return nil
-		}
-		assets[key] = *a
-		return a
-	}
-
-	for _, mid := range trial.ModelSlots {
-		addAsset(domain.AssetKindModel, mid)
-	}
-	var netAsset *domain.Asset
-	for kind, id := range trial.Axes {
-		a := addAsset(kind, id)
-		if kind == domain.AssetKindModel && a != nil {
-			for _, slotModelID := range a.ModelSlotsSpec() {
-				addAsset(domain.AssetKindModel, slotModelID)
-			}
-		}
-		if kind == domain.AssetKindNetProfile && a != nil {
-			netAsset = a
-		}
-	}
-	for rawKey, ids := range trial.Mounted {
-		kind := rawKey
-		switch rawKey {
-		case "skills":
-			kind = domain.AssetKindContext
-		case "tools":
-			kind = domain.AssetKindToolset
-		case "mcp_servers":
-			kind = domain.AssetKindMCP
-		}
-		for _, id := range ids {
-			addAsset(kind, id)
-		}
-	}
-	// Pre-resolve NetDock LLM reviewer model asset if configured on net_profile or manifest extra.
-	var manifestExtra map[string]any
-	if job != nil && job.Manifest != nil {
-		manifestExtra = job.Manifest.Extra
-	}
-	if reviewerModelID := runtime.ResolveReviewerModelAssetID(netAsset, manifestExtra); reviewerModelID != "" {
-		addAsset(domain.AssetKindModel, reviewerModelID)
-	}
-	return assets
 }
 
 func (r *Reconciler) pruneJobSigs(jobID string) {
@@ -1501,7 +1511,7 @@ func (r *Reconciler) launchAsyncReap(
 	go func() {
 		defer r.reapWG.Done()
 		if exec != nil {
-			reapCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			reapCtx, cancel := context.WithTimeout(context.Background(), defaultReapTimeout)
 			_ = exec.Reap(reapCtx, handle)
 			cancel()
 		}
@@ -1530,10 +1540,16 @@ func (r *Reconciler) drainReapResults(ctx context.Context, dirtyJobs map[string]
 	r.reapMu.Unlock()
 
 	now := time.Now().UTC()
+	var retryLater []reapOutcome
 	for _, out := range batch {
 		att, err := r.cfg.Store.GetAttempt(ctx, out.attemptID)
-		if err == nil && att != nil && !att.State.IsTerminal() {
-			_, _ = r.cfg.Store.FinalizeAttempt(ctx, att.ID, store.AttemptFinalization{
+		if err != nil {
+			log.Printf("[reconciler] drainReapResults GetAttempt(%s) failed (re-queueing): %v", out.attemptID, err)
+			retryLater = append(retryLater, out)
+			continue
+		}
+		if att != nil && !att.State.IsTerminal() {
+			_, finErr := r.cfg.Store.FinalizeAttempt(ctx, att.ID, store.AttemptFinalization{
 				State:             out.finalState,
 				Turns:             att.Turns,
 				InputTokens:       att.InputTokens,
@@ -1546,13 +1562,18 @@ func (r *Reconciler) drainReapResults(ctx context.Context, dirtyJobs map[string]
 				TPS:               att.TPS,
 				ToolCalls:         att.ToolCalls,
 				NetRequests:       att.NetRequests,
-				LastEventSeq:      max(att.LastEventSeq, r.eventLastSeq[att.ID]),
+				LastEventSeq:      max(att.LastEventSeq, r.getEventLastSeq(att.ID)),
 				Reward:            att.Reward,
 				TerminationReason: out.termReason,
 				Error:             out.errMsg,
 				StartedAt:         att.StartedAt,
 				FinishedAt:        now,
 			})
+			if finErr != nil && !errors.Is(finErr, store.ErrInvalidTransition) {
+				log.Printf("[reconciler] drainReapResults FinalizeAttempt(%s) failed (re-queueing): %v", att.ID, finErr)
+				retryLater = append(retryLater, out)
+				continue
+			}
 		}
 		r.cleanupAttemptTracking(out.attemptID, out.trialID)
 		if out.jobID != "" {
@@ -1561,6 +1582,11 @@ func (r *Reconciler) drainReapResults(ctx context.Context, dirtyJobs map[string]
 
 		r.reapMu.Lock()
 		delete(r.reaping, out.attemptID)
+		r.reapMu.Unlock()
+	}
+	if len(retryLater) > 0 {
+		r.reapMu.Lock()
+		r.reapResults = append(retryLater, r.reapResults...)
 		r.reapMu.Unlock()
 	}
 }
@@ -1596,8 +1622,10 @@ func (r *Reconciler) hasReapingForJob(jobID string) bool {
 }
 
 func (r *Reconciler) cleanupAttemptTracking(attemptID, trialID string) {
-	delete(r.eventOffsets, attemptID)
+	r.eventMu.Lock()
+	delete(r.attemptJobs, attemptID)
 	delete(r.eventLastSeq, attemptID)
+	r.eventMu.Unlock()
 	delete(r.cancelSentAt, attemptID)
 	r.callTrialCleanup(trialID)
 }
@@ -1677,30 +1705,13 @@ func jobSignature(j domain.Job) string {
 		j.TotalInputTokens, j.TotalOutputTokens, j.AbortReason)
 }
 
-func (r *Reconciler) attemptEventsPath(att domain.Attempt) string {
-	if r.cfg.Artifacts != nil {
-		return r.cfg.Artifacts.EventsPath(att.JobID, att.ID)
-	}
-	if att.ArtifactDir != "" {
-		return att.ArtifactDir + "/events.jsonl"
-	}
-	return ""
-}
-
 func attemptHandleFromRow(att domain.Attempt) shim.AttemptHandle {
-	var startingSince time.Time
-	if att.StartingSince != nil {
-		startingSince = *att.StartingSince
-	}
 	return shim.AttemptHandle{
-		AttemptID:     att.ID,
-		TrialID:       att.TrialID,
-		JobID:         att.JobID,
-		SliceNo:       att.SliceNo,
-		PID:           att.ShimPID,
-		SockPath:      att.ShimSock,
-		AttemptDir:    att.ArtifactDir,
-		StartingSince: startingSince,
+		AttemptID:  att.ID,
+		TrialID:    att.TrialID,
+		JobID:      att.JobID,
+		SliceNo:    att.SliceNo,
+		AttemptDir: att.ArtifactDir,
 	}
 }
 

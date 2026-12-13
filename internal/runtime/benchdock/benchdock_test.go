@@ -357,3 +357,116 @@ func TestBuildFileLockSerializesAndHonorsContextCancel(t *testing.T) {
 		t.Fatalf("expected third flock caller to acquire lock after release")
 	}
 }
+
+func TestEnsureServiceImageUsesCrossProcessFlock(t *testing.T) {
+	tag := "prismbench/compose-flock-test:" + strings.ToLower(t.Name())
+	unlock, err := acquireBuildFileLock(context.Background(), tag)
+	if err != nil {
+		t.Fatalf("acquireBuildFileLock: %v", err)
+	}
+
+	var imageReady sync.Mutex
+	ready := false
+	builds := 0
+	fx := &fakeDockerExec{}
+	// Custom executor that flips imageCached once flock is released.
+	customExec := dockerExecFunc(func(_ context.Context, args ...string) (string, string, int, error) {
+		imageReady.Lock()
+		defer imageReady.Unlock()
+		if len(args) >= 2 && args[0] == "image" && args[1] == "inspect" {
+			if ready {
+				return "{}", "", 0, nil
+			}
+			return "", "No such image", 1, os.ErrNotExist
+		}
+		if len(args) >= 1 && args[0] == "build" {
+			builds++
+			return "", "", 0, nil
+		}
+		return "", "", 0, nil
+	})
+	_ = fx
+	mgr := NewManager(docker.NewClientWithExecutor(customExec), t.TempDir())
+
+	done := make(chan error, 1)
+	go func() {
+		done <- mgr.ensureServiceImage(context.Background(), ComposeBuildSpec{
+			Service:    "svc",
+			Tag:        tag,
+			ContextDir: t.TempDir(),
+		})
+	}()
+
+	// While we hold the OS flock, ensureServiceImage must remain blocked and not build.
+	time.Sleep(80 * time.Millisecond)
+	imageReady.Lock()
+	if builds != 0 {
+		imageReady.Unlock()
+		unlock()
+		t.Fatalf("expected 0 builds while flock held, got %d", builds)
+	}
+	// Mark image as built by the other process before releasing the flock.
+	ready = true
+	imageReady.Unlock()
+	unlock()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ensureServiceImage: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("ensureServiceImage did not finish after flock release")
+	}
+	imageReady.Lock()
+	defer imageReady.Unlock()
+	if builds != 0 {
+		t.Fatalf("expected 0 duplicate docker builds after ImageExists re-check under flock, got %d", builds)
+	}
+}
+
+type dockerExecFunc func(ctx context.Context, args ...string) (string, string, int, error)
+
+func (f dockerExecFunc) Run(ctx context.Context, args ...string) (string, string, int, error) {
+	return f(ctx, args...)
+}
+
+func TestRunOracleUsesDiskBackedWorkspaceTempDir(t *testing.T) {
+	wsDir := t.TempDir()
+	taskDir := filepath.Join(wsDir, "demo-oracle-disk")
+	for _, sub := range []string{"environment", "tests", "solution"} {
+		if err := os.MkdirAll(filepath.Join(taskDir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(taskDir, "task.toml"), []byte("version = \"1.0\"\n[metadata]\nid = \"demo-oracle-disk\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "solution", "solve.sh"), []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	_ = os.WriteFile(filepath.Join(taskDir, "tests", "test.sh"), []byte("#!/bin/sh\nexit 0\n"), 0o755)
+
+	wantPrefix := filepath.Join(wsDir, "data", ".oracle-tmp", "prism-oracle-")
+	var sawDiskBackedMount bool
+	fx := &fakeDockerExec{
+		onGraderRun: func(verifierDir string) {
+			if strings.HasPrefix(verifierDir, wantPrefix) {
+				sawDiskBackedMount = true
+			}
+			_ = os.WriteFile(filepath.Join(verifierDir, "reward.json"), []byte(`{"passed":true,"score":1.0}`), 0o644)
+		},
+	}
+
+	mgr := NewManager(docker.NewClientWithExecutor(fx), wsDir)
+	res, err := mgr.RunOracle(context.Background(), taskDir)
+	if err != nil || !res.Passed {
+		t.Fatalf("RunOracle: res=%+v err=%v", res, err)
+	}
+	if !sawDiskBackedMount {
+		t.Fatalf("expected oracle temp dir under %q, not /tmp", wantPrefix)
+	}
+	entries, err := os.ReadDir(filepath.Join(wsDir, "data", ".oracle-tmp"))
+	if err != nil {
+		t.Fatalf("ReadDir .oracle-tmp: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected 0 leaked oracle temp dirs, found %d", len(entries))
+	}
+}

@@ -43,7 +43,6 @@ type ServerConfig struct {
 	PrismTrajPublicURL  string
 	PrismTrajHTTPClient *http.Client
 	OracleRunner        OracleRunnerFunc
-	OnReloadRequest     func()
 }
 
 // Server exposes the PrismBench v1 REST + SSE API and optional static WebUI assets.
@@ -65,7 +64,6 @@ type Server struct {
 	assistant          *assistantManager
 	analyticsSandbox   *AnalyticsSandbox
 	oracleRunner       OracleRunnerFunc
-	onReloadRequest    func()
 	judgeOnce          sync.Once
 	judgeManager       *JudgeManager
 	judgeRoutesOnce    sync.Once
@@ -100,7 +98,6 @@ func NewServer(cfg ServerConfig) *Server {
 		assistant:          newAssistantManager(),
 		analyticsSandbox:   newAnalyticsSandbox(cfg.Store, cfg.DataDir),
 		oracleRunner:       cfg.OracleRunner,
-		onReloadRequest:    cfg.OnReloadRequest,
 		mux:                http.NewServeMux(),
 	}
 	if s.bus != nil && s.liveSync != nil {
@@ -131,9 +128,8 @@ func (s *Server) Close() {
 }
 
 func (s *Server) registerRoutes() {
-	// Health & zero-downtime hot-reload control
+	// Health
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
-	s.mux.HandleFunc("POST /api/v1/system/reload-exit", s.handleReloadExit)
 
 	// Assets (7 docks + MCP + archive upload + harness presets)
 	s.mux.HandleFunc("GET /api/v1/assets", s.handleListAssets)
@@ -157,6 +153,7 @@ func (s *Server) registerRoutes() {
 	// Cross-Trial Model Concurrency Lease Coordinator
 	s.mux.HandleFunc("POST /api/v1/runtime/model-leases/acquire", s.handleAcquireModelLease)
 	s.mux.HandleFunc("POST /api/v1/runtime/model-leases/release", s.handleReleaseModelLease)
+	s.mux.HandleFunc("POST /api/v1/runtime/model-leases/renew", s.handleRenewModelLease)
 	s.mux.HandleFunc("GET /api/v1/runtime/model-leases/status", s.handleModelLeaseStatus)
 
 	// PrismBench-managed Benchmark Groups (stored in SQLite, independent of task.toml)
@@ -179,6 +176,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", s.handleCancelJob)
 	s.mux.HandleFunc("PATCH /api/v1/jobs/{id}/concurrency", s.handleUpdateJobConcurrency)
 	s.mux.HandleFunc("POST /api/v1/jobs/{id}/retry-failed", s.handleRetryFailedTrials)
+	s.mux.HandleFunc("POST /api/v1/jobs/{id}/resume-failed", s.handleResumeFailedTrials)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/events", s.handleJobEvents)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/ablation", s.handleJobAblation)
 	s.mux.HandleFunc("POST /api/v1/analytics/aggregate", s.handleAggregateAnalytics)
@@ -243,18 +241,6 @@ func withCORS(next http.Handler) http.Handler {
 }
 
 // --- Handlers ---
-
-func (s *Server) handleReloadExit(w http.ResponseWriter, r *http.Request) {
-	if s.onReloadRequest == nil {
-		writeError(w, http.StatusNotImplemented, "zero-downtime reload-exit is not configured on this server")
-		return
-	}
-	writeJSON(w, http.StatusAccepted, map[string]any{
-		"status":  "reloading",
-		"message": "prismd is stopping cleanly for reload while detached prism-shim processes continue running",
-	})
-	go s.onReloadRequest()
-}
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	assetCount, _ := s.store.CountAssets(r.Context())

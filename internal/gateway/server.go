@@ -275,22 +275,22 @@ func (s *Server) handleLLM(codec IngressCodec) http.HandlerFunc {
 		}
 
 		ex := &Exchange{
-			RequestID:     "req_" + shortID(),
-			TrialID:       s.resolveTrialID(r),
-			Start:         start,
-			UpstreamStart: start,
-			ClientHeaders: r.Header,
-			Writer:        w,
-			Codec:         codec,
-			Driver:        driver,
-			PassThrough:   passThrough,
+			RequestID:          "req_" + shortID(),
+			TrialID:            s.resolveTrialID(r),
+			Start:              start,
+			UpstreamStart:      start,
+			ClientHeaders:      r.Header,
+			Writer:             w,
+			Codec:              codec,
+			Driver:             driver,
+			PassThrough:        passThrough,
 			Upstream:           upstream,
 			UpstreamModel:      upstreamModel,
 			IsAuxiliary:        s.rewriter.IsAuxiliary(reqIR),
 			SkipPrefixMutation: s.rewriter.SkipPrefixMutation(reqIR),
 			Req:                reqIR,
-			RawBody:       rawBody,
-			RawMap:        rawMap,
+			RawBody:            rawBody,
+			RawMap:             rawMap,
 		}
 
 		s.pipeline.Execute(r.Context(), ex)

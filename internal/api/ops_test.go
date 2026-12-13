@@ -1106,3 +1106,174 @@ func TestUpdateJobConcurrencyLiveScaleUp(t *testing.T) {
 		t.Fatalf("expected 4/4 passed, got status=%s passed=%d", persisted.Status, persisted.PassedTrials)
 	}
 }
+
+func TestResumeFailedTrialAndBatchResumeVsFullRetry(t *testing.T) {
+	type observedRun struct {
+		attemptID string
+		attemptNo int
+		sliceNo   int
+		resume    bool
+	}
+	var mu sync.Mutex
+	history := map[string][]observedRun{}
+
+	exec := shim.NewInProcessExecutor(shim.InProcessExecutorConfig{
+		RunFunc: func(ctx context.Context, spec shim.AttemptSpec, ctrl shim.ControlWatcher, events *shim.EventLogWriter, updateStatus func(func(*shim.AttemptStatus))) error {
+			mu.Lock()
+			history[spec.TrialID] = append(history[spec.TrialID], observedRun{
+				attemptID: spec.AttemptID,
+				attemptNo: spec.AttemptNo,
+				sliceNo:   spec.SliceNo,
+				resume:    spec.Resume,
+			})
+			runIdx := len(history[spec.TrialID])
+			mu.Unlock()
+
+			now := time.Now().UTC()
+			updateStatus(func(st *shim.AttemptStatus) {
+				st.State = domain.AttemptStateRunning
+				st.StartedAt = &now
+				st.Slices = append(st.Slices, domain.AttemptSlice{
+					SliceID:   store.NewSliceID(spec.AttemptID, spec.SliceNo),
+					AttemptID: spec.AttemptID,
+					SliceNo:   spec.SliceNo,
+					StartedAt: now,
+				})
+			})
+			_, _ = events.Append(domain.TraceEvent{
+				Stream: domain.StreamLLM, InputTokens: 100, OutputTokens: 20, CostUSD: 0.01, Currency: "USD", CostNative: 0.01,
+			})
+
+			fin := time.Now().UTC()
+			// First run of every trial fails; resumed slice (or fresh retry) succeeds!
+			if runIdx == 1 {
+				updateStatus(func(st *shim.AttemptStatus) {
+					st.State = domain.AttemptStateFailed
+					st.TerminationReason = domain.TerminationShimCrash
+					st.Error = "simulated crash"
+					st.FinishedAt = &fin
+					for i := range st.Slices {
+						if st.Slices[i].EndedAt == nil {
+							st.Slices[i].EndedAt = &fin
+						}
+					}
+				})
+				return nil
+			}
+			updateStatus(func(st *shim.AttemptStatus) {
+				st.State = domain.AttemptStateCompleted
+				st.TerminationReason = domain.TerminationNormal
+				st.Reward = &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: fin}
+				st.FinishedAt = &fin
+				for i := range st.Slices {
+					if st.Slices[i].EndedAt == nil {
+						st.Slices[i].EndedAt = &fin
+					}
+				}
+			})
+			return nil
+		},
+	})
+
+	dir := t.TempDir()
+	st, err := store.OpenSQLite(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	art, err := store.NewArtifactStore(filepath.Join(dir, "runs"))
+	if err != nil {
+		t.Fatalf("artifact store: %v", err)
+	}
+	bus := NewEventBus()
+	rec := reconciler.New(reconciler.Config{
+		Store:              st,
+		Artifacts:          art,
+		Bus:                bus,
+		DataDir:            dir,
+		ActivePollInterval: 20 * time.Millisecond,
+		IdlePollInterval:   50 * time.Millisecond,
+	})
+	rec.RegisterExecutor("dry_run", exec)
+	rec.Start(context.Background())
+	t.Cleanup(func() { rec.Stop() })
+
+	srv := NewServer(ServerConfig{
+		Store:      st,
+		Artifacts:  art,
+		Bus:        bus,
+		Reconciler: rec,
+	})
+	t.Cleanup(func() { srv.Close() })
+	h := srv.Handler()
+
+	jobID, trials := createOpsJob(t, h, []string{"task-a", "task-b"}, 2)
+	waitReconcilerIdle(t, rec)
+
+	trA := trials[0]
+	trB := trials[1]
+
+	// 1. Single-trial Resume on failed trA -> MUST reuse Attempt #1 with SliceNo=2 and Resume=true!
+	resSingle := doReq(h, http.MethodPost, "/api/v1/trials/"+trA.ID+"/resume", nil, "")
+	if resSingle.Code != http.StatusOK {
+		t.Fatalf("POST /trials/%s/resume failed: %d %s", trA.ID, resSingle.Code, resSingle.Body.String())
+	}
+	waitReconcilerIdle(t, rec)
+
+	mu.Lock()
+	runsA := append([]observedRun(nil), history[trA.ID]...)
+	mu.Unlock()
+	if len(runsA) != 2 {
+		t.Fatalf("expected 2 runs for trA, got %+v", runsA)
+	}
+	if runsA[1].attemptID != runsA[0].attemptID || runsA[1].attemptNo != 1 || runsA[1].sliceNo != 2 || !runsA[1].resume {
+		t.Fatalf("expected resumed run on same attempt #1 slice 2 resume=true, got run0=%+v run1=%+v", runsA[0], runsA[1])
+	}
+
+	// Completed trA MUST reject /resume with 409 Conflict (must use /retry for completed trials).
+	resCompleted := doReq(h, http.MethodPost, "/api/v1/trials/"+trA.ID+"/resume", nil, "")
+	if resCompleted.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on /resume of completed trial, got %d %s", resCompleted.Code, resCompleted.Body.String())
+	}
+
+	// 2. Batch Resume Failed on job -> MUST resume remaining failed trB (same Attempt #1, SliceNo=2, Resume=true)!
+	resBatch := doReq(h, http.MethodPost, "/api/v1/jobs/"+jobID+"/resume-failed", strings.NewReader(`{}`), "application/json")
+	if resBatch.Code != http.StatusOK {
+		t.Fatalf("POST /jobs/%s/resume-failed failed: %d %s", jobID, resBatch.Code, resBatch.Body.String())
+	}
+	var batchBody struct {
+		ResumedTrialIDs []string `json:"resumed_trial_ids"`
+	}
+	if err := json.Unmarshal(resBatch.Body.Bytes(), &batchBody); err != nil {
+		t.Fatalf("decode batch resume: %v", err)
+	}
+	if len(batchBody.ResumedTrialIDs) != 1 || batchBody.ResumedTrialIDs[0] != trB.ID {
+		t.Fatalf("expected resumed_trial_ids=[%s], got %+v", trB.ID, batchBody.ResumedTrialIDs)
+	}
+	waitReconcilerIdle(t, rec)
+
+	mu.Lock()
+	runsB := append([]observedRun(nil), history[trB.ID]...)
+	mu.Unlock()
+	if len(runsB) != 2 || runsB[1].attemptID != runsB[0].attemptID || runsB[1].sliceNo != 2 || !runsB[1].resume {
+		t.Fatalf("expected batch-resumed trB on same attempt #1 slice 2 resume=true, got %+v", runsB)
+	}
+
+	// 3. Full Retry on trA -> MUST still create brand-new Attempt #2 with SliceNo=1 and Resume=false!
+	resRetry := doReq(h, http.MethodPost, "/api/v1/trials/"+trA.ID+"/retry", nil, "")
+	if resRetry.Code != http.StatusOK {
+		t.Fatalf("POST /trials/%s/retry failed: %d %s", trA.ID, resRetry.Code, resRetry.Body.String())
+	}
+	waitReconcilerIdle(t, rec)
+
+	mu.Lock()
+	runsAAfterRetry := append([]observedRun(nil), history[trA.ID]...)
+	mu.Unlock()
+	if len(runsAAfterRetry) != 3 {
+		t.Fatalf("expected 3 runs for trA after full retry, got %+v", runsAAfterRetry)
+	}
+	r3 := runsAAfterRetry[2]
+	if r3.attemptID == runsAAfterRetry[0].attemptID || r3.attemptNo != 2 || r3.sliceNo != 1 || r3.resume {
+		t.Fatalf("expected fresh full retry Attempt #2 slice 1 resume=false, got %+v", r3)
+	}
+}

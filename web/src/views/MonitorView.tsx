@@ -38,6 +38,7 @@ interface MonitorViewProps {
   onResumeTrial?: (jobId: string, trialId: string) => Promise<void>;
   onRetryTrial?: (jobId: string, trialId: string) => Promise<void>;
   onRetryFailed: (jobId: string) => Promise<void>;
+  onResumeFailed?: (jobId: string) => Promise<void>;
   onDeleteJob: (jobId: string, force?: boolean) => Promise<void>;
   liveTraceEvents: TraceEvent[];
   benchmarkAssets?: AssetEnvelope[];
@@ -63,6 +64,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   onResumeTrial,
   onRetryTrial,
   onRetryFailed,
+  onResumeFailed,
   onDeleteJob,
   liveTraceEvents,
   benchmarkAssets = [],
@@ -77,6 +79,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   const [cancelling, setCancelling] = useState(false);
   const [pausingJob, setPausingJob] = useState(false);
   const [retryingFailed, setRetryingFailed] = useState(false);
+  const [resumingFailed, setResumingFailed] = useState(false);
   const [confirmDeleteJob, setConfirmDeleteJob] = useState(false);
   const [deletingJob, setDeletingJob] = useState(false);
   const [stoppingTrialId, setStoppingTrialId] = useState<string | null>(null);
@@ -297,6 +300,16 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     }
   };
 
+  const handleResumeFailedClick = async () => {
+    if (!onResumeFailed) return;
+    setResumingFailed(true);
+    try {
+      await onResumeFailed(job.id);
+    } finally {
+      setResumingFailed(false);
+    }
+  };
+
   const handleConfirmDeleteJob = async () => {
     setDeletingJob(true);
     try {
@@ -348,9 +361,11 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
         isJobActive={isJobActive}
         isJobPaused={isJobPaused}
         hasRetryableTrials={hasRetryableTrials}
+        hasResumableFailedTrials={(counts.error ?? 0) + (counts.cancelled ?? 0) > 0}
         cancelling={cancelling}
         pausingJob={pausingJob}
         retryingFailed={retryingFailed}
+        resumingFailed={resumingFailed}
         confirmDeleteJob={confirmDeleteJob}
         deletingJob={deletingJob}
         openingPrismTraj={openingPrismTraj}
@@ -373,6 +388,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
         }
         onCancelJob={() => void handleCancel()}
         onRetryFailed={() => void handleRetryFailedClick()}
+        onResumeFailed={onResumeFailed ? () => void handleResumeFailedClick() : undefined}
         onRequestDeleteJob={() => setConfirmDeleteJob(true)}
         onConfirmDeleteJob={() => void handleConfirmDeleteJob()}
         onCancelDeleteJob={() => setConfirmDeleteJob(false)}

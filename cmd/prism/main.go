@@ -531,7 +531,6 @@ func runServe(args []string) error {
 	webDist := fs.String("web-dist", "./web/dist", "Built WebUI static directory")
 	stepDelayMS := fs.Int("dry-run-step-ms", 150, "Per-step simulated latency (ms) for dry_run executor")
 	defaultRunnerMode := fs.String("default-runner", "dry_run", "Default trial runner mode (dry_run | docker)")
-	shimBin := fs.String("shim-bin", os.Getenv("PRISM_SHIM_BIN"), "Optional path to prism-shim executable")
 	gatewayImage := fs.String("gateway-image", runtime.DefaultGatewayImage, "Docker image for Model Gateway Sidecar")
 	netDockImage := fs.String("netdock-image", runtime.DefaultNetDockImage, "Docker image for NetDock Egress Sidecar")
 	toolDockBin := fs.String("tooldock-bin", "", "Optional path to ToolDock CLI binary")
@@ -560,11 +559,6 @@ func runServe(args []string) error {
 	leaseMgr := api.NewLeaseManager()
 	dockerClient := docker.NewClient()
 	benchDockMgr := benchdock.NewManager(dockerClient, *workspace)
-	shimExec := shim.NewShimExecutor(shim.ShimExecutorConfig{
-		DataDir: *dataDir,
-		ShimBin: *shimBin,
-		Docker:  dockerClient,
-	})
 
 	defaultMode := strings.ToLower(strings.TrimSpace(*defaultRunnerMode))
 	rec := reconciler.New(reconciler.Config{
@@ -586,16 +580,54 @@ func runServe(args []string) error {
 			return err
 		},
 	})
+	dockerRunner := runtime.NewDockerTrialRunner(runtime.DockerRunnerConfig{
+		AssetLookup:   st.GetAsset,
+		RunsDir:       filepath.Join(*dataDir, "runs"),
+		DataDir:       *dataDir,
+		WorkspaceDir:  *workspace,
+		Docker:        dockerClient,
+		GatewayImage:  *gatewayImage,
+		NetDockImage:  *netDockImage,
+		ToolDockBin:   *toolDockBin,
+		ToolDockStack: *toolDockStack,
+	})
+	dockerExec := shim.NewInProcessExecutor(shim.InProcessExecutorConfig{
+		RunFunc: func(
+			ctx context.Context,
+			spec shim.AttemptSpec,
+			ctrl shim.ControlWatcher,
+			events *shim.EventLogWriter,
+			updateStatus func(fn func(*shim.AttemptStatus)),
+		) error {
+			_, err := dockerRunner.RunAttempt(ctx, spec, ctrl, events, updateStatus, updateStatus)
+			return err
+		},
+		ReapFunc: func(ctx context.Context, handle shim.AttemptHandle) error {
+			_, err := dockerRunner.ReapAttempt(ctx, handle.AttemptID)
+			return err
+		},
+		OnEvent: func(ev domain.TraceEvent) {
+			rec.HandleTraceEvent(ev)
+		},
+		OnNotify: func(string) {
+			rec.Poke()
+		},
+	})
 	dryExec := api.NewDryRunExecutor(time.Duration(*stepDelayMS)*time.Millisecond, func(string) {
 		rec.Poke()
 	})
-	rec.RegisterExecutor(shim.ExecModeDocker, shimExec)
+	rec.RegisterExecutor(shim.ExecModeDocker, dockerExec)
 	rec.RegisterExecutor(shim.ExecModeDryRun, dryExec)
 	rec.RegisterExecutor("mock", dryExec)
 	if defaultMode == shim.ExecModeDocker {
-		rec.RegisterExecutor("", shimExec)
+		rec.RegisterExecutor("", dockerExec)
 	} else {
 		rec.RegisterExecutor("", dryExec)
+	}
+	if recovered, recErr := rec.RecoverInterrupted(context.Background()); recErr != nil {
+		log.Printf("warning: startup interrupted-attempt recovery error (recovered=%d): %v", recovered, recErr)
+	} else if recovered > 0 {
+		log.Printf("recovered %d interrupted attempt(s) from prior run", recovered)
 	}
 
 	srv := api.NewServer(api.ServerConfig{
@@ -625,10 +657,11 @@ func runServe(args []string) error {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(ctx)
 	rec.Stop()
+	_, _ = rec.RecoverInterrupted(ctx)
 	srv.Close()
 	return nil
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/prismbench/prismbench/internal/domain"
@@ -17,19 +18,33 @@ import (
 func (s *trialSession) collectGradeAndFinalize(ctx context.Context, outcome sessionWaitResult) (shim.AttemptStatus, error) {
 	// Capture Harness logs (appending slice divider on cold-resume). In Mode A, remove Harness immediately BEFORE grading;
 	// in Mode B, CommitAndGrade commits the stopped container first, then removes it BEFORE grading.
-	logCtx, logCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Each Docker teardown call gets its own independent 15s timeout, and sidecars stop concurrently so
+	// JSONL trace buffers flush cleanly before removal.
+	logCtx, logCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	harnessLogs, _ := s.runner.docker.Logs(logCtx, s.harnessName)
+	logCancel()
 	appendOrWriteHarnessLog(filepath.Join(s.logsDir, "harness.log"), harnessLogs, s.isColdResume, s.resumeCount)
 	if !s.useModeB || outcome.preemptedColdSwap || outcome.hotFreezeErr != nil || outcome.cancelled {
-		_ = s.runner.docker.RemoveContainer(logCtx, s.harnessName, true)
+		rmCtx, rmCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = s.runner.docker.RemoveContainer(rmCtx, s.harnessName, true)
+		rmCancel()
 	}
 
-	// Gracefully stop sidecars so they flush JSONL trace buffers cleanly.
-	_ = s.runner.docker.StopContainer(logCtx, s.gwName, 2)
-	if s.netEnabled {
-		_ = s.runner.docker.StopContainer(logCtx, s.ndName, 2)
+	var stopWG sync.WaitGroup
+	stopSidecar := func(name string) {
+		stopWG.Add(1)
+		go func() {
+			defer stopWG.Done()
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer stopCancel()
+			_ = s.runner.docker.StopContainer(stopCtx, name, 2)
+		}()
 	}
-	logCancel()
+	stopSidecar(s.gwName)
+	if s.netEnabled {
+		stopSidecar(s.ndName)
+	}
+	stopWG.Wait()
 
 	// Halt background raw trace ingester cleanly, flush remaining lines into events.jsonl, and prune ephemeral raw dir.
 	if s.stopIngester != nil {
@@ -57,11 +72,15 @@ func (s *trialSession) collectGradeAndFinalize(ctx context.Context, outcome sess
 		return st, nil
 	}
 
-	// Hot-freeze memory limit exceeded: fail attempt cleanly so user can retry later.
+	// Hot-freeze failure: only classify as TerminationHotFreezeOOM when budget was confirmed exceeded.
 	if outcome.hotFreezeErr != nil {
 		now := time.Now().UTC()
+		reason := domain.TerminationHarnessCrash
+		if errors.Is(outcome.hotFreezeErr, shim.ErrHotFreezeOOM) {
+			reason = domain.TerminationHotFreezeOOM
+		}
 		st := s.buildStatus(domain.AttemptStateFailed, func(out *shim.AttemptStatus) {
-			out.TerminationReason = domain.TerminationHotFreezeOOM
+			out.TerminationReason = reason
 			out.Error = outcome.hotFreezeErr.Error()
 			out.FinishedAt = &now
 		})

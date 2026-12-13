@@ -518,7 +518,9 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
                           {t.monitor.btnPauseTrial}
                         </button>
                       )}
-                      {disp === 'paused' && !isJobPaused && canResumeTrial && (
+                      {(disp === 'paused' || disp === 'error' || disp === 'cancelled') &&
+                        !isJobPaused &&
+                        canResumeTrial && (
                         <button
                           type="button"
                           disabled={pausingTrialId === tr.id}

@@ -1326,3 +1326,129 @@ func TestDockerTrialRunnerMCPProjectionMultiHarnessAndToolDockBridge(t *testing.
 		})
 	}
 }
+
+func TestWaitForSidecarReadyRetriesPortAndFailsFastOnExit(t *testing.T) {
+	t.Run("retries_transient_port_lookup_then_succeeds", func(t *testing.T) {
+		var mu sync.Mutex
+		portAttempts := 0
+		fx := dockerExecStub(func(_ context.Context, args ...string) (string, string, int, error) {
+			if len(args) > 0 && args[0] == "port" {
+				mu.Lock()
+				portAttempts++
+				n := portAttempts
+				mu.Unlock()
+				if n < 3 {
+					return "", "No public port published", 1, fmt.Errorf("port not ready")
+				}
+				return "127.0.0.1:49999\n", "", 0, nil
+			}
+			if len(args) > 0 && args[0] == "inspect" {
+				return "running 0\n", "", 0, nil
+			}
+			return "", "", 0, nil
+		})
+		runner := NewDockerTrialRunner(DockerRunnerConfig{
+			Docker:              docker.NewClientWithExecutor(fx),
+			SidecarReadyTimeout: 2 * time.Second,
+			HealthCheckClient: &http.Client{
+				Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+				}),
+			},
+		})
+		sess := &trialSession{runner: runner, logsDir: t.TempDir()}
+		addr, err := sess.waitForSidecarReady(context.Background(), "gw-test", "8080/tcp", "gateway.log", "model-gateway")
+		if err != nil {
+			t.Fatalf("waitForSidecarReady: %v", err)
+		}
+		if addr != "127.0.0.1:49999" {
+			t.Fatalf("addr = %q, want 127.0.0.1:49999", addr)
+		}
+		if portAttempts < 3 {
+			t.Fatalf("expected >=3 port lookup attempts, got %d", portAttempts)
+		}
+	})
+
+	t.Run("fails_fast_when_container_exits", func(t *testing.T) {
+		fx := dockerExecStub(func(_ context.Context, args ...string) (string, string, int, error) {
+			if len(args) > 0 && args[0] == "port" {
+				return "127.0.0.1:49998\n", "", 0, nil
+			}
+			if len(args) > 0 && args[0] == "inspect" {
+				return "exited 137\n", "", 0, nil
+			}
+			if len(args) > 0 && args[0] == "logs" {
+				return "fatal: bad config\n", "", 0, nil
+			}
+			return "", "", 0, nil
+		})
+		runner := NewDockerTrialRunner(DockerRunnerConfig{
+			Docker:              docker.NewClientWithExecutor(fx),
+			SidecarReadyTimeout: 30 * time.Second,
+			HealthCheckClient: &http.Client{
+				Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+					return nil, fmt.Errorf("connection refused")
+				}),
+			},
+		})
+		sess := &trialSession{runner: runner, logsDir: t.TempDir()}
+		start := time.Now()
+		_, err := sess.waitForSidecarReady(context.Background(), "gw-dead", "8080/tcp", "gateway.log", "model-gateway")
+		if err == nil || !strings.Contains(err.Error(), "exited prematurely") {
+			t.Fatalf("expected premature exit error, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("expected fast fail on container exit, took %v", elapsed)
+		}
+	})
+}
+
+func TestEnsureNetDockCAHTTPFallbackAndHardFailure(t *testing.T) {
+	t.Run("falls_back_to_http_ca_crt_when_bind_mount_lags", func(t *testing.T) {
+		runner := NewDockerTrialRunner(DockerRunnerConfig{
+			SidecarReadyTimeout: 3 * time.Second,
+			HealthCheckClient: &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == "/ca.crt" {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Body:       io.NopCloser(strings.NewReader("-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n")),
+						}, nil
+					}
+					return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(""))}, nil
+				}),
+			},
+		})
+		sess := &trialSession{runner: runner}
+		caPath := filepath.Join(t.TempDir(), "netdock-ca.crt")
+		if err := sess.ensureNetDockCA(context.Background(), "127.0.0.1:49123", caPath); err != nil {
+			t.Fatalf("ensureNetDockCA HTTP fallback failed: %v", err)
+		}
+		got, err := os.ReadFile(caPath)
+		if err != nil || !strings.Contains(string(got), "BEGIN CERTIFICATE") {
+			t.Fatalf("expected CA cert written from HTTP fallback, got %q (%v)", string(got), err)
+		}
+	})
+
+	t.Run("returns_error_when_ca_unavailable", func(t *testing.T) {
+		runner := NewDockerTrialRunner(DockerRunnerConfig{
+			SidecarReadyTimeout: 700 * time.Millisecond,
+			HealthCheckClient: &http.Client{
+				Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+					return nil, fmt.Errorf("connection refused")
+				}),
+			},
+		})
+		sess := &trialSession{runner: runner}
+		caPath := filepath.Join(t.TempDir(), "missing-ca.crt")
+		if err := sess.ensureNetDockCA(context.Background(), "127.0.0.1:49124", caPath); err == nil {
+			t.Fatalf("expected error when CA cert is unavailable (must not silently run without CA)")
+		}
+	})
+}
+
+type dockerExecStub func(ctx context.Context, args ...string) (string, string, int, error)
+
+func (f dockerExecStub) Run(ctx context.Context, args ...string) (string, string, int, error) {
+	return f(ctx, args...)
+}

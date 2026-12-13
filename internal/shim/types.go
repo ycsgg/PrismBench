@@ -2,12 +2,7 @@ package shim
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -16,7 +11,7 @@ import (
 	"github.com/prismbench/prismbench/internal/telemetry"
 )
 
-// DesiredMode is the level-triggered control intent pushed down from prismd to prism-shim.
+// DesiredMode is the level-triggered control intent pushed down from the Reconciler to an attempt slice.
 // Priority order is strict: ModeCancel > ModePause <-> ModeRun.
 type DesiredMode string
 
@@ -38,28 +33,15 @@ const (
 
 // Execution modes supported by AttemptSpec.Mode.
 const (
-	ExecModeDocker   = "docker"
-	ExecModeDryRun   = "dry_run"
-	ExecModeTestShim = "test_shim"
+	ExecModeDocker = "docker"
+	ExecModeDryRun = "dry_run"
 )
 
 // Sentinel errors returned by AttemptExecutor and internal/runtime.
 var (
-	// ErrShimDead indicates the detached prism-shim process is dead or unreachable
-	// without having written a terminal or cold-paused state.<slice_no>.json for the current slice.
-	ErrShimDead = errors.New("shim process dead or unreachable")
-
-	// ErrShimStarting indicates the detached prism-shim process is still booting within
-	// its startup grace window (alive or PID==0 pre-SetPID) and has not yet bound its UDS socket.
-	ErrShimStarting = errors.New("shim process starting")
-
-	// ErrShimUnreachable indicates the prism-shim OS process is confirmed alive and its UDS
-	// socket exists on disk, but the probe/control RPC timed out (e.g. host CPU/swap contention).
-	// Callers MUST treat this as transient and MUST NOT kill or fail the attempt.
-	ErrShimUnreachable = errors.New("shim uds temporarily unreachable")
-
-	// ErrShimBinaryNotFound indicates the prism-shim executable could not be located.
-	ErrShimBinaryNotFound = errors.New("prism-shim binary not found")
+	// ErrShimDead indicates an in-process attempt worker is missing or crashed
+	// without reaching a terminal or cold-paused state for the requested slice.
+	ErrShimDead = errors.New("attempt executor worker not active")
 
 	// ErrPreemptedColdSwap indicates an attempt slice exited cleanly for cold-swap preemption.
 	ErrPreemptedColdSwap = errors.New("attempt preempted for cold-swap")
@@ -71,15 +53,14 @@ var (
 	ErrHotFreezeOOM = errors.New("hot_freeze_memory_limit_exceeded")
 )
 
-// ControlCmd is the unidirectional payload sent via POST /control to a running prism-shim.
+// ControlCmd is the unidirectional payload pushed to a running attempt slice.
 type ControlCmd struct {
 	Mode              DesiredMode `json:"mode"`
 	PauseReason       string      `json:"pause_reason,omitempty"`
 	MaxFreezeBudgetMB int         `json:"max_freeze_budget_mb,omitempty"` // 0 = unlimited, >0 = remaining MiB budget, <0 = disallow hot-freeze
 }
 
-// AttemptSpec is the complete, self-contained specification serialized to <attemptDir>/spec.json
-// before spawning prism-shim. prism-shim NEVER opens SQLite; all metadata and assets are pre-resolved here.
+// AttemptSpec carries the execution parameters for one attempt slice.
 type AttemptSpec struct {
 	AttemptID              string                  `json:"attempt_id"`
 	TrialID                string                  `json:"trial_id"`
@@ -95,8 +76,6 @@ type AttemptSpec struct {
 	WorkspaceDir           string                  `json:"workspace_dir,omitempty"`
 	DeliverablesDir        string                  `json:"deliverables_dir,omitempty"`
 	EventsPath             string                  `json:"events_path,omitempty"`
-	StatePath              string                  `json:"state_path,omitempty"`
-	SockPath               string                  `json:"sock_path,omitempty"`
 	Mode                   string                  `json:"mode"`
 	Job                    *domain.Job             `json:"job,omitempty"`
 	Trial                  *domain.Trial           `json:"trial,omitempty"`
@@ -114,6 +93,9 @@ type AttemptSpec struct {
 	DefaultWallTimeoutSec  int                     `json:"default_wall_timeout_sec,omitempty"`
 	SidecarReadyTimeoutSec int                     `json:"sidecar_ready_timeout_sec,omitempty"`
 	Extra                  map[string]any          `json:"extra,omitempty"`
+
+	// OnEvent is an optional in-process trace observer used when the executor has no global OnEvent configured.
+	OnEvent func(domain.TraceEvent) `json:"-"`
 }
 
 // AssetKey returns the canonical map key ("<kind>/<id>") for AttemptSpec.Assets.
@@ -138,14 +120,6 @@ func (s *AttemptSpec) LookupAsset(kind, id string) *domain.Asset {
 	return nil
 }
 
-// SliceStatePath returns the per-slice immutable state file path: <attemptDir>/state.<sliceNo>.json.
-func SliceStatePath(attemptDir string, sliceNo int) string {
-	if sliceNo <= 0 {
-		sliceNo = 1
-	}
-	return filepath.Join(attemptDir, fmt.Sprintf("state.%d.json", sliceNo))
-}
-
 // ResolvePaths fills default AttemptDir-relative paths when left empty.
 func (s *AttemptSpec) ResolvePaths() {
 	if s == nil || strings.TrimSpace(s.AttemptDir) == "" {
@@ -166,28 +140,22 @@ func (s *AttemptSpec) ResolvePaths() {
 	if s.EventsPath == "" {
 		s.EventsPath = filepath.Join(s.AttemptDir, "events.jsonl")
 	}
-	if s.StatePath == "" {
-		s.StatePath = SliceStatePath(s.AttemptDir, s.SliceNo)
-	}
 }
 
-// AttemptHandle identifies one spawned execution slice of an Attempt for Status/Control/Reap.
+// AttemptHandle identifies one execution slice of an Attempt for Status/Control/Reap.
 type AttemptHandle struct {
-	AttemptID     string    `json:"attempt_id"`
-	TrialID       string    `json:"trial_id"`
-	JobID         string    `json:"job_id"`
-	SliceNo       int       `json:"slice_no"`
-	PID           int       `json:"pid"`
-	SockPath      string    `json:"sock_path"`
-	AttemptDir    string    `json:"attempt_dir"`
-	StartingSince time.Time `json:"starting_since"`
+	AttemptID  string `json:"attempt_id"`
+	TrialID    string `json:"trial_id"`
+	JobID      string `json:"job_id"`
+	SliceNo    int    `json:"slice_no"`
+	AttemptDir string `json:"attempt_dir"`
 }
 
-// AttemptStatus is the slice-fenced actual state reported by GET /status and <attemptDir>/state.<slice_no>.json.
+// AttemptStatus is the slice-fenced actual state reported by AttemptExecutor.Status.
 type AttemptStatus struct {
 	AttemptID         string                `json:"attempt_id"`
 	SliceNo           int                   `json:"slice_no"`
-	PID               int                   `json:"pid"`
+	PID               int                   `json:"pid,omitempty"`
 	State             domain.AttemptState   `json:"state"`
 	DesiredMode       DesiredMode           `json:"desired_mode,omitempty"`
 	SwapMode          string                `json:"swap_mode,omitempty"`
@@ -275,136 +243,10 @@ func (s AttemptStatus) Clone() AttemptStatus {
 	return cp
 }
 
-// AttemptExecutor is the unidirectional execution contract implemented by both
-// ShimExecutor (detached prism-shim process) and InProcessExecutor (dry_run / tests).
+// AttemptExecutor is the unidirectional execution contract implemented by InProcessExecutor.
 type AttemptExecutor interface {
 	Start(ctx context.Context, spec AttemptSpec) (AttemptHandle, error)
 	Status(ctx context.Context, handle AttemptHandle) (AttemptStatus, error)
 	Control(ctx context.Context, handle AttemptHandle, cmd ControlCmd) error
 	Reap(ctx context.Context, handle AttemptHandle) error
-}
-
-// SocketPath returns a deterministic, macOS 104-byte UDS-safe socket path (< 50 bytes)
-// isolated per dataDir: /tmp/ps-<sha256(absDataDir)[:8]>/<attemptID>.sock.
-func SocketPath(dataDir, attemptID string) string {
-	normDir := strings.TrimSpace(dataDir)
-	if normDir != "" {
-		if abs, err := filepath.Abs(normDir); err == nil {
-			normDir = abs
-		} else {
-			normDir = filepath.Clean(normDir)
-		}
-	}
-	dirHash := sha256.Sum256([]byte(normDir))
-	dirTag := hex.EncodeToString(dirHash[:4]) // 8 hex chars
-
-	safeID := sanitizeSocketID(attemptID)
-	return filepath.Join("/tmp", "ps-"+dirTag, safeID+".sock")
-}
-
-func sanitizeSocketID(attemptID string) string {
-	var b strings.Builder
-	for _, r := range strings.TrimSpace(attemptID) {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
-			b.WriteRune(r)
-		} else {
-			b.WriteByte('_')
-		}
-	}
-	s := b.String()
-	if s == "" {
-		return "attempt"
-	}
-	// Keep filename <= 21 chars + ".sock" (5) so full path is always <= 43 bytes (< 50 bytes).
-	if len(s) > 21 {
-		h := sha256.Sum256([]byte(attemptID))
-		s = s[:12] + "-" + hex.EncodeToString(h[:4])
-	}
-	return s
-}
-
-// WriteSpecFile atomically writes an AttemptSpec to path (temp file + rename).
-func WriteSpecFile(path string, spec AttemptSpec) error {
-	data, err := json.MarshalIndent(spec, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal attempt spec: %w", err)
-	}
-	return writeFileAtomic(path, append(data, '\n'), 0o600)
-}
-
-// ReadSpecFile reads and decodes an AttemptSpec from path.
-func ReadSpecFile(path string) (AttemptSpec, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return AttemptSpec{}, err
-	}
-	var spec AttemptSpec
-	if err := json.Unmarshal(raw, &spec); err != nil {
-		return AttemptSpec{}, fmt.Errorf("decode attempt spec %q: %w", path, err)
-	}
-	spec.ResolvePaths()
-	return spec, nil
-}
-
-// WriteStateFile atomically persists AttemptStatus to <attemptDir>/state.<slice_no>.json.
-func WriteStateFile(path string, status AttemptStatus) error {
-	if status.UpdatedAt.IsZero() {
-		status.UpdatedAt = time.Now().UTC()
-	}
-	data, err := json.MarshalIndent(status, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal attempt status: %w", err)
-	}
-	return writeFileAtomic(path, append(data, '\n'), 0o644)
-}
-
-// ReadStateFile reads and decodes AttemptStatus from <attemptDir>/state.<slice_no>.json.
-func ReadStateFile(path string) (AttemptStatus, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return AttemptStatus{}, err
-	}
-	var st AttemptStatus
-	if err := json.Unmarshal(raw, &st); err != nil {
-		return AttemptStatus{}, fmt.Errorf("decode attempt state %q: %w", path, err)
-	}
-	return st, nil
-}
-
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
 }

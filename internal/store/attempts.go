@@ -306,6 +306,176 @@ UPDATE jobs SET desired_state = ?, abort_reason = '' WHERE id = ? AND desired_st
 	return newAtt, nil
 }
 
+// ReopenAttemptForResume atomically transitions a failed or cancelled trial's active attempt
+// back to state='paused' (swap_mode='cold_swap') so the Reconciler resumes the next slice
+// (`SliceNo + 1`, `Resume: true`) from the preserved workspace and harness-state directory
+// without losing prior turns, traces, or slices.
+func (s *Store) ReopenAttemptForResume(ctx context.Context, trialID string) (*domain.Attempt, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	attID, err := reopenAttemptForResumeTx(ctx, tx, "", trialID)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetAttempt(ctx, attID)
+}
+
+// BatchReopenAttemptsForResume atomically reopens multiple failed/cancelled trials in jobID
+// for cold-swap resume. Non-eligible trials are skipped rather than aborting the batch.
+func (s *Store) BatchReopenAttemptsForResume(ctx context.Context, jobID string, trialIDs []string) ([]domain.Attempt, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	targetIDs := trialIDs
+	if len(targetIDs) == 0 {
+		rows, err := tx.QueryContext(ctx, `
+SELECT t.id FROM trials t
+JOIN attempts a ON a.id = t.active_attempt_id
+WHERE t.job_id = ? AND a.state IN ('failed', 'cancelled')
+ORDER BY t.group_key ASC, t.repeat_index ASC, t.id ASC
+`, jobID)
+		if err != nil {
+			return nil, fmt.Errorf("query resumable failed trials for job %q: %w", jobID, err)
+		}
+		for rows.Next() {
+			var tid string
+			if err := rows.Scan(&tid); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			targetIDs = append(targetIDs, tid)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+
+	reopenedIDs := make([]string, 0, len(targetIDs))
+	for _, tid := range targetIDs {
+		attID, err := reopenAttemptForResumeTx(ctx, tx, jobID, tid)
+		if err == ErrTrialActive || err == ErrNotFound || err == ErrInvalidTransition {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		reopenedIDs = append(reopenedIDs, attID)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	reopened := make([]domain.Attempt, 0, len(reopenedIDs))
+	for _, attID := range reopenedIDs {
+		if att, err := s.GetAttempt(ctx, attID); err == nil && att != nil {
+			reopened = append(reopened, *att)
+		}
+	}
+	return reopened, nil
+}
+
+func reopenAttemptForResumeTx(ctx context.Context, tx *sql.Tx, expectedJobID, trialID string) (string, error) {
+	var jobID, activeAttemptID string
+	err := tx.QueryRowContext(ctx, `SELECT job_id, active_attempt_id FROM trials WHERE id = ?`, trialID).Scan(&jobID, &activeAttemptID)
+	if err == sql.ErrNoRows {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("read trial %q for resume: %w", trialID, err)
+	}
+	if expectedJobID != "" && jobID != expectedJobID {
+		return "", ErrNotFound
+	}
+
+	var curStateStr string
+	var finishedAt sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT state, finished_at FROM attempts WHERE id = ?`, activeAttemptID).Scan(&curStateStr, &finishedAt)
+	if err == sql.ErrNoRows {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("read active attempt %q for resume: %w", activeAttemptID, err)
+	}
+
+	curState := domain.AttemptState(curStateStr)
+	if !curState.IsTerminal() {
+		return "", ErrTrialActive
+	}
+	if curState != domain.AttemptStateFailed && curState != domain.AttemptStateCancelled {
+		return "", ErrInvalidTransition
+	}
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	closeTS := nowStr
+	if finishedAt.Valid && strings.TrimSpace(finishedAt.String) != "" {
+		closeTS = finishedAt.String
+	}
+
+	// Ensure any open slice is closed and the latest slice carries swap_mode='cold_swap'
+	// so buildAttemptSpec computes ResumeCount >= 1 cleanly on resume.
+	if _, err := tx.ExecContext(ctx, `
+UPDATE attempt_slices
+SET ended_at = ?, pause_reason = CASE WHEN pause_reason = '' THEN 'resume_failed' ELSE pause_reason END,
+    swap_mode = 'cold_swap'
+WHERE attempt_id = ? AND ended_at IS NULL
+`, closeTS, activeAttemptID); err != nil {
+		return "", fmt.Errorf("close open slices for resume %q: %w", activeAttemptID, err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE attempt_slices
+SET swap_mode = 'cold_swap'
+WHERE slice_id = (
+    SELECT slice_id FROM attempt_slices WHERE attempt_id = ? ORDER BY slice_no DESC LIMIT 1
+) AND swap_mode = ''
+`, activeAttemptID); err != nil {
+		return "", fmt.Errorf("tag latest slice cold_swap for resume %q: %w", activeAttemptID, err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+UPDATE attempts
+SET state = 'paused',
+    swap_mode = 'cold_swap',
+    paused_reason = 'resume_failed',
+    error = '',
+    termination_reason = '',
+    finished_at = NULL,
+    shim_pid = 0,
+    shim_sock = '',
+    starting_since = NULL
+WHERE id = ?
+`, activeAttemptID); err != nil {
+		return "", fmt.Errorf("reopen attempt %q for resume: %w", activeAttemptID, err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE trials SET desired_state = ? WHERE id = ?`, string(domain.TrialDesiredRun), trialID); err != nil {
+		return "", fmt.Errorf("set trial %q desired_state=run for resume: %w", trialID, err)
+	}
+
+	if err := clearComparisonsForTrialTx(ctx, tx, trialID); err != nil {
+		return "", err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+UPDATE jobs SET desired_state = ?, abort_reason = '' WHERE id = ? AND desired_state = ?
+`, string(domain.JobDesiredActive), jobID, string(domain.JobDesiredCancelled)); err != nil {
+		return "", fmt.Errorf("reactivate job %q on resume: %w", jobID, err)
+	}
+
+	return activeAttemptID, nil
+}
+
 func clearComparisonsForTrialTx(ctx context.Context, tx *sql.Tx, trialID string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM comparisons WHERE trial_a_id = ? OR trial_b_id = ?`, trialID, trialID); err != nil {
 		return fmt.Errorf("clear pairwise comparisons for trial %q: %w", trialID, err)

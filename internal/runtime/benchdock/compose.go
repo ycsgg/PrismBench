@@ -1184,6 +1184,18 @@ func (m *Manager) ensureServiceImage(ctx context.Context, b ComposeBuildSpec) er
 	if m.docker.ImageExists(ctx, b.Tag) {
 		return nil
 	}
+
+	// Cross-process OS file lock prevents simultaneous docker builds of the same compose service
+	// image across sibling detached prism-shim processes.
+	unlockFile, flockErr := acquireBuildFileLock(ctx, b.Tag)
+	if flockErr != nil {
+		return fmt.Errorf("acquire build file lock for %q: %w", b.Tag, flockErr)
+	}
+	defer unlockFile()
+
+	if m.docker.ImageExists(ctx, b.Tag) {
+		return nil
+	}
 	return m.docker.BuildImageWithOptions(ctx, docker.BuildOptions{
 		Tag:        b.Tag,
 		ContextDir: b.ContextDir,

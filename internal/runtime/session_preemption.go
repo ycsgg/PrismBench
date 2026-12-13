@@ -61,6 +61,7 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 		}
 	}()
 
+	var hotFreezeRetryAfter time.Time
 	for {
 		// Level-triggered unidirectional control evaluation.
 		if s.ctrl != nil {
@@ -79,6 +80,9 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 				}
 
 			case shim.ModePause:
+				if !s.adapter.SupportsColdResume(s.useModeB) && !hotFreezeRetryAfter.IsZero() && time.Now().Before(hotFreezeRetryAfter) {
+					break
+				}
 				// Non-blocking check: if the harness exited simultaneously with ModePause, treat as natural completion.
 				select {
 				case out := <-waitDone:
@@ -118,19 +122,30 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 					waitCancel()
 					waitCancel = nil
 				}
-				unfrozen, cancelled, waitErr, hotFreezeErr := s.handleHotFreeze(ctx, cmd)
-				if cancelled {
+				hf := s.handleHotFreeze(ctx, cmd)
+				if hf.cancelled {
 					return sessionWaitResult{
 						exitCode:  -1,
-						waitErr:   waitErr,
+						waitErr:   hf.waitErr,
 						cancelled: true,
 					}
 				}
-				if !unfrozen {
+				if hf.aborted {
+					// Transient daemon error before pause (NOT confirmed over budget): keep the trial
+					// running cleanly and back off briefly before retrying if ModePause remains set.
+					hotFreezeRetryAfter = time.Now().Add(5 * time.Second)
+					if clockStarted {
+						segmentStart = time.Now()
+					}
+					waitCancel, waitDone = s.startContainerWait(ctx, 0)
+					break
+				}
+				hotFreezeRetryAfter = time.Time{}
+				if !hf.unfrozen {
 					return sessionWaitResult{
 						exitCode:     -1,
-						waitErr:      waitErr,
-						hotFreezeErr: hotFreezeErr,
+						waitErr:      hf.waitErr,
+						hotFreezeErr: hf.err,
 					}
 				}
 				if clockStarted {
@@ -138,6 +153,9 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 				}
 				waitCancel, waitDone = s.startContainerWait(ctx, 0)
 				continue
+
+			default:
+				hotFreezeRetryAfter = time.Time{}
 			}
 		}
 
@@ -151,6 +169,24 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 			wallTimer = time.NewTimer(rem)
 			wallCh = wallTimer.C
 		}
+		var freezeRetryTimer *time.Timer
+		var freezeRetryCh <-chan time.Time
+		if !hotFreezeRetryAfter.IsZero() {
+			rem := time.Until(hotFreezeRetryAfter)
+			if rem < time.Millisecond {
+				rem = time.Millisecond
+			}
+			freezeRetryTimer = time.NewTimer(rem)
+			freezeRetryCh = freezeRetryTimer.C
+		}
+		stopTimers := func() {
+			if wallTimer != nil {
+				wallTimer.Stop()
+			}
+			if freezeRetryTimer != nil {
+				freezeRetryTimer.Stop()
+			}
+		}
 		var firstLLMCh <-chan time.Time
 		if !clockStarted {
 			firstLLMCh = s.firstLLMCh
@@ -162,14 +198,14 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 
 		select {
 		case <-ctrlChanged:
-			if wallTimer != nil {
-				wallTimer.Stop()
-			}
+			stopTimers()
+
+		case <-freezeRetryCh:
+			stopTimers()
+			hotFreezeRetryAfter = time.Time{}
 
 		case reqStart := <-firstLLMCh:
-			if wallTimer != nil {
-				wallTimer.Stop()
-			}
+			stopTimers()
 			clockStarted = true
 			if reqStart.IsZero() || reqStart.Before(waitStart) {
 				segmentStart = waitStart
@@ -180,14 +216,12 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 			}
 
 		case out := <-waitDone:
-			if wallTimer != nil {
-				wallTimer.Stop()
-			}
+			stopTimers()
 			s.closeSlice(time.Now().UTC(), "", "")
 			timedOut := false
 			if clockStarted && wallRemaining > 0 && errors.Is(out.err, context.DeadlineExceeded) && ctx.Err() == nil {
 				timedOut = true
-				stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
 				_ = s.runner.docker.StopContainer(stopCtx, s.harnessName, 2)
 				stopCancel()
 			}
@@ -198,12 +232,13 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 			}
 
 		case <-wallCh:
+			stopTimers()
 			s.closeSlice(time.Now().UTC(), "", "")
 			if waitCancel != nil {
 				waitCancel()
 				waitCancel = nil
 			}
-			stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
 			_ = s.runner.docker.StopContainer(stopCtx, s.harnessName, 2)
 			stopCancel()
 			exitCode := -1
@@ -220,9 +255,7 @@ func (s *trialSession) waitWithPreemption(ctx context.Context) sessionWaitResult
 			}
 
 		case <-ctx.Done():
-			if wallTimer != nil {
-				wallTimer.Stop()
-			}
+			stopTimers()
 			if waitCancel != nil {
 				waitCancel()
 				waitCancel = nil
@@ -271,15 +304,20 @@ func (s *trialSession) handleColdSwap(waitCancel context.CancelFunc, waitDone <-
 	return exitCode, waitErr
 }
 
-// handleHotFreeze pauses all attempt containers via cgroup freezer while enforcing cmd.MaxFreezeBudgetMB
-// fail-closed, reports state=paused with frozen_memory_mb via onStatus, and waits in a level-triggered
-// loop until ModeRun (unfreeze) or ModeCancel / ctx.Done (unpause before teardown).
-func (s *trialSession) handleHotFreeze(ctx context.Context, cmd shim.ControlCmd) (unfrozen bool, cancelled bool, waitErr error, hotFreezeErr error) {
-	freezeTargets := s.runner.collectAttemptFreezeContainers(ctx, s.attemptID, s.createdContainers, s.gwName, s.ndName)
-	memCtx, memCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	memMB, memErr := s.runner.docker.ContainersMemoryMB(memCtx, freezeTargets)
-	memCancel()
+type hotFreezeOutcome struct {
+	unfrozen  bool
+	aborted   bool
+	cancelled bool
+	waitErr   error
+	err       error
+}
 
+// handleHotFreeze pauses all attempt containers via cgroup freezer while enforcing cmd.MaxFreezeBudgetMB,
+// reports state=paused with frozen_memory_mb via onStatus, and waits in a level-triggered loop until
+// ModeRun (unfreeze) or ModeCancel / ctx.Done (unpause before teardown).
+// If ContainersMemoryMB fails transiently (daemon slow, NOT confirmed over budget), it aborts the
+// hot-freeze attempt cleanly and leaves the trial running rather than killing it.
+func (s *trialSession) handleHotFreeze(ctx context.Context, cmd shim.ControlCmd) hotFreezeOutcome {
 	budgetEnforced := cmd.MaxFreezeBudgetMB != 0
 	if !budgetEnforced && s.job != nil && s.job.Manifest != nil && s.job.Manifest.Preemption.MaxPausedMemoryMB > 0 {
 		// Fall back to static manifest cap if caller left budget unset while manifest sets a cap.
@@ -287,42 +325,70 @@ func (s *trialSession) handleHotFreeze(ctx context.Context, cmd shim.ControlCmd)
 		budgetEnforced = true
 	}
 
-	if memErr != nil && budgetEnforced {
-		if s.effectiveResources.MemoryMB > 0 {
-			memMB = s.effectiveResources.MemoryMB
-		} else {
-			s.closeSlice(time.Now().UTC(), cmd.PauseReason, "")
-			stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = s.runner.docker.StopContainer(stopCtx, s.harnessName, 2)
-			stopCancel()
-			return false, false, nil, fmt.Errorf("%w: failed to measure container memory for hot-freeze: %v", shim.ErrHotFreezeOOM, memErr)
+	// Explicit negative budget means hot-freeze is disallowed regardless of measured memory.
+	if cmd.MaxFreezeBudgetMB < 0 {
+		s.closeSlice(time.Now().UTC(), cmd.PauseReason, "")
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = s.runner.docker.StopContainer(stopCtx, s.harnessName, 2)
+		stopCancel()
+		return hotFreezeOutcome{
+			err: fmt.Errorf("%w: hot-freeze disallowed (remaining budget %d MB)", shim.ErrHotFreezeOOM, cmd.MaxFreezeBudgetMB),
 		}
 	}
 
-	if cmd.MaxFreezeBudgetMB < 0 || (cmd.MaxFreezeBudgetMB > 0 && memMB > cmd.MaxFreezeBudgetMB) {
+	freezeTargets := s.runner.collectAttemptFreezeContainers(ctx, s.attemptID, s.createdContainers, s.gwName, s.ndName)
+	memCtx, memCancel := context.WithTimeout(ctx, 30*time.Second)
+	memMB, memErr := s.runner.docker.ContainersMemoryMB(memCtx, freezeTargets)
+	memCancel()
+
+	if ctx.Err() != nil {
+		return hotFreezeOutcome{cancelled: true, waitErr: ctx.Err()}
+	}
+	if s.ctrl != nil && s.ctrl.Mode() == shim.ModeCancel {
+		return hotFreezeOutcome{cancelled: true, waitErr: context.Canceled}
+	}
+
+	// If ContainersMemoryMB failed/timed out transiently, we cannot confirm the container is over budget:
+	// DO NOT kill the running trial — abort this hot-freeze attempt and keep the trial running cleanly.
+	if memErr != nil && budgetEnforced {
+		return hotFreezeOutcome{aborted: true}
+	}
+
+	if cmd.MaxFreezeBudgetMB > 0 && memMB > cmd.MaxFreezeBudgetMB {
 		s.closeSlice(time.Now().UTC(), cmd.PauseReason, "")
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		_ = s.runner.docker.StopContainer(stopCtx, s.harnessName, 2)
 		stopCancel()
-		return false, false, nil, fmt.Errorf("%w: freezing attempt requires ~%d MB (remaining budget %d MB)",
-			shim.ErrHotFreezeOOM, memMB, cmd.MaxFreezeBudgetMB)
+		return hotFreezeOutcome{
+			err: fmt.Errorf("%w: freezing attempt requires ~%d MB (remaining budget %d MB)",
+				shim.ErrHotFreezeOOM, memMB, cmd.MaxFreezeBudgetMB),
+		}
 	}
 
 	var pausedContainers []string
 	var pauseErr error
-	pCtx, pCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	for _, cname := range freezeTargets {
-		if err := s.runner.docker.PauseContainer(pCtx, cname); err != nil {
+		pCtx, pCancel := context.WithTimeout(ctx, 30*time.Second)
+		err := s.runner.docker.PauseContainer(pCtx, cname)
+		pCancel()
+		if err != nil {
 			pauseErr = err
 			break
 		}
 		pausedContainers = append(pausedContainers, cname)
 	}
-	pCancel()
 	if pauseErr != nil {
-		_ = s.unpauseContainers(pausedContainers, 5*time.Second)
+		_ = s.unpauseContainers(pausedContainers, 30*time.Second)
+		if ctx.Err() != nil {
+			return hotFreezeOutcome{cancelled: true, waitErr: ctx.Err()}
+		}
+		if s.ctrl != nil && s.ctrl.Mode() == shim.ModeCancel {
+			return hotFreezeOutcome{cancelled: true, waitErr: context.Canceled}
+		}
 		s.closeSlice(time.Now().UTC(), cmd.PauseReason, "")
-		return false, false, nil, fmt.Errorf("hot-freeze docker pause failed: %w", pauseErr)
+		return hotFreezeOutcome{
+			err: fmt.Errorf("hot-freeze docker pause failed: %w", pauseErr),
+		}
 	}
 
 	// Close current running slice and publish state=paused with frozen_memory_mb ONLY AFTER docker pause succeeds.
@@ -335,22 +401,24 @@ func (s *trialSession) handleHotFreeze(ctx context.Context, cmd shim.ControlCmd)
 
 	for {
 		if ctx.Err() != nil {
-			_ = s.unpauseContainers(pausedContainers, 5*time.Second)
-			return false, true, ctx.Err(), nil
+			_ = s.unpauseContainers(pausedContainers, 30*time.Second)
+			return hotFreezeOutcome{cancelled: true, waitErr: ctx.Err()}
 		}
 		switch s.ctrl.Mode() {
 		case shim.ModeCancel:
-			_ = s.unpauseContainers(pausedContainers, 5*time.Second)
-			return false, true, context.Canceled, nil
+			_ = s.unpauseContainers(pausedContainers, 30*time.Second)
+			return hotFreezeOutcome{cancelled: true, waitErr: context.Canceled}
 
 		case shim.ModeRun:
-			unpauseErr := s.unpauseContainers(pausedContainers, 10*time.Second)
+			unpauseErr := s.unpauseContainers(pausedContainers, 30*time.Second)
 			if unpauseErr != nil {
-				return false, false, nil, fmt.Errorf("hot-freeze docker unpause failed: %w", unpauseErr)
+				return hotFreezeOutcome{
+					err: fmt.Errorf("hot-freeze docker unpause failed: %w", unpauseErr),
+				}
 			}
 			// Open a new execution slice and publish state=running with frozen_memory_mb=0.
 			s.openSlice(time.Now().UTC())
-			return true, false, nil, nil
+			return hotFreezeOutcome{unfrozen: true}
 		}
 
 		select {
@@ -360,14 +428,17 @@ func (s *trialSession) handleHotFreeze(ctx context.Context, cmd shim.ControlCmd)
 	}
 }
 
-func (s *trialSession) unpauseContainers(names []string, timeout time.Duration) error {
-	uCtx, uCancel := context.WithTimeout(context.Background(), timeout)
-	defer uCancel()
+func (s *trialSession) unpauseContainers(names []string, perContainerTimeout time.Duration) error {
+	if perContainerTimeout <= 0 {
+		perContainerTimeout = 30 * time.Second
+	}
 	var firstErr error
 	for _, cname := range names {
+		uCtx, uCancel := context.WithTimeout(context.Background(), perContainerTimeout)
 		if err := s.runner.docker.UnpauseContainer(uCtx, cname); err != nil && firstErr == nil {
 			firstErr = err
 		}
+		uCancel()
 	}
 	return firstErr
 }
@@ -393,7 +464,7 @@ func (r *DockerTrialRunner) collectAttemptFreezeContainers(ctx context.Context, 
 		add(c)
 	}
 	if r != nil && r.docker != nil && attemptID != "" {
-		lCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		lCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		labeled, err := r.docker.ListContainersByLabel(lCtx, map[string]string{
 			"prismbench.attempt": attemptID,
 		})

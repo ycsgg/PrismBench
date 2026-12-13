@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/prismbench/prismbench/internal/api"
+	"github.com/prismbench/prismbench/internal/domain"
 	"github.com/prismbench/prismbench/internal/reconciler"
 	"github.com/prismbench/prismbench/internal/runtime"
 	"github.com/prismbench/prismbench/internal/runtime/benchdock"
@@ -32,13 +33,12 @@ func main() {
 	webDist := flag.String("web-dist", envOr("PRISM_WEB_DIST", "./web/dist"), "Optional built WebUI directory to serve statically")
 	stepDelayMS := flag.Int("dry-run-step-ms", envIntOr("PRISM_DRY_RUN_STEP_MS", 150), "Per-step simulated latency (ms) for dry_run executor")
 	defaultRunnerMode := flag.String("default-runner", envOr("PRISM_DEFAULT_RUNNER", "dry_run"), "Default trial runner mode (dry_run | docker)")
-	shimBin := flag.String("shim-bin", envOr("PRISM_SHIM_BIN", ""), "Optional path to prism-shim executable")
 	gatewayImage := flag.String("gateway-image", envOr("PRISM_GATEWAY_IMAGE", runtime.DefaultGatewayImage), "Docker image for Model Gateway Sidecar")
 	netDockImage := flag.String("netdock-image", envOr("PRISM_NETDOCK_IMAGE", runtime.DefaultNetDockImage), "Docker image for NetDock Egress Sidecar")
 	toolDockBin := flag.String("tooldock-bin", envOr("PRISM_TOOLDOCK_BIN", ""), "Optional path to ToolDock CLI binary")
 	toolDockStack := flag.String("tooldock-stack", envOr("PRISM_TOOLDOCK_STACK", ""), "Optional default tooldock.yaml stack path")
 	prismTrajURL := flag.String("prismtraj-url", envOr("PRISM_TRAJ_URL", api.DefaultPrismTrajURL), "PrismTraj server URL for one-click trajectory audit handoff (set 'off' to disable)")
-	prismTrajPublicURL := flag.String("prismtraj-public-url", envOr("PRISM_TRAJ_PUBLIC_URL", ""), "Optional browser-facing PrismTraj URL (defaults to --prismtraj-url)")
+	prismTrajPublicURL := flag.String("prismtraj-public-url", envOr("PRISM_PRISMTRAJ_PUBLIC_URL", ""), "Optional browser-facing PrismTraj URL (defaults to --prismtraj-url)")
 	prismTrajBin := flag.String("prismtraj-bin", envOr("PRISM_PRISMTRAJ_BIN", ""), "Optional path to PrismTraj binary to auto-start when --prismtraj-url is local")
 	flag.Parse()
 
@@ -69,12 +69,7 @@ func main() {
 	leaseMgr := api.NewLeaseManager()
 	dockerClient := docker.NewClient()
 	benchDockMgr := benchdock.NewManager(dockerClient, *workspace)
-
-	shimExec := shim.NewShimExecutor(shim.ShimExecutorConfig{
-		DataDir: *dataDir,
-		ShimBin: *shimBin,
-		Docker:  dockerClient,
-	})
+	coordinatorURL := coordinatorURLForAddr(*addr)
 
 	defaultMode := strings.ToLower(strings.TrimSpace(*defaultRunnerMode))
 	rec := reconciler.New(reconciler.Config{
@@ -88,7 +83,7 @@ func main() {
 		NetDockImage:       *netDockImage,
 		ToolDockBin:        *toolDockBin,
 		ToolDockStack:      *toolDockStack,
-		HostGatewayBaseURL: coordinatorURLForAddr(*addr),
+		HostGatewayBaseURL: coordinatorURL,
 		OnTrialCleanup: func(trialID string) {
 			leaseMgr.ReleaseTrialLeases(trialID)
 		},
@@ -98,24 +93,58 @@ func main() {
 		},
 	})
 
+	dockerRunner := runtime.NewDockerTrialRunner(runtime.DockerRunnerConfig{
+		AssetLookup:    st.GetAsset,
+		RunsDir:        runsDir,
+		DataDir:        *dataDir,
+		WorkspaceDir:   *workspace,
+		Docker:         dockerClient,
+		GatewayImage:   *gatewayImage,
+		NetDockImage:   *netDockImage,
+		ToolDockBin:    *toolDockBin,
+		ToolDockStack:  *toolDockStack,
+		CoordinatorURL: coordinatorURL,
+	})
+	dockerExec := shim.NewInProcessExecutor(shim.InProcessExecutorConfig{
+		RunFunc: func(
+			ctx context.Context,
+			spec shim.AttemptSpec,
+			ctrl shim.ControlWatcher,
+			events *shim.EventLogWriter,
+			updateStatus func(fn func(*shim.AttemptStatus)),
+		) error {
+			_, err := dockerRunner.RunAttempt(ctx, spec, ctrl, events, updateStatus, updateStatus)
+			return err
+		},
+		ReapFunc: func(ctx context.Context, handle shim.AttemptHandle) error {
+			_, err := dockerRunner.ReapAttempt(ctx, handle.AttemptID)
+			return err
+		},
+		OnEvent: func(ev domain.TraceEvent) {
+			rec.HandleTraceEvent(ev)
+		},
+		OnNotify: func(string) {
+			rec.Poke()
+		},
+	})
+
 	dryExec := api.NewDryRunExecutor(time.Duration(*stepDelayMS)*time.Millisecond, func(string) {
 		rec.Poke()
 	})
-	rec.RegisterExecutor(shim.ExecModeDocker, shimExec)
+	rec.RegisterExecutor(shim.ExecModeDocker, dockerExec)
 	rec.RegisterExecutor(shim.ExecModeDryRun, dryExec)
 	rec.RegisterExecutor("mock", dryExec)
 	if defaultMode == shim.ExecModeDocker {
-		rec.RegisterExecutor("", shimExec)
+		rec.RegisterExecutor("", dockerExec)
 	} else {
 		rec.RegisterExecutor("", dryExec)
 	}
 
-	reloadCh := make(chan struct{}, 1)
-	triggerReload := func() {
-		select {
-		case reloadCh <- struct{}{}:
-		default:
-		}
+	// Cleanly recover any attempts left active from a prior prismd crash/restart before starting the loop.
+	if recovered, recErr := rec.RecoverInterrupted(context.Background()); recErr != nil {
+		log.Printf("warning: startup interrupted-attempt recovery encountered error (recovered=%d): %v", recovered, recErr)
+	} else if recovered > 0 {
+		log.Printf("prismd recovered %d interrupted attempt(s) from prior run (ready for Resume Failed)", recovered)
 	}
 
 	srv := api.NewServer(api.ServerConfig{
@@ -133,11 +162,8 @@ func main() {
 		OracleRunner: func(ctx context.Context, taskDir string) (any, error) {
 			return benchDockMgr.RunOracle(ctx, taskDir)
 		},
-		OnReloadRequest: triggerReload,
 	})
 
-	// Start the level-triggered Reconciler: live detached prism-shim processes are automatically
-	// observed and continued, and shims that finished while prismd was down are adopted from state.<slice_no>.json.
 	rec.Start(context.Background())
 
 	managedTraj := maybeStartPrismTraj(*addr, *prismTrajURL, *prismTrajBin, *workspace)
@@ -158,24 +184,21 @@ func main() {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	isReload := false
-	select {
-	case sig := <-sigCh:
-		log.Printf("received %s, shutting down prismd (detached prism-shim processes remain untouched)...", sig)
-	case <-reloadCh:
-		isReload = true
-		log.Printf("received reload-exit request, stopping prismd cleanly (detached prism-shim processes remain untouched)...")
-	}
+	sig := <-sigCh
+	log.Printf("received %s, shutting down prismd cleanly...", sig)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(ctx)
 
 	rec.Stop()
-	srv.Close()
-	if !isReload {
-		managedTraj.Stop()
+	if interrupted, err := rec.RecoverInterrupted(ctx); err != nil {
+		log.Printf("warning: shutdown active-attempt cleanup error (interrupted=%d): %v", interrupted, err)
+	} else if interrupted > 0 {
+		log.Printf("prismd stopped and cleanly interrupted %d active attempt(s)", interrupted)
 	}
+	srv.Close()
+	managedTraj.Stop()
 	log.Printf("prismd stopped cleanly")
 }
 

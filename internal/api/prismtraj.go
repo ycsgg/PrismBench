@@ -413,10 +413,13 @@ func isActivePrismTrajStatus(st string) bool {
 // data/runs/<job_id>/{job.json,trials.jsonl} fresh for PrismTraj's live watcher:
 // status transitions and new grading rewards flush immediately, while high-frequency
 // in-flight turn/token/cost ticks are debounced (~1.5s) per job.
+// Flushes are single-flight per jobID with a coalescing dirty flag so bursts of
+// simultaneous trial transitions coalesce into 1-2 SQLite/disk flushes instead of N.
 type liveMetadataSyncer struct {
 	store     *store.Store
 	artifacts *store.ArtifactStore
 	debounce  time.Duration
+	onFlush   func(jobID string) // optional test hook
 
 	mu          sync.Mutex
 	flushMu     sync.Mutex
@@ -428,6 +431,8 @@ type liveMetadataSyncer struct {
 
 type liveJobSyncState struct {
 	timer          *time.Timer
+	flushing       bool
+	dirty          bool
 	lastJobStatus  string
 	trialStatuses  map[string]string
 	trialRewardSig map[string]string
@@ -469,6 +474,7 @@ func (l *liveMetadataSyncer) Close() {
 	l.closed = true
 	for jobID, st := range l.jobs {
 		st.deleted = true
+		st.dirty = false
 		if st.timer != nil {
 			st.timer.Stop()
 			st.timer = nil
@@ -490,6 +496,7 @@ func (l *liveMetadataSyncer) CancelJob(jobID string) {
 	l.deletedJobs[jobID] = true
 	if st, ok := l.jobs[jobID]; ok {
 		st.deleted = true
+		st.dirty = false
 		if st.timer != nil {
 			st.timer.Stop()
 			st.timer = nil
@@ -512,7 +519,7 @@ func (l *liveMetadataSyncer) HandleEvent(ev SSEEvent) {
 
 	immediate := false
 	l.mu.Lock()
-	if l.closed {
+	if l.closed || l.deletedJobs[ev.JobID] {
 		l.mu.Unlock()
 		return
 	}
@@ -565,16 +572,8 @@ func (l *liveMetadataSyncer) HandleEvent(ev SSEEvent) {
 	}
 
 	if immediate {
-		if st.timer != nil {
-			st.timer.Stop()
-			st.timer = nil
-		}
-		l.wg.Add(1)
+		l.triggerFlushLocked(ev.JobID, st)
 		l.mu.Unlock()
-		go func(jobID string) {
-			defer l.wg.Done()
-			l.flush(jobID)
-		}(ev.JobID)
 		return
 	}
 
@@ -584,42 +583,85 @@ func (l *liveMetadataSyncer) HandleEvent(ev SSEEvent) {
 		if delay <= 0 {
 			delay = 1500 * time.Millisecond
 		}
-		st.timer = time.AfterFunc(delay, func() {
+		var t *time.Timer
+		t = time.AfterFunc(delay, func() {
 			l.mu.Lock()
-			if l.closed {
+			if l.closed || st.deleted || l.deletedJobs[jobID] || st.timer != t {
 				l.mu.Unlock()
 				return
 			}
-			if cur, exists := l.jobs[jobID]; exists {
-				cur.timer = nil
-				if cur.deleted {
-					l.mu.Unlock()
-					return
-				}
-			}
-			l.wg.Add(1)
+			st.timer = nil
+			l.triggerFlushLocked(jobID, st)
 			l.mu.Unlock()
-			defer l.wg.Done()
-			l.flush(jobID)
 		})
+		st.timer = t
 	}
 	l.mu.Unlock()
 }
 
-func (l *liveMetadataSyncer) flush(jobID string) {
-	if l == nil || l.store == nil || l.artifacts == nil {
+// triggerFlushLocked starts the single-flight flush worker for jobID or coalesces
+// into the active worker via st.dirty. Caller must hold l.mu.
+func (l *liveMetadataSyncer) triggerFlushLocked(jobID string, st *liveJobSyncState) {
+	if l.closed || st == nil || st.deleted || l.deletedJobs[jobID] {
 		return
+	}
+	if st.timer != nil {
+		st.timer.Stop()
+		st.timer = nil
+	}
+	if st.flushing {
+		st.dirty = true
+		return
+	}
+	st.flushing = true
+	st.dirty = false
+	l.wg.Add(1)
+	go l.runJobFlushWorker(jobID, st)
+}
+
+func (l *liveMetadataSyncer) runJobFlushWorker(jobID string, st *liveJobSyncState) {
+	defer l.wg.Done()
+	for {
+		allTerminal := l.flush(jobID)
+
+		l.mu.Lock()
+		if l.closed || st.deleted || l.deletedJobs[jobID] {
+			st.flushing = false
+			st.dirty = false
+			l.mu.Unlock()
+			return
+		}
+		if st.dirty {
+			st.dirty = false
+			l.mu.Unlock()
+			continue
+		}
+		st.flushing = false
+		if allTerminal && st.timer == nil && l.jobs[jobID] == st {
+			delete(l.jobs, jobID)
+		}
+		l.mu.Unlock()
+		return
+	}
+}
+
+func (l *liveMetadataSyncer) flush(jobID string) bool {
+	if l == nil || l.store == nil || l.artifacts == nil {
+		return false
+	}
+	if l.onFlush != nil {
+		l.onFlush(jobID)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	job, err := l.store.GetJob(ctx, jobID)
 	if err != nil || job == nil {
-		return
+		return false
 	}
 	trials, err := l.store.ListTrialsByJob(ctx, jobID)
 	if err != nil {
-		return
+		return false
 	}
 	observations, _ := l.store.ListObservationsByJob(ctx, jobID)
 
@@ -638,25 +680,18 @@ func (l *liveMetadataSyncer) flush(jobID string) {
 	}
 	l.flushMu.Unlock()
 	if skip {
-		return
+		return false
 	}
 
 	if !isActivePrismTrajStatus(job.Status) {
-		allTerminal := true
 		for i := range trials {
 			if isActivePrismTrajStatus(trials[i].Status) {
-				allTerminal = false
-				break
+				return false
 			}
 		}
-		if allTerminal {
-			l.mu.Lock()
-			if st, ok := l.jobs[jobID]; ok && st.timer == nil {
-				delete(l.jobs, jobID)
-			}
-			l.mu.Unlock()
-		}
+		return true
 	}
+	return false
 }
 
 func writeFileAtomic(path string, data []byte) error {

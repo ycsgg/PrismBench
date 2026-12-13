@@ -780,7 +780,9 @@ func (c *Client) ReapManaged(ctx context.Context, extraLabels map[string]string)
 
 	res := &ReapResult{}
 
-	// 1. Reap containers
+	// 1. Reap containers in parallel (bounded concurrency) BEFORE removing networks so large jobs
+	// tear down quickly instead of timing out serially.
+	const maxReapConcurrency = 16
 	psArgs := []string{"ps", "-aq"}
 	for _, k := range sortedKeys(filters) {
 		psArgs = append(psArgs, "--filter", fmt.Sprintf("label=%s=%s", k, filters[k]))
@@ -789,13 +791,31 @@ func (c *Client) ReapManaged(ctx context.Context, extraLabels map[string]string)
 	if err != nil {
 		return res, fmt.Errorf("list managed containers: %w (%s)", err, strings.TrimSpace(stderr))
 	}
-	for _, id := range nonEmptyLines(stdout) {
-		if err := c.RemoveContainer(ctx, id, true); err == nil {
-			res.RemovedContainers = append(res.RemovedContainers, id)
+	containerIDs := nonEmptyLines(stdout)
+	if len(containerIDs) > 0 {
+		removed := make([]bool, len(containerIDs))
+		sem := make(chan struct{}, maxReapConcurrency)
+		var wg sync.WaitGroup
+		for i, id := range containerIDs {
+			wg.Add(1)
+			go func(idx int, cid string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				if rmErr := c.RemoveContainer(ctx, cid, true); rmErr == nil {
+					removed[idx] = true
+				}
+			}(i, id)
+		}
+		wg.Wait()
+		for i, id := range containerIDs {
+			if removed[i] {
+				res.RemovedContainers = append(res.RemovedContainers, id)
+			}
 		}
 	}
 
-	// 2. Reap networks
+	// 2. Reap networks in parallel (bounded concurrency) after all containers are removed.
 	netArgs := []string{"network", "ls", "-q"}
 	for _, k := range sortedKeys(filters) {
 		netArgs = append(netArgs, "--filter", fmt.Sprintf("label=%s=%s", k, filters[k]))
@@ -804,9 +824,27 @@ func (c *Client) ReapManaged(ctx context.Context, extraLabels map[string]string)
 	if err != nil {
 		return res, fmt.Errorf("list managed networks: %w (%s)", err, strings.TrimSpace(netErr))
 	}
-	for _, id := range nonEmptyLines(netOut) {
-		if err := c.RemoveNetwork(ctx, id); err == nil {
-			res.RemovedNetworks = append(res.RemovedNetworks, id)
+	netIDs := nonEmptyLines(netOut)
+	if len(netIDs) > 0 {
+		removed := make([]bool, len(netIDs))
+		sem := make(chan struct{}, maxReapConcurrency)
+		var wg sync.WaitGroup
+		for i, id := range netIDs {
+			wg.Add(1)
+			go func(idx int, nid string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				if rmErr := c.RemoveNetwork(ctx, nid); rmErr == nil {
+					removed[idx] = true
+				}
+			}(i, id)
+		}
+		wg.Wait()
+		for i, id := range netIDs {
+			if removed[i] {
+				res.RemovedNetworks = append(res.RemovedNetworks, id)
+			}
 		}
 	}
 

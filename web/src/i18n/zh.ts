@@ -359,6 +359,8 @@ export const zh = {
     terminationTimeoutTag: '超时',
     terminationBudgetTag: '预算熔断',
     btnRetryFailed: '重跑错误项',
+    btnResumeFailed: '续跑错误项',
+    resumingFailed: '正在续跑…',
     btnRetryTrial: '重跑',
     confirmRetryTrial: '重跑此项？',
     retryingFailed: '正在重跑…',

@@ -639,11 +639,20 @@ func (m *Manager) RunOracle(ctx context.Context, taskDir string) (*OracleResult,
 		return nil, fmt.Errorf("ensure task image: %w", err)
 	}
 
-	tmpDir, err := os.MkdirTemp("", "prism-oracle-*")
+	// Create oracle temp dirs under a disk-backed workspace directory when available
+	// (avoiding RAM-backed /tmp tmpfs on Linux containers).
+	oracleBaseDir := ""
+	if strings.TrimSpace(m.workspaceDir) != "" {
+		oracleBaseDir = filepath.Join(m.workspaceDir, "data", ".oracle-tmp")
+		if err := os.MkdirAll(oracleBaseDir, 0o755); err != nil {
+			return nil, fmt.Errorf("mkdir oracle temp base %q: %w", oracleBaseDir, err)
+		}
+	}
+	tmpDir, err := os.MkdirTemp(oracleBaseDir, "prism-oracle-*")
 	if err != nil {
 		return nil, fmt.Errorf("create oracle temp dir: %w", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer m.removeOracleTempDir(tmpDir, imageTag)
 
 	workspaceDir := filepath.Join(tmpDir, "workspace")
 	verifierDir := filepath.Join(tmpDir, "verifier")
@@ -792,6 +801,41 @@ func (m *Manager) RunOracle(ctx context.Context, taskDir string) (*OracleResult,
 		Reward:        reward,
 		DurationMS:    time.Since(start).Milliseconds(),
 	}, nil
+}
+
+// removeOracleTempDir deletes an oracle scratch directory, falling back to a one-shot
+// root container `rm -rf` if host os.RemoveAll fails (e.g. root-owned files written by Docker).
+func (m *Manager) removeOracleTempDir(tmpDir, imageTag string) {
+	if strings.TrimSpace(tmpDir) == "" {
+		return
+	}
+	if err := os.RemoveAll(tmpDir); err == nil {
+		return
+	}
+	absTmp, err := filepath.Abs(tmpDir)
+	if err != nil || m.docker == nil {
+		return
+	}
+	cleanImg := strings.TrimSpace(imageTag)
+	if cleanImg == "" {
+		cleanImg = DefaultFallbackImage
+	}
+	cleanCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, _, _, _ = m.docker.RunOneShot(cleanCtx, docker.RunOptions{
+		Image:      cleanImg,
+		Network:    "none",
+		Entrypoint: []string{"sh"},
+		Cmd:        []string{"-c", "rm -rf /cleanup/* /cleanup/.[!.]* /cleanup/..?* 2>/dev/null || true"},
+		Mounts: []docker.Mount{
+			{HostPath: absTmp, ContainerPath: "/cleanup", ReadOnly: false},
+		},
+		Labels: map[string]string{
+			docker.ManagedLabelKey: "true",
+			"prismbench.role":      "oracle-cleanup",
+		},
+	})
+	_ = os.RemoveAll(tmpDir)
 }
 
 // ParseReward reads `/logs/verifier/reward.json` (preferred) or `/logs/verifier/reward.txt`

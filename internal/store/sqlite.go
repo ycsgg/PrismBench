@@ -29,7 +29,7 @@ var (
 )
 
 // Store manages PrismBench metadata (assets, jobs, trials, attempts, slices, grading) in SQLite.
-// In v2, prismd is the sole SQLite writer (SetMaxOpenConns(1), WAL, busy_timeout=5000, foreign_keys=ON).
+// In v2, prismd is the sole SQLite writer (SetMaxOpenConns(1), WAL, busy_timeout=15000, foreign_keys=ON).
 type Store struct {
 	db     *sql.DB
 	dbPath string
@@ -53,7 +53,7 @@ func OpenSQLite(dbPath string) (*Store, error) {
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA foreign_keys=ON;",
 		"PRAGMA synchronous=NORMAL;",
-		"PRAGMA busy_timeout=5000;",
+		"PRAGMA busy_timeout=15000;",
 	}
 	for _, p := range pragmas {
 		if _, err := db.Exec(p); err != nil {

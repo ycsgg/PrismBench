@@ -84,7 +84,7 @@ func NewDockerTrialRunner(cfg DockerRunnerConfig) *DockerTrialRunner {
 	}
 	readyTimeout := cfg.SidecarReadyTimeout
 	if readyTimeout <= 0 {
-		readyTimeout = 20 * time.Second
+		readyTimeout = 60 * time.Second
 	}
 	wallTimeout := cfg.DefaultWallTimeout
 	if wallTimeout <= 0 {

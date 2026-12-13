@@ -4,10 +4,9 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -48,18 +47,6 @@ func (b *captureBus) traceEvents() []domain.TraceEvent {
 	return out
 }
 
-func buildRealShimBinary(t *testing.T) string {
-	t.Helper()
-	binDir := t.TempDir()
-	binPath := filepath.Join(binDir, "prism-shim")
-	cmd := exec.Command("go", "build", "-o", binPath, "../../cmd/prism-shim")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("build cmd/prism-shim failed: %v\n%s", err, string(out))
-	}
-	return binPath
-}
-
 func openTestEnv(t *testing.T) (string, *store.Store, *store.ArtifactStore) {
 	t.Helper()
 	dataDir := t.TempDir()
@@ -75,14 +62,6 @@ func openTestEnv(t *testing.T) (string, *store.Store, *store.ArtifactStore) {
 	return dataDir, st, art
 }
 
-func isPIDAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || err != syscall.ESRCH
-}
-
 func waitCondition(t *testing.T, timeout time.Duration, desc string, fn func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -90,389 +69,445 @@ func waitCondition(t *testing.T, timeout time.Duration, desc string, fn func() b
 		if fn() {
 			return
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("timed out after %v waiting for: %s", timeout, desc)
 }
 
-// TestReconcilerRealShimRestartSurvival builds the real `cmd/prism-shim` binary and verifies:
-//   - Subtest A: Abruptly stopping Reconciler #1 mid-run (NO DetachForReload!) leaves real
-//     prism-shim PIDs alive; starting Reconciler #2 against the same SQLite DB seamlessly
-//     continues them with zero duplicate executions and lossless event replay.
-//   - Subtest B: prism-shim finishes completely WHILE prismd is down; Reconciler #2 adopts
-//     its terminal state.<slice_no>.json + reward losslessly on startup.
-//   - Subtest C: SIGKILL on a live prism-shim mid-run triggers ErrShimDead -> async Reap ->
-//     failed / shim_crash with closed slice.
-func TestReconcilerRealShimRestartSurvival(t *testing.T) {
-	shimBin := buildRealShimBinary(t)
+// TestReconcilerRecoverInterruptedAndResumeFailed verifies that on startup after a prior
+// prismd crash, RecoverInterrupted cleanly finalizes starting/running/grading/hot-frozen
+// attempts as failed (termination_reason="interrupted"), invokes DockerReaper + executor Reap,
+// leaves cold-paused & completed attempts untouched, and allows 1-click Resume Failed to continue cleanly.
+func TestReconcilerRecoverInterruptedAndResumeFailed(t *testing.T) {
+	ctx := context.Background()
+	dataDir, st, art := openTestEnv(t)
 
-	t.Run("mid_run_restart_continues_seamlessly", func(t *testing.T) {
-		ctx := context.Background()
-		dataDir, st, art := openTestEnv(t)
+	jobID := "job_recover_int"
+	job := &domain.Job{
+		ID:           jobID,
+		Name:         "Crash Recovery",
+		Mode:         shim.ExecModeDryRun,
+		DesiredState: domain.JobDesiredActive,
+		Concurrency:  4,
+		Extra: map[string]any{
+			"num_events":        2,
+			"event_interval_ms": 10,
+			"passed":            true,
+			"score":             1.0,
+		},
+	}
+	trials := []domain.Trial{
+		{ID: "tr_rec_starting", JobID: jobID, GroupKey: "g1"},
+		{ID: "tr_rec_running", JobID: jobID, GroupKey: "g1"},
+		{ID: "tr_rec_grading", JobID: jobID, GroupKey: "g1"},
+		{ID: "tr_rec_hotfreeze", JobID: jobID, GroupKey: "g1"},
+		{ID: "tr_rec_coldpause", JobID: jobID, GroupKey: "g1"},
+		{ID: "tr_rec_completed", JobID: jobID, GroupKey: "g1"},
+	}
+	if err := st.CreateJob(ctx, job, trials); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
 
-		shimExec := shim.NewShimExecutor(shim.ShimExecutorConfig{
-			DataDir:           dataDir,
-			ShimBin:           shimBin,
-			DisableDockerReap: true,
-		})
+	atts, err := st.ListActiveAttemptsByJob(ctx, jobID)
+	if err != nil || len(atts) != len(trials) {
+		t.Fatalf("ListActiveAttemptsByJob: %v len=%d", err, len(atts))
+	}
+	attByTrial := make(map[string]domain.Attempt, len(atts))
+	for _, a := range atts {
+		attByTrial[a.TrialID] = a
+	}
 
-		bus1 := &captureBus{}
-		rec1 := New(Config{
-			Store:              st,
-			Artifacts:          art,
-			Bus:                bus1,
-			DataDir:            dataDir,
-			DefaultMode:        shim.ExecModeTestShim,
-			DefaultExecutor:    shimExec,
-			ActivePollInterval: 50 * time.Millisecond,
-			IdlePollInterval:   200 * time.Millisecond,
-		})
-		rec1.RegisterExecutor(shim.ExecModeTestShim, shimExec)
-		rec1.Start(ctx)
-
-		jobID := "job_survive_mid"
-		job := &domain.Job{
-			ID:           jobID,
-			Name:         "Real Shim Mid-Run Survival",
-			Mode:         shim.ExecModeTestShim,
-			DesiredState: domain.JobDesiredActive,
-			Concurrency:  3,
-			Manifest: &domain.ManifestLock{
-				ExperimentName: "survive-mid",
-				Concurrency:    3,
-			},
-			Extra: map[string]any{
-				"num_events":        6,
-				"event_interval_ms": 220,
-				"grade_ms":          100,
-				"passed":            true,
-				"score":             1.0,
-				"emit_dedupe_refs":  true,
-			},
+	now := time.Now().UTC().Add(-10 * time.Second)
+	claim := func(tid string) domain.Attempt {
+		a := attByTrial[tid]
+		dir := art.AttemptDir(jobID, a.ID)
+		if _, err := st.ClaimAttemptStarting(ctx, a.ID, dir, ""); err != nil {
+			t.Fatalf("ClaimAttemptStarting(%s): %v", tid, err)
 		}
-		trials := []domain.Trial{
-			{ID: "tr_sm_1", JobID: jobID, GroupKey: "g1", Axes: map[string]string{"model": "m1", "benchmark": "b1"}},
-			{ID: "tr_sm_2", JobID: jobID, GroupKey: "g1", Axes: map[string]string{"model": "m1", "benchmark": "b2"}},
-			{ID: "tr_sm_3", JobID: jobID, GroupKey: "g1", Axes: map[string]string{"model": "m1", "benchmark": "b3"}},
-		}
-		if err := st.CreateJob(ctx, job, trials); err != nil {
-			t.Fatalf("CreateJob: %v", err)
-		}
-		rec1.Poke()
+		got, _ := st.GetAttempt(ctx, a.ID)
+		return *got
+	}
 
-		// Wait until all 3 real prism-shim processes are running with real PIDs and at least 1 event committed.
-		var pids map[string]int
-		var attemptIDs map[string]string
-		waitCondition(t, 10*time.Second, "all 3 real prism-shim processes running", func() bool {
-			atts, err := st.ListActiveAttemptsByJob(ctx, jobID)
-			if err != nil || len(atts) != 3 {
-				return false
-			}
-			pids = make(map[string]int, 3)
-			attemptIDs = make(map[string]string, 3)
-			for _, a := range atts {
-				if a.State != domain.AttemptStateRunning || a.ShimPID <= 0 || a.LastEventSeq < 1 {
-					return false
-				}
-				pids[a.TrialID] = a.ShimPID
-				attemptIDs[a.TrialID] = a.ID
-			}
-			return true
-		})
+	// 1. starting (left right after claim)
+	aStarting := claim("tr_rec_starting")
 
-		// Abruptly stop Reconciler #1 (NO DetachForReload!).
-		rec1.Stop()
+	// 2. running (with open slice)
+	aRunning := claim("tr_rec_running")
+	if err := st.UpdateAttemptProgress(ctx, aRunning.ID, store.AttemptProgress{
+		State:     domain.AttemptStateRunning,
+		Turns:     2,
+		StartedAt: &now,
+		Slices: []domain.AttemptSlice{{
+			SliceID:   store.NewSliceID(aRunning.ID, 1),
+			AttemptID: aRunning.ID,
+			SliceNo:   1,
+			StartedAt: now,
+		}},
+	}); err != nil {
+		t.Fatalf("UpdateAttemptProgress running: %v", err)
+	}
 
-		// Verify all 3 real prism-shim processes survived prismd stopping!
-		for tid, pid := range pids {
-			if !isPIDAlive(pid) {
-				t.Fatalf("prism-shim for %s (pid=%d) died when Reconciler #1 stopped", tid, pid)
-			}
-		}
+	// 3. grading
+	aGrading := claim("tr_rec_grading")
+	if err := st.UpdateAttemptProgress(ctx, aGrading.ID, store.AttemptProgress{
+		State:     domain.AttemptStateGrading,
+		Turns:     3,
+		StartedAt: &now,
+	}); err != nil {
+		t.Fatalf("UpdateAttemptProgress grading: %v", err)
+	}
 
-		// Start brand-new Reconciler #2 against the SAME SQLite DB & ArtifactStore.
-		bus2 := &captureBus{}
-		rec2 := New(Config{
-			Store:              st,
-			Artifacts:          art,
-			Bus:                bus2,
-			DataDir:            dataDir,
-			DefaultMode:        shim.ExecModeTestShim,
-			DefaultExecutor:    shimExec,
-			ActivePollInterval: 50 * time.Millisecond,
-			IdlePollInterval:   200 * time.Millisecond,
-		})
-		rec2.RegisterExecutor(shim.ExecModeTestShim, shimExec)
-		rec2.Start(ctx)
-		defer rec2.Stop()
+	// 4. paused (hot_freeze) — live container cannot survive prismd restart!
+	aHotFreeze := claim("tr_rec_hotfreeze")
+	if err := st.UpdateAttemptProgress(ctx, aHotFreeze.ID, store.AttemptProgress{
+		State:          domain.AttemptStatePaused,
+		SwapMode:       shim.SwapModeHotFreeze,
+		PausedReason:   shim.PauseReasonUserTrial,
+		FrozenMemoryMB: 256,
+		StartedAt:      &now,
+	}); err != nil {
+		t.Fatalf("UpdateAttemptProgress hot_freeze: %v", err)
+	}
 
-		waitCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		if !rec2.WaitJobTerminal(waitCtx, jobID) {
-			t.Fatalf("Reconciler #2 timed out waiting for job %s to finish", jobID)
-		}
+	// 5. paused (cold_swap) — clean disk checkpoint; MUST stay paused!
+	aColdPause := claim("tr_rec_coldpause")
+	endCold := now.Add(2 * time.Second)
+	if err := st.UpdateAttemptProgress(ctx, aColdPause.ID, store.AttemptProgress{
+		State:        domain.AttemptStatePaused,
+		SwapMode:     shim.SwapModeColdSwap,
+		PausedReason: shim.PauseReasonUserTrial,
+		StartedAt:    &now,
+		Slices: []domain.AttemptSlice{{
+			SliceID:     store.NewSliceID(aColdPause.ID, 1),
+			AttemptID:   aColdPause.ID,
+			SliceNo:     1,
+			StartedAt:   now,
+			EndedAt:     &endCold,
+			SwapMode:    shim.SwapModeColdSwap,
+			PauseReason: shim.PauseReasonUserTrial,
+		}},
+	}); err != nil {
+		t.Fatalf("UpdateAttemptProgress cold_pause: %v", err)
+	}
+	// Keep cold-paused trial desired_state=pause so Start() doesn't immediately unpause it until we check.
+	if _, err := st.SetTrialDesiredState(ctx, "tr_rec_coldpause", domain.TrialDesiredPause); err != nil {
+		t.Fatalf("SetTrialDesiredState pause: %v", err)
+	}
 
-		finalJob, err := st.GetJob(ctx, jobID)
-		if err != nil || finalJob == nil {
-			t.Fatalf("GetJob: %v", err)
-		}
-		if finalJob.Status != domain.StatusCompleted || finalJob.PassedTrials != 3 || finalJob.CompletedTrials != 3 {
-			t.Fatalf("unexpected final job: status=%s completed=%d passed=%d", finalJob.Status, finalJob.CompletedTrials, finalJob.PassedTrials)
-		}
+	// 6. completed — MUST stay completed!
+	aCompleted := claim("tr_rec_completed")
+	if _, err := st.FinalizeAttempt(ctx, aCompleted.ID, store.AttemptFinalization{
+		State:             domain.AttemptStateCompleted,
+		TerminationReason: domain.TerminationNormal,
+		Reward:            &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: now},
+		StartedAt:         &now,
+		FinishedAt:        now.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("FinalizeAttempt completed: %v", err)
+	}
 
-		// Verify zero duplicate runs & lossless events.jsonl + gateway dedupe reconstruction.
-		for _, tr := range trials {
-			atts, err := st.ListAttemptsByTrial(ctx, tr.ID)
-			if err != nil || len(atts) != 1 {
-				t.Fatalf("trial %s expected exactly 1 attempt (zero duplicate runs), got %d (err=%v)", tr.ID, len(atts), err)
-			}
-			att := atts[0]
-			if att.ID != attemptIDs[tr.ID] || att.SliceNo != 1 || att.State != domain.AttemptStateCompleted {
-				t.Fatalf("unexpected attempt %+v", att)
-			}
-			if att.Reward == nil || !att.Reward.Passed || att.Reward.Score != 1.0 {
-				t.Fatalf("missing reward on trial %s: %+v", tr.ID, att.Reward)
-			}
-			// Verify reward.json persisted on disk.
-			if rw, err := art.ReadReward(jobID, att.ID); err != nil || rw == nil || !rw.Passed {
-				t.Fatalf("ReadReward(%s): rw=%+v err=%v", att.ID, rw, err)
-			}
-			// Verify 12 events (6 LLM + 6 tool) with strictly monotonic seq 1..12.
-			evs, err := art.ReadAttemptEvents(jobID, att.ID, 0)
-			if err != nil {
-				t.Fatalf("ReadAttemptEvents(%s): %v", att.ID, err)
-			}
-			if len(evs) != 12 {
-				t.Fatalf("trial %s expected 12 events in events.jsonl, got %d", tr.ID, len(evs))
-			}
-			var llmRecs []gateway.TraceRecord
-			for i, ev := range evs {
-				if ev.Seq != int64(i+1) {
-					t.Fatalf("trial %s non-monotonic seq at idx %d: got %d", tr.ID, i, ev.Seq)
-				}
-				if ev.Stream == domain.StreamLLM && len(ev.Request) > 0 {
-					llmRecs = append(llmRecs, gateway.TraceRecord{Seq: ev.Seq, Request: ev.Request})
-				}
-			}
-			if expanded, err := gateway.ReconstructTraceRequests(llmRecs); err != nil || len(expanded) != 6 {
-				t.Fatalf("ReconstructTraceRequests failed: len=%d err=%v", len(expanded), err)
-			}
-		}
+	var mu sync.Mutex
+	var reapedAttempts []string
+	var reapedJobs []string
+	var rec *Reconciler
 
-		// Verify combined trace.event publications across Reconciler #1 and #2 cover all 36 events without duplicates.
-		seen := make(map[string]int)
-		for _, ev := range append(bus1.traceEvents(), bus2.traceEvents()...) {
-			key := fmt.Sprintf("%s:%d", ev.AttemptID, ev.Seq)
-			seen[key]++
-		}
-		if len(seen) != 36 {
-			t.Fatalf("expected 36 unique trace events across Reconciler #1 + #2, got %d", len(seen))
-		}
+	exec := shim.NewInProcessExecutor(shim.InProcessExecutorConfig{
+		ReapFunc: func(_ context.Context, h shim.AttemptHandle) error {
+			mu.Lock()
+			reapedAttempts = append(reapedAttempts, h.AttemptID)
+			mu.Unlock()
+			return nil
+		},
+		OnNotify: func(string) {
+			if rec != nil {
+				rec.Poke()
+			}
+		},
 	})
 
-	t.Run("shim_finishes_while_prismd_down", func(t *testing.T) {
-		ctx := context.Background()
-		dataDir, st, art := openTestEnv(t)
-
-		shimExec := shim.NewShimExecutor(shim.ShimExecutorConfig{
-			DataDir:           dataDir,
-			ShimBin:           shimBin,
-			DisableDockerReap: true,
-		})
-
-		rec1 := New(Config{
-			Store:              st,
-			Artifacts:          art,
-			DataDir:            dataDir,
-			DefaultMode:        shim.ExecModeTestShim,
-			DefaultExecutor:    shimExec,
-			ActivePollInterval: 40 * time.Millisecond,
-			IdlePollInterval:   200 * time.Millisecond,
-		})
-		rec1.RegisterExecutor(shim.ExecModeTestShim, shimExec)
-		rec1.Start(ctx)
-
-		jobID := "job_finish_offline"
-		job := &domain.Job{
-			ID:           jobID,
-			Name:         "Finish While Down",
-			Mode:         shim.ExecModeTestShim,
-			DesiredState: domain.JobDesiredActive,
-			Concurrency:  2,
-			Extra: map[string]any{
-				"num_events":        4,
-				"event_interval_ms": 100,
-				"passed":            true,
-				"score":             0.95,
-			},
-		}
-		trials := []domain.Trial{
-			{ID: "tr_fo_1", JobID: jobID, GroupKey: "g1", Axes: map[string]string{"model": "m1", "benchmark": "b1"}},
-			{ID: "tr_fo_2", JobID: jobID, GroupKey: "g1", Axes: map[string]string{"model": "m1", "benchmark": "b2"}},
-		}
-		if err := st.CreateJob(ctx, job, trials); err != nil {
-			t.Fatalf("CreateJob: %v", err)
-		}
-		rec1.Poke()
-
-		var pids []int
-		var attDirs []string
-		waitCondition(t, 8*time.Second, "both shims started with PID", func() bool {
-			atts, err := st.ListActiveAttemptsByJob(ctx, jobID)
-			if err != nil || len(atts) != 2 {
-				return false
-			}
-			pids = nil
-			attDirs = nil
-			for _, a := range atts {
-				if a.ShimPID <= 0 || a.ArtifactDir == "" {
-					return false
-				}
-				pids = append(pids, a.ShimPID)
-				attDirs = append(attDirs, a.ArtifactDir)
-			}
-			return true
-		})
-
-		// Shut down Reconciler #1 completely!
-		rec1.Stop()
-
-		// Wait until BOTH real prism-shim processes finish on their own while prismd is DOWN.
-		waitCondition(t, 10*time.Second, "shims write terminal state.1.json while prismd is down", func() bool {
-			for i, dir := range attDirs {
-				if isPIDAlive(pids[i]) {
-					return false
-				}
-				stFile, err := shim.ReadStateFile(shim.SliceStatePath(dir, 1))
-				if err != nil || stFile.State != domain.AttemptStateCompleted {
-					return false
-				}
-			}
-			return true
-		})
-
-		// Now bring up Reconciler #2 and verify it adopts both terminal state.1.json files cleanly.
-		bus2 := &captureBus{}
-		rec2 := New(Config{
-			Store:              st,
-			Artifacts:          art,
-			Bus:                bus2,
-			DataDir:            dataDir,
-			DefaultMode:        shim.ExecModeTestShim,
-			DefaultExecutor:    shimExec,
-			ActivePollInterval: 40 * time.Millisecond,
-			IdlePollInterval:   200 * time.Millisecond,
-		})
-		rec2.RegisterExecutor(shim.ExecModeTestShim, shimExec)
-		rec2.Start(ctx)
-		defer rec2.Stop()
-
-		waitCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		defer cancel()
-		if !rec2.WaitJobTerminal(waitCtx, jobID) {
-			t.Fatalf("Reconciler #2 timed out adopting offline-completed job")
-		}
-
-		finalJob, err := st.GetJob(ctx, jobID)
-		if err != nil || finalJob == nil {
-			t.Fatalf("GetJob: %v", err)
-		}
-		if finalJob.Status != domain.StatusCompleted || finalJob.PassedTrials != 2 {
-			t.Fatalf("unexpected adopted job: status=%s passed=%d", finalJob.Status, finalJob.PassedTrials)
-		}
-		finalTrials, _ := st.ListTrialsByJob(ctx, jobID)
-		for _, tr := range finalTrials {
-			if tr.AttemptNo != 1 || tr.Turns != 4 || tr.Reward == nil || tr.Reward.Score != 0.95 {
-				t.Fatalf("unexpected adopted trial %s: attempt_no=%d turns=%d reward=%+v", tr.ID, tr.AttemptNo, tr.Turns, tr.Reward)
-			}
-		}
+	rec = New(Config{
+		Store:              st,
+		Artifacts:          art,
+		DataDir:            dataDir,
+		DefaultMode:        shim.ExecModeDryRun,
+		DefaultExecutor:    exec,
+		ActivePollInterval: 25 * time.Millisecond,
+		IdlePollInterval:   200 * time.Millisecond,
+		DockerReaper: func(_ context.Context, jid string) error {
+			mu.Lock()
+			reapedJobs = append(reapedJobs, jid)
+			mu.Unlock()
+			return nil
+		},
 	})
 
-	t.Run("sigkill_shim_reaped_as_shim_crash", func(t *testing.T) {
-		ctx := context.Background()
-		dataDir, st, art := openTestEnv(t)
+	// Run RecoverInterrupted ONCE before Start (exact prismd startup sequence).
+	recovered, err := rec.RecoverInterrupted(ctx)
+	if err != nil {
+		t.Fatalf("RecoverInterrupted: %v", err)
+	}
+	if recovered != 4 {
+		t.Fatalf("expected 4 recovered attempts (starting, running, grading, hot_freeze), got %d", recovered)
+	}
 
-		shimExec := shim.NewShimExecutor(shim.ShimExecutorConfig{
-			DataDir:           dataDir,
-			ShimBin:           shimBin,
-			DisableDockerReap: true,
-		})
+	mu.Lock()
+	gotReapedAtts := len(reapedAttempts)
+	gotReapedJobs := append([]string(nil), reapedJobs...)
+	mu.Unlock()
+	if gotReapedAtts != 4 {
+		t.Fatalf("expected executor ReapFunc called 4 times, got %d", gotReapedAtts)
+	}
+	if len(gotReapedJobs) != 1 || gotReapedJobs[0] != jobID {
+		t.Fatalf("expected DockerReaper called once for %s, got %v", jobID, gotReapedJobs)
+	}
 
-		rec := New(Config{
-			Store:              st,
-			Artifacts:          art,
-			DataDir:            dataDir,
-			DefaultMode:        shim.ExecModeTestShim,
-			DefaultExecutor:    shimExec,
-			ActivePollInterval: 40 * time.Millisecond,
-			IdlePollInterval:   200 * time.Millisecond,
-		})
-		rec.RegisterExecutor(shim.ExecModeTestShim, shimExec)
-		rec.Start(ctx)
-		defer rec.Stop()
-
-		jobID := "job_sigkill"
-		job := &domain.Job{
-			ID:           jobID,
-			Name:         "SIGKILL Crash Recovery",
-			Mode:         shim.ExecModeTestShim,
-			DesiredState: domain.JobDesiredActive,
-			Concurrency:  1,
-			Extra: map[string]any{
-				"num_events":          1,
-				"event_interval_ms":   20,
-				"block_until_control": true,
-			},
+	// Verify the 4 interrupted attempts are failed/interrupted with closed slices.
+	interruptedIDs := []string{aStarting.ID, aRunning.ID, aGrading.ID, aHotFreeze.ID}
+	for _, aid := range interruptedIDs {
+		got, err := st.GetAttempt(ctx, aid)
+		if err != nil || got == nil {
+			t.Fatalf("GetAttempt(%s): %v", aid, err)
 		}
-		trials := []domain.Trial{
-			{ID: "tr_kill_1", JobID: jobID, GroupKey: "g1", Axes: map[string]string{"model": "m1"}},
+		if got.State != domain.AttemptStateFailed || got.TerminationReason != terminationInterrupted {
+			t.Fatalf("attempt %s expected failed/interrupted, got state=%s reason=%q", aid, got.State, got.TerminationReason)
 		}
-		if err := st.CreateJob(ctx, job, trials); err != nil {
-			t.Fatalf("CreateJob: %v", err)
-		}
-		rec.Poke()
-
-		var pid int
-		waitCondition(t, 8*time.Second, "shim running with PID", func() bool {
-			atts, err := st.ListActiveAttemptsByJob(ctx, jobID)
-			if err != nil || len(atts) != 1 {
-				return false
-			}
-			if atts[0].State == domain.AttemptStateRunning && atts[0].ShimPID > 0 {
-				pid = atts[0].ShimPID
-				return true
-			}
-			return false
-		})
-
-		// Hard SIGKILL the detached prism-shim process.
-		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
-			t.Fatalf("SIGKILL pid %d: %v", pid, err)
-		}
-
-		waitCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		defer cancel()
-		if !rec.WaitJobTerminal(waitCtx, jobID) {
-			t.Fatalf("timed out waiting for crashed shim recovery")
-		}
-
-		tr, err := st.GetTrial(ctx, "tr_kill_1")
-		if err != nil || tr == nil {
-			t.Fatalf("GetTrial: %v", err)
-		}
-		if tr.Status != domain.StatusFailed {
-			t.Fatalf("expected failed status after SIGKILL, got %s", tr.Status)
-		}
-		if tr.Runtime == nil || tr.Runtime.TerminationReason != domain.TerminationShimCrash {
-			t.Fatalf("expected termination_reason=%s, got %+v", domain.TerminationShimCrash, tr.Runtime)
-		}
-		att, _ := st.GetAttempt(ctx, tr.ActiveAttemptID)
-		for _, sl := range att.Slices {
+		for _, sl := range got.Slices {
 			if sl.EndedAt == nil {
-				t.Fatalf("expected all slices closed after shim_crash reap, got open slice %+v", sl)
+				t.Fatalf("attempt %s still has open slice after recovery: %+v", aid, sl)
 			}
 		}
+	}
+
+	// Verify cold_swap paused and completed attempts were NOT touched!
+	gotCold, _ := st.GetAttempt(ctx, aColdPause.ID)
+	if gotCold.State != domain.AttemptStatePaused || gotCold.SwapMode != shim.SwapModeColdSwap {
+		t.Fatalf("cold_swap paused attempt should stay paused, got state=%s swap=%s", gotCold.State, gotCold.SwapMode)
+	}
+	gotDone, _ := st.GetAttempt(ctx, aCompleted.ID)
+	if gotDone.State != domain.AttemptStateCompleted {
+		t.Fatalf("completed attempt should stay completed, got state=%s", gotDone.State)
+	}
+
+	// Now simulate 1-click Resume Failed on the 4 interrupted trials + resume the cold-paused trial!
+	reopened, err := st.BatchReopenAttemptsForResume(ctx, jobID, []string{
+		"tr_rec_starting", "tr_rec_running", "tr_rec_grading", "tr_rec_hotfreeze",
 	})
+	if err != nil || len(reopened) != 4 {
+		t.Fatalf("BatchReopenAttemptsForResume: len=%d err=%v", len(reopened), err)
+	}
+	if _, err := st.SetTrialDesiredState(ctx, "tr_rec_coldpause", domain.TrialDesiredRun); err != nil {
+		t.Fatalf("SetTrialDesiredState run: %v", err)
+	}
+
+	rec.Start(ctx)
+	defer rec.Stop()
+	rec.Poke()
+
+	waitCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	if !rec.WaitJobTerminal(waitCtx, jobID) {
+		t.Fatalf("timed out waiting for resumed job to complete")
+	}
+
+	finalJob, _ := st.GetJob(ctx, jobID)
+	if finalJob.Status != domain.StatusCompleted || finalJob.PassedTrials != 6 || finalJob.CompletedTrials != 6 {
+		t.Fatalf("expected all 6 trials passed after Resume Failed, got status=%s completed=%d passed=%d",
+			finalJob.Status, finalJob.CompletedTrials, finalJob.PassedTrials)
+	}
+	// Verify Resume Failed continued on the SAME Attempt #1 (did NOT create Attempt #2!).
+	for _, tid := range []string{"tr_rec_starting", "tr_rec_running", "tr_rec_grading", "tr_rec_hotfreeze"} {
+		trialAtts, _ := st.ListAttemptsByTrial(ctx, tid)
+		if len(trialAtts) != 1 || trialAtts[0].State != domain.AttemptStateCompleted {
+			t.Fatalf("trial %s expected resumed single completed attempt, got %+v", tid, trialAtts)
+		}
+	}
+}
+
+// TestReconcilerLiveEventStreamingWithoutPolling verifies that live TraceEvents stream directly
+// in-process through OnEvent -> EventBus (stripping Request/Response blobs for SSE), while
+// events.jsonl retains full payloads on disk with zero state.*.json or spec.json files.
+func TestReconcilerLiveEventStreamingWithoutPolling(t *testing.T) {
+	ctx := context.Background()
+	dataDir, st, art := openTestEnv(t)
+
+	bus := &captureBus{}
+	var rec *Reconciler
+	exec := shim.NewInProcessExecutor(shim.InProcessExecutorConfig{
+		OnNotify: func(string) {
+			if rec != nil {
+				rec.Poke()
+			}
+		},
+	})
+
+	rec = New(Config{
+		Store:              st,
+		Artifacts:          art,
+		Bus:                bus,
+		DataDir:            dataDir,
+		DefaultMode:        shim.ExecModeDryRun,
+		DefaultExecutor:    exec,
+		ActivePollInterval: 50 * time.Millisecond,
+		IdlePollInterval:   200 * time.Millisecond,
+	})
+	rec.Start(ctx)
+	defer rec.Stop()
+
+	jobID := "job_live_sse"
+	job := &domain.Job{
+		ID:           jobID,
+		Name:         "Live In-Process SSE",
+		Mode:         shim.ExecModeDryRun,
+		DesiredState: domain.JobDesiredActive,
+		Concurrency:  3,
+		Extra: map[string]any{
+			"num_events":        4,
+			"event_interval_ms": 15,
+			"emit_dedupe_refs":  true,
+			"passed":            true,
+			"score":             1.0,
+		},
+	}
+	trials := []domain.Trial{
+		{ID: "tr_sse_1", JobID: jobID, GroupKey: "g1", Axes: map[string]string{"model": "m1", "benchmark": "b1"}},
+		{ID: "tr_sse_2", JobID: jobID, GroupKey: "g1", Axes: map[string]string{"model": "m1", "benchmark": "b2"}},
+		{ID: "tr_sse_3", JobID: jobID, GroupKey: "g1", Axes: map[string]string{"model": "m1", "benchmark": "b3"}},
+	}
+	if err := st.CreateJob(ctx, job, trials); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+	rec.Poke()
+
+	waitCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	if !rec.WaitJobTerminal(waitCtx, jobID) {
+		t.Fatalf("timed out waiting for job_live_sse")
+	}
+
+	// Verify 3 trials * 8 events (4 LLM + 4 tool) = 24 unique live trace.event publications,
+	// with heavy Request/Response stripped from SSE.
+	liveTraces := bus.traceEvents()
+	seen := make(map[string]int, len(liveTraces))
+	for _, ev := range liveTraces {
+		if ev.Request != nil || ev.Response != nil {
+			t.Fatalf("expected Request/Response stripped from live SSE trace.event, got req=%v resp=%v", ev.Request, ev.Response)
+		}
+		key := fmt.Sprintf("%s:%d", ev.AttemptID, ev.Seq)
+		seen[key]++
+		if seen[key] > 1 {
+			t.Fatalf("duplicate live SSE trace.event published for %s", key)
+		}
+	}
+	if len(seen) != 24 {
+		t.Fatalf("expected 24 unique live trace.events on EventBus, got %d", len(seen))
+	}
+
+	// Verify disk artifacts: full events.jsonl reconstructs losslessly, reward.json exists,
+	// and ZERO state.*.json or spec.json files exist on disk!
+	for _, tr := range trials {
+		gotTr, _ := st.GetTrial(ctx, tr.ID)
+		att, _ := st.GetAttempt(ctx, gotTr.ActiveAttemptID)
+		if att.LastEventSeq != 8 || att.Turns != 4 {
+			t.Fatalf("trial %s expected LastEventSeq=8 Turns=4, got seq=%d turns=%d", tr.ID, att.LastEventSeq, att.Turns)
+		}
+		entries, err := os.ReadDir(att.ArtifactDir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", att.ArtifactDir, err)
+		}
+		for _, ent := range entries {
+			if strings.HasPrefix(ent.Name(), "state.") || ent.Name() == "spec.json" {
+				t.Fatalf("unexpected cross-process file %q in %s", ent.Name(), att.ArtifactDir)
+			}
+		}
+		evs, err := art.ReadAttemptEvents(jobID, att.ID, 0)
+		if err != nil || len(evs) != 8 {
+			t.Fatalf("ReadAttemptEvents(%s): len=%d err=%v", att.ID, len(evs), err)
+		}
+		var llmRecs []gateway.TraceRecord
+		for _, ev := range evs {
+			if ev.Stream == domain.StreamLLM && len(ev.Request) > 0 {
+				llmRecs = append(llmRecs, gateway.TraceRecord{Seq: ev.Seq, Request: ev.Request})
+			}
+		}
+		if expanded, err := gateway.ReconstructTraceRequests(llmRecs); err != nil || len(expanded) != 4 {
+			t.Fatalf("ReconstructTraceRequests failed: len=%d err=%v", len(expanded), err)
+		}
+	}
+
+	// Verify InProcessExecutor evicted all finished snapshots via Reconciler Forget().
+	if exec.ActiveCount() != 0 {
+		t.Fatalf("expected InProcessExecutor.ActiveCount()==0 after completion, got %d", exec.ActiveCount())
+	}
+}
+
+// TestReconcilerSimulateCrashRecovery verifies that an unexpected worker crash (ErrShimDead)
+// triggers async Reap and finalizes the attempt cleanly as failed / shim_crash with closed slices.
+func TestReconcilerSimulateCrashRecovery(t *testing.T) {
+	ctx := context.Background()
+	dataDir, st, art := openTestEnv(t)
+
+	var rec *Reconciler
+	exec := shim.NewInProcessExecutor(shim.InProcessExecutorConfig{
+		OnNotify: func(string) {
+			if rec != nil {
+				rec.Poke()
+			}
+		},
+	})
+	rec = New(Config{
+		Store:              st,
+		Artifacts:          art,
+		DataDir:            dataDir,
+		DefaultMode:        shim.ExecModeDryRun,
+		DefaultExecutor:    exec,
+		ActivePollInterval: 25 * time.Millisecond,
+		IdlePollInterval:   200 * time.Millisecond,
+	})
+	rec.Start(ctx)
+	defer rec.Stop()
+
+	jobID := "job_crash_sim"
+	if err := st.CreateJob(ctx, &domain.Job{
+		ID:           jobID,
+		Name:         "Crash Sim",
+		Mode:         shim.ExecModeDryRun,
+		DesiredState: domain.JobDesiredActive,
+		Concurrency:  1,
+		Extra:        map[string]any{"num_events": 1, "event_interval_ms": 10, "block_until_control": true},
+	}, []domain.Trial{{ID: "tr_cs_1", JobID: jobID, GroupKey: "g1"}}); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+	rec.Poke()
+
+	var attID string
+	waitCondition(t, 4*time.Second, "attempt running", func() bool {
+		atts, _ := st.ListActiveAttemptsByJob(ctx, jobID)
+		if len(atts) == 1 && atts[0].State == domain.AttemptStateRunning {
+			attID = atts[0].ID
+			return true
+		}
+		return false
+	})
+
+	exec.SimulateCrash(attID)
+	rec.Poke()
+
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if !rec.WaitJobTerminal(waitCtx, jobID) {
+		t.Fatalf("timed out waiting for crashed attempt recovery")
+	}
+
+	tr, _ := st.GetTrial(ctx, "tr_cs_1")
+	if tr.Status != domain.StatusFailed || tr.Runtime == nil || tr.Runtime.TerminationReason != domain.TerminationShimCrash {
+		t.Fatalf("expected failed/shim_crash, got status=%s runtime=%+v", tr.Status, tr.Runtime)
+	}
+	att, _ := st.GetAttempt(ctx, attID)
+	for _, sl := range att.Slices {
+		if sl.EndedAt == nil {
+			t.Fatalf("expected closed slice after crash reap, got %+v", sl)
+		}
+	}
 }
 
 // TestReconcilerTimeSliceRoundRobin verifies fair round-robin rotation across slices
@@ -484,7 +519,6 @@ func TestReconcilerTimeSliceRoundRobin(t *testing.T) {
 	var rec *Reconciler
 	exec := shim.NewInProcessExecutor(shim.InProcessExecutorConfig{
 		RunFunc: func(rCtx context.Context, spec shim.AttemptSpec, ctrl shim.ControlWatcher, events *shim.EventLogWriter, updateStatus func(func(*shim.AttemptStatus))) error {
-			// Run 2 slices per attempt: slice 1 waits for time_slice pause; slice 2 completes cleanly.
 			extra := map[string]any{
 				"num_events":        2,
 				"event_interval_ms": 20,
@@ -624,7 +658,6 @@ func TestReconcilerHotFreezeMemoryCapSerialization(t *testing.T) {
 	}
 	rec.Poke()
 
-	// Wait for all 3 trials to be running simultaneously.
 	waitCondition(t, 5*time.Second, "all 3 trials running", func() bool {
 		atts, _ := st.ListActiveAttemptsByJob(ctx, jobID)
 		if len(atts) != 3 {
@@ -638,7 +671,6 @@ func TestReconcilerHotFreezeMemoryCapSerialization(t *testing.T) {
 		return true
 	})
 
-	// Pause the job: cap is 300MB, each trial needs 200MB -> exactly 1 pauses (200MB), 2 fail-closed OOM!
 	if _, err := st.SetJobDesiredState(ctx, jobID, domain.JobDesiredPaused); err != nil {
 		t.Fatalf("SetJobDesiredState paused: %v", err)
 	}
@@ -661,7 +693,6 @@ func TestReconcilerHotFreezeMemoryCapSerialization(t *testing.T) {
 		return paused == 1 && oomFailed == 2
 	})
 
-	// Resume job -> the 1 hot-frozen trial unfreezes in place and completes!
 	if _, err := st.SetJobDesiredState(ctx, jobID, domain.JobDesiredActive); err != nil {
 		t.Fatalf("SetJobDesiredState active: %v", err)
 	}
@@ -693,8 +724,6 @@ func TestReconcilerAutoRetryErrors(t *testing.T) {
 				"event_interval_ms": 10,
 				"passed":            true,
 			}
-			// tr_ar_recover fails attempt 1, succeeds attempt 2.
-			// tr_ar_always_fail always fails -> stops after max_error_retries=2 (3 total attempts).
 			if spec.TrialID == "tr_ar_recover" && spec.AttemptNo == 1 {
 				extra["fail_error"] = "transient upstream 503"
 			}
@@ -851,129 +880,14 @@ func TestReconcilerJobBudgetAbort(t *testing.T) {
 	}
 }
 
-// TestReconcilerPreResolvesSpecAssets verifies AttemptSpec.Assets contains all referenced
-// axes, mounted assets, and model strategy slots so prism-shim never touches SQLite.
-func TestReconcilerPreResolvesSpecAssets(t *testing.T) {
-	ctx := context.Background()
-	dataDir, st, art := openTestEnv(t)
-
-	seedAssets := []domain.Asset{
-		{Kind: domain.AssetKindModel, ID: "primary-m", Name: "Primary"},
-		{Kind: domain.AssetKindModel, ID: "fast-m", Name: "Fast"},
-		{Kind: domain.AssetKindModel, ID: "reviewer-m", Name: "NetDock Reviewer"},
-		{Kind: domain.AssetKindModel, ID: "strat-m", Name: "Strategy", Spec: map[string]any{"slots": map[string]any{"primary": "primary-m", "fast": "fast-m"}}},
-		{Kind: domain.AssetKindHarness, ID: "h1", Name: "H1"},
-		{Kind: domain.AssetKindPrompt, ID: "p1", Name: "P1"},
-		{Kind: domain.AssetKindContext, ID: "s1", Name: "Skill 1"},
-		{Kind: domain.AssetKindToolset, ID: "t1", Name: "Tool 1"},
-		{Kind: domain.AssetKindMCP, ID: "mcp1", Name: "MCP 1"},
-		{Kind: domain.AssetKindNetProfile, ID: "filtered-review", Name: "Filtered Review", Spec: map[string]any{
-			"mode":         "filtered_egress",
-			"reviewer_llm": map[string]any{"model_asset_id": "reviewer-m"},
-		}},
-		{Kind: domain.AssetKindBenchmark, ID: "bench1", Name: "Bench 1"},
-	}
-	for i := range seedAssets {
-		if err := st.UpsertAsset(ctx, &seedAssets[i]); err != nil {
-			t.Fatalf("UpsertAsset %s: %v", seedAssets[i].ID, err)
-		}
-	}
-
-	var capturedSpec shim.AttemptSpec
-	var specMu sync.Mutex
-	var rec *Reconciler
-	exec := shim.NewInProcessExecutor(shim.InProcessExecutorConfig{
-		RunFunc: func(rCtx context.Context, spec shim.AttemptSpec, ctrl shim.ControlWatcher, events *shim.EventLogWriter, updateStatus func(func(*shim.AttemptStatus))) error {
-			specMu.Lock()
-			capturedSpec = spec
-			specMu.Unlock()
-			spec.Extra = map[string]any{"num_events": 1, "event_interval_ms": 5}
-			return shim.RunSimulatedAttempt(rCtx, spec, ctrl, events, updateStatus)
-		},
-		OnNotify: func(string) {
-			if rec != nil {
-				rec.Poke()
-			}
-		},
-	})
-
-	rec = New(Config{
-		Store:           st,
-		Artifacts:       art,
-		DataDir:         dataDir,
-		DefaultMode:     shim.ExecModeDryRun,
-		DefaultExecutor: exec,
-	})
-	rec.Start(ctx)
-	defer rec.Stop()
-
-	jobID := "job_assets"
-	if err := st.CreateJob(ctx, &domain.Job{
-		ID:           jobID,
-		Name:         "Assets Resolution",
-		Mode:         shim.ExecModeDryRun,
-		DesiredState: domain.JobDesiredActive,
-		Concurrency:  1,
-	}, []domain.Trial{{
-		ID:       "tr_a1",
-		JobID:    jobID,
-		GroupKey: "g1",
-		Axes: map[string]string{
-			domain.AssetKindModel:      "strat-m",
-			domain.AssetKindHarness:    "h1",
-			domain.AssetKindNetProfile: "filtered-review",
-			domain.AssetKindBenchmark:  "bench1",
-		},
-		Mounted: map[string][]string{
-			"prompt":      {"p1"},
-			"skills":      {"s1"},
-			"tools":       {"t1"},
-			"mcp_servers": {"mcp1"},
-		},
-	}}); err != nil {
-		t.Fatalf("CreateJob: %v", err)
-	}
-	rec.Poke()
-
-	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if !rec.WaitJobTerminal(waitCtx, jobID) {
-		t.Fatalf("timed out")
-	}
-
-	specMu.Lock()
-	sp := capturedSpec
-	specMu.Unlock()
-
-	expected := [][2]string{
-		{domain.AssetKindModel, "strat-m"},
-		{domain.AssetKindModel, "primary-m"},
-		{domain.AssetKindModel, "fast-m"},
-		{domain.AssetKindModel, "reviewer-m"},
-		{domain.AssetKindHarness, "h1"},
-		{domain.AssetKindPrompt, "p1"},
-		{domain.AssetKindContext, "s1"},
-		{domain.AssetKindToolset, "t1"},
-		{domain.AssetKindMCP, "mcp1"},
-		{domain.AssetKindNetProfile, "filtered-review"},
-		{domain.AssetKindBenchmark, "bench1"},
-	}
-	for _, pair := range expected {
-		if sp.LookupAsset(pair[0], pair[1]) == nil {
-			t.Fatalf("expected pre-resolved asset %s/%s in AttemptSpec.Assets, missing", pair[0], pair[1])
-		}
-	}
-}
-
 // TestReconcilerHotFreezeResumePauseRaceDoesNotDeadlock verifies that if a hot-frozen
-// attempt is resumed and immediately re-paused before the shim transitions back to running,
+// attempt is resumed and immediately re-paused before the worker transitions back to running,
 // the reconciler reads authoritative AttemptStatus.DesiredMode and re-issues ModePause
 // cleanly so the attempt never deadlocks and can resume later.
 func TestReconcilerHotFreezeResumePauseRaceDoesNotDeadlock(t *testing.T) {
 	ctx := context.Background()
 	dataDir, st, art := openTestEnv(t)
 
-	// Gate unfreeze so the shim stays Paused/hot_freeze while resume->pause happens!
 	allowUnfreeze := make(chan struct{})
 	firstRunCmdSeen := make(chan struct{}, 1)
 	var rec *Reconciler
@@ -990,7 +904,6 @@ func TestReconcilerHotFreezeResumePauseRaceDoesNotDeadlock(t *testing.T) {
 					StartedAt: now,
 				}}
 			})
-			// Wait for initial pause -> hot-freeze.
 			for ctrl.Mode() != shim.ModePause {
 				select {
 				case <-rCtx.Done():
@@ -1008,7 +921,6 @@ func TestReconcilerHotFreezeResumePauseRaceDoesNotDeadlock(t *testing.T) {
 				st.Slices[0].SwapMode = shim.SwapModeHotFreeze
 				st.Slices[0].PauseReason = ctrl.Current().PauseReason
 			})
-			// Wait for first ModeRun (resume), signal test, then block on allowUnfreeze so pause beats unfreeze.
 			for ctrl.Mode() != shim.ModeRun {
 				select {
 				case <-rCtx.Done():
@@ -1021,7 +933,6 @@ func TestReconcilerHotFreezeResumePauseRaceDoesNotDeadlock(t *testing.T) {
 			default:
 			}
 			<-allowUnfreeze
-			// After allowUnfreeze, wait until desired mode is ModeRun again, then complete cleanly!
 			for ctrl.Mode() != shim.ModeRun {
 				select {
 				case <-rCtx.Done():
@@ -1077,7 +988,6 @@ func TestReconcilerHotFreezeResumePauseRaceDoesNotDeadlock(t *testing.T) {
 		return len(atts) == 1 && atts[0].State == domain.AttemptStateRunning
 	})
 
-	// 1. Pause -> enters hot_freeze.
 	_, _ = st.SetJobDesiredState(ctx, jobID, domain.JobDesiredPaused)
 	rec.Poke()
 	waitCondition(t, 4*time.Second, "trial hot-frozen", func() bool {
@@ -1085,7 +995,6 @@ func TestReconcilerHotFreezeResumePauseRaceDoesNotDeadlock(t *testing.T) {
 		return len(atts) == 1 && atts[0].State == domain.AttemptStatePaused && atts[0].SwapMode == shim.SwapModeHotFreeze
 	})
 
-	// 2. Resume -> reconciler pushes ModeRun (shim reports DesiredMode=run); wait until ModeRun arrives, then IMMEDIATELY re-pause!
 	_, _ = st.SetJobDesiredState(ctx, jobID, domain.JobDesiredActive)
 	rec.Poke()
 	select {
@@ -1098,7 +1007,6 @@ func TestReconcilerHotFreezeResumePauseRaceDoesNotDeadlock(t *testing.T) {
 	rec.Poke()
 	time.Sleep(80 * time.Millisecond)
 
-	// 3. Unblock shim while still paused, then resume again -> must NOT deadlock!
 	close(allowUnfreeze)
 	time.Sleep(50 * time.Millisecond)
 	_, _ = st.SetJobDesiredState(ctx, jobID, domain.JobDesiredActive)
@@ -1179,11 +1087,9 @@ func TestReconcilerStateMachineChaosRace(t *testing.T) {
 	}
 	rec.Poke()
 
-	// Concurrent chaos goroutines mutating desired state, concurrency, trial pause/resume/cancel/retry.
 	var chaosWG sync.WaitGroup
 	chaosWG.Add(4)
 
-	// Worker 1: dynamic concurrency scaling up/down/unlimited.
 	go func() {
 		defer chaosWG.Done()
 		for _, c := range []int{2, 6, 0, 3, 8} {
@@ -1193,7 +1099,6 @@ func TestReconcilerStateMachineChaosRace(t *testing.T) {
 		}
 	}()
 
-	// Worker 2: job pause/resume cycles.
 	go func() {
 		defer chaosWG.Done()
 		time.Sleep(20 * time.Millisecond)
@@ -1210,7 +1115,6 @@ func TestReconcilerStateMachineChaosRace(t *testing.T) {
 		rec.Poke()
 	}()
 
-	// Worker 3: per-trial pause/resume & selective cancel.
 	go func() {
 		defer chaosWG.Done()
 		for i := 1; i <= 6; i++ {
@@ -1226,7 +1130,6 @@ func TestReconcilerStateMachineChaosRace(t *testing.T) {
 		rec.Poke()
 	}()
 
-	// Worker 4: retry cancelled/completed trials mid-flight.
 	go func() {
 		defer chaosWG.Done()
 		for round := 0; round < 6; round++ {
@@ -1238,7 +1141,6 @@ func TestReconcilerStateMachineChaosRace(t *testing.T) {
 
 	chaosWG.Wait()
 
-	// Ensure job is active and unlimited concurrency for fast drain.
 	_, _ = st.SetJobDesiredState(ctx, jobID, domain.JobDesiredActive)
 	_, _ = st.SetJobConcurrency(ctx, jobID, 0)
 	rec.Poke()
@@ -1249,7 +1151,6 @@ func TestReconcilerStateMachineChaosRace(t *testing.T) {
 		t.Fatalf("chaos job failed to reach terminal state")
 	}
 
-	// Verify exact slice accounting: every attempt across all 20 trials is terminal with 0 open slices.
 	allAttempts, err := st.ListAttemptsByJob(ctx, jobID)
 	if err != nil {
 		t.Fatalf("ListAttemptsByJob: %v", err)
@@ -1274,7 +1175,7 @@ func TestReconcilerStateMachineChaosRace(t *testing.T) {
 		}
 	}
 
-	// Also verify ReapJobNow on a second live job cleans up cleanly.
+	// Verify ReapJobNow on a second live job cleans up cleanly.
 	job2ID := "job_force_reap"
 	var reapCalled bool
 	var reapMu sync.Mutex
@@ -1318,4 +1219,88 @@ func TestReconcilerStateMachineChaosRace(t *testing.T) {
 		t.Fatalf("expected job2 attempts finalized after ReapJobNow, got %+v", j2)
 	}
 	_ = os.RemoveAll(filepath.Join(dataDir, "runs", job2ID))
+}
+
+// TestReconcilerFinalizeAttemptErrorHygiene verifies that commitProbeStatus:
+//  1. Retains attempt tracking and does NOT invoke OnTrialCleanup on transient FinalizeAttempt errors.
+//  2. Cleans up tracking once FinalizeAttempt succeeds (or hits ErrInvalidTransition).
+func TestReconcilerFinalizeAttemptErrorHygiene(t *testing.T) {
+	ctx := context.Background()
+	dataDir, st, art := openTestEnv(t)
+
+	jobID := "job_fin_hygiene"
+	if err := st.CreateJob(ctx, &domain.Job{
+		ID:           jobID,
+		Name:         "Finalize Hygiene",
+		Mode:         shim.ExecModeDryRun,
+		DesiredState: domain.JobDesiredActive,
+		Concurrency:  1,
+	}, []domain.Trial{{ID: "tr_fh_1", JobID: jobID, GroupKey: "g1"}}); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+	atts, err := st.ListActiveAttemptsByJob(ctx, jobID)
+	if err != nil || len(atts) != 1 {
+		t.Fatalf("ListActiveAttemptsByJob: %v len=%d", err, len(atts))
+	}
+	att := atts[0]
+	if _, err := st.ClaimAttemptStarting(ctx, att.ID, art.AttemptDir(jobID, att.ID), ""); err != nil {
+		t.Fatalf("ClaimAttemptStarting: %v", err)
+	}
+	refreshed, _ := st.GetAttempt(ctx, att.ID)
+
+	var cleanupCount int
+	rec := New(Config{
+		Store:     st,
+		Artifacts: art,
+		DataDir:   dataDir,
+		OnTrialCleanup: func(trialID string) {
+			if trialID == "tr_fh_1" {
+				cleanupCount++
+			}
+		},
+	})
+	rec.registerAttemptJob(att.ID, jobID, 9)
+	rec.cancelSentAt[att.ID] = time.Now().UTC()
+
+	// 1. Transient context error during FinalizeAttempt MUST retain tracking and skip OnTrialCleanup.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	now := time.Now().UTC()
+	termStatus := shim.AttemptStatus{
+		AttemptID:         att.ID,
+		State:             domain.AttemptStateCompleted,
+		TerminationReason: domain.TerminationNormal,
+		FinishedAt:        &now,
+	}
+	rec.commitProbeStatus(canceledCtx, shim.ExecModeDryRun, *refreshed, termStatus)
+
+	if cleanupCount != 0 {
+		t.Fatalf("expected 0 OnTrialCleanup calls on transient FinalizeAttempt error, got %d", cleanupCount)
+	}
+	if rec.getEventLastSeq(att.ID) != 9 {
+		t.Fatalf("tracking map was prematurely wiped on transient error: lastSeq=%d", rec.getEventLastSeq(att.ID))
+	}
+
+	// 2. Subsequent probe with healthy ctx finalizes and cleans up tracking.
+	rec.commitProbeStatus(ctx, shim.ExecModeDryRun, *refreshed, termStatus)
+	if cleanupCount != 1 {
+		t.Fatalf("expected 1 OnTrialCleanup call after successful FinalizeAttempt, got %d", cleanupCount)
+	}
+	if rec.getEventLastSeq(att.ID) != 0 {
+		t.Fatalf("expected eventLastSeq cleaned up after FinalizeAttempt succeeded")
+	}
+	finalAtt, err := st.GetAttempt(ctx, att.ID)
+	if err != nil || finalAtt == nil {
+		t.Fatalf("GetAttempt: %v", err)
+	}
+	if finalAtt.State != domain.AttemptStateCompleted || finalAtt.LastEventSeq != 9 {
+		t.Fatalf("expected completed with LastEventSeq=9, got state=%s seq=%d", finalAtt.State, finalAtt.LastEventSeq)
+	}
+
+	// 3. Re-submitting terminal status (hits store.ErrInvalidTransition) still cleans up tracking cleanly.
+	rec.registerAttemptJob(att.ID, jobID, 99)
+	rec.commitProbeStatus(ctx, shim.ExecModeDryRun, *refreshed, termStatus)
+	if rec.getEventLastSeq(att.ID) != 0 {
+		t.Fatalf("expected eventLastSeq cleaned up on ErrInvalidTransition")
+	}
 }

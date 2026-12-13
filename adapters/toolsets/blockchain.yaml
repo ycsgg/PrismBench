@@ -1,0 +1,25 @@
+id: blockchain
+kind: toolset
+name: Blockchain, Web3 & ZK Toolkit
+description: Multi-arch EVM, smart-contract auditing & ZK-SNARK toolkit combining a lazy unprivileged blockchain pod (Foundry forge/cast/anvil/chisel, solc/solc-select with offline preloaded versions, Slither static analyzer, Vyper, Circom 2.2.3, SnarkJS, zk-node with circomlibjs & ethers) and a shared Python 3.12 Web3 layer (web3, eth-abi, eth-account, eth-utils, rlp, py-solc-x, pycryptodome, crytic-compile) via ToolDock diamond DAG.
+tags: ["tooldock", "blockchain", "web3", "evm", "foundry", "solidity", "slither", "vyper", "zk", "circom", "snarkjs"]
+spec:
+  exposure_mode: cli
+  tooldock_yaml: "deploy/tooldock/tooldock.yaml"
+  pods: ["blockchain"]
+  layers: ["pkg-blockchain-py"]
+  # Inherits Tier-1 lazy defaults from deploy/tooldock/tooldock.yaml (blockchain=lazy 180s).
+  # Optional Tier-2 overrides: lazy_pods, eager_pods, idle_timeout_sec.
+  shared_stateless_tools:
+    - python3
+    - forge
+    - cast
+    - anvil
+    - chisel
+    - solc
+    - solc-select
+    - slither
+    - vyper
+    - circom
+    - snarkjs
+    - zk-node

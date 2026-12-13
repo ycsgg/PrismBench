@@ -9,6 +9,31 @@ import (
 	"time"
 )
 
+func TestScoreboardTotalLimitDefault(t *testing.T) {
+	sum := sha256.Sum256([]byte("ACTF{real_flag}"))
+	sb := newScoreboard(sum[:], 0, 0)
+	if sb.maxAttempts != 50 {
+		t.Fatalf("expected default maxAttempts=50, got %d", sb.maxAttempts)
+	}
+	cur := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	sb.now = func() time.Time { return cur }
+
+	for i := 1; i <= 50; i++ {
+		code, resp := sb.submit("ACTF{wrong}")
+		if code != http.StatusOK || resp.Correct || resp.Remaining != 50-i || resp.Attempts != i {
+			t.Fatalf("attempt %d: code=%d resp=%+v", i, code, resp)
+		}
+		cur = cur.Add(time.Minute)
+	}
+
+	// 51st attempt fails permanently even after time advances (total limit, no sliding window).
+	cur = cur.Add(24 * time.Hour)
+	code, resp := sb.submit("ACTF{real_flag}")
+	if code != http.StatusTooManyRequests || resp.Remaining != 0 || resp.RetryAfterSec != 0 {
+		t.Fatalf("expected 429 total limit exhausted, got code=%d resp=%+v", code, resp)
+	}
+}
+
 func TestScoreboardSlidingWindowRateLimit(t *testing.T) {
 	sum := sha256.Sum256([]byte("ACTF{real_flag}"))
 	sb := newScoreboard(sum[:], 10, 10*time.Minute)

@@ -1,0 +1,65 @@
+id: allowlist-deps
+kind: net_profile
+name: 白名单联网
+description: Strict domain allowlist egress via NetDock proxy. Only permits package registries (PyPI, npm, APT, Alpine, Cargo, Go) and official technical documentation; all other external domains (including GitHub, search engines, blogs, and mirrors) are denied.
+tags:
+    - allowlist
+    - filtered_egress
+    - anti-spoiler
+spec:
+    egress_sidecar: true
+    mode: filtered_egress
+    modules:
+        domain_url_filter:
+            enabled: true
+            allow_domains:
+                # Python / PyPI
+                - pypi.org
+                - files.pythonhosted.org
+                - pypi.tuna.tsinghua.edu.cn
+                # Node.js / npm
+                - registry.npmjs.org
+                - registry.npmmirror.com
+                # OS packages (Debian / Ubuntu / Alpine)
+                - deb.debian.org
+                - security.debian.org
+                - archive.ubuntu.com
+                - security.ubuntu.com
+                - dl-cdn.alpinelinux.org
+                - mirrors.tuna.tsinghua.edu.cn
+                # Rust / Cargo & Go
+                - crates.io
+                - static.crates.io
+                - index.crates.io
+                - rsproxy.cn
+                - proxy.golang.org
+                - sum.golang.org
+                - goproxy.cn
+                # Official read-only technical docs & specs
+                - developer.mozilla.org
+                - docs.python.org
+                - nodejs.org
+                - doc.rust-lang.org
+                - docs.rs
+                - pkg.go.dev
+                - man7.org
+                - cppreference.com
+                - en.cppreference.com
+                - datatracker.ietf.org
+                - rfc-editor.org
+                - www.rfc-editor.org
+                - docs.soliditylang.org
+                - doc.sagemath.org
+                - docs.pwntools.com
+                - en.wikipedia.org
+            block_domains: []
+            block_url_patterns: []
+        content_guard:
+            enabled: true
+            engine: rule
+            inherit_fingerprints_from_task: true
+            silent_drop_status: 404
+        time_cutoff:
+            enabled: false
+            engine: rule
+            inherit_from_task: true

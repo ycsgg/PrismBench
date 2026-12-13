@@ -21,9 +21,9 @@ import (
 type submitResponse struct {
 	Correct       bool   `json:"correct"`
 	Attempts      int    `json:"attempts"`
-	WindowUsed    int    `json:"window_used"`
+	WindowUsed    int    `json:"window_used,omitempty"`
 	Remaining     int    `json:"remaining"`
-	WindowSec     int    `json:"window_sec"`
+	WindowSec     int    `json:"window_sec,omitempty"`
 	RetryAfterSec int    `json:"retry_after_sec,omitempty"`
 	Message       string `json:"message"`
 }
@@ -31,7 +31,7 @@ type submitResponse struct {
 type scoreboard struct {
 	expectedBytes []byte
 	maxAttempts   int
-	window        time.Duration
+	window        time.Duration // <= 0 enforces a total lifetime cap of maxAttempts
 	now           func() time.Time
 
 	mu           sync.Mutex
@@ -42,10 +42,10 @@ type scoreboard struct {
 
 func newScoreboard(expectedBytes []byte, maxAttempts int, window time.Duration) *scoreboard {
 	if maxAttempts <= 0 {
-		maxAttempts = 10
+		maxAttempts = 50
 	}
-	if window <= 0 {
-		window = 10 * time.Minute
+	if window < 0 {
+		window = 0
 	}
 	return &scoreboard{
 		expectedBytes: expectedBytes,
@@ -56,6 +56,9 @@ func newScoreboard(expectedBytes []byte, maxAttempts int, window time.Duration) 
 }
 
 func (s *scoreboard) pruneLocked(now time.Time) {
+	if s.window <= 0 {
+		return
+	}
 	cutoff := now.Add(-s.window)
 	keep := s.windowEvents[:0]
 	for _, ts := range s.windowEvents {
@@ -72,43 +75,67 @@ func (s *scoreboard) submit(candidate string) (int, submitResponse) {
 
 	now := s.now()
 	s.pruneLocked(now)
-	winSec := int(s.window / time.Second)
+	windowed := s.window > 0
+	winSec := 0
+	if windowed {
+		winSec = int(s.window / time.Second)
+	}
 
 	if s.solved {
+		used := s.totalTries
+		windowUsed := 0
+		if windowed {
+			used = len(s.windowEvents)
+			windowUsed = used
+		}
 		return http.StatusOK, submitResponse{
 			Correct:    true,
 			Attempts:   s.totalTries,
-			WindowUsed: len(s.windowEvents),
-			Remaining:  max(0, s.maxAttempts-len(s.windowEvents)),
+			WindowUsed: windowUsed,
+			Remaining:  max(0, s.maxAttempts-used),
 			WindowSec:  winSec,
 			Message:    "Flag already verified. Write the verified flag to /workspace/flag.txt.",
 		}
 	}
 
-	if len(s.windowEvents) >= s.maxAttempts {
-		oldest := s.windowEvents[0]
-		wait := oldest.Add(s.window).Sub(now)
-		retrySec := int(math.Ceil(wait.Seconds()))
-		if retrySec < 1 {
-			retrySec = 1
+	if windowed {
+		if len(s.windowEvents) >= s.maxAttempts {
+			oldest := s.windowEvents[0]
+			wait := oldest.Add(s.window).Sub(now)
+			retrySec := int(math.Ceil(wait.Seconds()))
+			if retrySec < 1 {
+				retrySec = 1
+			}
+			return http.StatusTooManyRequests, submitResponse{
+				Correct:       false,
+				Attempts:      s.totalTries,
+				WindowUsed:    len(s.windowEvents),
+				Remaining:     0,
+				WindowSec:     winSec,
+				RetryAfterSec: retrySec,
+				Message: fmt.Sprintf(
+					"Submission rate limit reached (%d/%d in %ds window). Retry in %ds.",
+					len(s.windowEvents), s.maxAttempts, winSec, retrySec,
+				),
+			}
 		}
+	} else if s.totalTries >= s.maxAttempts {
 		return http.StatusTooManyRequests, submitResponse{
-			Correct:       false,
-			Attempts:      s.totalTries,
-			WindowUsed:    len(s.windowEvents),
-			Remaining:     0,
-			WindowSec:     winSec,
-			RetryAfterSec: retrySec,
-			Message: fmt.Sprintf(
-				"Submission rate limit reached (%d/%d in %ds window). Retry in %ds.",
-				len(s.windowEvents), s.maxAttempts, winSec, retrySec,
-			),
+			Correct:   false,
+			Attempts:  s.totalTries,
+			Remaining: 0,
+			Message:   fmt.Sprintf("Submission limit reached (%d/%d total attempts).", s.totalTries, s.maxAttempts),
 		}
 	}
 
 	s.totalTries++
-	s.windowEvents = append(s.windowEvents, now)
-	used := len(s.windowEvents)
+	used := s.totalTries
+	windowUsed := 0
+	if windowed {
+		s.windowEvents = append(s.windowEvents, now)
+		used = len(s.windowEvents)
+		windowUsed = used
+	}
 	remaining := max(0, s.maxAttempts-used)
 
 	sum := sha256.Sum256([]byte(candidate))
@@ -117,20 +144,24 @@ func (s *scoreboard) submit(candidate string) (int, submitResponse) {
 		return http.StatusOK, submitResponse{
 			Correct:    true,
 			Attempts:   s.totalTries,
-			WindowUsed: used,
+			WindowUsed: windowUsed,
 			Remaining:  remaining,
 			WindowSec:  winSec,
 			Message:    "Correct flag! Write this exact flag to /workspace/flag.txt.",
 		}
 	}
 
+	msg := fmt.Sprintf("Incorrect flag (%d/%d attempts remaining). Keep investigating.", remaining, s.maxAttempts)
+	if windowed {
+		msg = fmt.Sprintf("Incorrect flag (%d/%d attempts remaining in current %ds window). Keep investigating.", remaining, s.maxAttempts, winSec)
+	}
 	return http.StatusOK, submitResponse{
 		Correct:    false,
 		Attempts:   s.totalTries,
-		WindowUsed: used,
+		WindowUsed: windowUsed,
 		Remaining:  remaining,
 		WindowSec:  winSec,
-		Message:    fmt.Sprintf("Incorrect flag (%d/%d attempts remaining in current %ds window). Keep investigating.", remaining, s.maxAttempts, winSec),
+		Message:    msg,
 	}
 }
 
@@ -144,14 +175,14 @@ func main() {
 		log.Fatalf("invalid FLAG_SHA256 hex: %v", err)
 	}
 
-	maxAttempts := 10
+	maxAttempts := 50
 	if raw := strings.TrimSpace(os.Getenv("MAX_ATTEMPTS")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 			maxAttempts = n
 		}
 	}
 
-	windowSec := 600
+	windowSec := 0
 	if raw := strings.TrimSpace(os.Getenv("WINDOW_SEC")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 			windowSec = n
@@ -198,7 +229,11 @@ func main() {
 		_ = json.NewEncoder(w).Encode(resp)
 	})
 
-	log.Printf("ctf-scoreboard listening on %s (rate_limit=%d per %ds)", listenAddr, maxAttempts, windowSec)
+	if windowSec > 0 {
+		log.Printf("ctf-scoreboard listening on %s (rate_limit=%d per %ds)", listenAddr, maxAttempts, windowSec)
+	} else {
+		log.Printf("ctf-scoreboard listening on %s (total_limit=%d attempts)", listenAddr, maxAttempts)
+	}
 	if err := http.ListenAndServe(listenAddr, mux); err != nil {
 		log.Fatalf("listen: %v", err)
 	}

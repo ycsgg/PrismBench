@@ -1,0 +1,20 @@
+id: cc
+kind: toolset
+name: Native C/C++ & LLVM Build Toolchain
+description: Lazy unprivileged native C/C++/LLVM build pod (g++, clang, clang++, lld, cmake, ninja, make, pkg-config, nasm, libssl-dev, plus internal gcc/cc) serving both standalone native builds and as the shared OS linker host for ToolDock native language layers such as rt-rust.
+tags: ["tooldock", "cc", "cpp", "clang", "llvm", "lld", "cmake", "ninja", "nasm", "native-build"]
+spec:
+  exposure_mode: cli
+  tooldock_yaml: "deploy/tooldock/tooldock.yaml"
+  pods: ["cc"]
+  # Inherits Tier-1 lazy defaults from deploy/tooldock/tooldock.yaml (cc=lazy 180s).
+  shared_stateless_tools:
+    - clang
+    - clang++
+    - g++
+    - lld
+    - cmake
+    - ninja
+    - make
+    - pkg-config
+    - nasm

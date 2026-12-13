@@ -1,0 +1,16 @@
+id: rust
+kind: toolset
+name: Rust Toolchain & Systems Build
+description: Shared read-only Rust 1.97.1 runtime layer (cargo, rustc, rustfmt, cargo-clippy, rustdoc, rustup with preconfigured rsproxy sparse crates.io mirror) dynamically composed via ToolDock onto the shared pod-cc native C/C++/LLVM build host (gcc/clang/lld/cmake/pkg-config/nasm).
+tags: ["tooldock", "rust", "cargo", "rustc", "systems", "compiler", "ffi"]
+spec:
+  exposure_mode: cli
+  tooldock_yaml: "deploy/tooldock/tooldock.yaml"
+  layers: ["rt-rust"]
+  shared_stateless_tools:
+    - cargo
+    - rustc
+    - rustfmt
+    - cargo-clippy
+    - rustdoc
+    - rustup

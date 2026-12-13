@@ -22,7 +22,7 @@ import (
 
 const (
 	DefaultStartupGrace   = 10 * time.Second
-	DefaultStatusTimeout  = 500 * time.Millisecond
+	DefaultStatusTimeout  = 2 * time.Second
 	DefaultControlTimeout = 2 * time.Second
 )
 
@@ -197,14 +197,15 @@ func (e *ShimExecutor) Start(_ context.Context, spec AttemptSpec) (AttemptHandle
 }
 
 // Status queries the attempt's current state following the strict slice-fenced resolution order:
-//  1. UDS GET /status (500ms timeout) — accepted ONLY if AttemptID and SliceNo match.
+//  1. UDS GET /status (DefaultStatusTimeout) — accepted ONLY if AttemptID and SliceNo match.
 //  2. <attemptDir>/state.<slice_no>.json — accepted ONLY if AttemptID and SliceNo match AND state is
 //     terminal (completed|failed|cancelled) or cold-paused (paused && swap_mode=="cold_swap").
 //  3. PID > 0 && kill(PID, 0) == ESRCH -> re-check state.<slice_no>.json once, else ErrShimDead immediately.
 //  4. time.Since(StartingSince) < startupGrace (10s) -> state="starting".
-//  5. Otherwise -> ErrShimDead.
+//  5. PID > 0 && alive && socket file still exists on disk -> ErrShimUnreachable (transient; never kill a live shim).
+//  6. Otherwise (PID==0 or socket missing outside startup grace) -> ErrShimDead.
 func (e *ShimExecutor) Status(ctx context.Context, handle AttemptHandle) (AttemptStatus, error) {
-	// 1. Live UDS probe (500ms timeout).
+	// 1. Live UDS probe.
 	if strings.TrimSpace(handle.SockPath) != "" {
 		if st, ok := e.probeUDSStatus(ctx, handle); ok {
 			return st, nil
@@ -236,7 +237,13 @@ func (e *ShimExecutor) Status(ctx context.Context, handle AttemptHandle) (Attemp
 		}, nil
 	}
 
-	// 5. Unreachable and outside startup grace -> dead.
+	// 5. OS kernel confirms PID is alive and its UDS socket still exists: treat a timed-out
+	// UDS probe (e.g. host swap/CPU contention) as transient instead of killing a live attempt.
+	if handle.PID > 0 && isProcessAlive(handle.PID) && socketFileExists(handle.SockPath) {
+		return AttemptStatus{}, fmt.Errorf("%w: pid=%d alive", ErrShimUnreachable, handle.PID)
+	}
+
+	// 6. Unreachable with PID==0 or missing socket outside startup grace -> dead.
 	return AttemptStatus{}, ErrShimDead
 }
 
@@ -271,6 +278,9 @@ func (e *ShimExecutor) Control(ctx context.Context, handle AttemptHandle, cmd Co
 		// within the boot grace window, return ErrShimStarting rather than conflating boot with ErrShimDead.
 		if (handle.PID == 0 || isProcessAlive(handle.PID)) && !handle.StartingSince.IsZero() && time.Since(handle.StartingSince) < e.startupGrace {
 			return fmt.Errorf("%w: POST /control: %v", ErrShimStarting, err)
+		}
+		if handle.PID > 0 && isProcessAlive(handle.PID) && socketFileExists(handle.SockPath) {
+			return fmt.Errorf("%w: POST /control: %v", ErrShimUnreachable, err)
 		}
 		return fmt.Errorf("%w: POST /control: %v", ErrShimDead, err)
 	}
@@ -389,6 +399,14 @@ func withBoundedTimeout(ctx context.Context, d time.Duration) (context.Context, 
 		return context.WithCancel(ctx)
 	}
 	return context.WithTimeout(ctx, d)
+}
+
+func socketFileExists(sockPath string) bool {
+	if strings.TrimSpace(sockPath) == "" {
+		return false
+	}
+	_, err := os.Stat(sockPath)
+	return err == nil
 }
 
 func isProcessAlive(pid int) bool {

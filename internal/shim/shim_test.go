@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -501,6 +503,55 @@ func TestShimExecutor_ControlStartupGraceVsDeadPID(t *testing.T) {
 	deadHandle.PID = shortCmd.Process.Pid
 	if err := shimExec.Control(ctx, deadHandle, shim.ControlCmd{Mode: shim.ModePause}); !errors.Is(err, shim.ErrShimDead) {
 		t.Fatalf("Control on dead PID inside startup grace = %v, want ErrShimDead", err)
+	}
+
+	// 5. Alive PID outside startup grace whose UDS socket exists but stalls past timeout
+	// MUST return transient ErrShimUnreachable (NEVER ErrShimDead — prevents false mass-kills under swap/CPU spikes).
+	slowSock := shim.SocketPath(dataDir, "att_slow01")
+	if err := os.MkdirAll(filepath.Dir(slowSock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", slowSock)
+	if err != nil {
+		t.Fatalf("listen slow uds: %v", err)
+	}
+	defer func() {
+		_ = ln.Close()
+		_ = os.Remove(slowSock)
+	}()
+	unblock := make(chan struct{})
+	defer close(unblock)
+	slowSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			<-unblock
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	go func() { _ = slowSrv.Serve(ln) }()
+	defer slowSrv.Close()
+
+	slowExec := shim.NewShimExecutor(shim.ShimExecutorConfig{
+		DataDir:           dataDir,
+		DisableDockerReap: true,
+		StartupGrace:      100 * time.Millisecond,
+		StatusTimeout:     80 * time.Millisecond,
+		ControlTimeout:    80 * time.Millisecond,
+	})
+	slowHandle := shim.AttemptHandle{
+		AttemptID:     "att_slow01",
+		TrialID:       "tr_slow01",
+		JobID:         "job_grace",
+		SliceNo:       1,
+		PID:           os.Getpid(),
+		SockPath:      slowSock,
+		AttemptDir:    attemptDir,
+		StartingSince: time.Now().UTC().Add(-10 * time.Second),
+	}
+	if _, err := slowExec.Status(ctx, slowHandle); !errors.Is(err, shim.ErrShimUnreachable) || errors.Is(err, shim.ErrShimDead) {
+		t.Fatalf("Status on live stalled shim = %v, want ErrShimUnreachable (NOT ErrShimDead)", err)
+	}
+	if err := slowExec.Control(ctx, slowHandle, shim.ControlCmd{Mode: shim.ModePause}); !errors.Is(err, shim.ErrShimUnreachable) || errors.Is(err, shim.ErrShimDead) {
+		t.Fatalf("Control on live stalled shim = %v, want ErrShimUnreachable (NOT ErrShimDead)", err)
 	}
 }
 

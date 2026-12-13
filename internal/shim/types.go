@@ -53,6 +53,11 @@ var (
 	// its startup grace window (alive or PID==0 pre-SetPID) and has not yet bound its UDS socket.
 	ErrShimStarting = errors.New("shim process starting")
 
+	// ErrShimUnreachable indicates the prism-shim OS process is confirmed alive and its UDS
+	// socket exists on disk, but the probe/control RPC timed out (e.g. host CPU/swap contention).
+	// Callers MUST treat this as transient and MUST NOT kill or fail the attempt.
+	ErrShimUnreachable = errors.New("shim uds temporarily unreachable")
+
 	// ErrShimBinaryNotFound indicates the prism-shim executable could not be located.
 	ErrShimBinaryNotFound = errors.New("prism-shim binary not found")
 

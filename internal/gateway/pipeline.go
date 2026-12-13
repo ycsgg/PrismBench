@@ -29,9 +29,10 @@ type Exchange struct {
 	PassThrough bool
 
 	// Upstream routing
-	Upstream      UpstreamConfig
-	UpstreamModel string
-	IsAuxiliary   bool
+	Upstream           UpstreamConfig
+	UpstreamModel      string
+	IsAuxiliary        bool
+	SkipPrefixMutation bool
 
 	// Canonical IR + lossless pass-through map
 	Req          *Request
@@ -232,8 +233,8 @@ func (p *Pipeline) requestMutatorMiddleware(next ExchangeHandler) ExchangeHandle
 			ex.StrippedTools = p.srv.stripper.StripRawMap(ex.RawMap)
 			// Keep IR in sync for OnlyWithTools checks and request trace preview.
 			_ = p.srv.stripper.StripIR(ex.Req)
-			ex.PromptMutations = p.srv.rewriter.ApplyToRawMap(ex.Codec.Protocol(), ex.RawMap, ex.Req, ex.IsAuxiliary)
-			_ = p.srv.rewriter.ApplyToIR(ex.Req, ex.IsAuxiliary)
+			ex.PromptMutations = p.srv.rewriter.ApplyToRawMap(ex.Codec.Protocol(), ex.RawMap, ex.Req, ex.SkipPrefixMutation)
+			_ = p.srv.rewriter.ApplyToIR(ex.Req, ex.SkipPrefixMutation)
 			if budgetNotice != "" && injectNoticeIntoRawMap(ex.Codec.Protocol(), ex.RawMap, budgetNotice) {
 				_ = injectNoticeIntoIR(ex.Req, budgetNotice)
 				for _, tag := range noticeTags {
@@ -252,7 +253,7 @@ func (p *Pipeline) requestMutatorMiddleware(next ExchangeHandler) ExchangeHandle
 			ex.OutboundBody = body
 		} else {
 			ex.StrippedTools = p.srv.stripper.StripIR(ex.Req)
-			ex.PromptMutations = p.srv.rewriter.ApplyToIR(ex.Req, ex.IsAuxiliary)
+			ex.PromptMutations = p.srv.rewriter.ApplyToIR(ex.Req, ex.SkipPrefixMutation)
 			if budgetNotice != "" && injectNoticeIntoIR(ex.Req, budgetNotice) {
 				for _, tag := range noticeTags {
 					ex.PromptMutations = append(ex.PromptMutations, "budget_notice:"+tag)

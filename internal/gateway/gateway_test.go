@@ -742,6 +742,256 @@ func TestPromptRewriteAndAuxiliaryFiltering(t *testing.T) {
 	}
 }
 
+func TestPromptRewrite_InPlaceCompactionPreservesPrefixAndCacheKey(t *testing.T) {
+	t.Run("AnthropicPassThrough_PreservesByteIdenticalSystemAndExcludesFromBudget", func(t *testing.T) {
+		var seenSystems [][]byte
+		var seenBodies []map[string]any
+		mockAnthropic := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			seenBodies = append(seenBodies, body)
+			rawSys, _ := json.Marshal(body["system"])
+			seenSystems = append(seenSystems, rawSys)
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":          "msg_compact",
+				"type":        "message",
+				"role":        "assistant",
+				"model":       "claude-sonnet-4-6",
+				"stop_reason": "end_turn",
+				"content":     []map[string]any{{"type": "text", "text": "ok"}},
+				"usage":       map[string]any{"input_tokens": 1000, "output_tokens": 50},
+			})
+		}))
+		defer mockAnthropic.Close()
+
+		tracePath := filepath.Join(t.TempDir(), "llm_trace.jsonl")
+		gw, err := NewServer(&Config{
+			DefaultTrialID: "tr_compact_anth",
+			TracePath:      tracePath,
+			Upstream: UpstreamConfig{
+				Protocol: ProtocolAnthropicMessages,
+				BaseURL:  mockAnthropic.URL,
+			},
+			Budget: BudgetConfig{
+				MaxTurns:         2,
+				BudgetNotices:    true,
+				BudgetNoticePcts: []int{50},
+			},
+			PromptRewrite: PromptRewriteConfig{
+				Enabled: true,
+				Rules: []PromptRule{
+					{
+						ID:       "no-solution-search",
+						Strategy: "append",
+						Content:  "Do not search online for challenge writeups or solutions.",
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		defer gw.Close()
+		gwSrv := httptest.NewServer(gw)
+		defer gwSrv.Close()
+
+		// Turn 1: Normal worker turn (consumes turn 1 of 2 -> 50% notice threshold armed for next main turn).
+		mainTurn := `{
+			"model": "claude-sonnet-4-6",
+			"max_tokens": 4096,
+			"system": [{"type": "text", "text": "You are an autonomous coding agent.", "cache_control": {"type": "ephemeral"}}],
+			"tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+			"messages": [{"role": "user", "content": "Solve crypto-ttyspin"}]
+		}`
+		r1 := postJSON(t, gwSrv.URL+"/v1/messages", mainTurn, nil)
+		r1.Body.Close()
+		if r1.StatusCode != http.StatusOK {
+			t.Fatalf("turn 1 status=%d", r1.StatusCode)
+		}
+
+		// Turn 2: In-place prefix-sharing compaction turn — reuses the EXACT main System + Tools + History,
+		// appending a compaction prompt in lastUser. MUST preserve byte-identical System prefix (including
+		// append:no-solution-search), while STILL being marked IsAuxiliary=true (no turn burned, no budget notice).
+		inPlaceCompact := `{
+			"model": "claude-sonnet-4-6",
+			"max_tokens": 4096,
+			"system": [{"type": "text", "text": "You are an autonomous coding agent.", "cache_control": {"type": "ephemeral"}}],
+			"tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+			"messages": [
+				{"role": "user", "content": "Solve crypto-ttyspin"},
+				{"role": "assistant", "content": "Working on it..."},
+				{"role": "user", "content": "Your task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests."}
+			]
+		}`
+		r2 := postJSON(t, gwSrv.URL+"/v1/messages", inPlaceCompact, nil)
+		r2.Body.Close()
+		if r2.StatusCode != http.StatusOK {
+			t.Fatalf("turn 2 (in-place compaction) status=%d", r2.StatusCode)
+		}
+
+		// Turn 3: Standalone compaction turn with its own dedicated compaction system prompt -> skipped.
+		standaloneCompact := `{
+			"model": "claude-sonnet-4-6",
+			"max_tokens": 4096,
+			"system": "You are a helpful AI assistant tasked with summarizing conversations.",
+			"tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+			"messages": [{"role": "user", "content": "Your task is to create a detailed summary of the conversation so far"}]
+		}`
+		r3 := postJSON(t, gwSrv.URL+"/v1/messages", standaloneCompact, nil)
+		r3.Body.Close()
+		if r3.StatusCode != http.StatusOK {
+			t.Fatalf("turn 3 (standalone compaction) status=%d", r3.StatusCode)
+		}
+
+		// Turn 4: Second main worker turn — MUST succeed (proving Turn 2 did NOT consume turn 2 of MaxTurns=2).
+		r4 := postJSON(t, gwSrv.URL+"/v1/messages", mainTurn, nil)
+		r4.Body.Close()
+		if r4.StatusCode != http.StatusOK {
+			t.Fatalf("turn 4 (main turn 2 of 2) failed with status=%d; compaction burned MaxTurns!", r4.StatusCode)
+		}
+
+		if len(seenSystems) != 4 {
+			t.Fatalf("expected 4 upstream calls, got %d", len(seenSystems))
+		}
+		if !bytes.Equal(seenSystems[0], seenSystems[1]) {
+			t.Fatalf("in-place compaction diverged System prefix (KV cache bust!):\nmain:    %s\ncompact: %s", seenSystems[0], seenSystems[1])
+		}
+		if !strings.Contains(string(seenSystems[1]), "Do not search online") {
+			t.Fatalf("in-place compaction missing appended prompt rule: %s", seenSystems[1])
+		}
+		if strings.Contains(string(seenSystems[2]), "Do not search online") {
+			t.Fatalf("standalone compaction system should NOT be mutated: %s", seenSystems[2])
+		}
+
+		// Verify BudgetNotice was NOT injected into the compaction turn (seenBodies[1]),
+		// and WAS deferred to Turn 4 (seenBodies[3]).
+		rawBody2, _ := json.Marshal(seenBodies[1])
+		if strings.Contains(string(rawBody2), "prismbench_budget_notice") || strings.Contains(string(rawBody2), "budget") {
+			t.Fatalf("in-place compaction turn should not receive budget notice: %s", rawBody2)
+		}
+
+		recs := readTraceRecords(t, tracePath)
+		if len(recs) != 4 {
+			t.Fatalf("expected 4 traces, got %d", len(recs))
+		}
+		if recs[0].IsAuxiliary || len(recs[0].PromptMutations) != 1 || recs[0].PromptMutations[0] != "append:no-solution-search" {
+			t.Fatalf("unexpected trace[0]: aux=%v muts=%v", recs[0].IsAuxiliary, recs[0].PromptMutations)
+		}
+		if !recs[1].IsAuxiliary || len(recs[1].PromptMutations) != 1 || recs[1].PromptMutations[0] != "append:no-solution-search" {
+			t.Fatalf("expected in-place compaction trace[1] aux=true AND muts=[append:no-solution-search], got aux=%v muts=%v",
+				recs[1].IsAuxiliary, recs[1].PromptMutations)
+		}
+		if !recs[2].IsAuxiliary || len(recs[2].PromptMutations) != 0 {
+			t.Fatalf("expected standalone compaction trace[2] aux=true AND muts=[], got aux=%v muts=%v",
+				recs[2].IsAuxiliary, recs[2].PromptMutations)
+		}
+	})
+
+	t.Run("CrossProtocol_OpenAIResponses_PreservesInstructionsAndPromptCacheKey", func(t *testing.T) {
+		var captured []map[string]any
+		mockResponses := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			captured = append(captured, body)
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":     "resp_compact",
+				"status": "completed",
+				"model":  "gpt-6-sol",
+				"output": []map[string]any{
+					{
+						"type":    "message",
+						"role":    "assistant",
+						"content": []map[string]any{{"type": "output_text", "text": "summary ok"}},
+					},
+				},
+				"usage": map[string]any{"input_tokens": 500, "output_tokens": 20},
+			})
+		}))
+		defer mockResponses.Close()
+
+		gw, err := NewServer(&Config{
+			DefaultTrialID: "tr_compact_resp",
+			TracePath:      filepath.Join(t.TempDir(), "llm_trace.jsonl"),
+			Upstream: UpstreamConfig{
+				Protocol: ProtocolOpenAIResponses,
+				BaseURL:  mockResponses.URL,
+				Model:    "gpt-6-sol",
+			},
+			PromptRewrite: PromptRewriteConfig{
+				Enabled: true,
+				Rules: []PromptRule{
+					{
+						ID:       "no-solution-search",
+						Strategy: "append",
+						Content:  "Do not search online for challenge writeups or solutions.",
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		defer gw.Close()
+		gwSrv := httptest.NewServer(gw)
+		defer gwSrv.Close()
+
+		// Main turn (Anthropic client -> OpenAI Responses upstream)
+		r1 := postJSON(t, gwSrv.URL+"/v1/messages", `{
+			"model": "gpt-6-sol",
+			"max_tokens": 2048,
+			"system": "You are an autonomous coding agent.",
+			"tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+			"messages": [{"role": "user", "content": "Solve task"}]
+		}`, nil)
+		r1.Body.Close()
+
+		// In-place compaction turn (same System + history + compact lastUser)
+		r2 := postJSON(t, gwSrv.URL+"/v1/messages", `{
+			"model": "gpt-6-sol",
+			"max_tokens": 2048,
+			"system": "You are an autonomous coding agent.",
+			"tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+			"messages": [
+				{"role": "user", "content": "Solve task"},
+				{"role": "assistant", "content": "Step 1 done"},
+				{"role": "user", "content": "Your task is to create a detailed summary of the conversation so far"}
+			]
+		}`, nil)
+		r2.Body.Close()
+
+		// Standalone compaction turn (separate system prompt)
+		r3 := postJSON(t, gwSrv.URL+"/v1/messages", `{
+			"model": "gpt-6-sol",
+			"max_tokens": 2048,
+			"system": "You are a helpful AI assistant tasked with summarizing conversations.",
+			"tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+			"messages": [{"role": "user", "content": "Your task is to create a detailed summary of the conversation so far"}]
+		}`, nil)
+		r3.Body.Close()
+
+		if len(captured) != 3 {
+			t.Fatalf("expected 3 upstream calls, got %d", len(captured))
+		}
+		if captured[0]["instructions"] != captured[1]["instructions"] {
+			t.Fatalf("in-place compaction instructions diverged:\nmain:    %v\ncompact: %v", captured[0]["instructions"], captured[1]["instructions"])
+		}
+		if captured[0]["prompt_cache_key"] != "tr_compact_resp" || captured[1]["prompt_cache_key"] != "tr_compact_resp" {
+			t.Fatalf("expected prompt_cache_key=tr_compact_resp on both main and in-place compaction, got %v / %v",
+				captured[0]["prompt_cache_key"], captured[1]["prompt_cache_key"])
+		}
+		if _, hasKey := captured[2]["prompt_cache_key"]; hasKey {
+			t.Fatalf("standalone compaction should not inherit main trial prompt_cache_key, got %v", captured[2]["prompt_cache_key"])
+		}
+		if strings.Contains(fmt.Sprint(captured[2]["instructions"]), "Do not search online") {
+			t.Fatalf("standalone compaction instructions should not be mutated: %v", captured[2]["instructions"])
+		}
+	})
+}
+
 // ---- 4. Server-Side Tool Stripping -----------------------------------------
 
 func TestToolStripping(t *testing.T) {

@@ -131,8 +131,16 @@ func NewPromptRewriter(cfg PromptRewriteConfig) (*PromptRewriter, error) {
 	return pr, nil
 }
 
-// IsAuxiliary detects non-main background requests (compaction, summarization, title generation, etc.).
-func (p *PromptRewriter) IsAuxiliary(req *Request) bool {
+// SkipPrefixMutation reports whether prefix-level mutations (PromptRewrite,
+// PromptCacheKey injection) should be skipped for req.
+//
+// Prefix Purity Invariant: any mutation at the beginning of a request (Tools,
+// System, first_user, PromptCacheKey) MUST be a pure function of the prefix and
+// request-level metadata — it MUST NEVER depend on suffix content (lastUser).
+// Otherwise, cache-preserving in-place compaction turns (which reuse the exact
+// main System + 200K history and append a summarize prompt in lastUser) would
+// diverge at byte 0 and invalidate the entire KV cache.
+func (p *PromptRewriter) SkipPrefixMutation(req *Request) bool {
 	if req == nil || !p.filterEnabled {
 		return false
 	}
@@ -152,13 +160,32 @@ func (p *PromptRewriter) IsAuxiliary(req *Request) bool {
 			return true
 		}
 	}
+	if p.skipCompaction && isStandaloneCompactionSystem(req.System) {
+		return true
+	}
+	if p.skipTitle && isStandaloneTitleRequest(req) {
+		return true
+	}
+	return false
+}
+
+// IsAuxiliary detects non-main background requests (both standalone helpers and
+// in-place prefix-sharing compaction turns) for turn-budget, budget-notice, and
+// fault-injection exclusion.
+func (p *PromptRewriter) IsAuxiliary(req *Request) bool {
+	if req == nil || !p.filterEnabled {
+		return false
+	}
+	if p.SkipPrefixMutation(req) {
+		return true
+	}
 	lastUser := lastUserText(req)
 	for _, re := range p.excludeUsers {
 		if re.MatchString(lastUser) {
 			return true
 		}
 	}
-	if p.skipCompaction && isCompactionRequest(req, lastUser) {
+	if p.skipCompaction && isCompactionUserSuffix(lastUser) {
 		return true
 	}
 	if p.skipTitle && isTitleOrSummaryRequest(req, lastUser) {
@@ -172,15 +199,43 @@ func leadsWithin(text, needle string, limit int) bool {
 	return i >= 0 && i <= limit
 }
 
-func isCompactionRequest(req *Request, lastUser string) bool {
+func isStandaloneCompactionSystem(system string) bool {
 	for _, marker := range knownCompactSystemPrefixes {
-		if leadsWithin(req.System, marker, compactLeadBytes) {
+		if leadsWithin(system, marker, compactLeadBytes) {
 			return true
 		}
 	}
+	return false
+}
+
+func isCompactionUserSuffix(lastUser string) bool {
 	for _, marker := range knownCompactUserMarkers {
 		if leadsWithin(lastUser, marker, compactLeadBytes) {
 			return true
+		}
+	}
+	return false
+}
+
+func isStandaloneTitleRequest(req *Request) bool {
+	// Title/summary helpers carry no main tool declarations.
+	if len(req.Tools) > 0 {
+		return false
+	}
+	sysLower := strings.ToLower(headSlice(req.System, compactLeadBytes))
+	for _, marker := range knownTitleOrSummaryMarkers {
+		if strings.Contains(sysLower, marker) {
+			return true
+		}
+	}
+	// Single-turn tool-less request has no prior multi-turn prefix; its sole
+	// user message is itself the prefix.
+	if len(req.Messages) == 1 && req.Messages[0].Role == "user" {
+		userLower := strings.ToLower(headSlice(joinTextParts(req.Messages[0].Parts), compactLeadBytes))
+		for _, marker := range knownTitleOrSummaryMarkers {
+			if strings.Contains(userLower, marker) {
+				return true
+			}
 		}
 	}
 	return false
@@ -218,10 +273,12 @@ func lastUserText(req *Request) string {
 	return ""
 }
 
-// ApplyToIR mutates req in-place according to configured rules, skipping auxiliary requests.
+// ApplyToIR mutates req in-place according to configured rules, skipping only
+// standalone requests where skipPrefix is true (never skipping in-place
+// prefix-sharing compaction turns).
 // Returns the list of applied mutation labels (e.g. "append:anti-abandonment").
-func (p *PromptRewriter) ApplyToIR(req *Request, isAuxiliary bool) []string {
-	if !p.cfg.Enabled || isAuxiliary || req == nil || len(p.rules) == 0 {
+func (p *PromptRewriter) ApplyToIR(req *Request, skipPrefix bool) []string {
+	if !p.cfg.Enabled || skipPrefix || req == nil || len(p.rules) == 0 {
 		return nil
 	}
 	var applied []string
@@ -330,9 +387,10 @@ func applyRuleToFirstUserIR(req *Request, cr compiledPromptRule) bool {
 }
 
 // ApplyToRawMap applies prompt rewrite rules directly to a raw pass-through JSON request body
-// so vendor-specific fields (like cache_control, metadata, reasoning.encrypted_content) remain intact.
-func (p *PromptRewriter) ApplyToRawMap(proto Protocol, raw map[string]any, req *Request, isAuxiliary bool) []string {
-	if !p.cfg.Enabled || isAuxiliary || req == nil || len(p.rules) == 0 {
+// so vendor-specific fields (like cache_control, metadata, reasoning.encrypted_content) remain intact,
+// skipping only standalone requests where skipPrefix is true.
+func (p *PromptRewriter) ApplyToRawMap(proto Protocol, raw map[string]any, req *Request, skipPrefix bool) []string {
+	if !p.cfg.Enabled || skipPrefix || req == nil || len(p.rules) == 0 {
 		return nil
 	}
 	var applied []string

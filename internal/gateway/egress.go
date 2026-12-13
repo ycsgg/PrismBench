@@ -163,7 +163,7 @@ func (OpenAIResponsesDriver) PrepareRequest(ex *Exchange) {
 			ex.Req.MaxTokens = ex.Upstream.MaxOutputTokens
 		}
 	}
-	if !ex.IsAuxiliary && ex.Req.PromptCacheKey == "" && ex.TrialID != "" && ex.TrialID != "default" {
+	if !ex.SkipPrefixMutation && ex.Req.PromptCacheKey == "" && ex.TrialID != "" && ex.TrialID != "default" {
 		ex.Req.PromptCacheKey = ex.TrialID
 	}
 }

@@ -85,6 +85,7 @@ func (s *Server) doUpstreamWithRetry(
 	stream bool,
 	clientHeaders http.Header,
 	upstream UpstreamConfig,
+	driver EgressDriver,
 	passThrough bool,
 ) (*http.Response, error) {
 	maxRetries := upstreamMaxRetries
@@ -104,7 +105,7 @@ func (s *Server) doUpstreamWithRetry(
 		if stream {
 			upReq.Header.Set("Accept", "text/event-stream")
 		}
-		applyUpstreamAuthHeaders(upReq, clientHeaders, upstream, passThrough)
+		driver.ApplyAuthHeaders(upReq, clientHeaders, upstream, passThrough)
 
 		resp, err := httpClient.Do(upReq)
 		if err != nil {

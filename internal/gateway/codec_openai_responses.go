@@ -51,6 +51,7 @@ type responsesRequest struct {
 	TopP              *float64          `json:"top_p,omitempty"`
 	Stream            bool              `json:"stream,omitempty"`
 	ParallelToolCalls *bool             `json:"parallel_tool_calls,omitempty"`
+	PromptCacheKey    string            `json:"prompt_cache_key,omitempty"`
 	Reasoning         *struct {
 		Effort  string `json:"effort,omitempty"`
 		Summary string `json:"summary,omitempty"`
@@ -70,6 +71,7 @@ func parseOpenAIResponsesRequest(body []byte) (*Request, error) {
 		TopP:              q.TopP,
 		Stream:            q.Stream,
 		ParallelToolCalls: q.ParallelToolCalls,
+		PromptCacheKey:    q.PromptCacheKey,
 	}
 	if q.Reasoning != nil {
 		req.Effort = strings.ToLower(strings.TrimSpace(q.Reasoning.Effort))
@@ -366,6 +368,9 @@ func buildOpenAIResponsesRequest(req *Request, upstreamModel string) ([]byte, er
 	if req.System != "" {
 		out["instructions"] = req.System
 	}
+	if req.PromptCacheKey != "" {
+		out["prompt_cache_key"] = req.PromptCacheKey
+	}
 	if req.MaxTokens > 0 {
 		out["max_output_tokens"] = req.MaxTokens
 	}
@@ -386,36 +391,25 @@ func buildOpenAIResponsesRequest(req *Request, upstreamModel string) ([]byte, er
 		out["reasoning"] = map[string]any{"effort": effort, "summary": "auto"}
 	}
 
-	if len(req.Tools) > 0 {
-		var tools []any
-		for _, t := range req.Tools {
-			if t.Type != "" && t.Type != "function" {
-				if len(t.Raw) > 0 {
-					tools = append(tools, t.Raw)
-				}
-				continue
-			}
-			schema := t.Schema
-			if len(schema) == 0 {
-				schema = json.RawMessage(`{"type":"object","properties":{}}`)
-			}
-			toolObj := map[string]any{
-				"type":        "function",
-				"name":        t.Name,
-				"description": t.Description,
-				"parameters":  schema,
-			}
-			if t.Strict {
-				toolObj["strict"] = true
-			}
-			tools = append(tools, toolObj)
+	flatTools := flattenFunctionTools(req.Tools)
+	var tools []any
+	for _, t := range flatTools {
+		toolObj := map[string]any{
+			"type":        "function",
+			"name":        t.Name,
+			"description": t.Description,
+			"parameters":  t.Schema,
 		}
-		if len(tools) > 0 {
-			out["tools"] = tools
+		if t.Strict {
+			toolObj["strict"] = true
 		}
+		tools = append(tools, toolObj)
+	}
+	if len(tools) > 0 {
+		out["tools"] = tools
 	}
 
-	if req.ToolChoice != "" {
+	if req.ToolChoice != "" && len(tools) > 0 {
 		switch {
 		case req.ToolChoice == "auto" || req.ToolChoice == "none" || req.ToolChoice == "required":
 			out["tool_choice"] = req.ToolChoice
@@ -475,10 +469,10 @@ func (u Usage) toOpenAIResponsesWire() map[string]any {
 
 func parseOpenAIResponsesResponse(body []byte) (*Result, error) {
 	var resp struct {
-		ID                string            `json:"id"`
-		Model             string            `json:"model"`
-		Status            string            `json:"status"`
-		Output            []responsesItem   `json:"output"`
+		ID                string              `json:"id"`
+		Model             string              `json:"model"`
+		Status            string              `json:"status"`
+		Output            []responsesItem     `json:"output"`
 		Usage             *responsesUsageWire `json:"usage"`
 		IncompleteDetails *struct {
 			Reason string `json:"reason"`
@@ -610,11 +604,11 @@ func renderOpenAIResponsesResponse(res *Result, model string) []byte {
 // ---- OpenAI Responses Stream Decoder & Encoder -----------------------------
 
 type openAIResponsesStreamDecoder struct {
-	started     bool
-	called      bool
-	openCall    bool
-	sentArgs    strings.Builder
-	fullArgs    string
+	started  bool
+	called   bool
+	openCall bool
+	sentArgs strings.Builder
+	fullArgs string
 }
 
 func newOpenAIResponsesStreamDecoder() *openAIResponsesStreamDecoder {
@@ -648,9 +642,9 @@ func (d *openAIResponsesStreamDecoder) Decode(_ string, data string, emit func(E
 		Arguments string        `json:"arguments"`
 		Item      responsesItem `json:"item"`
 		Response  struct {
-			ID                string             `json:"id"`
-			Model             string             `json:"model"`
-			Status            string             `json:"status"`
+			ID                string              `json:"id"`
+			Model             string              `json:"model"`
+			Status            string              `json:"status"`
 			Usage             *responsesUsageWire `json:"usage"`
 			IncompleteDetails *struct {
 				Reason string `json:"reason"`

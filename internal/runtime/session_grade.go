@@ -10,136 +10,158 @@ import (
 	"time"
 
 	"github.com/prismbench/prismbench/internal/domain"
-	"github.com/prismbench/prismbench/internal/execution"
 	"github.com/prismbench/prismbench/internal/runtime/benchdock"
-	"github.com/prismbench/prismbench/internal/telemetry"
+	"github.com/prismbench/prismbench/internal/shim"
 )
 
-func (s *trialSession) collectGradeAndFinalize(ctx context.Context, outcome sessionWaitResult) (*execution.TrialRunResult, error) {
-	if outcome.detachedForReload {
-		if s.stopTailer != nil {
-			s.stopTailer()
-			s.stopTailer = nil
-		}
-		if s.tailer != nil {
-			_ = s.tailer.FlushFinal()
-		}
-		allEvents := readAllTraceEventsFromLogs(s.logsDir, s.trial.ID)
-		res := &execution.TrialRunResult{
-			DurationMS:        outcome.activeDuration.Milliseconds(),
-			ActiveSlices:      outcome.activeSlices,
-			DetachedForReload: true,
-		}
-		applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents))
-		return res, execution.ErrTrialDetachedForReload
-	}
-
+func (s *trialSession) collectGradeAndFinalize(ctx context.Context, outcome sessionWaitResult) (shim.AttemptStatus, error) {
 	// Capture Harness logs (appending slice divider on cold-resume). In Mode A, remove Harness immediately BEFORE grading;
-	// in Mode B, CommitAndGrade commits the stopped container first, then removes it BEFORE grading!
+	// in Mode B, CommitAndGrade commits the stopped container first, then removes it BEFORE grading.
 	logCtx, logCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	harnessLogs, _ := s.runner.docker.Logs(logCtx, s.harnessName)
 	appendOrWriteHarnessLog(filepath.Join(s.logsDir, "harness.log"), harnessLogs, s.isColdResume, s.resumeCount)
-	if !s.useModeB || outcome.preemptedColdSwap || outcome.hotFreezeErr != nil {
+	if !s.useModeB || outcome.preemptedColdSwap || outcome.hotFreezeErr != nil || outcome.cancelled {
 		_ = s.runner.docker.RemoveContainer(logCtx, s.harnessName, true)
 	}
 
-	// Gracefully stop sidecars so they flush JSONL trace buffers cleanly
+	// Gracefully stop sidecars so they flush JSONL trace buffers cleanly.
 	_ = s.runner.docker.StopContainer(logCtx, s.gwName, 2)
 	if s.netEnabled {
 		_ = s.runner.docker.StopContainer(logCtx, s.ndName, 2)
 	}
 	logCancel()
 
-	// Halt background live trace tailer cleanly and flush any remaining unread JSONL lines (zero duplicates).
-	if s.stopTailer != nil {
-		s.stopTailer()
-		s.stopTailer = nil
+	// Halt background raw trace ingester cleanly, flush remaining lines into events.jsonl, and prune ephemeral raw dir.
+	if s.stopIngester != nil {
+		s.stopIngester()
+		s.stopIngester = nil
 	}
-	if s.tailer != nil {
-		_ = s.tailer.FlushFinal()
+	if s.ingester != nil {
+		_ = s.ingester.FlushFinal()
 	}
-	allEvents := readAllTraceEventsFromLogs(s.logsDir, s.trial.ID)
+	s.cleanupRawLogsDir()
 
-	// Return ONLY this slice's active duration (starting from the first LLM request);
-	// runSingleTrial accumulates priorDurationMS + res.DurationMS once.
-	sliceDurationMS := outcome.activeDuration.Milliseconds()
-	runSlices := append([]domain.TimeInterval(nil), outcome.activeSlices...)
-	if sliceDurationMS <= 0 {
-		// Fast single-turn trials may exit before liveTraceTailer ticks; derive from flushed LLM trace events.
-		var firstLLMStart, lastLLMEnd time.Time
-		for _, ev := range allEvents {
-			if ev.Stream != domain.StreamLLM || ev.TS.IsZero() {
-				continue
-			}
-			st := ev.TS
-			if ev.DurationMS > 0 {
-				st = st.Add(-time.Duration(ev.DurationMS) * time.Millisecond)
-			}
-			if firstLLMStart.IsZero() || st.Before(firstLLMStart) {
-				firstLLMStart = st
-			}
-			if lastLLMEnd.IsZero() || ev.TS.After(lastLLMEnd) {
-				lastLLMEnd = ev.TS
-			}
-		}
-		if !firstLLMStart.IsZero() && !lastLLMEnd.IsZero() {
-			if d := lastLLMEnd.Sub(firstLLMStart).Milliseconds(); d > 0 {
-				sliceDurationMS = d
-			}
-			if len(runSlices) == 0 {
-				endUTC := lastLLMEnd.UTC()
-				runSlices = append(runSlices, domain.TimeInterval{Start: firstLLMStart.UTC(), End: &endUTC})
-			}
-		}
-	}
-	res := &execution.TrialRunResult{
-		DurationMS:           sliceDurationMS,
-		ModeBCheckpointImage: s.keepCheckpointImg,
-		ActiveSlices:         runSlices,
+	var allEvents []domain.TraceEvent
+	if s.events != nil {
+		allEvents, _ = s.events.ReadAllEvents()
 	}
 
-	// Build combined active slices across prior cold-swaps + this run for milestone timestamp projection.
-	var combinedSlices []domain.TimeInterval
-	if s.trial != nil && s.trial.Runtime != nil && len(s.trial.Runtime.ActiveSlices) > 0 {
-		combinedSlices = append(combinedSlices, s.trial.Runtime.ActiveSlices...)
-	}
-	combinedSlices = append(combinedSlices, runSlices...)
-
+	// Cold-swap pause: preserve workspace & harness-state, publish state=paused, exit cleanly.
 	if outcome.preemptedColdSwap {
-		applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents))
-		return res, execution.ErrTrialPreempted
+		st := s.buildStatus(domain.AttemptStatePaused, func(out *shim.AttemptStatus) {
+			out.SwapMode = shim.SwapModeColdSwap
+			out.PausedReason = outcome.pauseReason
+			out.CheckpointImage = s.keepCheckpointImg
+		})
+		s.emitStatus(st)
+		return st, nil
 	}
+
+	// Hot-freeze memory limit exceeded: fail attempt cleanly so user can retry later.
 	if outcome.hotFreezeErr != nil {
-		res.TerminationReason = domain.TerminationHotFreezeOOM
-		applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents))
-		return res, outcome.hotFreezeErr
+		now := time.Now().UTC()
+		st := s.buildStatus(domain.AttemptStateFailed, func(out *shim.AttemptStatus) {
+			out.TerminationReason = domain.TerminationHotFreezeOOM
+			out.Error = outcome.hotFreezeErr.Error()
+			out.FinishedAt = &now
+		})
+		s.pruneIfTerminal()
+		s.emitStatus(st)
+		return st, nil
 	}
 
-	// Collect declared or fallback deliverables into <trialDir>/deliverables/ BEFORE teardown!
-	deliverables, _ := CollectDeliverables(s.absTrialDir, s.workspaceDir, s.logsDir, s.job.ID, s.trial.ID, s.benchAsset)
-	res.Deliverables = deliverables
-
-	if ctx.Err() != nil {
-		res.TerminationReason = domain.TerminationCancelled
-		applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents))
-		return res, ctx.Err()
+	// Collect declared or fallback deliverables into <attemptDir>/deliverables/ BEFORE teardown.
+	deliverables, _ := CollectDeliverables(s.absAttemptDir, s.workspaceDir, s.logsDir, s.job.ID, s.trial.ID, s.benchAsset)
+	for i := range deliverables {
+		deliverables[i].AttemptID = s.attemptID
 	}
 
-	// Post-trial Isolated Grader (Harbor tests/test.sh), subjective pending_evaluation, or Stage 1 exit-code check.
-	reward, gradeErr := s.gradeObjective(ctx, outcome, combinedSlices)
-	res.Reward = reward
+	// Check cancellation before entering grading.
+	if outcome.cancelled || ctx.Err() != nil || (s.ctrl != nil && s.ctrl.Mode() == shim.ModeCancel) {
+		now := time.Now().UTC()
+		st := s.buildStatus(domain.AttemptStateCancelled, func(out *shim.AttemptStatus) {
+			out.TerminationReason = domain.TerminationCancelled
+			out.Deliverables = deliverables
+			out.FinishedAt = &now
+		})
+		s.pruneIfTerminal()
+		s.emitStatus(st)
+		return st, nil
+	}
 
-	// Align three-stream telemetry into TrialRunResult metrics.
-	applyTelemetrySummary(res, telemetry.AnalyzeTrial(allEvents))
+	// Transition to grading state and run Isolated Grader with a dedicated cancel-watching gradeCtx.
+	s.emitStatus(s.buildStatus(domain.AttemptStateGrading, func(out *shim.AttemptStatus) {
+		out.Deliverables = deliverables
+	}))
 
-	// Classify execution validity independently from grading outcome (zero vendor/harness special cases).
+	reward, gradeErr, gradeCancelled := s.runGradingWithCancel(ctx, outcome, s.toTimeIntervals())
+	if gradeCancelled || ctx.Err() != nil || (s.ctrl != nil && s.ctrl.Mode() == shim.ModeCancel) {
+		now := time.Now().UTC()
+		st := s.buildStatus(domain.AttemptStateCancelled, func(out *shim.AttemptStatus) {
+			out.TerminationReason = domain.TerminationCancelled
+			out.Deliverables = deliverables
+			out.FinishedAt = &now
+		})
+		s.pruneIfTerminal()
+		s.emitStatus(st)
+		return st, nil
+	}
+
+	// Classify execution validity independently from grading outcome.
 	reason, runErr := classifyOutcome(outcome, allEvents, reward, gradeErr)
-	res.TerminationReason = reason
-	return res, runErr
+	now := time.Now().UTC()
+	finalState := domain.AttemptStateCompleted
+	errMsg := ""
+	if runErr != nil {
+		finalState = domain.AttemptStateFailed
+		errMsg = runErr.Error()
+	}
+
+	st := s.buildStatus(finalState, func(out *shim.AttemptStatus) {
+		out.TerminationReason = reason
+		out.Error = errMsg
+		out.Reward = reward
+		out.Deliverables = deliverables
+		out.FinishedAt = &now
+	})
+	s.pruneIfTerminal()
+	s.emitStatus(st)
+	return st, nil
 }
 
-// classifyOutcome cleanly separates execution validity (trial.Status + TerminationReason)
-// from grading outcome (trial.Reward) using only process exit semantics, gateway telemetry,
+// runGradingWithCancel runs gradeObjective under a dedicated gradeCtx that is immediately
+// cancelled if ModeCancel arrives via s.ctrl, ensuring the isolated grader container tears down cleanly.
+func (s *trialSession) runGradingWithCancel(
+	ctx context.Context,
+	outcome sessionWaitResult,
+	activeSlices []domain.TimeInterval,
+) (reward *domain.Reward, gradeErr error, cancelled bool) {
+	gradeCtx, gradeCancel := context.WithCancel(ctx)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		if s.ctrl == nil {
+			return
+		}
+		select {
+		case <-s.ctrl.Done():
+			gradeCancel()
+		case <-gradeCtx.Done():
+		}
+	}()
+
+	reward, gradeErr = s.gradeObjective(gradeCtx, outcome, activeSlices)
+	gradeCancel()
+	<-watchDone
+
+	if (s.ctrl != nil && s.ctrl.Mode() == shim.ModeCancel) || (errors.Is(gradeErr, context.Canceled) && ctx.Err() != nil) {
+		return nil, nil, true
+	}
+	return reward, gradeErr, false
+}
+
+// classifyOutcome cleanly separates execution validity (attempt.State + TerminationReason)
+// from grading outcome (attempt.Reward) using only process exit semantics, gateway telemetry,
 // and isolated grader status—with zero vendor or harness special cases.
 func classifyOutcome(outcome sessionWaitResult, events []domain.TraceEvent, reward *domain.Reward, gradeErr error) (string, error) {
 	if gradeErr != nil {
@@ -170,12 +192,6 @@ func classifyOutcome(outcome sessionWaitResult, events []domain.TraceEvent, rewa
 	return domain.TerminationHarnessCrash, errors.New(msg)
 }
 
-// isBinaryGoalAchieved returns true only when a non-zero harness exit can safely be
-// treated as complete—namely a binary pass/fail task that passed, or an evaluated
-// non-primary-metric legacy reward. For continuous optimization tasks (primary_metric
-// set to a score/metric other than "passed"), a non-zero harness exit indicates a
-// premature crash (e.g. upstream 429 or max_output_tokens) even if the untouched
-// baseline passes all hard gates.
 func isBinaryGoalAchieved(reward *domain.Reward) bool {
 	if reward == nil {
 		return false
@@ -197,8 +213,6 @@ func hasBudgetTrippedEvent(events []domain.TraceEvent) bool {
 	return false
 }
 
-// lastLLMError returns the error from the final LLM trace event, if any.
-// Earlier recovered errors followed by a clean LLM turn are intentionally ignored.
 func lastLLMError(events []domain.TraceEvent) string {
 	for i := len(events) - 1; i >= 0; i-- {
 		ev := events[i]
@@ -234,6 +248,7 @@ func (s *trialSession) gradeObjective(ctx context.Context, outcome sessionWaitRe
 		gradeOpts := benchdock.GradeOptions{
 			JobID:         s.job.ID,
 			TrialID:       s.trial.ID,
+			AttemptID:     s.attemptID,
 			NetworkName:   s.netName,
 			ExtraNetworks: graderExtraNets,
 			WorkspaceDir:  s.workspaceDir,
@@ -264,7 +279,6 @@ func (s *trialSession) gradeObjective(ctx context.Context, outcome sessionWaitRe
 	}
 
 	if s.taskHandle != nil && !s.taskHandle.HasTestsScript {
-		// Subjective / open-ended task without automated test.sh: complete cleanly for Blind Arena / Observations!
 		if s.useModeB {
 			_ = s.runner.docker.RemoveContainer(context.Background(), s.harnessName, true)
 		}
@@ -318,20 +332,6 @@ func (s *trialSession) gradeObjective(ctx context.Context, outcome sessionWaitRe
 			"timed_out": outcome.timedOut,
 		},
 	}, nil
-}
-
-func applyTelemetrySummary(res *execution.TrialRunResult, s telemetry.Summary) {
-	res.Turns = s.Turns
-	res.InputTokens = s.InputTokens
-	res.OutputTokens = s.OutputTokens
-	res.CachedTokens = s.CachedTokens
-	res.CostNative = s.CostNative
-	res.Currency = s.Currency
-	res.CostUSD = s.CostUSD
-	res.AvgTTFTMS = s.AvgTTFTMS
-	res.TPS = s.TPS
-	res.ToolCalls = s.ToolCalls
-	res.NetRequests = s.NetRequests
 }
 
 func appendOrWriteHarnessLog(path, content string, isColdResume bool, resumeCount int) {

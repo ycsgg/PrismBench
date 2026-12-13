@@ -18,6 +18,7 @@ import (
 
 	"github.com/prismbench/prismbench/internal/analytics"
 	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/store"
 )
 
 const exportSchemaVersion = "prismbench.export.v1"
@@ -47,8 +48,6 @@ func (s *Server) collectJobExportBundle(ctx context.Context, jobID string) (*job
 	if err != nil {
 		return nil, http.StatusInternalServerError, err
 	}
-	// Ensure legacy completed trials have backfilled avg_ttft_ms & tps before exporting!
-	s.backfillTrialLatencyMetrics(ctx, jobID, trials)
 
 	manifest := job.Manifest
 	if manifest == nil && s.artifacts != nil {
@@ -170,29 +169,14 @@ func (s *Server) buildJobExportZIPBytes(b *jobExportBundle) ([]byte, error) {
 		return nil, err
 	}
 
-	// Copy raw verbatim trace files + reward.json from each trial's artifact directory
-	rawNames := []string{"llm_trace.jsonl", "tool_trace.jsonl", "net_trace.jsonl", "reward.json"}
+	// Export per-trial active-attempt events.jsonl + compatibility split {llm,tool,net}_trace.jsonl + reward.json.
 	for _, tr := range b.Trials {
-		trialDir := tr.ArtifactDir
-		if trialDir == "" && s.artifacts != nil {
-			trialDir = s.artifacts.TrialDir(b.Job.ID, tr.ID)
+		attemptDir := tr.ArtifactDir
+		if attemptDir == "" && s.artifacts != nil && tr.ActiveAttemptID != "" {
+			attemptDir = s.artifacts.AttemptDir(b.Job.ID, tr.ActiveAttemptID)
 		}
-		if trialDir == "" {
-			continue
-		}
-		for _, fname := range rawNames {
-			path := filepath.Join(trialDir, fname)
-			data, readErr := os.ReadFile(path)
-			if readErr != nil && strings.HasSuffix(fname, ".jsonl") {
-				// Fallback to logs/ subdirectory if raw sidecar trace wasn't ingested to root
-				data, readErr = os.ReadFile(filepath.Join(trialDir, "logs", fname))
-			}
-			if readErr != nil {
-				continue
-			}
-			if err := addZipBytes("traces/"+tr.ID+"/"+fname, data); err != nil {
-				return nil, err
-			}
+		if err := addTrialTracesToZip(addZipBytes, "traces/"+tr.ID, attemptDir, tr.Reward); err != nil {
+			return nil, err
 		}
 	}
 
@@ -243,7 +227,6 @@ func (s *Server) handleExportJob(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		s.backfillTrialLatencyMetrics(ctx, jobID, trials)
 		csvBytes, err := buildTrialsCSV(trials)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "build trials csv: "+err.Error())
@@ -489,4 +472,75 @@ func sanitizeFilenameSegment(s string) string {
 		return "job"
 	}
 	return out
+}
+
+// addTrialTracesToZip writes events.jsonl plus synthesized compatibility split streams
+// (llm_trace.jsonl, tool_trace.jsonl, net_trace.jsonl) and reward.json into the ZIP
+// under prefix (e.g. "traces/<trial_id>").
+func addTrialTracesToZip(add func(name string, data []byte) error, prefix, attemptDir string, reward *domain.Reward) error {
+	if attemptDir != "" {
+		eventsPath := filepath.Join(attemptDir, "events.jsonl")
+		if rawEvents, err := os.ReadFile(eventsPath); err == nil {
+			if err := add(prefix+"/events.jsonl", rawEvents); err != nil {
+				return err
+			}
+			if evs, pErr := store.ReadAttemptEventsFromPath(eventsPath, 0); pErr == nil && len(evs) > 0 {
+				var llmEvs, toolEvs, netEvs []domain.TraceEvent
+				for _, ev := range evs {
+					switch ev.Stream {
+					case domain.StreamLLM:
+						llmEvs = append(llmEvs, ev)
+					case domain.StreamTool:
+						toolEvs = append(toolEvs, ev)
+					case domain.StreamNet:
+						netEvs = append(netEvs, ev)
+					}
+				}
+				if len(llmEvs) > 0 {
+					if b, err := marshalJSONLines(llmEvs); err == nil {
+						if err := add(prefix+"/llm_trace.jsonl", b); err != nil {
+							return err
+						}
+					}
+				}
+				if len(toolEvs) > 0 {
+					if b, err := marshalJSONLines(toolEvs); err == nil {
+						if err := add(prefix+"/tool_trace.jsonl", b); err != nil {
+							return err
+						}
+					}
+				}
+				if len(netEvs) > 0 {
+					if b, err := marshalJSONLines(netEvs); err == nil {
+						if err := add(prefix+"/net_trace.jsonl", b); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		} else {
+			// Legacy fallback when attemptDir holds split *_trace.jsonl directly.
+			for _, fname := range []string{"llm_trace.jsonl", "tool_trace.jsonl", "net_trace.jsonl"} {
+				data, rErr := os.ReadFile(filepath.Join(attemptDir, fname))
+				if rErr != nil {
+					data, rErr = os.ReadFile(filepath.Join(attemptDir, "logs", fname))
+				}
+				if rErr == nil {
+					if err := add(prefix+"/"+fname, data); err != nil {
+						return err
+					}
+				}
+			}
+		}
+
+		if rewardBytes, err := os.ReadFile(filepath.Join(attemptDir, "reward.json")); err == nil {
+			return add(prefix+"/reward.json", rewardBytes)
+		}
+	}
+	if reward != nil {
+		if data, err := json.MarshalIndent(reward, "", "  "); err == nil {
+			return add(prefix+"/reward.json", append(data, '\n'))
+		}
+	}
+	return nil
 }

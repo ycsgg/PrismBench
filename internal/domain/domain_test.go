@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestAssetComputeDigestDeterministic(t *testing.T) {
@@ -95,5 +96,45 @@ blocked_domains = ["ctftime.org"]
 	asset := ht.ToAsset("examples/tasks/demo-task")
 	if asset.Kind != AssetKindBenchmark || asset.SHA256 == "" {
 		t.Fatalf("unexpected asset: %+v", asset)
+	}
+}
+
+func TestV2AttemptStateAndSliceHelpers(t *testing.T) {
+	if !AttemptStateCompleted.IsTerminal() || !AttemptStateFailed.IsTerminal() || !AttemptStateCancelled.IsTerminal() {
+		t.Fatalf("expected completed/failed/cancelled to be terminal")
+	}
+	for _, st := range []AttemptState{AttemptStatePending, AttemptStateStarting, AttemptStateRunning, AttemptStatePaused, AttemptStateGrading} {
+		if st.IsTerminal() {
+			t.Fatalf("expected %q not terminal", st)
+		}
+	}
+	if !AttemptStateStarting.IsActive() || !AttemptStateRunning.IsActive() || !AttemptStateGrading.IsActive() {
+		t.Fatalf("expected starting/running/grading to be active")
+	}
+	if AttemptStatePending.IsActive() || AttemptStatePaused.IsActive() || AttemptStateCompleted.IsActive() {
+		t.Fatalf("expected pending/paused/completed not active")
+	}
+	if got := AttemptStateStarting.TrialStatus(); got != StatusRunning {
+		t.Fatalf("expected starting -> running, got %q", got)
+	}
+	if got := AttemptStatePaused.TrialStatus(); got != StatusPaused {
+		t.Fatalf("expected paused -> paused, got %q", got)
+	}
+	if got := AttemptState("").TrialStatus(); got != StatusPending {
+		t.Fatalf("expected empty -> pending, got %q", got)
+	}
+
+	t0 := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+	t1 := t0.Add(2500 * time.Millisecond)
+	closed := AttemptSlice{SliceID: "slc_1", AttemptID: "att_1", SliceNo: 1, StartedAt: t0, EndedAt: &t1}
+	if got := closed.DurationMS(t0.Add(10 * time.Second)); got != 2500 {
+		t.Fatalf("expected closed slice duration 2500ms, got %d", got)
+	}
+	open := AttemptSlice{SliceID: "slc_2", AttemptID: "att_1", SliceNo: 2, StartedAt: t0}
+	if got := open.DurationMS(time.Time{}); got != 0 {
+		t.Fatalf("expected open slice duration 0 with zero now, got %d", got)
+	}
+	if got := open.DurationMS(t0.Add(1200 * time.Millisecond)); got != 1200 {
+		t.Fatalf("expected open slice duration 1200ms, got %d", got)
 	}
 }

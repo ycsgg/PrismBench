@@ -207,7 +207,7 @@ func sortedStringKeys(m map[string]string) []string {
 }
 
 // ShellQuote safely quotes a single argument for POSIX /bin/sh command lines.
-// Safe bare tokens are returned unquoted; all other strings are single-quoted with '\'' escaping.
+// Safe bare tokens are returned unquoted; all other strings are single-quoted with '\” escaping.
 func ShellQuote(s string) string {
 	if s == "" {
 		return "''"

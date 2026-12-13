@@ -10,6 +10,7 @@ import {
   Clock,
   ExternalLink,
   Gauge,
+  History,
   MoreHorizontal,
   Package,
   Pause,
@@ -117,7 +118,7 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
   onInspectTrial,
   onOpenInPrismTraj,
 }) => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [confirmRetryTrialId, setConfirmRetryTrialId] = useState<string | null>(null);
   const [sortKey, setSortKey] = useState<TrialSortKey | null>(null);
   const [sortDir, setSortDir] = useState<SortDir>('desc');
@@ -324,6 +325,7 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
               const pauseCount = rt.pause_count ?? 0;
               const frozenMemMB = rt.frozen_memory_mb ?? 0;
               const autoRetryCount = rt.auto_retry_count ?? 0;
+              const attemptTotal = Math.max(tr.attempt_count ?? 0, tr.attempt_no ?? 1);
               const harnessParamEntries = extractTrialHarnessParams(tr);
 
               return (
@@ -348,9 +350,31 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
                     >
                       <span>{tr.id}</span>
                     </button>
-                    {tr.repeat_index > 1 && (
-                      <div className="text-[11px] text-[var(--pb-text-muted)]">
-                        r{tr.repeat_index}
+                    {(tr.repeat_index > 1 || attemptTotal > 1) && (
+                      <div className="flex items-center gap-1.5 mt-0.5">
+                        {tr.repeat_index > 1 && (
+                          <span className="text-[11px] text-[var(--pb-text-muted)]">
+                            r{tr.repeat_index}
+                          </span>
+                        )}
+                        {attemptTotal > 1 && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenLiveTrace(tr.id);
+                            }}
+                            title={
+                              locale === 'zh'
+                                ? `共 ${attemptTotal} 次尝试，点击查看历史轨迹`
+                                : `${attemptTotal} attempts recorded — inspect attempt history`
+                            }
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-amber-200 dark:border-amber-800/80 bg-amber-50/70 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 text-[10.5px] font-semibold hover:bg-amber-100 dark:hover:bg-amber-950/70 cursor-pointer"
+                          >
+                            <History className="w-2.5 h-2.5 shrink-0" />
+                            <span>#{tr.attempt_no ?? attemptTotal}</span>
+                          </button>
+                        )}
                       </div>
                     )}
                   </td>

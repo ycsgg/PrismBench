@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/reconciler"
 	"github.com/prismbench/prismbench/internal/runtime/contextdock"
 	"github.com/prismbench/prismbench/internal/runtime/harness"
 	"github.com/prismbench/prismbench/internal/store"
@@ -38,13 +39,19 @@ func newTestUploadServer(t *testing.T) (*Server, string) {
 	}
 
 	bus := NewEventBus()
-	sched := NewScheduler(st, artifacts, bus, nil)
+	rec := reconciler.New(reconciler.Config{
+		Store:     st,
+		Artifacts: artifacts,
+		Bus:       bus,
+		DataDir:   dataDir,
+	})
 	srv := NewServer(ServerConfig{
 		Version:      "test",
 		WorkspaceDir: wsDir,
+		DataDir:      dataDir,
 		Store:        st,
 		Artifacts:    artifacts,
-		Scheduler:    sched,
+		Reconciler:   rec,
 		Bus:          bus,
 	})
 	return srv, wsDir
@@ -192,11 +199,11 @@ func TestUploadBenchmarkZipAndConflictOverwrite(t *testing.T) {
 	srv, wsDir := newTestUploadServer(t)
 
 	zipData := makeZipBytes(t, map[string]string{
-		"__MACOSX/._demo-zip-task":          "junk",
-		"demo-zip-task/.DS_Store":           "junk",
-		"demo-zip-task/task.toml":           "[metadata]\nid = \"demo-zip-task\"\nname = \"Demo Zip Task\"\ntags = [\"python\", \"uploaded\"]\n",
-		"demo-zip-task/instruction.md":      "# Fix bug\nSolve the issue.\n",
-		"demo-zip-task/tests/test.sh":       "#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n",
+		"__MACOSX/._demo-zip-task":     "junk",
+		"demo-zip-task/.DS_Store":      "junk",
+		"demo-zip-task/task.toml":      "[metadata]\nid = \"demo-zip-task\"\nname = \"Demo Zip Task\"\ntags = [\"python\", \"uploaded\"]\n",
+		"demo-zip-task/instruction.md": "# Fix bug\nSolve the issue.\n",
+		"demo-zip-task/tests/test.sh":  "#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n",
 	})
 
 	// First upload -> created

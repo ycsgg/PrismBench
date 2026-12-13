@@ -1,11 +1,9 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -17,6 +15,8 @@ import (
 )
 
 // Server is the PrismBench Model Gateway Sidecar HTTP server.
+// It wires Layer A (stateless IngressCodecs), Layer B (protocol-agnostic IR Middleware
+// Pipeline + ConcurrencySemaphore), and Layer C (self-contained family EgressDrivers).
 type Server struct {
 	cfg           *Config
 	client        *http.Client
@@ -26,11 +26,15 @@ type Server struct {
 	rewriter      *PromptRewriter
 	stripper      *ToolStripper
 	budget        *BudgetTracker
-	lanes         *ConcurrencyLanes
+	sem           *ConcurrencySemaphore
+	limiter       Limiter
 	tracer        *TraceWriter
-	faults                     *FaultInjector
-	startedAt                  time.Time
-	mux                        *http.ServeMux
+	faults        *FaultInjector
+	pipeline      *Pipeline
+	startedAt     time.Time
+	mux           *http.ServeMux
+
+	// Test hooks for upstream retry behavior.
 	upstreamMaxRetriesOverride int
 	retrySleepFn               func(ctx context.Context, d time.Duration) bool
 }
@@ -49,6 +53,10 @@ func NewServer(cfg *Config) (*Server, error) {
 		return nil, err
 	}
 	baseTransport := cloneDefaultTransport()
+	sem := NewConcurrencySemaphore()
+	seedSemaphoreLimits(sem, cfg)
+	coordClient := &http.Client{} // no hard timeout; relies on caller ctx for FIFO wait
+
 	s := &Server{
 		cfg: cfg,
 		// No Client.Timeout on the shared client: non-streaming requests enforce
@@ -58,20 +66,38 @@ func NewServer(cfg *Config) (*Server, error) {
 		client: &http.Client{
 			Transport: baseTransport,
 		},
-		streamClients: map[time.Duration]*http.Client{},
-		coordClient:   &http.Client{}, // no hard timeout; relies on caller ctx for FIFO wait
-		rewriter:      rewriter,
-		stripper:      NewToolStripper(cfg.ToolStrip),
-		budget:        NewBudgetTracker(cfg.Budget),
-		lanes:         NewConcurrencyLanes(),
-		tracer:        NewTraceWriter(cfg.TracePath, cfg.TraceDir),
+		streamClients:              map[time.Duration]*http.Client{},
+		coordClient:                coordClient,
+		rewriter:                   rewriter,
+		stripper:                   NewToolStripper(cfg.ToolStrip),
+		budget:                     NewBudgetTracker(cfg.Budget),
+		sem:                        sem,
+		limiter:                    newCoordinatorLimiter(cfg.CoordinatorURL, coordClient, sem),
+		tracer:                     NewTraceWriter(cfg.TracePath, cfg.TraceDir),
 		faults:                     NewFaultInjector(cfg.FaultInjection),
 		startedAt:                  time.Now(),
 		mux:                        http.NewServeMux(),
 		upstreamMaxRetriesOverride: -1,
 	}
+	s.pipeline = newPipeline(s)
 	s.registerRoutes()
 	return s, nil
+}
+
+func seedSemaphoreLimits(sem *ConcurrencySemaphore, cfg *Config) {
+	if cfg.Upstream.MaxConcurrency > 0 && cfg.Upstream.Model != "" {
+		sem.SetLimit(cfg.Upstream.Model, cfg.Upstream.MaxConcurrency)
+	}
+	for pattern, route := range cfg.Routes {
+		if route.MaxConcurrency <= 0 {
+			continue
+		}
+		if route.Model != "" {
+			sem.SetLimit(route.Model, route.MaxConcurrency)
+		} else if !strings.Contains(pattern, "*") && pattern != "" {
+			sem.SetLimit(pattern, route.MaxConcurrency)
+		}
+	}
 }
 
 func cloneDefaultTransport() *http.Transport {
@@ -120,20 +146,26 @@ func (s *Server) Budget() *BudgetTracker {
 	return s.budget
 }
 
+// Semaphore returns the underlying per-model ConcurrencySemaphore for dynamic limit
+// reconfiguration or live inspection.
+func (s *Server) Semaphore() *ConcurrencySemaphore {
+	return s.sem
+}
+
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/healthz", s.handleHealth)
 	s.mux.HandleFunc("/metrics", s.handleMetrics)
 	s.mux.HandleFunc("/v1/models", s.handleModels)
 	s.mux.HandleFunc("/models", s.handleModels)
 
-	s.mux.HandleFunc("/v1/chat/completions", s.handleLLM(ProtocolOpenAIChat))
-	s.mux.HandleFunc("/chat/completions", s.handleLLM(ProtocolOpenAIChat))
+	s.mux.HandleFunc("/v1/chat/completions", s.handleLLM(openAIChatCodec))
+	s.mux.HandleFunc("/chat/completions", s.handleLLM(openAIChatCodec))
 
-	s.mux.HandleFunc("/v1/responses", s.handleLLM(ProtocolOpenAIResponses))
-	s.mux.HandleFunc("/responses", s.handleLLM(ProtocolOpenAIResponses))
+	s.mux.HandleFunc("/v1/responses", s.handleLLM(openAIResponsesCodec))
+	s.mux.HandleFunc("/responses", s.handleLLM(openAIResponsesCodec))
 
-	s.mux.HandleFunc("/v1/messages", s.handleLLM(ProtocolAnthropicMessages))
-	s.mux.HandleFunc("/messages", s.handleLLM(ProtocolAnthropicMessages))
+	s.mux.HandleFunc("/v1/messages", s.handleLLM(anthropicCodec))
+	s.mux.HandleFunc("/messages", s.handleLLM(anthropicCodec))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -151,12 +183,13 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		"uptime_sec": int64(time.Since(s.startedAt).Seconds()),
 		"budget":     s.cfg.Budget,
 		"trials":     s.budget.Snapshots(),
+		"lanes":      s.sem.Snapshot(),
 	})
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		writeProtocolError(w, ProtocolOpenAIChat, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "method not allowed", 0)
+		openAIChatCodec.WriteError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "method not allowed", 0)
 		return
 	}
 	now := time.Now().Unix()
@@ -201,566 +234,78 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleLLM(clientProto Protocol) http.HandlerFunc {
+// handleLLM is the Layer A HTTP ingress entrypoint: decodes wire JSON into canonical IR,
+// detects lossless passThrough mode, builds an Exchange, and hands off to the Layer B pipeline.
+func (s *Server) handleLLM(codec IngressCodec) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			writeProtocolError(w, clientProto, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "only POST is supported", 0)
+			codec.WriteError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "only POST is supported", 0)
 			return
 		}
 
 		start := time.Now()
-		requestID := "req_" + shortID()
-		trialID := s.resolveTrialID(r)
-
 		rawBody, err := io.ReadAll(io.LimitReader(r.Body, 64<<20))
 		if err != nil {
-			writeProtocolError(w, clientProto, http.StatusBadRequest, "invalid_request_error", "read_error", "failed to read request body", 0)
+			codec.WriteError(w, http.StatusBadRequest, "invalid_request_error", "read_error", "failed to read request body", 0)
 			return
 		}
 
-		reqIR, err := parseInboundRequest(clientProto, rawBody)
+		reqIR, err := codec.DecodeRequest(rawBody)
 		if err != nil {
-			writeProtocolError(w, clientProto, http.StatusBadRequest, "invalid_request_error", "invalid_json", err.Error(), 0)
+			codec.WriteError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", err.Error(), 0)
 			return
 		}
 
 		upstream := s.cfg.ResolveUpstream(reqIR.Model)
-		upstreamProto := upstream.Protocol
-		upstreamModel := upstream.Model
-		if upstreamModel == "" {
-			upstreamModel = reqIR.Model
-		}
-
-		isAuxiliary := s.rewriter.IsAuxiliary(reqIR)
-
-		// Hard Budget Circuit Breaker (fail-closed pre-flight check).
-		turn, tripped, trippedMsg := s.budget.CheckAndBegin(trialID, isAuxiliary)
-		if tripped != "" {
-			writeProtocolError(w, clientProto, http.StatusTooManyRequests, "rate_limit_error", "budget_exceeded", trippedMsg, 0)
-			_ = s.tracer.Write(TraceRecord{
-				TS:               start.UTC().Format(time.RFC3339Nano),
-				TrialID:          trialID,
-				Turn:             turn,
-				RequestID:        requestID,
-				ClientProtocol:   clientProto,
-				UpstreamProtocol: upstreamProto,
-				Model:            reqIR.Model,
-				UpstreamModel:    upstreamModel,
-				IsAuxiliary:      isAuxiliary,
-				DurationMs:       time.Since(start).Milliseconds(),
-				StatusCode:       http.StatusTooManyRequests,
-				BudgetTripped:    tripped,
-				RequestPreview:   buildRequestPreview(reqIR, s.cfg.PreviewMaxChars),
-				Request:          buildFullRequestTrace(reqIR),
-				Error:            trippedMsg,
-			})
-			return
-		}
-
-		// Optional Fault Injection (Harness robustness ablation).
-		faultDec := s.faults.Evaluate(turn, isAuxiliary)
-		if faultDec.Latency > 0 {
-			timer := time.NewTimer(faultDec.Latency)
-			select {
-			case <-r.Context().Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-		}
-		if faultDec.RejectStatus != 0 {
-			writeProtocolError(w, clientProto, faultDec.RejectStatus, "", "injected_fault", faultDec.RejectMessage, faultDec.RetryAfterSec)
-			_ = s.tracer.Write(TraceRecord{
-				TS:               start.UTC().Format(time.RFC3339Nano),
-				TrialID:          trialID,
-				Turn:             turn,
-				RequestID:        requestID,
-				ClientProtocol:   clientProto,
-				UpstreamProtocol: upstreamProto,
-				Model:            reqIR.Model,
-				UpstreamModel:    upstreamModel,
-				IsAuxiliary:      isAuxiliary,
-				DurationMs:       time.Since(start).Milliseconds(),
-				StatusCode:       faultDec.RejectStatus,
-				RequestPreview:   buildRequestPreview(reqIR, s.cfg.PreviewMaxChars),
-				Request:          buildFullRequestTrace(reqIR),
-				Error:            faultDec.RejectMessage,
-			})
-			return
-		}
-
-		// Build outbound payload: pass-through preserves unknown/vendor fields,
-		// cross-protocol compiles through canonical IR.
-		var (
-			outboundBody    []byte
-			strippedTools   []string
-			promptMutations []string
-		)
-		passThrough := clientProto == upstreamProto
-
-		// Evaluate optional budget countdown notice (default off; zero KV-cache prefix impact).
-		noticeTags, budgetNotice := s.budget.NextNotice(trialID, isAuxiliary)
-
-		if passThrough {
-			rawMap, err := ensureJSONObjectMap(rawBody)
-			if err != nil {
-				writeProtocolError(w, clientProto, http.StatusBadRequest, "invalid_request_error", "invalid_json", err.Error(), 0)
-				return
-			}
-			strippedTools = s.stripper.StripRawMap(rawMap)
-			// Keep IR in sync for OnlyWithTools checks and request preview.
-			_ = s.stripper.StripIR(reqIR)
-			promptMutations = s.rewriter.ApplyToRawMap(clientProto, rawMap, reqIR, isAuxiliary)
-			_ = s.rewriter.ApplyToIR(reqIR, isAuxiliary)
-			if budgetNotice != "" {
-				if injectNoticeIntoRawMap(clientProto, rawMap, budgetNotice) {
-					_ = injectNoticeIntoIR(reqIR, budgetNotice)
-					for _, tag := range noticeTags {
-						promptMutations = append(promptMutations, "budget_notice:"+tag)
-					}
-				}
-			}
-			if upstream.Model != "" {
-				rawMap["model"] = upstream.Model
-			}
-			if upstream.MaxOutputTokens > 0 {
-				key := "max_tokens"
-				if upstreamProto == ProtocolOpenAIResponses {
-					key = "max_output_tokens"
-				}
-				if existing, ok := rawMap[key].(float64); ok {
-					if int(existing) <= 0 || int(existing) > upstream.MaxOutputTokens {
-						rawMap[key] = upstream.MaxOutputTokens
-					}
-				} else if upstreamProto == ProtocolAnthropicMessages {
-					rawMap[key] = upstream.MaxOutputTokens
-				}
-			}
-			if clientProto == ProtocolOpenAIChat && reqIR.Stream {
-				ensureChatStreamIncludeUsage(rawMap)
-			}
-			outboundBody, err = json.Marshal(rawMap)
-			if err != nil {
-				writeProtocolError(w, clientProto, http.StatusInternalServerError, "server_error", "marshal_error", err.Error(), 0)
-				return
-			}
-		} else {
-			strippedTools = s.stripper.StripIR(reqIR)
-			promptMutations = s.rewriter.ApplyToIR(reqIR, isAuxiliary)
-			if budgetNotice != "" && injectNoticeIntoIR(reqIR, budgetNotice) {
-				for _, tag := range noticeTags {
-					promptMutations = append(promptMutations, "budget_notice:"+tag)
-				}
-			}
-			if upstream.MaxOutputTokens > 0 {
-				if reqIR.MaxTokens <= 0 || reqIR.MaxTokens > upstream.MaxOutputTokens {
-					reqIR.MaxTokens = upstream.MaxOutputTokens
-				}
-			}
-			outboundBody, err = buildOutboundRequest(upstreamProto, reqIR, upstreamModel)
-			if err != nil {
-				writeProtocolError(w, clientProto, http.StatusInternalServerError, "server_error", "translate_error", err.Error(), 0)
-				return
-			}
-		}
-
-		reqPreview := buildRequestPreview(reqIR, s.cfg.PreviewMaxChars)
-		reqFull := buildFullRequestTrace(reqIR)
-
-		// Per-model FIFO concurrency limiter (waiting is NOT failing).
-		// Slot is held through full response / SSE stream completion via defer.
-		var queuedMs int64
-		if upstream.MaxConcurrency > 0 {
-			laneKey := firstNonEmpty(upstreamModel, reqIR.Model, "default")
-			var releaseSlot func()
-			var acqErr error
-			queuedMs, releaseSlot, acqErr = s.acquireConcurrencySlot(r.Context(), laneKey, upstream.MaxConcurrency, trialID)
-			if acqErr != nil {
-				// Client cancelled/disconnected while queued.
-				return
-			}
-			defer releaseSlot()
-		}
-		upstreamStart := time.Now()
-
-		// Send HTTP request to upstream provider.
-		// Non-streaming requests enforce TimeoutSec on the full request lifecycle;
-		// streaming requests enforce TimeoutSec only as ResponseHeaderTimeout and
-		// use StreamIdleTimeoutSec on the SSE body so active long-reasoning streams
-		// can run past TimeoutSec without being aborted.
-		headerTimeoutSec := upstream.TimeoutSec
-		if headerTimeoutSec <= 0 {
-			headerTimeoutSec = 300
-		}
-		headerTimeout := time.Duration(headerTimeoutSec) * time.Second
-		streamIdleTimeoutSec := upstream.StreamIdleTimeoutSec
-		if streamIdleTimeoutSec <= 0 {
-			streamIdleTimeoutSec = 300
-		}
-		streamIdleTimeout := time.Duration(streamIdleTimeoutSec) * time.Second
-
-		var (
-			upCtx      context.Context
-			upCancel   context.CancelFunc
-			httpClient *http.Client
-		)
-		if reqIR.Stream {
-			upCtx, upCancel = context.WithCancel(r.Context())
-			httpClient = s.streamClientFor(headerTimeout)
-		} else {
-			upCtx, upCancel = context.WithTimeout(r.Context(), headerTimeout)
-			httpClient = s.client
-		}
-		defer upCancel()
-
-		upURL := upstreamEndpointURL(upstream.BaseURL, upstreamProto)
-		upResp, err := s.doUpstreamWithRetry(upCtx, httpClient, upURL, outboundBody, reqIR.Stream, r.Header, upstream, passThrough)
+		driver, err := egressDriverFor(upstream.Protocol)
 		if err != nil {
-			errMsg := fmt.Sprintf("upstream transport error: %v", err)
-			writeProtocolError(w, clientProto, http.StatusBadGateway, "server_error", "upstream_unreachable", errMsg, 0)
-			_ = s.tracer.Write(TraceRecord{
-				TS:               start.UTC().Format(time.RFC3339Nano),
-				TrialID:          trialID,
-				Turn:             turn,
-				RequestID:        requestID,
-				ClientProtocol:   clientProto,
-				UpstreamProtocol: upstreamProto,
-				Model:            reqIR.Model,
-				UpstreamModel:    upstreamModel,
-				IsAuxiliary:      isAuxiliary,
-				PromptMutations:  promptMutations,
-				StrippedTools:    strippedTools,
-				QueuedMs:         queuedMs,
-				DurationMs:       time.Since(upstreamStart).Milliseconds(),
-				StatusCode:       http.StatusBadGateway,
-				RequestPreview:   reqPreview,
-				Request:          reqFull,
-				Error:            errMsg,
-			})
+			codec.WriteError(w, http.StatusInternalServerError, "server_error", "unsupported_protocol", err.Error(), 0)
 			return
 		}
-		defer upResp.Body.Close()
+		upstreamModel := firstNonEmpty(upstream.Model, reqIR.Model)
+		passThrough := codec.Protocol() == driver.Protocol()
 
-		// Non-2xx upstream error handling.
-		if upResp.StatusCode < 200 || upResp.StatusCode >= 300 {
-			var errBodyReader io.Reader = upResp.Body
-			if reqIR.Stream {
-				ir := newIdleTimeoutReader(upResp.Body, headerTimeout, upCancel)
-				defer ir.Close()
-				errBodyReader = ir
-			}
-			errBody, _ := io.ReadAll(io.LimitReader(errBodyReader, 1<<20))
-			errMsg := extractUpstreamErrorMessage(errBody, upResp.StatusCode)
-			if passThrough && json.Valid(errBody) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(upResp.StatusCode)
-				_, _ = w.Write(errBody)
-			} else {
-				writeProtocolError(w, clientProto, upResp.StatusCode, "", "", errMsg, 0)
-			}
-			_ = s.tracer.Write(TraceRecord{
-				TS:               start.UTC().Format(time.RFC3339Nano),
-				TrialID:          trialID,
-				Turn:             turn,
-				RequestID:        requestID,
-				ClientProtocol:   clientProto,
-				UpstreamProtocol: upstreamProto,
-				Model:            reqIR.Model,
-				UpstreamModel:    upstreamModel,
-				IsAuxiliary:      isAuxiliary,
-				PromptMutations:  promptMutations,
-				StrippedTools:    strippedTools,
-				QueuedMs:         queuedMs,
-				DurationMs:       time.Since(upstreamStart).Milliseconds(),
-				StatusCode:       upResp.StatusCode,
-				RequestPreview:   reqPreview,
-				Request:          reqFull,
-				Error:            errMsg,
-			})
-			return
-		}
-
-		// Handle streaming vs non-streaming 2xx responses.
-		isStreamResp := reqIR.Stream && strings.Contains(strings.ToLower(upResp.Header.Get("Content-Type")), "text/event-stream")
-		if isStreamResp {
-			streamReader := newIdleTimeoutReader(upResp.Body, streamIdleTimeout, upCancel)
-			defer streamReader.Close()
-			s.handleStreamingResponse(w, streamReader, streamContext{
-				start:           upstreamStart,
-				queuedMs:        queuedMs,
-				trialID:         trialID,
-				turn:            turn,
-				requestID:       requestID,
-				clientProto:     clientProto,
-				upstreamProto:   upstreamProto,
-				passThrough:     passThrough,
-				model:           reqIR.Model,
-				upstreamModel:   upstreamModel,
-				isAuxiliary:     isAuxiliary,
-				promptMutations: promptMutations,
-				strippedTools:   strippedTools,
-				reqPreview:      reqPreview,
-				reqFull:         reqFull,
-				truncateAfter:   faultDec.TruncateAfterEvents,
-			})
-			return
-		}
-
-		// Non-streaming response path.
-		var respBodyReader io.Reader = upResp.Body
-		if reqIR.Stream {
-			ir := newIdleTimeoutReader(upResp.Body, headerTimeout, upCancel)
-			defer ir.Close()
-			respBodyReader = ir
-		}
-		respBody, err := io.ReadAll(io.LimitReader(respBodyReader, 64<<20))
-		if err != nil {
-			errMsg := fmt.Sprintf("read upstream response: %v", err)
-			writeProtocolError(w, clientProto, http.StatusBadGateway, "server_error", "upstream_read_error", errMsg, 0)
-			return
-		}
-
-		res, parseErr := parseOutboundResponse(upstreamProto, respBody)
-		if parseErr != nil {
-			if passThrough {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(upResp.StatusCode)
-				_, _ = w.Write(respBody)
+		var rawMap map[string]any
+		if passThrough {
+			rawMap, err = ensureJSONObjectMap(rawBody)
+			if err != nil {
+				codec.WriteError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", err.Error(), 0)
 				return
 			}
-			errMsg := fmt.Sprintf("decode upstream response: %v", parseErr)
-			writeProtocolError(w, clientProto, http.StatusBadGateway, "server_error", "upstream_decode_error", errMsg, 0)
-			return
 		}
 
-		var clientBody []byte
-		if passThrough {
-			clientBody = respBody
-		} else {
-			clientBody = renderInboundResponse(clientProto, res, reqIR.Model)
+		ex := &Exchange{
+			RequestID:     "req_" + shortID(),
+			TrialID:       s.resolveTrialID(r),
+			Start:         start,
+			UpstreamStart: start,
+			ClientHeaders: r.Header,
+			Writer:        w,
+			Codec:         codec,
+			Driver:        driver,
+			PassThrough:   passThrough,
+			Upstream:      upstream,
+			UpstreamModel: upstreamModel,
+			IsAuxiliary:   s.rewriter.IsAuxiliary(reqIR),
+			Req:           reqIR,
+			RawBody:       rawBody,
+			RawMap:        rawMap,
 		}
 
-		durMs := max(time.Since(upstreamStart).Milliseconds(), 1)
-		servedModel := firstNonEmpty(res.Model, upstreamModel)
-		costNative, currency := EstimateCost(reqIR.Model, servedModel, res.Usage, s.cfg.Pricing)
-		s.budget.RecordUsageNative(trialID, res.Usage, costNative, currency)
-		costUSD := 0.0
-		if currency == "USD" {
-			costUSD = costNative
-		}
-		respPreview, toolCalls := buildResponsePreview(res, s.cfg.PreviewMaxChars)
-		respFull := buildFullResponseTrace(res)
+		s.pipeline.Execute(r.Context(), ex)
 
-		_ = s.tracer.Write(TraceRecord{
-			TS:                 start.UTC().Format(time.RFC3339Nano),
-			TrialID:            trialID,
-			Turn:               turn,
-			RequestID:          requestID,
-			ClientProtocol:     clientProto,
-			UpstreamProtocol:   upstreamProto,
-			Model:              reqIR.Model,
-			UpstreamModel:      servedModel,
-			IsAuxiliary:        isAuxiliary,
-			PromptMutations:    promptMutations,
-			StrippedTools:      strippedTools,
-			QueuedMs:           queuedMs,
-			TTFTMs:             durMs,
-			DurationMs:         durMs,
-			TPS:                calcTurnTPS(res.Usage.Output, durMs, durMs),
-			InputTokens:        res.Usage.TotalInput(),
-			OutputTokens:       res.Usage.Output,
-			CachedTokens:       res.Usage.CacheRead,
-			CacheWriteTokens:   res.Usage.CacheWrite,
-			CacheWrite1hTokens: res.Usage.CacheWrite1h,
-			ReasoningTokens:    res.Usage.Reasoning,
-			CostNative:         costNative,
-			Currency:           currency,
-			CostUSD:            costUSD,
-			StopReason:         traceStopReason(res.Stop),
-			StatusCode:         http.StatusOK,
-			RequestPreview:     reqPreview,
-			ResponsePreview:    respPreview,
-			Request:            reqFull,
-			Response:           respFull,
-			ToolCalls:          toolCalls,
-		})
-
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(clientBody)
-	}
-}
-
-type streamContext struct {
-	start           time.Time
-	queuedMs        int64
-	trialID         string
-	turn            int
-	requestID       string
-	clientProto     Protocol
-	upstreamProto   Protocol
-	passThrough     bool
-	model           string
-	upstreamModel   string
-	isAuxiliary     bool
-	promptMutations []string
-	strippedTools   []string
-	reqPreview      map[string]any
-	reqFull         map[string]any
-	truncateAfter   int
-}
-
-func (s *Server) handleStreamingResponse(w http.ResponseWriter, body io.Reader, sc streamContext) {
-	sse := newSSEWriter(w)
-	dec := newStreamDecoder(sc.upstreamProto)
-	var enc StreamEncoder
-	if !sc.passThrough {
-		enc = newStreamEncoder(sc.clientProto, sse, sc.model)
-	}
-
-	var col Collector
-	var ttftMs int64
-	eventCount := 0
-	truncated := false
-	sawStop := false
-	sawError := false
-	sawDoneMarker := false
-	resID := ""
-	errTruncated := errors.New("stream_truncated_fault")
-
-	emit := func(ev Event) {
-		if ttftMs == 0 && isContentEvent(ev.Kind) {
-			ttftMs = max(time.Since(sc.start).Milliseconds(), 1)
-		}
-		switch ev.Kind {
-		case EvStart:
-			if ev.MsgID != "" && resID == "" {
-				resID = ev.MsgID
+		// Flush buffered non-streaming 2xx client body AFTER budget settlement,
+		// trace persistence, and semaphore release have completed.
+		if len(ex.ClientBody) > 0 {
+			status := ex.StatusCode
+			if status == 0 {
+				status = http.StatusOK
 			}
-		case EvStop:
-			sawStop = true
-		case EvError:
-			sawError = true
-		}
-		col.Add(ev)
-		if enc != nil {
-			enc.Emit(ev)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write(ex.ClientBody)
 		}
 	}
-
-	readErr := readSSE(body, func(evName, data string) error {
-		eventCount++
-		trimmed := strings.TrimSpace(data)
-		if trimmed == "[DONE]" {
-			sawDoneMarker = true
-		} else if sc.upstreamProto == ProtocolAnthropicMessages &&
-			(evName == "message_stop" || strings.Contains(trimmed, `"message_stop"`)) {
-			sawDoneMarker = true
-		}
-		if sc.passThrough {
-			sse.WriteRaw(evName, data)
-		}
-		if err := dec.Decode(evName, data, emit); err != nil {
-			return err
-		}
-		if sc.truncateAfter > 0 && eventCount >= sc.truncateAfter {
-			truncated = true
-			return errTruncated
-		}
-		return nil
-	})
-
-	var streamErrMsg string
-	if !truncated {
-		if readErr != nil && !errors.Is(readErr, errTruncated) {
-			streamErrMsg = readErr.Error()
-		} else if !sawError && !sawStop && !sawDoneMarker {
-			streamErrMsg = "upstream SSE stream ended unexpectedly before completion"
-		}
-	}
-
-	switch {
-	case truncated:
-		// Intentional fault injection: abort stream without emitting completion or error.
-	case streamErrMsg != "":
-		// Mid-stream read error, idle timeout, or unexpected EOF before completion:
-		// never synthesize a clean completion (response.completed / message_stop / [DONE]).
-		col.Add(Event{Kind: EvError, Text: streamErrMsg})
-		if !sawError {
-			if enc != nil {
-				enc.Emit(Event{Kind: EvError, Text: streamErrMsg})
-			} else {
-				writeSSEStreamError(sse, sc.clientProto, sc.model, resID, streamErrMsg)
-			}
-		}
-	case sawError:
-		// Upstream already sent a terminal error event (already forwarded/encoded);
-		// do not follow it with a fake clean completion.
-	default:
-		dec.Flush(emit)
-		if enc != nil {
-			enc.Finish()
-		}
-	}
-
-	res := col.Finish()
-	durMs := max(time.Since(sc.start).Milliseconds(), 1)
-	servedModel := firstNonEmpty(res.Model, sc.upstreamModel)
-	costNative, currency := EstimateCost(sc.model, servedModel, res.Usage, s.cfg.Pricing)
-	s.budget.RecordUsageNative(sc.trialID, res.Usage, costNative, currency)
-	costUSD := 0.0
-	if currency == "USD" {
-		costUSD = costNative
-	}
-	respPreview, toolCalls := buildResponsePreview(&res, s.cfg.PreviewMaxChars)
-	respFull := buildFullResponseTrace(&res)
-
-	errStr := res.Error
-	if truncated {
-		errStr = "injected fault: stream truncated"
-	} else if streamErrMsg != "" {
-		errStr = streamErrMsg
-	}
-
-	stopReason := traceStopReason(res.Stop)
-	if errStr != "" && !sawStop {
-		stopReason = "error"
-	}
-
-	_ = s.tracer.Write(TraceRecord{
-		TS:                 sc.start.UTC().Format(time.RFC3339Nano),
-		TrialID:            sc.trialID,
-		Turn:               sc.turn,
-		RequestID:          sc.requestID,
-		ClientProtocol:     sc.clientProto,
-		UpstreamProtocol:   sc.upstreamProto,
-		Model:              sc.model,
-		UpstreamModel:      servedModel,
-		IsAuxiliary:        sc.isAuxiliary,
-		PromptMutations:    sc.promptMutations,
-		StrippedTools:      sc.strippedTools,
-		QueuedMs:           sc.queuedMs,
-		TTFTMs:             ttftMs,
-		DurationMs:         durMs,
-		TPS:                calcTurnTPS(res.Usage.Output, durMs, ttftMs),
-		InputTokens:        res.Usage.TotalInput(),
-		OutputTokens:       res.Usage.Output,
-		CachedTokens:       res.Usage.CacheRead,
-		CacheWriteTokens:   res.Usage.CacheWrite,
-		CacheWrite1hTokens: res.Usage.CacheWrite1h,
-		ReasoningTokens:    res.Usage.Reasoning,
-		CostNative:         costNative,
-		Currency:           currency,
-		CostUSD:            costUSD,
-		StopReason:         stopReason,
-		StatusCode:         http.StatusOK,
-		RequestPreview:     sc.reqPreview,
-		ResponsePreview:    respPreview,
-		Request:            sc.reqFull,
-		Response:           respFull,
-		ToolCalls:          toolCalls,
-		Error:              errStr,
-	})
 }
 
 func calcTurnTPS(outputTokens int, durationMs, ttftMs int64) float64 {
@@ -823,241 +368,14 @@ func extractTrialIDFromKey(key string) string {
 	return ""
 }
 
-func upstreamEndpointURL(baseURL string, proto Protocol) string {
-	base := strings.TrimRight(baseURL, "/")
-	switch proto {
-	case ProtocolOpenAIChat:
-		if strings.HasSuffix(base, "/chat/completions") {
-			return base
-		}
-		if strings.HasSuffix(base, "/v1") {
-			return base + "/chat/completions"
-		}
-		return base + "/v1/chat/completions"
-	case ProtocolOpenAIResponses:
-		if strings.HasSuffix(base, "/responses") {
-			return base
-		}
-		if strings.HasSuffix(base, "/v1") {
-			return base + "/responses"
-		}
-		return base + "/v1/responses"
-	case ProtocolAnthropicMessages:
-		if strings.HasSuffix(base, "/messages") {
-			return base
-		}
-		if strings.HasSuffix(base, "/v1") {
-			return base + "/messages"
-		}
-		return base + "/v1/messages"
-	default:
-		return base
-	}
-}
-
-func applyUpstreamAuthHeaders(upReq *http.Request, clientHdr http.Header, upstream UpstreamConfig, passThrough bool) {
-	apiKey := upstream.ResolvedAPIKey()
-	switch upstream.Protocol {
-	case ProtocolAnthropicMessages:
-		if apiKey != "" {
-			upReq.Header.Set("x-api-key", apiKey)
-		}
-		ver := upstream.AnthropicVersion
-		if passThrough {
-			if cv := clientHdr.Get("anthropic-version"); cv != "" {
-				ver = cv
-			}
-			if beta := clientHdr.Get("anthropic-beta"); beta != "" {
-				upReq.Header.Set("anthropic-beta", beta)
-			}
-		}
-		upReq.Header.Set("anthropic-version", ver)
-	default:
-		if apiKey != "" {
-			upReq.Header.Set("Authorization", "Bearer "+apiKey)
-		}
-	}
-	for k, v := range upstream.Headers {
-		upReq.Header.Set(k, v)
-	}
-}
-
-func ensureChatStreamIncludeUsage(rawMap map[string]any) {
-	so, ok := rawMap["stream_options"].(map[string]any)
-	if !ok || so == nil {
-		rawMap["stream_options"] = map[string]any{"include_usage": true}
-		return
-	}
-	if _, exists := so["include_usage"]; !exists {
-		so["include_usage"] = true
-	}
-}
-
-func parseInboundRequest(proto Protocol, body []byte) (*Request, error) {
-	switch proto {
-	case ProtocolOpenAIChat:
-		return parseOpenAIChatRequest(body)
-	case ProtocolOpenAIResponses:
-		return parseOpenAIResponsesRequest(body)
-	case ProtocolAnthropicMessages:
-		return parseAnthropicRequest(body)
-	default:
-		return nil, fmt.Errorf("unsupported inbound protocol %q", proto)
-	}
-}
-
-func buildOutboundRequest(proto Protocol, req *Request, upstreamModel string) ([]byte, error) {
-	switch proto {
-	case ProtocolOpenAIChat:
-		return buildOpenAIChatRequest(req, upstreamModel)
-	case ProtocolOpenAIResponses:
-		return buildOpenAIResponsesRequest(req, upstreamModel)
-	case ProtocolAnthropicMessages:
-		return buildAnthropicRequest(req, upstreamModel)
-	default:
-		return nil, fmt.Errorf("unsupported outbound protocol %q", proto)
-	}
-}
-
-func parseOutboundResponse(proto Protocol, body []byte) (*Result, error) {
-	switch proto {
-	case ProtocolOpenAIChat:
-		return parseOpenAIChatResponse(body)
-	case ProtocolOpenAIResponses:
-		return parseOpenAIResponsesResponse(body)
-	case ProtocolAnthropicMessages:
-		return parseAnthropicResponse(body)
-	default:
-		return nil, fmt.Errorf("unsupported outbound protocol %q", proto)
-	}
-}
-
-func renderInboundResponse(proto Protocol, res *Result, model string) []byte {
-	switch proto {
-	case ProtocolOpenAIChat:
-		return renderOpenAIChatResponse(res, model)
-	case ProtocolOpenAIResponses:
-		return renderOpenAIResponsesResponse(res, model)
-	case ProtocolAnthropicMessages:
-		return renderAnthropicResponse(res, model)
-	default:
-		return nil
-	}
-}
-
-func newStreamDecoder(proto Protocol) StreamDecoder {
-	switch proto {
-	case ProtocolOpenAIChat:
-		return newOpenAIChatStreamDecoder()
-	case ProtocolOpenAIResponses:
-		return newOpenAIResponsesStreamDecoder()
-	case ProtocolAnthropicMessages:
-		return newAnthropicStreamDecoder()
-	default:
-		return newOpenAIChatStreamDecoder()
-	}
-}
-
-func newStreamEncoder(proto Protocol, w *sseWriter, model string) StreamEncoder {
-	switch proto {
-	case ProtocolOpenAIChat:
-		return newOpenAIChatStreamEncoder(w, model)
-	case ProtocolOpenAIResponses:
-		return newOpenAIResponsesStreamEncoder(w, model)
-	case ProtocolAnthropicMessages:
-		return newAnthropicStreamEncoder(w, model)
-	default:
-		return newOpenAIChatStreamEncoder(w, model)
-	}
-}
-
 // NewRequestID generates a unique gateway request ID (exported helper).
 func NewRequestID() string {
 	return "req_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 }
 
-// ShutdownContext helper for graceful server shutdown.
+// ShutdownServer gracefully shuts down an HTTP server within timeout.
 func ShutdownServer(srv *http.Server, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	return srv.Shutdown(ctx)
-}
-
-func (s *Server) acquireConcurrencySlot(ctx context.Context, modelKey string, limit int, trialID string) (int64, func(), error) {
-	if limit <= 0 {
-		return 0, func() {}, nil
-	}
-	coordURL := strings.TrimRight(strings.TrimSpace(s.cfg.CoordinatorURL), "/")
-	if coordURL != "" {
-		queuedMS, rel, err := s.acquireCoordinatorLease(ctx, coordURL, modelKey, limit, trialID)
-		if err == nil {
-			return queuedMS, rel, nil
-		}
-		if ctx.Err() != nil {
-			return queuedMS, nil, ctx.Err()
-		}
-		// Graceful fallback to local FIFO lanes if coordinator is unreachable.
-	}
-	return s.lanes.Acquire(ctx, modelKey, limit)
-}
-
-func (s *Server) acquireCoordinatorLease(ctx context.Context, coordURL, modelKey string, limit int, trialID string) (int64, func(), error) {
-	body, _ := json.Marshal(map[string]any{
-		"model_key": modelKey,
-		"limit":     limit,
-		"trial_id":  trialID,
-		"ttl_sec":   600,
-	})
-	var resp *http.Response
-	var lastErr error
-	backoffs := []time.Duration{200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond, 1200 * time.Millisecond}
-	for attempt := 0; attempt <= len(backoffs); attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, coordURL+"/api/v1/runtime/model-leases/acquire", bytes.NewReader(body))
-		if err != nil {
-			return 0, nil, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, lastErr = s.coordClient.Do(req)
-		if lastErr == nil {
-			break
-		}
-		if ctx.Err() != nil || attempt == len(backoffs) {
-			return 0, nil, lastErr
-		}
-		select {
-		case <-ctx.Done():
-			return 0, nil, ctx.Err()
-		case <-time.After(backoffs[attempt]):
-		}
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return 0, nil, fmt.Errorf("coordinator lease acquire HTTP %d", resp.StatusCode)
-	}
-	var out struct {
-		LeaseID  string `json:"lease_id"`
-		QueuedMS int64  `json:"queued_ms"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || out.LeaseID == "" {
-		return 0, nil, fmt.Errorf("invalid coordinator lease response")
-	}
-
-	var once sync.Once
-	release := func() {
-		once.Do(func() {
-			relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			relBody, _ := json.Marshal(map[string]any{"lease_id": out.LeaseID})
-			relReq, err := http.NewRequestWithContext(relCtx, http.MethodPost, coordURL+"/api/v1/runtime/model-leases/release", bytes.NewReader(relBody))
-			if err != nil {
-				return
-			}
-			relReq.Header.Set("Content-Type", "application/json")
-			if rResp, err := s.coordClient.Do(relReq); err == nil {
-				_, _ = io.Copy(io.Discard, rResp.Body)
-				_ = rResp.Body.Close()
-			}
-		})
-	}
-	return out.QueuedMS, release, nil
 }

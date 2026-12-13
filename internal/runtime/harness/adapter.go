@@ -87,19 +87,19 @@ const (
 
 // AdapterSpec mirrors the declarative `spec:` block of adapters/harnesses/*.yaml.
 type AdapterSpec struct {
-	ExecutionMode     string            `yaml:"execution_mode,omitempty" json:"execution_mode,omitempty"`
-	Image             string            `yaml:"image,omitempty" json:"image,omitempty"`
-	WorkDir           string            `yaml:"work_dir,omitempty" json:"work_dir,omitempty"`
-	Entrypoint        []string          `yaml:"entrypoint,omitempty" json:"entrypoint,omitempty"`
-	LayerImage        string            `yaml:"layer_image,omitempty" json:"layer_image,omitempty"`
-	LayerMount        string            `yaml:"layer_mount,omitempty" json:"layer_mount,omitempty"`
-	LayerBinDir       string            `yaml:"layer_bin_dir,omitempty" json:"layer_bin_dir,omitempty"`
-	LayerInvokeCmd    []string          `yaml:"layer_invoke_cmd,omitempty" json:"layer_invoke_cmd,omitempty"`
-	ResumeCmd         []string          `yaml:"resume_cmd,omitempty" json:"resume_cmd,omitempty"`
-	LayerResumeCmd    []string          `yaml:"layer_resume_cmd,omitempty" json:"layer_resume_cmd,omitempty"`
-	ModelBinding      ModelBinding      `yaml:"model_binding" json:"model_binding"`
-	ContextProjection ContextProjection `yaml:"context_projection,omitempty" json:"context_projection,omitempty"`
-	ToolbusAttach     ToolbusAttach     `yaml:"toolbus_attach,omitempty" json:"toolbus_attach,omitempty"`
+	ExecutionMode     string                     `yaml:"execution_mode,omitempty" json:"execution_mode,omitempty"`
+	Image             string                     `yaml:"image,omitempty" json:"image,omitempty"`
+	WorkDir           string                     `yaml:"work_dir,omitempty" json:"work_dir,omitempty"`
+	Entrypoint        []string                   `yaml:"entrypoint,omitempty" json:"entrypoint,omitempty"`
+	LayerImage        string                     `yaml:"layer_image,omitempty" json:"layer_image,omitempty"`
+	LayerMount        string                     `yaml:"layer_mount,omitempty" json:"layer_mount,omitempty"`
+	LayerBinDir       string                     `yaml:"layer_bin_dir,omitempty" json:"layer_bin_dir,omitempty"`
+	LayerInvokeCmd    []string                   `yaml:"layer_invoke_cmd,omitempty" json:"layer_invoke_cmd,omitempty"`
+	ResumeCmd         []string                   `yaml:"resume_cmd,omitempty" json:"resume_cmd,omitempty"`
+	LayerResumeCmd    []string                   `yaml:"layer_resume_cmd,omitempty" json:"layer_resume_cmd,omitempty"`
+	ModelBinding      ModelBinding               `yaml:"model_binding" json:"model_binding"`
+	ContextProjection ContextProjection          `yaml:"context_projection,omitempty" json:"context_projection,omitempty"`
+	ToolbusAttach     ToolbusAttach              `yaml:"toolbus_attach,omitempty" json:"toolbus_attach,omitempty"`
 	InvokeCmd         []string                   `yaml:"invoke_cmd,omitempty" json:"invoke_cmd,omitempty"`
 	Env               map[string]string          `yaml:"env,omitempty" json:"env,omitempty"`
 	Params            map[string]HarnessParamDef `yaml:"params,omitempty" json:"params,omitempty"`
@@ -205,7 +205,7 @@ type RenderContext struct {
 	ModelID             string            // Fallback single model ID when SlotAliases is empty
 	SlotAliases         map[string]string // Optional slot -> gateway alias (e.g. primary -> "slot/primary", subagent -> "slot/subagent")
 	Instruction         string
-	WorkspaceDir        string // Container workspace path, default "/workspace"
+	WorkspaceDir        string   // Container workspace path, default "/workspace"
 	GatewayURL          string   // Default "http://model-gateway:8080"
 	ProxyURL            string   // Empty when offline; "http://netdock-proxy:8081" when NetDock active
 	NoProxyHosts        []string // Extra target/service hostnames that must bypass HTTP_PROXY

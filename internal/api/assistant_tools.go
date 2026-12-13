@@ -810,15 +810,15 @@ func (s *Server) toolGetJobDetail(ctx context.Context, raw json.RawMessage) assi
 			}
 			row.RewardStatus = tr.Reward.Status
 		}
-		// For running or failed trials, surface recent trace file mtime and harness.log tail
+		// For running or failed trials, surface recent trace file mtime and harness/shim log tail
 		if tr.Status == domain.StatusRunning || tr.Status == domain.StatusFailed || tr.Status == domain.StatusGrading {
 			tDir := tr.ArtifactDir
-			if tDir == "" && s.artifacts != nil {
-				tDir = s.artifacts.TrialDir(job.ID, tr.ID)
+			if tDir == "" && s.artifacts != nil && tr.ActiveAttemptID != "" {
+				tDir = s.artifacts.AttemptDir(job.ID, tr.ActiveAttemptID)
 			}
 			if tDir != "" {
 				var latestMod time.Time
-				for _, rel := range []string{"llm_trace.jsonl", "logs/llm_trace.jsonl", "tool_trace.jsonl", "logs/tool_trace.jsonl"} {
+				for _, rel := range []string{"events.jsonl", "llm_trace.jsonl", "logs/llm_trace.jsonl", "tool_trace.jsonl", "logs/tool_trace.jsonl"} {
 					if st, err := os.Stat(filepath.Join(tDir, rel)); err == nil && st.ModTime().After(latestMod) {
 						latestMod = st.ModTime()
 					}
@@ -829,6 +829,8 @@ func (s *Server) toolGetJobDetail(ctx context.Context, raw json.RawMessage) assi
 				}
 				if tr.Status == domain.StatusFailed {
 					if tail := readTailText(filepath.Join(tDir, "logs", "harness.log"), 600); tail != "" {
+						row.HarnessLogTail = tail
+					} else if tail := readTailText(filepath.Join(tDir, "shim.log"), 600); tail != "" {
 						row.HarnessLogTail = tail
 					}
 				}
@@ -1258,7 +1260,7 @@ func (s *Server) toolPauseJob(ctx context.Context, raw json.RawMessage) assistan
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return errToolResult("invalid arguments: " + err.Error())
 	}
-	job, err := s.scheduler.PauseJob(ctx, strings.TrimSpace(args.JobID))
+	job, err := s.PauseJob(ctx, strings.TrimSpace(args.JobID))
 	if err != nil {
 		return errToolResult(err.Error())
 	}
@@ -1277,7 +1279,7 @@ func (s *Server) toolResumeJob(ctx context.Context, raw json.RawMessage) assista
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return errToolResult("invalid arguments: " + err.Error())
 	}
-	job, err := s.scheduler.ResumeJob(ctx, strings.TrimSpace(args.JobID))
+	job, err := s.ResumeJob(ctx, strings.TrimSpace(args.JobID))
 	if err != nil {
 		return errToolResult(err.Error())
 	}
@@ -1296,7 +1298,7 @@ func (s *Server) toolPauseTrial(ctx context.Context, raw json.RawMessage) assist
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return errToolResult("invalid arguments: " + err.Error())
 	}
-	tr, err := s.scheduler.PauseTrial(ctx, strings.TrimSpace(args.TrialID))
+	tr, err := s.PauseTrial(ctx, strings.TrimSpace(args.TrialID))
 	if err != nil {
 		return errToolResult(err.Error())
 	}
@@ -1315,7 +1317,7 @@ func (s *Server) toolResumeTrial(ctx context.Context, raw json.RawMessage) assis
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return errToolResult("invalid arguments: " + err.Error())
 	}
-	tr, err := s.scheduler.ResumeTrial(ctx, strings.TrimSpace(args.TrialID))
+	tr, err := s.ResumeTrial(ctx, strings.TrimSpace(args.TrialID))
 	if err != nil {
 		return errToolResult(err.Error())
 	}
@@ -1334,7 +1336,7 @@ func (s *Server) toolRetryTrial(ctx context.Context, raw json.RawMessage) assist
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return errToolResult("invalid arguments: " + err.Error())
 	}
-	job, tr, err := s.scheduler.RetryTrial(ctx, strings.TrimSpace(args.TrialID))
+	job, tr, err := s.RetryTrial(ctx, strings.TrimSpace(args.TrialID))
 	if err != nil {
 		return errToolResult(err.Error())
 	}
@@ -1356,78 +1358,13 @@ func (s *Server) toolRetryFailedTrials(ctx context.Context, raw json.RawMessage)
 		return errToolResult("invalid arguments: " + err.Error())
 	}
 	jobID := strings.TrimSpace(args.JobID)
-	job, err := s.store.GetJob(ctx, jobID)
+	_, retried, err := s.RetryFailedTrials(ctx, jobID, RetryFailedOptions{
+		TrialIDs:       dedupeTrimmedStrings(args.TrialIDs),
+		IncludeTimeout: args.IncludeTimeout,
+	})
 	if err != nil {
 		return errToolResult(err.Error())
 	}
-	if job == nil {
-		return errToolResult(fmt.Sprintf("job %q not found", jobID))
-	}
-	if job.Status == domain.StatusRunning || job.Status == domain.StatusPending || job.Status == domain.StatusPaused || s.scheduler.IsJobActive(jobID) {
-		return errToolResult(fmt.Sprintf("job %q is currently active (%s)", jobID, job.Status))
-	}
-	allTrials, err := s.store.ListTrialsByJob(ctx, jobID)
-	if err != nil {
-		return errToolResult(err.Error())
-	}
-	var targets []domain.Trial
-	if len(args.TrialIDs) > 0 {
-		byID := map[string]domain.Trial{}
-		for _, tr := range allTrials {
-			byID[tr.ID] = tr
-		}
-		for _, tid := range dedupeTrimmedStrings(args.TrialIDs) {
-			if tr, ok := byID[tid]; ok {
-				targets = append(targets, tr)
-			} else {
-				return errToolResult(fmt.Sprintf("trial %q does not belong to job %q", tid, jobID))
-			}
-		}
-	} else {
-		for _, tr := range allTrials {
-			if tr.Status == domain.StatusFailed || tr.Status == domain.StatusCancelled {
-				targets = append(targets, tr)
-			} else if args.IncludeTimeout && tr.Status == domain.StatusCompleted &&
-				((tr.Runtime != nil && tr.Runtime.TerminationReason == domain.TerminationWallTimeout) ||
-					(tr.Reward != nil && strings.EqualFold(strings.TrimSpace(tr.Reward.Status), "timeout"))) {
-				targets = append(targets, tr)
-			}
-		}
-	}
-	if len(targets) == 0 {
-		return errToolResult(fmt.Sprintf("no failed/cancelled trials found in job %q", jobID))
-	}
-	retriedTrials := make([]domain.Trial, 0, len(targets))
-	retried := make([]string, 0, len(targets))
-	for _, tr := range targets {
-		resetTrial, err := s.store.ResetTrialForRetry(ctx, tr.ID)
-		if err != nil {
-			return errToolResult("reset trial " + tr.ID + ": " + err.Error())
-		}
-		if resetTrial == nil {
-			continue
-		}
-		if s.artifacts != nil {
-			if rmErr := s.artifacts.RemoveTrialDir(jobID, resetTrial.ID); rmErr != nil {
-				return errToolResult("clean previous trial dir " + resetTrial.ID + ": " + rmErr.Error())
-			}
-		}
-		s.bus.Publish(jobID, "trial.updated", *resetTrial)
-		retriedTrials = append(retriedTrials, *resetTrial)
-		retried = append(retried, resetTrial.ID)
-	}
-	updatedJob, err := s.store.RecalculateJobSummary(ctx, jobID)
-	if err != nil {
-		return errToolResult(err.Error())
-	}
-	updatedJob.Status = domain.StatusRunning
-	updatedJob.FinishedAt = nil
-	updatedJob.Error = ""
-	if err := s.store.UpdateJob(ctx, updatedJob); err != nil {
-		return errToolResult(err.Error())
-	}
-	s.bus.Publish(jobID, "job.updated", *updatedJob)
-	s.scheduler.Enqueue(updatedJob, retriedTrials)
 	res := okToolResult(map[string]any{"job_id": jobID, "retried_trial_ids": retried}, fmt.Sprintf("Retrying %d trial(s) in %s", len(retried), jobID))
 	res.ActionReceipt = map[string]any{"action": "retry_failed_trials", "target": jobID, "count": len(retried)}
 	return res
@@ -1477,7 +1414,7 @@ func (s *Server) toolCancelJob(ctx context.Context, raw json.RawMessage) assista
 		return errToolResult("invalid arguments: " + err.Error())
 	}
 	jobID := strings.TrimSpace(args.JobID)
-	job, err := s.scheduler.CancelJob(ctx, jobID)
+	job, err := s.CancelJob(ctx, jobID)
 	if err != nil {
 		return errToolResult(err.Error())
 	}
@@ -1497,7 +1434,7 @@ func (s *Server) toolCancelTrial(ctx context.Context, raw json.RawMessage) assis
 		return errToolResult("invalid arguments: " + err.Error())
 	}
 	tid := strings.TrimSpace(args.TrialID)
-	tr, err := s.scheduler.CancelTrial(ctx, tid)
+	tr, err := s.CancelTrial(ctx, tid)
 	if err != nil {
 		return errToolResult(err.Error())
 	}

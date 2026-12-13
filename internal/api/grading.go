@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -42,9 +43,17 @@ func (s *Server) handlePreviewFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	trialDir := trial.ArtifactDir
+	attemptID, code, errMsg := s.resolveTrialAttemptID(r.Context(), trial, r.URL.Query().Get("attempt_id"))
+	if code != http.StatusOK {
+		writeError(w, code, errMsg)
+		return
+	}
+	trialDir := ""
+	if s.artifacts != nil && attemptID != "" {
+		trialDir = s.artifacts.AttemptDir(trial.JobID, attemptID)
+	}
 	if trialDir == "" {
-		trialDir = s.artifacts.TrialDir(trial.JobID, trial.ID)
+		trialDir = trial.ArtifactDir
 	}
 	delivRoot, err := filepath.Abs(filepath.Join(trialDir, "deliverables"))
 	if err != nil {
@@ -103,10 +112,33 @@ func (s *Server) handleListTrialDeliverables(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", trialID))
 		return
 	}
-	items, err := s.store.ListDeliverablesByTrial(r.Context(), trialID)
+	rawAttemptID := strings.TrimSpace(r.URL.Query().Get("attempt_id"))
+	attemptID, code, errMsg := s.resolveTrialAttemptID(r.Context(), trial, rawAttemptID)
+	if code != http.StatusOK {
+		writeError(w, code, errMsg)
+		return
+	}
+	items, err := s.store.ListDeliverablesByTrial(r.Context(), trialID, attemptID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	for i := range items {
+		d := &items[i]
+		if d.PreviewURL == "" || strings.Contains(d.PreviewURL, "attempt_id=") {
+			continue
+		}
+		targetAtt := strings.TrimSpace(d.AttemptID)
+		if targetAtt == "" {
+			targetAtt = rawAttemptID
+		}
+		if targetAtt != "" && (rawAttemptID != "" || targetAtt != trial.ActiveAttemptID) {
+			sep := "?"
+			if strings.Contains(d.PreviewURL, "?") {
+				sep = "&"
+			}
+			d.PreviewURL = d.PreviewURL + sep + "attempt_id=" + url.QueryEscape(targetAtt)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -122,7 +154,12 @@ func (s *Server) handleListTrialObservations(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", trialID))
 		return
 	}
-	items, err := s.store.ListObservationsByTrial(r.Context(), trialID)
+	attemptID, code, errMsg := s.resolveTrialAttemptID(r.Context(), trial, r.URL.Query().Get("attempt_id"))
+	if code != http.StatusOK {
+		writeError(w, code, errMsg)
+		return
+	}
+	items, err := s.store.ListObservationsByTrial(r.Context(), trialID, attemptID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -150,6 +187,12 @@ func (s *Server) handleCreateTrialObservation(w http.ResponseWriter, r *http.Req
 	obs.ID = "obs_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
 	obs.TrialID = trial.ID
 	obs.JobID = trial.JobID
+	resolvedAttID, code, errMsg := s.resolveTrialAttemptID(r.Context(), trial, obs.AttemptID)
+	if code != http.StatusOK {
+		writeError(w, code, errMsg)
+		return
+	}
+	obs.AttemptID = resolvedAttID
 	obs.Source = strings.ToLower(strings.TrimSpace(obs.Source))
 	if obs.Source == "" {
 		obs.Source = "human"
@@ -198,7 +241,7 @@ func recomputeTrialReward(
 			evalSpec = domain.BenchmarkEvaluationSpec(bench)
 		}
 	}
-	observations, err := st.ListObservationsByTrial(ctx, trialID)
+	observations, err := st.ListObservationsByTrial(ctx, trialID, trial.ActiveAttemptID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -206,31 +249,37 @@ func recomputeTrialReward(
 	if err != nil {
 		return nil, nil, err
 	}
-	trial.Reward = domain.MaterializeReward(evalSpec, observations, arenaMatches, trial.Reward)
-	if err := st.UpdateTrial(ctx, trial); err != nil {
+	reward := domain.MaterializeReward(evalSpec, observations, arenaMatches, trial.Reward)
+	if trial.ActiveAttemptID != "" {
+		if err := st.SetAttemptReward(ctx, trial.ActiveAttemptID, reward); err != nil {
+			return nil, nil, err
+		}
+		if art != nil && reward != nil {
+			_ = art.WriteReward(jobID, trial.ActiveAttemptID, reward)
+		}
+	}
+	updatedTrial, err := st.GetTrial(ctx, trialID)
+	if err != nil {
 		return nil, nil, err
 	}
-	if art != nil && trial.Reward != nil {
-		_ = art.WriteReward(jobID, trial.ID, trial.Reward)
+	if updatedTrial == nil {
+		updatedTrial = trial
+		updatedTrial.Reward = reward
 	}
 	if bus != nil {
-		bus.Publish(jobID, "trial.updated", *trial)
+		bus.Publish(jobID, "trial.updated", *updatedTrial)
 	}
-	updatedJob, err := st.RecalculateJobSummary(ctx, jobID)
+	updatedJob, err := st.GetJob(ctx, jobID)
 	if err != nil {
-		return trial, nil, err
+		return updatedTrial, nil, err
 	}
 	if bus != nil && updatedJob != nil {
 		bus.Publish(jobID, "job.updated", *updatedJob)
 	}
-	return trial, updatedJob, nil
+	return updatedTrial, updatedJob, nil
 }
 
 func (s *Server) recomputeTrialReward(ctx context.Context, jobID, trialID string) (*domain.Trial, *domain.Job, error) {
-	return recomputeTrialReward(ctx, s.store, s.artifacts, s.bus, jobID, trialID)
-}
-
-func (s *Scheduler) recomputeTrialReward(ctx context.Context, jobID, trialID string) (*domain.Trial, *domain.Job, error) {
 	return recomputeTrialReward(ctx, s.store, s.artifacts, s.bus, jobID, trialID)
 }
 

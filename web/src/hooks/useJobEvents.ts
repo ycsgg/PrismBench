@@ -25,6 +25,12 @@ function isActiveStatus(status?: string | null): boolean {
   return !status || status === 'running' || status === 'pending' || status === 'paused';
 }
 
+function liveTraceEventKey(ev: TraceEvent): string {
+  return ev.attempt_id
+    ? `${ev.attempt_id}:${ev.seq}`
+    : `${ev.trial_id}:${ev.stream}:${ev.seq}`;
+}
+
 /**
  * Subscribes to live Server-Sent Events (`/api/v1/jobs/{id}/events`) for an
  * active job, automatically reconnecting on transient disconnects and
@@ -46,6 +52,7 @@ export function useJobEvents({
 
   const handlersRef = useRef({ onConnected, onJobUpdated, onTrialUpdated, onJobTerminal });
   handlersRef.current = { onConnected, onJobUpdated, onTrialUpdated, onJobTerminal };
+  const lastEventIdRef = useRef<string | null>(null);
 
   const clearLiveEvents = useCallback(() => {
     setLiveTraceEvents([]);
@@ -53,6 +60,7 @@ export function useJobEvents({
 
   useEffect(() => {
     setLiveTraceEvents([]);
+    lastEventIdRef.current = null;
   }, [jobId]);
 
   useEffect(() => {
@@ -64,49 +72,57 @@ export function useJobEvents({
     let disposed = false;
     let reconnectTimer: number | null = null;
 
-    const unsubscribe = subscribeJobEvents(jobId, {
-      onOpen: () => {
-        if (disposed) return;
-        setSseConnected(true);
-        handlersRef.current.onConnected?.(jobId);
-      },
-      onJobUpdated: (updatedJob) => {
-        if (disposed) return;
-        setSseConnected(true);
-        handlersRef.current.onJobUpdated?.(updatedJob);
-        if (TERMINAL_STATUSES.has(updatedJob.status)) {
-          setSseConnected(false);
-          handlersRef.current.onJobTerminal?.(updatedJob);
-        }
-      },
-      onTrialUpdated: (updatedTrial) => {
-        if (disposed) return;
-        handlersRef.current.onTrialUpdated?.(updatedTrial);
-      },
-      onTraceEvent: (ev) => {
-        if (disposed) return;
-        setLiveTraceEvents((prev) => {
-          const key = `${ev.trial_id}:${ev.stream}:${ev.seq}`;
-          const exists = prev.some((x) => `${x.trial_id}:${x.stream}:${x.seq}` === key);
-          if (exists) {
-            return prev.map((x) => (`${x.trial_id}:${x.stream}:${x.seq}` === key ? ev : x));
+    const unsubscribe = subscribeJobEvents(
+      jobId,
+      {
+        onOpen: () => {
+          if (disposed) return;
+          setSseConnected(true);
+          handlersRef.current.onConnected?.(jobId);
+        },
+        onEventId: (eventId) => {
+          if (disposed) return;
+          lastEventIdRef.current = eventId;
+        },
+        onJobUpdated: (updatedJob) => {
+          if (disposed) return;
+          setSseConnected(true);
+          handlersRef.current.onJobUpdated?.(updatedJob);
+          if (TERMINAL_STATUSES.has(updatedJob.status)) {
+            setSseConnected(false);
+            handlersRef.current.onJobTerminal?.(updatedJob);
           }
-          return [...prev, ev].slice(-maxLiveEvents);
-        });
-      },
-      onError: () => {
-        if (disposed) return;
-        setSseConnected(false);
-        if (reconnectDelayMs > 0 && reconnectTimer === null) {
-          reconnectTimer = window.setTimeout(() => {
-            reconnectTimer = null;
-            if (!disposed) {
-              setReconnectTick((n) => n + 1);
+        },
+        onTrialUpdated: (updatedTrial) => {
+          if (disposed) return;
+          handlersRef.current.onTrialUpdated?.(updatedTrial);
+        },
+        onTraceEvent: (ev) => {
+          if (disposed) return;
+          setLiveTraceEvents((prev) => {
+            const key = liveTraceEventKey(ev);
+            const exists = prev.some((x) => liveTraceEventKey(x) === key);
+            if (exists) {
+              return prev.map((x) => (liveTraceEventKey(x) === key ? ev : x));
             }
-          }, reconnectDelayMs);
-        }
+            return [...prev, ev].slice(-maxLiveEvents);
+          });
+        },
+        onError: () => {
+          if (disposed) return;
+          setSseConnected(false);
+          if (reconnectDelayMs > 0 && reconnectTimer === null) {
+            reconnectTimer = window.setTimeout(() => {
+              reconnectTimer = null;
+              if (!disposed) {
+                setReconnectTick((n) => n + 1);
+              }
+            }, reconnectDelayMs);
+          }
+        },
       },
-    });
+      { lastEventId: lastEventIdRef.current }
+    );
 
     return () => {
       disposed = true;

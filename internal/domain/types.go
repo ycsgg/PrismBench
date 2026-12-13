@@ -122,11 +122,11 @@ func (a *Asset) ModelSlotsSpec() map[string]string {
 // BudgetPolicy defines per-trial hard execution guardrails enforced by the
 // Model Gateway and Trial Scheduler.
 type BudgetPolicy struct {
-	MaxTurns        int            `json:"max_turns,omitempty" yaml:"max_turns,omitempty"`
-	MaxTokens       int            `json:"max_tokens,omitempty" yaml:"max_tokens,omitempty"`
-	TokenAccounting string         `json:"token_accounting,omitempty" yaml:"token_accounting,omitempty"` // "total" (default) | "billable"
-	MaxCost         float64        `json:"max_cost,omitempty" yaml:"max_cost,omitempty"`
-	MaxCostUSD      float64        `json:"max_cost_usd,omitempty" yaml:"max_cost_usd,omitempty"`
+	MaxTurns         int            `json:"max_turns,omitempty" yaml:"max_turns,omitempty"`
+	MaxTokens        int            `json:"max_tokens,omitempty" yaml:"max_tokens,omitempty"`
+	TokenAccounting  string         `json:"token_accounting,omitempty" yaml:"token_accounting,omitempty"` // "total" (default) | "billable"
+	MaxCost          float64        `json:"max_cost,omitempty" yaml:"max_cost,omitempty"`
+	MaxCostUSD       float64        `json:"max_cost_usd,omitempty" yaml:"max_cost_usd,omitempty"`
 	WallTimeoutSec   int            `json:"wall_timeout_sec,omitempty" yaml:"wall_timeout_sec,omitempty"`
 	BudgetNotices    bool           `json:"budget_notices,omitempty" yaml:"budget_notices,omitempty"`         // opt-in Model Gateway countdown notices (default false)
 	BudgetNoticePcts []int          `json:"budget_notice_pcts,omitempty" yaml:"budget_notice_pcts,omitempty"` // optional custom timeout notice percentage thresholds (e.g. [80, 90, 95])
@@ -229,26 +229,26 @@ const (
 // Supports both v0.1 (`matrix`) and v0.2 (`sweep` + `compose`) schemas.
 // Axes are open maps so new orthogonal dimensions require zero code changes.
 type ExperimentSpec struct {
-	Version            string                 `json:"version,omitempty" yaml:"version,omitempty"`
-	Name               string                 `json:"name" yaml:"name"`
-	Description        string                 `json:"description,omitempty" yaml:"description,omitempty"`
-	Repeats            int                    `json:"repeats,omitempty" yaml:"repeats,omitempty"`
-	Concurrency        *int                   `json:"concurrency,omitempty" yaml:"concurrency,omitempty"`
-	Budget             BudgetPolicy           `json:"budget,omitempty" yaml:"budget,omitempty"`
-	TrialBudget        *BudgetPolicy          `json:"trial_budget,omitempty" yaml:"trial_budget,omitempty"`
-	JobBudget          JobBudgetPolicy        `json:"job_budget,omitempty" yaml:"job_budget,omitempty"`
-	Resources          ResourceLimits         `json:"resources,omitempty" yaml:"resources,omitempty"`
-	Preemption         PreemptionPolicy       `json:"preemption,omitempty" yaml:"preemption,omitempty"`
-	WorkspaceRetention string                 `json:"workspace_retention,omitempty" yaml:"workspace_retention,omitempty"`
-	Matrix             map[string][]string           `json:"matrix,omitempty" yaml:"matrix,omitempty"`
-	Sweep              map[string][]string           `json:"sweep,omitempty" yaml:"sweep,omitempty"`
-	Compose            map[string]ComposeAxis        `json:"compose,omitempty" yaml:"compose,omitempty"`
-	ModelSlots         map[string][]string           `json:"model_slots,omitempty" yaml:"model_slots,omitempty"`
-	HarnessParams      map[string]map[string][]any   `json:"harness_params,omitempty" yaml:"harness_params,omitempty"`
-	DefaultJudgeModel  string                        `json:"default_judge_model,omitempty" yaml:"default_judge_model,omitempty"`
-	EvalJudges         map[string]string             `json:"eval_judges,omitempty" yaml:"eval_judges,omitempty"`
-	Exclude            []map[string]string           `json:"exclude,omitempty" yaml:"exclude,omitempty"`
-	Extra              map[string]any                `json:"extra,omitempty" yaml:",inline"`
+	Version            string                      `json:"version,omitempty" yaml:"version,omitempty"`
+	Name               string                      `json:"name" yaml:"name"`
+	Description        string                      `json:"description,omitempty" yaml:"description,omitempty"`
+	Repeats            int                         `json:"repeats,omitempty" yaml:"repeats,omitempty"`
+	Concurrency        *int                        `json:"concurrency,omitempty" yaml:"concurrency,omitempty"`
+	Budget             BudgetPolicy                `json:"budget,omitempty" yaml:"budget,omitempty"`
+	TrialBudget        *BudgetPolicy               `json:"trial_budget,omitempty" yaml:"trial_budget,omitempty"`
+	JobBudget          JobBudgetPolicy             `json:"job_budget,omitempty" yaml:"job_budget,omitempty"`
+	Resources          ResourceLimits              `json:"resources,omitempty" yaml:"resources,omitempty"`
+	Preemption         PreemptionPolicy            `json:"preemption,omitempty" yaml:"preemption,omitempty"`
+	WorkspaceRetention string                      `json:"workspace_retention,omitempty" yaml:"workspace_retention,omitempty"`
+	Matrix             map[string][]string         `json:"matrix,omitempty" yaml:"matrix,omitempty"`
+	Sweep              map[string][]string         `json:"sweep,omitempty" yaml:"sweep,omitempty"`
+	Compose            map[string]ComposeAxis      `json:"compose,omitempty" yaml:"compose,omitempty"`
+	ModelSlots         map[string][]string         `json:"model_slots,omitempty" yaml:"model_slots,omitempty"`
+	HarnessParams      map[string]map[string][]any `json:"harness_params,omitempty" yaml:"harness_params,omitempty"`
+	DefaultJudgeModel  string                      `json:"default_judge_model,omitempty" yaml:"default_judge_model,omitempty"`
+	EvalJudges         map[string]string           `json:"eval_judges,omitempty" yaml:"eval_judges,omitempty"`
+	Exclude            []map[string]string         `json:"exclude,omitempty" yaml:"exclude,omitempty"`
+	Extra              map[string]any              `json:"extra,omitempty" yaml:",inline"`
 }
 
 // HasAxes reports whether the experiment defines at least one matrix, sweep, compose, or model_slots axis.
@@ -329,30 +329,33 @@ const (
 
 // Job represents an executable instance of a compiled ManifestLock.
 type Job struct {
-	ID                string         `json:"id"`
-	Name              string         `json:"name"`
-	Description       string         `json:"description,omitempty"`
-	Status            string         `json:"status"`
-	Mode              string         `json:"mode"`
-	ManifestDigest    string         `json:"manifest_digest"`
-	ExperimentYAML    string         `json:"experiment_yaml,omitempty"`
-	Manifest          *ManifestLock  `json:"manifest,omitempty"`
-	TotalTrials       int            `json:"total_trials"`
-	CompletedTrials   int            `json:"completed_trials"`
-	PassedTrials      int            `json:"passed_trials"`
-	FailedTrials      int            `json:"failed_trials"`
-	EvaluatedTrials   int            `json:"evaluated_trials"`
-	BinaryTrials      int            `json:"binary_trials"`
-	TotalCostNative   float64        `json:"total_cost_native"`
-	Currency          string         `json:"currency,omitempty"`
-	TotalCostUSD      float64        `json:"total_cost_usd,omitempty"`
-	TotalInputTokens  int            `json:"total_input_tokens"`
-	TotalOutputTokens int            `json:"total_output_tokens"`
-	CreatedAt         time.Time      `json:"created_at"`
-	StartedAt         *time.Time     `json:"started_at,omitempty"`
-	FinishedAt        *time.Time     `json:"finished_at,omitempty"`
-	Error             string         `json:"error,omitempty"`
-	Extra             map[string]any `json:"extra,omitempty"`
+	ID                string          `json:"id"`
+	Name              string          `json:"name"`
+	Description       string          `json:"description,omitempty"`
+	Status            string          `json:"status"`
+	DesiredState      JobDesiredState `json:"desired_state,omitempty"`
+	Concurrency       int             `json:"concurrency,omitempty"`
+	AbortReason       string          `json:"abort_reason,omitempty"`
+	Mode              string          `json:"mode"`
+	ManifestDigest    string          `json:"manifest_digest"`
+	ExperimentYAML    string          `json:"experiment_yaml,omitempty"`
+	Manifest          *ManifestLock   `json:"manifest,omitempty"`
+	TotalTrials       int             `json:"total_trials"`
+	CompletedTrials   int             `json:"completed_trials"`
+	PassedTrials      int             `json:"passed_trials"`
+	FailedTrials      int             `json:"failed_trials"`
+	EvaluatedTrials   int             `json:"evaluated_trials"`
+	BinaryTrials      int             `json:"binary_trials"`
+	TotalCostNative   float64         `json:"total_cost_native"`
+	Currency          string          `json:"currency,omitempty"`
+	TotalCostUSD      float64         `json:"total_cost_usd,omitempty"`
+	TotalInputTokens  int             `json:"total_input_tokens"`
+	TotalOutputTokens int             `json:"total_output_tokens"`
+	CreatedAt         time.Time       `json:"created_at"`
+	StartedAt         *time.Time      `json:"started_at,omitempty"`
+	FinishedAt        *time.Time      `json:"finished_at,omitempty"`
+	Error             string          `json:"error,omitempty"`
+	Extra             map[string]any  `json:"extra,omitempty"`
 }
 
 // MetricValue represents a single strongly-typed evaluation metric value
@@ -584,16 +587,16 @@ type TimeInterval struct {
 // in prism.toml [evaluation.metrics.<name>] or an EvaluatorSpec dimension.
 type EvalMetricSpec struct {
 	Name          string   `json:"name,omitempty" toml:"name,omitempty"`
-	Kind          string   `json:"kind,omitempty" toml:"kind,omitempty"`                   // "bool" | "number" | "category" | "text"
+	Kind          string   `json:"kind,omitempty" toml:"kind,omitempty"` // "bool" | "number" | "category" | "text"
 	Label         string   `json:"label,omitempty" toml:"label,omitempty"`
 	Unit          string   `json:"unit,omitempty" toml:"unit,omitempty"`
-	Direction     string   `json:"direction,omitempty" toml:"direction,omitempty"`         // "higher" | "lower" | "none"
+	Direction     string   `json:"direction,omitempty" toml:"direction,omitempty"` // "higher" | "lower" | "none"
 	Baseline      *float64 `json:"baseline,omitempty" toml:"baseline,omitempty"`
 	Min           *float64 `json:"min,omitempty" toml:"min,omitempty"`
 	Max           *float64 `json:"max,omitempty" toml:"max,omitempty"`
 	IsGate        bool     `json:"is_gate,omitempty" toml:"is_gate,omitempty"`
 	PassThreshold *float64 `json:"pass_threshold,omitempty" toml:"pass_threshold,omitempty"`
-	Aggregation   string   `json:"aggregation,omitempty" toml:"aggregation,omitempty"`     // "mean" | "median" | "geomean" | "sum"
+	Aggregation   string   `json:"aggregation,omitempty" toml:"aggregation,omitempty"` // "mean" | "median" | "geomean" | "sum"
 	FailPenalty   *float64 `json:"fail_penalty,omitempty" toml:"fail_penalty,omitempty"`
 	Categories    []string `json:"categories,omitempty" toml:"categories,omitempty"`
 }
@@ -602,9 +605,9 @@ type EvalMetricSpec struct {
 // in prism.toml [[evaluation.evaluators]].
 type EvaluatorSpec struct {
 	ID           string           `json:"id" toml:"id"`
-	Type         string           `json:"type" toml:"type"`                                   // "script" | "llm_judge" | "human" | "arena"
-	Trigger      string           `json:"trigger,omitempty" toml:"trigger,omitempty"`         // "auto" | "manual"
-	Inputs       []string         `json:"inputs,omitempty" toml:"inputs,omitempty"`           // "deliverables" | "trajectory" | "environment"
+	Type         string           `json:"type" toml:"type"`                           // "script" | "llm_judge" | "human" | "arena"
+	Trigger      string           `json:"trigger,omitempty" toml:"trigger,omitempty"` // "auto" | "manual"
+	Inputs       []string         `json:"inputs,omitempty" toml:"inputs,omitempty"`   // "deliverables" | "trajectory" | "environment"
 	ModelAssetID string           `json:"model_asset_id,omitempty" toml:"model_asset_id,omitempty"`
 	Rubric       string           `json:"rubric,omitempty" toml:"rubric,omitempty"`
 	Dimensions   []EvalMetricSpec `json:"dimensions,omitempty" toml:"dimensions,omitempty"`
@@ -712,18 +715,16 @@ func (r *Reward) HasPassFail() bool {
 // TrialRuntimeState holds typed execution-control metadata for a Trial
 // (preemption, cold-swap/hot-freeze, time-slicing, Mode B checkpoints, auto-retry).
 type TrialRuntimeState struct {
-	PauseCount           int    `json:"pause_count,omitempty"`
-	ColdSwapCount        int    `json:"cold_swap_count,omitempty"`
-	SwapMode             string `json:"swap_mode,omitempty"`              // "cold_swap" | "hot_freeze"
-	PausedReason         string `json:"paused_reason,omitempty"`          // "time_slice" | "user_pause_job" | "user_pause_trial"
-	FrozenMemoryMB       int    `json:"frozen_memory_mb,omitempty"`
-	SliceStartedAt       string `json:"slice_started_at,omitempty"`       // RFC3339Nano
+	PauseCount           int            `json:"pause_count,omitempty"`
+	ColdSwapCount        int            `json:"cold_swap_count,omitempty"`
+	SwapMode             string         `json:"swap_mode,omitempty"`     // "cold_swap" | "hot_freeze"
+	PausedReason         string         `json:"paused_reason,omitempty"` // "time_slice" | "user_pause_job" | "user_pause_trial"
+	FrozenMemoryMB       int            `json:"frozen_memory_mb,omitempty"`
+	SliceStartedAt       string         `json:"slice_started_at,omitempty"` // RFC3339Nano
 	ModeBCheckpointImage string         `json:"mode_b_checkpoint_image,omitempty"`
 	AutoRetryCount       int            `json:"auto_retry_count,omitempty"`
 	TerminationReason    string         `json:"termination_reason,omitempty"`
 	ActiveSlices         []TimeInterval `json:"active_slices,omitempty"`
-	DetachedForReload    bool           `json:"detached_for_reload,omitempty"`
-	DetachedAt           string         `json:"detached_at,omitempty"` // RFC3339Nano
 }
 
 // Structured trial termination reasons distinguishing valid evaluable conclusions
@@ -733,6 +734,7 @@ const (
 	TerminationWallTimeout   = "wall_timeout"
 	TerminationBudgetTripped = "budget_tripped"
 	TerminationHarnessCrash  = "harness_crash"
+	TerminationShimCrash     = "shim_crash"
 	TerminationGraderError   = "grader_error"
 	TerminationSetupError    = "setup_error"
 	TerminationHotFreezeOOM  = "hot_freeze_oom"
@@ -754,44 +756,45 @@ func (s *TrialRuntimeState) IsZero() bool {
 		s.ModeBCheckpointImage == "" &&
 		s.AutoRetryCount == 0 &&
 		s.TerminationReason == "" &&
-		len(s.ActiveSlices) == 0 &&
-		!s.DetachedForReload &&
-		s.DetachedAt == ""
+		len(s.ActiveSlices) == 0
 }
 
-// Trial is the runtime state and aggregated telemetry of a single matrix cell execution.
+// Trial is the projected runtime view of a single matrix cell and its active Attempt.
 type Trial struct {
-	ID                  string              `json:"id"`
-	JobID               string              `json:"job_id"`
-	LockTrialID         string              `json:"lock_trial_id,omitempty"`
-	GroupKey            string              `json:"group_key"`
-	RepeatIndex         int                 `json:"repeat_index"`
-	Status              string              `json:"status"`
-	Axes                map[string]string   `json:"axes"`
-	Mounted             map[string][]string `json:"mounted,omitempty"`
-	ModelSlots          map[string]string   `json:"model_slots,omitempty"`
-	ResolvedDigests     map[string]string   `json:"resolved_digests,omitempty"`
-	Budget              BudgetPolicy        `json:"budget,omitempty"`
-	Resources           ResourceLimits      `json:"resources,omitempty"`
-	Reward              *Reward             `json:"reward,omitempty"`
-	Turns               int                 `json:"turns"`
-	InputTokens         int                 `json:"input_tokens"`
-	OutputTokens        int                 `json:"output_tokens"`
-	CachedTokens        int                 `json:"cached_tokens"`
-	CostNative          float64             `json:"cost_native"`
-	Currency            string              `json:"currency,omitempty"`
-	CostUSD             float64             `json:"cost_usd,omitempty"`
-	DurationMS          int64               `json:"duration_ms"`
-	AvgTTFTMS           float64             `json:"avg_ttft_ms,omitempty"`
-	TPS                 float64             `json:"tps,omitempty"`
-	ToolCalls       int                `json:"tool_calls"`
-	NetRequests     int                `json:"net_requests"`
-	ArtifactDir     string             `json:"artifact_dir,omitempty"`
-	StartedAt           *time.Time          `json:"started_at,omitempty"`
-	FinishedAt          *time.Time          `json:"finished_at,omitempty"`
-	Error               string              `json:"error,omitempty"`
-	Runtime             *TrialRuntimeState  `json:"runtime,omitempty"`
-	Extra               map[string]any      `json:"extra,omitempty"`
+	ID              string              `json:"id"`
+	JobID           string              `json:"job_id"`
+	LockTrialID     string              `json:"lock_trial_id,omitempty"`
+	GroupKey        string              `json:"group_key"`
+	RepeatIndex     int                 `json:"repeat_index"`
+	Status          string              `json:"status"`
+	DesiredState    TrialDesiredState   `json:"desired_state,omitempty"`
+	ActiveAttemptID string              `json:"active_attempt_id,omitempty"`
+	AttemptNo       int                 `json:"attempt_no,omitempty"`
+	Axes            map[string]string   `json:"axes"`
+	Mounted         map[string][]string `json:"mounted,omitempty"`
+	ModelSlots      map[string]string   `json:"model_slots,omitempty"`
+	ResolvedDigests map[string]string   `json:"resolved_digests,omitempty"`
+	Budget          BudgetPolicy        `json:"budget,omitempty"`
+	Resources       ResourceLimits      `json:"resources,omitempty"`
+	Reward          *Reward             `json:"reward,omitempty"`
+	Turns           int                 `json:"turns"`
+	InputTokens     int                 `json:"input_tokens"`
+	OutputTokens    int                 `json:"output_tokens"`
+	CachedTokens    int                 `json:"cached_tokens"`
+	CostNative      float64             `json:"cost_native"`
+	Currency        string              `json:"currency,omitempty"`
+	CostUSD         float64             `json:"cost_usd,omitempty"`
+	DurationMS      int64               `json:"duration_ms"`
+	AvgTTFTMS       float64             `json:"avg_ttft_ms,omitempty"`
+	TPS             float64             `json:"tps,omitempty"`
+	ToolCalls       int                 `json:"tool_calls"`
+	NetRequests     int                 `json:"net_requests"`
+	ArtifactDir     string              `json:"artifact_dir,omitempty"`
+	StartedAt       *time.Time          `json:"started_at,omitempty"`
+	FinishedAt      *time.Time          `json:"finished_at,omitempty"`
+	Error           string              `json:"error,omitempty"`
+	Runtime         *TrialRuntimeState  `json:"runtime,omitempty"`
+	Extra           map[string]any      `json:"extra,omitempty"`
 }
 
 // EnsureRuntime lazily allocates and returns t.Runtime.
@@ -820,27 +823,28 @@ type ToolCallSummary struct {
 	ArgumentsPreview string `json:"arguments_preview,omitempty"`
 }
 
-// TraceEvent is the unified, extensible telemetry event shared across llm_trace.jsonl,
-// tool_trace.jsonl, net_trace.jsonl, and any future trace streams.
+// TraceEvent is the unified, extensible telemetry event stored in per-attempt events.jsonl
+// and shared across llm, tool, net, and any future trace streams.
 type TraceEvent struct {
 	// Common envelope across all streams
-	Seq        int       `json:"seq"`
+	Seq        int64     `json:"seq"`
 	TS         time.Time `json:"ts"`
 	TrialID    string    `json:"trial_id"`
+	AttemptID  string    `json:"attempt_id,omitempty"`
 	Stream     string    `json:"stream"`
 	DurationMS int64     `json:"duration_ms"`
 
 	// LLM stream fields (llm_trace.jsonl)
-	Turn             int               `json:"turn,omitempty"`
-	RequestID        string            `json:"request_id,omitempty"`
-	ClientProtocol   string            `json:"client_protocol,omitempty"`
-	UpstreamProtocol string            `json:"upstream_protocol,omitempty"`
-	Model            string            `json:"model,omitempty"`
-	UpstreamModel    string            `json:"upstream_model,omitempty"`
-	IsAuxiliary      bool              `json:"is_auxiliary,omitempty"`
-	PromptMutations  []string          `json:"prompt_mutations,omitempty"`
-	StrippedTools    []string          `json:"stripped_tools,omitempty"`
-	QueuedMS         int64             `json:"queued_ms,omitempty"`
+	Turn               int               `json:"turn,omitempty"`
+	RequestID          string            `json:"request_id,omitempty"`
+	ClientProtocol     string            `json:"client_protocol,omitempty"`
+	UpstreamProtocol   string            `json:"upstream_protocol,omitempty"`
+	Model              string            `json:"model,omitempty"`
+	UpstreamModel      string            `json:"upstream_model,omitempty"`
+	IsAuxiliary        bool              `json:"is_auxiliary,omitempty"`
+	PromptMutations    []string          `json:"prompt_mutations,omitempty"`
+	StrippedTools      []string          `json:"stripped_tools,omitempty"`
+	QueuedMS           int64             `json:"queued_ms,omitempty"`
 	TTFTMS             int64             `json:"ttft_ms,omitempty"`
 	TPS                float64           `json:"tps,omitempty"`
 	InputTokens        int               `json:"input_tokens,omitempty"`
@@ -850,17 +854,17 @@ type TraceEvent struct {
 	CacheWrite1hTokens int               `json:"cache_write_1h_tokens,omitempty"`
 	ReasoningTokens    int               `json:"reasoning_tokens,omitempty"`
 	CostNative         float64           `json:"cost_native,omitempty"`
-	Currency         string            `json:"currency,omitempty"`
-	CostUSD          float64           `json:"cost_usd,omitempty"`
-	StopReason       string            `json:"stop_reason,omitempty"`
-	StatusCode       int               `json:"status_code,omitempty"`
-	BudgetTripped    string            `json:"budget_tripped,omitempty"`
-	RequestPreview   map[string]any    `json:"request_preview,omitempty"`
-	ResponsePreview  map[string]any    `json:"response_preview,omitempty"`
-	Request          map[string]any    `json:"request,omitempty"`
-	Response         map[string]any    `json:"response,omitempty"`
-	ToolCalls        []ToolCallSummary `json:"tool_calls,omitempty"`
-	Error            string            `json:"error,omitempty"`
+	Currency           string            `json:"currency,omitempty"`
+	CostUSD            float64           `json:"cost_usd,omitempty"`
+	StopReason         string            `json:"stop_reason,omitempty"`
+	StatusCode         int               `json:"status_code,omitempty"`
+	BudgetTripped      string            `json:"budget_tripped,omitempty"`
+	RequestPreview     map[string]any    `json:"request_preview,omitempty"`
+	ResponsePreview    map[string]any    `json:"response_preview,omitempty"`
+	Request            map[string]any    `json:"request,omitempty"`
+	Response           map[string]any    `json:"response,omitempty"`
+	ToolCalls          []ToolCallSummary `json:"tool_calls,omitempty"`
+	Error              string            `json:"error,omitempty"`
 
 	// Tool stream fields (tool_trace.jsonl)
 	Pod           string   `json:"pod,omitempty"`
@@ -890,41 +894,41 @@ type TraceEvent struct {
 
 // AblationGroup holds aggregated metrics for a single unique axis combination (group_key).
 type AblationGroup struct {
-	GroupKey                  string            `json:"group_key"`
-	Axes                      map[string]string `json:"axes"`
-	TotalTrials               int                  `json:"total_trials"`
-	CompletedTrials           int                  `json:"completed_trials"`
-	PassedTrials              int                  `json:"passed_trials"`
-	EvaluatedTrials           int                  `json:"evaluated_trials,omitempty"`
-	BinaryTrials              int                  `json:"binary_trials,omitempty"`
-	PassRate                  float64              `json:"pass_rate"`
-	Repeats                   int                  `json:"repeats,omitempty"`
-	UniqueTasks               int                  `json:"unique_tasks,omitempty"`
-	PassAtK                   *float64             `json:"pass_at_k,omitempty"`
-	PassRateStdDev            *float64             `json:"pass_rate_std_dev,omitempty"`
-	AvgScore                  float64              `json:"avg_score"`
-	AvgCostNative             float64              `json:"avg_cost_native"`
-	CostStdDevNative          float64              `json:"cost_std_dev_native,omitempty"`
-	TotalCostNative           float64              `json:"total_cost_native"`
-	Currency                  string               `json:"currency,omitempty"`
-	AvgCostUSD                float64              `json:"avg_cost_usd,omitempty"`
-	TotalCostUSD              float64              `json:"total_cost_usd,omitempty"`
-	AvgInputTokens            float64              `json:"avg_input_tokens"`
-	AvgOutputTokens           float64              `json:"avg_output_tokens"`
-	AvgTurns                  float64              `json:"avg_turns"`
-	AvgDurationMS             float64              `json:"avg_duration_ms"`
-	DurationStdDevMS          float64              `json:"duration_std_dev_ms,omitempty"`
-	AvgTTFTMS                 float64              `json:"avg_ttft_ms,omitempty"`
-	AvgTPS                    float64              `json:"avg_tps,omitempty"`
-	AvgToolCalls              float64              `json:"avg_tool_calls"`
-	AvgNetRequests            float64              `json:"avg_net_requests"`
-	Elo                       *float64             `json:"elo,omitempty"`
-	WinRate                   *float64             `json:"win_rate,omitempty"`
-	ArenaMatches              int                  `json:"arena_matches,omitempty"`
-	MetricAggs                map[string]MetricAgg `json:"metric_aggs,omitempty"`
-	MilestoneAggs             []MilestoneAgg       `json:"milestone_aggs,omitempty"`
-	MilestoneCurve            []MilestoneTimePoint `json:"milestone_curve,omitempty"`
-	Extra                     map[string]any       `json:"extra,omitempty"`
+	GroupKey         string               `json:"group_key"`
+	Axes             map[string]string    `json:"axes"`
+	TotalTrials      int                  `json:"total_trials"`
+	CompletedTrials  int                  `json:"completed_trials"`
+	PassedTrials     int                  `json:"passed_trials"`
+	EvaluatedTrials  int                  `json:"evaluated_trials,omitempty"`
+	BinaryTrials     int                  `json:"binary_trials,omitempty"`
+	PassRate         float64              `json:"pass_rate"`
+	Repeats          int                  `json:"repeats,omitempty"`
+	UniqueTasks      int                  `json:"unique_tasks,omitempty"`
+	PassAtK          *float64             `json:"pass_at_k,omitempty"`
+	PassRateStdDev   *float64             `json:"pass_rate_std_dev,omitempty"`
+	AvgScore         float64              `json:"avg_score"`
+	AvgCostNative    float64              `json:"avg_cost_native"`
+	CostStdDevNative float64              `json:"cost_std_dev_native,omitempty"`
+	TotalCostNative  float64              `json:"total_cost_native"`
+	Currency         string               `json:"currency,omitempty"`
+	AvgCostUSD       float64              `json:"avg_cost_usd,omitempty"`
+	TotalCostUSD     float64              `json:"total_cost_usd,omitempty"`
+	AvgInputTokens   float64              `json:"avg_input_tokens"`
+	AvgOutputTokens  float64              `json:"avg_output_tokens"`
+	AvgTurns         float64              `json:"avg_turns"`
+	AvgDurationMS    float64              `json:"avg_duration_ms"`
+	DurationStdDevMS float64              `json:"duration_std_dev_ms,omitempty"`
+	AvgTTFTMS        float64              `json:"avg_ttft_ms,omitempty"`
+	AvgTPS           float64              `json:"avg_tps,omitempty"`
+	AvgToolCalls     float64              `json:"avg_tool_calls"`
+	AvgNetRequests   float64              `json:"avg_net_requests"`
+	Elo              *float64             `json:"elo,omitempty"`
+	WinRate          *float64             `json:"win_rate,omitempty"`
+	ArenaMatches     int                  `json:"arena_matches,omitempty"`
+	MetricAggs       map[string]MetricAgg `json:"metric_aggs,omitempty"`
+	MilestoneAggs    []MilestoneAgg       `json:"milestone_aggs,omitempty"`
+	MilestoneCurve   []MilestoneTimePoint `json:"milestone_curve,omitempty"`
+	Extra            map[string]any       `json:"extra,omitempty"`
 }
 
 // AblationReport is returned by GET /api/v1/jobs/:id/ablation.
@@ -939,23 +943,23 @@ type AblationReport struct {
 
 // AblationSummary summarizes overall metrics across all trials in a job.
 type AblationSummary struct {
-	TotalTrials               int                  `json:"total_trials"`
-	CompletedTrials           int                  `json:"completed_trials"`
-	PassedTrials              int                  `json:"passed_trials"`
-	EvaluatedTrials           int                  `json:"evaluated_trials,omitempty"`
-	BinaryTrials              int                  `json:"binary_trials,omitempty"`
-	PassRate                  float64              `json:"pass_rate"`
-	Repeats                   int                  `json:"repeats,omitempty"`
-	PassAtK                   *float64             `json:"pass_at_k,omitempty"`
-	PassRateStdDev            *float64             `json:"pass_rate_std_dev,omitempty"`
-	TotalCostNative           float64              `json:"total_cost_native"`
-	Currency                  string               `json:"currency,omitempty"`
-	TotalCostUSD              float64              `json:"total_cost_usd,omitempty"`
-	TotalTokens               int                  `json:"total_tokens"`
-	AvgTurns                  float64              `json:"avg_turns"`
-	MetricAggs                map[string]MetricAgg `json:"metric_aggs,omitempty"`
-	MilestoneAggs             []MilestoneAgg       `json:"milestone_aggs,omitempty"`
-	MilestoneCurve            []MilestoneTimePoint `json:"milestone_curve,omitempty"`
+	TotalTrials     int                  `json:"total_trials"`
+	CompletedTrials int                  `json:"completed_trials"`
+	PassedTrials    int                  `json:"passed_trials"`
+	EvaluatedTrials int                  `json:"evaluated_trials,omitempty"`
+	BinaryTrials    int                  `json:"binary_trials,omitempty"`
+	PassRate        float64              `json:"pass_rate"`
+	Repeats         int                  `json:"repeats,omitempty"`
+	PassAtK         *float64             `json:"pass_at_k,omitempty"`
+	PassRateStdDev  *float64             `json:"pass_rate_std_dev,omitempty"`
+	TotalCostNative float64              `json:"total_cost_native"`
+	Currency        string               `json:"currency,omitempty"`
+	TotalCostUSD    float64              `json:"total_cost_usd,omitempty"`
+	TotalTokens     int                  `json:"total_tokens"`
+	AvgTurns        float64              `json:"avg_turns"`
+	MetricAggs      map[string]MetricAgg `json:"metric_aggs,omitempty"`
+	MilestoneAggs   []MilestoneAgg       `json:"milestone_aggs,omitempty"`
+	MilestoneCurve  []MilestoneTimePoint `json:"milestone_curve,omitempty"`
 }
 
 // ATIFTrajectory represents a Harbor-compatible Agent Trajectory Interchange Format export.
@@ -985,11 +989,12 @@ type ATIFStep struct {
 
 // --- Layer 7: High-Freedom Grading, Deliverables, Observations & Blind Arena ---
 
-// Deliverable represents an inspectable artifact produced by a Trial (e.g. a web page,
+// Deliverable represents an inspectable artifact produced by a Trial Attempt (e.g. a web page,
 // markdown report, code diff, image, or agent output log).
 type Deliverable struct {
 	ID         string    `json:"id"`
 	TrialID    string    `json:"trial_id"`
+	AttemptID  string    `json:"attempt_id,omitempty"`
 	JobID      string    `json:"job_id"`
 	Name       string    `json:"name"`
 	Kind       string    `json:"kind"` // web_preview | markdown | text | code | diff | image | file
@@ -1002,10 +1007,11 @@ type Deliverable struct {
 }
 
 // Observation records a single evaluation judgment (from an automated script, LLM judge,
-// or human reviewer) attached to a Trial.
+// or human reviewer) attached to a Trial Attempt.
 type Observation struct {
 	ID          string                 `json:"id"`
 	TrialID     string                 `json:"trial_id"`
+	AttemptID   string                 `json:"attempt_id,omitempty"`
 	JobID       string                 `json:"job_id"`
 	Source      string                 `json:"source"` // script | llm | human
 	JudgeID     string                 `json:"judge_id,omitempty"`

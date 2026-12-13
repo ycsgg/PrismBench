@@ -1,36 +1,36 @@
-# PrismBench Orthogonal Contracts (v1)
+# PrismBench Orthogonal Contracts (v2)
 
-This document is the authoritative specification for PrismBench's **7+1 orthogonal asset layers**, **Experiment Matrix v0.2**, **Layer 7 Grading Primitives**, and **Lossless Export Format (`prismbench.export.v1`)**.
+This document is the authoritative specification for PrismBench's **7+1 orthogonal asset layers**, **Experiment Matrix v0.2**, **v2 Attempt & Slice Execution Model**, **Layer 7 Grading Primitives**, and **Lossless Export Format (`prismbench.export.v1`)**. See [docs/architecture-v2.md](architecture-v2.md) for the v2 Reconciler, `prism-shim`, and 3-layer Gateway architecture.
 
 ---
 
 ## Layer 1 · Model (`adapters/models/*.yaml`)
 
 ```yaml
-id: deepseek-flash-cyber
+id: openai-gpt-5
 kind: model
-name: DeepSeek Flash Cyber
-tags: ["deepseek", "local"]
+name: OpenAI GPT-5
+tags: ["openai", "reasoning"]
 spec:
-  protocol: openai_chat              # openai_chat | openai_responses | anthropic_messages
-  base_url: http://127.0.0.1:3425/v1 # loopback auto-rewritten for Docker; host.docker.internal rewritten for host probes
-  api_key_env: MAGPIE_API_KEY        # or inline api_key (never injected into Harness containers)
-  upstream_model: dpsk-modelhub/deepseek-flash-cyber
+  protocol: openai_responses         # openai_chat | openai_responses | anthropic_messages
+  base_url: https://api.openai.com/v1 # loopback auto-rewritten for Docker; host.docker.internal rewritten for host probes
+  api_key_env: OPENAI_API_KEY        # or inline api_key (never injected into Harness containers)
+  upstream_model: gpt-5
   max_concurrency: 0                 # 0 = unlimited; >0 enforces global cross-trial FIFO queue (waiting is NOT failing)
   max_output_tokens: 0               # 0 = pass-through; >0 clamps outbound max_tokens / Anthropic fallback
   reasoning_effort: ""               # optional default reasoning effort
   pricing:
     currency: USD                    # Native currency ONLY (USD, CNY, EUR, ...) — no FX conversion
     per_tokens: 1000000
-    input: 0.15
-    output: 0.60
-    cache_read: 0.015
+    input: 1.25
+    output: 10.00
+    cache_read: 0.125
     cache_write: 0.0
     cache_write_1h: 0.0
     tiers: []                        # optional tiered pricing by prompt length
 ```
 
-- **Cross-trial Concurrency**: Model Gateway acquires global FIFO leases via `prismd` (`/api/v1/runtime/model-leases/acquire|release`) when `max_concurrency > 0`. Queue wait time is logged as `queued_ms` separately from upstream `ttft_ms` and `duration_ms`.
+- **Cross-trial Concurrency**: Model Gateway acquires global FIFO leases via `prismd` (`/api/v1/runtime/model-leases/acquire|release`, backed by `ConcurrencySemaphore` with independent `SetLimit` / `Acquire`) when `max_concurrency > 0`. Queue wait time is logged as `queued_ms` separately from upstream `ttft_ms` and `duration_ms`; requests cancelled while queued burn zero turns and emit no trace.
 - **Discovery & Probing**: `POST /api/v1/models/discover` fetches upstream `/models`; `POST /api/v1/models/probe` probes `openai_chat`, `openai_responses`, and `anthropic_messages` in parallel with streaming support.
 
 ---
@@ -68,12 +68,12 @@ spec:
   context_projection:
     instruction_file: /workspace/AGENTS.md
     mcp_config_path: /root/.codex/config.toml
-    mcp_config_format: codex_toml                # claude_json | codex_toml | lancer_json
+    mcp_config_format: codex_toml                # claude_json | codex_toml
   invoke_cmd: ["codex", "exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "{{instruction}}"]
   layer_invoke_cmd: ["/opt/prism-harness/bin/codex", "exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "{{instruction}}"]
 ```
 
-- **Writable Runtime State**: `<trialDir>/harness-state` is bind-mounted to `/run/prism-harness-home:rw` (`HOME`, `XDG_*`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `LANCER_SESSIONS_ROOT`). Harness state never pollutes `/workspace` or `docker commit` snapshots.
+- **Writable Runtime State**: `<attemptDir>/harness-state` is bind-mounted to `/run/prism-harness-home:rw` (`HOME`, `XDG_*`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`). Harness state never pollutes `/workspace` or `docker commit` snapshots.
 - **Implicit ToolBus Defaults**: `toolbus_attach` defaults to `/run/toolbus`, `/opt/tool-shims/bin`, and `/etc/profile.d/tooldock.sh`.
 
 ---
@@ -108,7 +108,7 @@ Filesystem-level workspace knowledge & skill projection (**ContextDock**, compos
   - `transport: tooldock_mcp` — mounts ToolDock's standalone `toolbus-mcp` binary (`/opt/prism-mcp/bin/toolbus-mcp:ro`) + `catalog.json` for pure CLI-vs-MCP ablation.
   - `transport: stdio` — arbitrary command/args/env MCP server.
   - `transport: streamable_http` — external Streamable HTTP MCP endpoint (`url`, `headers`).
-  - Automatically projected into `claude_json`, `codex_toml`, or `lancer_json`.
+  - Automatically projected into `claude_json` or `codex_toml` (or custom `config_template`).
 
 ---
 
@@ -139,27 +139,34 @@ Harbor-compatible task directory:
 - `prism.toml` (optional extensions: `[budget]`, `[[deliverables.items]]`, `[spoiler_guard]`, `[runtime]`)
 
 ### 3 Universal Grading Primitives
-1. **`Deliverables`**: Archived to `<trialDir>/deliverables/` and served at `GET /previews/{trial_id}/{path}` with `X-Content-Type-Options: nosniff` and strict CSP (`connect-src 'none'`). Kinds: `web_preview`, `markdown`, `text`, `code`, `diff`, `image`, `file`.
-2. **`Observation`**: Pointwise evaluation records (`source: script | llm | human`, `judge_id`, `passed`, `score`, `metrics`, `rationale`). Harbor `tests/test.sh` automatically writes a `script` observation; `POST /api/v1/jobs/{id}/judge/rubric` writes `llm` observations.
-3. **`Comparison`**: Single-blind pairwise (`mode: pairwise`, `winner: a | b | tie | both_bad`) and listwise ranking (`mode: ranking`, `ranking: [trial_id, ...]`), supporting both `human` Arena votes and position-swap debiased `llm` judging (`POST /api/v1/jobs/{id}/judge/pairwise`), aggregated into Elo ratings (`K=32`, initial `1500`).
+1. **`Deliverables`**: Archived to `<attemptDir>/deliverables/` (scoped by `attempt_id`) and served at `GET /previews/{trial_id}/{path}?attempt_id=<id>` with `X-Content-Type-Options: nosniff` and strict CSP (`connect-src 'none'`). Kinds: `web_preview`, `markdown`, `text`, `code`, `diff`, `image`, `file`.
+2. **`Observation`**: Pointwise evaluation records (`source: script | llm | human`, `attempt_id`, `judge_id`, `passed`, `score`, `metrics`, `rationale`). Harbor `tests/test.sh` automatically writes a `script` observation; `POST /api/v1/jobs/{id}/judge/rubric` writes `llm` observations. Default queries filter to `trials.active_attempt_id`, while historical attempts remain queryable via `?attempt_id=<id>`.
+3. **`Comparison`**: Single-blind pairwise (`mode: pairwise`, `winner: a | b | tie | both_bad`) and listwise ranking (`mode: ranking`, `ranking: [trial_id, ...]`), supporting both `human` Arena votes and position-swap debiased `llm` judging (`POST /api/v1/jobs/{id}/judge/pairwise`), aggregated into Elo ratings (`K=32`, initial `1500`). Stale comparisons for a retried trial are cleared atomically when a new attempt is created.
 
-### Trial Display State Machine
-- Execution lifecycle: `pending` → `running` → `grading` → `completed` | `failed` | `cancelled`.
-- Evaluation display state on `completed`:
+### Attempt & Trial State Machine (v2)
+- **Desired Intent**: `jobs.desired_state` (`active` | `paused` | `cancelled`) and `trials.desired_state` (`run` | `pause` | `cancel`).
+- **Attempt Lifecycle**: `pending` → `starting` → `running` ↔ `paused` (`cold_swap` | `hot_freeze`) → `grading` → `completed` | `failed` | `cancelled`. Each retry creates a brand-new immutable `Attempt` (`att_<8hex>`, `attempt_no = 1, 2, ...`) and points `trials.active_attempt_id` to it; full history is exposed via `GET /api/v1/trials/{id}/attempts`.
+- **Billable Slices (`attempt_slices`)**: Every execution window records `started_at`, `ended_at`, `pause_reason`, and `swap_mode`; each slice persists its own immutable `<attemptDir>/state.<slice_no>.json` snapshot and reports authoritative `desired_mode` via `AttemptStatus` (eliminating in-memory Reconciler transition caches). `duration_ms` is deterministically summed from slices (open slice ticks only while `running`).
+- **Evaluation Display State on `completed`**:
   - `pending_evaluation`: subjective / no `tests/test.sh` task (excluded from objective `Pass@1` failure denominator).
-  - `passed` / `failed` / `abandoned`.
+  - `evaluated`: non-binary metric/milestone evaluation without a binary pass/fail gate.
+  - `passed` / `failed`.
 
 ---
 
 ## Layer 8 · Experiment v0.2, Dual Budgets & Lossless Telemetry
 
 - **Matrix**: `sweep` (exclusive Cartesian axes) + `compose` (`mount` ×1, `ablate` ×2^k, `variants` ×V) + optional `model_slots` + `exclude`.
-- **Concurrency**: `concurrency: 0` = unlimited parallel trials (each trial gets a dedicated `/28` subnet from `10.200.0.0/14`); still strictly bounded per model by `model.max_concurrency`.
+- **Concurrency**: `concurrency: 0` = unlimited parallel trials (each trial gets a dedicated `/28` subnet from `10.200.0.0/14`); still strictly bounded per model by `model.max_concurrency`. Live-mutable via `PATCH /api/v1/jobs/{id}/concurrency` without mutating `manifest_json`.
 - **Dual Budgets (`0` = unlimited)**:
   - `trial_budget`: `max_turns`, `max_tokens`, `max_cost`, `wall_timeout_sec`, `token_accounting: total | billable`. Authoritative over task `prism.toml` defaults when explicitly provided.
-  - `job_budget`: `total_max_tokens`, `total_max_cost` (enforced by `Scheduler`, cancelling remaining trials on breach).
-- **Lossless O(N) Deduplicated `llm_trace.jsonl`**: Records full untruncated `request` and `response` (`text`, `thinking`, `tool_calls[]` with full `arguments`), `ttft_ms`, `queued_ms`, `duration_ms`, `tps`, `input_tokens`, `output_tokens`, `cached_tokens`, `cache_write_tokens`, `cache_write_1h_tokens`, `reasoning_tokens`, `cost_native`, and `currency`. To keep multi-turn trace size strictly **O(N)** instead of **O(N²)** while staying 100% byte-for-byte lossless across linear turns, interleaved subagent branches, and mid-session compactions:
-  - Unchanged `request.system` is stored as `"system_ref_seq": <first_seq>`.
-  - Unchanged `request.tools[]` schema is stored as `"tools_ref_seq": <first_seq>`.
-  - Shared `request.messages[]` prefixes are stored as `"messages_prefix_ref": {"seq": <prev_seq>, "count": <k>}` + `"messages_delta": msgs[k:]` (when `k == 0`, full `"messages"` is written).
-- **Export (`prismbench.export.v1`)**: `GET /api/v1/jobs/{id}/export?format=zip|csv|json` packages `schema.json`, `job.json`, `manifest.lock.json`, `experiment.yaml`, `trials.csv`, `trials.jsonl`, `ablation.json`, `arena_leaderboard.json`, `observations.jsonl`, `comparisons.jsonl`, `deliverables.jsonl`, and verbatim `traces/<trial_id>/*_trace.jsonl`.
+  - `job_budget`: `total_max_tokens`, `total_max_cost` (enforced by the v2 `Reconciler`, calling `AbortJob` to set `desired_state = 'cancelled'` on breach).
+- **Unified Lossless O(N) Telemetry (`attempts/<attempt_id>/events.jsonl`)**:
+  - Each attempt has a single unified JSONL log written exclusively by `prism-shim`, storing flat `TraceEvent` records across `llm`, `tool`, and `net` streams with monotonic `seq`, `attempt_id`, and UTC commit `ts`.
+  - Records full untruncated `request` and `response` (`text`, `thinking`, `tool_calls[]` with full `arguments`), `ttft_ms`, `queued_ms`, `duration_ms`, `tps`, `input_tokens`, `output_tokens`, `cached_tokens`, `cache_write_tokens`, `cache_write_1h_tokens`, `reasoning_tokens`, `cost_native`, and `currency`.
+  - To keep multi-turn trace size strictly **O(N)** instead of **O(N²)** while staying 100% byte-for-byte lossless across linear turns, interleaved subagent branches, mid-session compactions, and cold-swap pauses (with automatic cross-slice sequence remapping):
+    - Unchanged `request.system` is stored as `"system_ref_seq": <first_seq>`.
+    - Unchanged `request.tools[]` schema is stored as `"tools_ref_seq": <first_seq>`.
+    - Shared `request.messages[]` prefixes are stored as `"messages_prefix_ref": {"seq": <prev_seq>, "count": <k>}` + `"messages_delta": msgs[k:]` (when `k == 0`, full `"messages"` is written).
+  - Queryable via `GET /api/v1/trials/{id}/traces?attempt_id=<id>&after_seq=<n>&stream=...&include_raw=...&expand_refs=...`. Live SSE (`GET /api/v1/jobs/{id}/events`) emits `id: <commit_ts_unix_nano>` on `trace.event` frames and replays missed events on `Last-Event-ID` or `?last_event_id=`.
+- **Export (`prismbench.export.v1`)**: `GET /api/v1/jobs/{id}/export?format=zip|csv|json` packages `schema.json`, `job.json`, `manifest.lock.json`, `experiment.yaml`, `trials.csv`, `trials.jsonl`, `ablation.json`, `arena_leaderboard.json`, `observations.jsonl`, `comparisons.jsonl`, `deliverables.jsonl`, and per-trial `traces/<trial_id>/events.jsonl` alongside compatibility split `{llm,tool,net}_trace.jsonl` synthesized on the fly. `POST /api/v1/jobs/import` ingests either `events.jsonl` or legacy `{llm,tool,net}_trace.jsonl`.

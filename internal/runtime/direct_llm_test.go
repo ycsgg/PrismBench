@@ -14,6 +14,7 @@ import (
 
 	"github.com/prismbench/prismbench/internal/domain"
 	"github.com/prismbench/prismbench/internal/runtime/harness"
+	"github.com/prismbench/prismbench/internal/shim"
 	"github.com/prismbench/prismbench/internal/store"
 )
 
@@ -133,16 +134,19 @@ path = "story.md"
 		t.Fatalf("NewArtifactStore: %v", err)
 	}
 	runner := NewDockerTrialRunner(DockerRunnerConfig{
-		Store:        st,
-		Artifacts:    artifacts,
+		AssetLookup:  st.GetAsset,
+		RunsDir:      artifacts.RootDir(),
 		DataDir:      tmpDir,
 		WorkspaceDir: tmpDir,
 	})
 
 	job := &domain.Job{ID: "job_direct_1", Name: "direct-llm-test"}
+	attemptID := "att_direct_001"
+	attemptDir := artifacts.AttemptDir(job.ID, attemptID)
 	trial := &domain.Trial{
-		ID:    "tr_direct_001",
-		JobID: job.ID,
+		ID:              "tr_direct_001",
+		JobID:           job.ID,
+		ActiveAttemptID: attemptID,
 		Axes: map[string]string{
 			domain.AssetKindModel:     "mock-writer",
 			domain.AssetKindHarness:   "no-harness",
@@ -156,18 +160,34 @@ path = "story.md"
 		},
 	}
 
+	events, err := shim.NewEventLogWriter(artifacts.EventsPath(job.ID, attemptID), attemptID, trial.ID, 0)
+	if err != nil {
+		t.Fatalf("NewEventLogWriter: %v", err)
+	}
+	defer events.Close()
 	var emitted []domain.TraceEvent
 	var emitMu sync.Mutex
-	res, err := runner.RunTrial(ctx, job, trial, nil, func(ev domain.TraceEvent) {
+	events.SetOnEvent(func(ev domain.TraceEvent) {
 		emitMu.Lock()
 		emitted = append(emitted, ev)
 		emitMu.Unlock()
 	})
+
+	res, err := runner.RunAttempt(ctx, shim.AttemptSpec{
+		AttemptID:          attemptID,
+		TrialID:            trial.ID,
+		JobID:              job.ID,
+		SliceNo:            1,
+		AttemptDir:         attemptDir,
+		Job:                job,
+		Trial:              trial,
+		WorkspaceRetention: domain.WorkspaceRetentionKeepAll,
+	}, shim.NewControlState(), events, nil, nil)
 	if err != nil {
-		t.Fatalf("RunTrial direct_llm failed: %v", err)
+		t.Fatalf("RunAttempt direct_llm failed: %v", err)
 	}
-	if res.TerminationReason != domain.TerminationNormal {
-		t.Fatalf("TerminationReason = %q, want normal", res.TerminationReason)
+	if res.State != domain.AttemptStateCompleted || res.TerminationReason != domain.TerminationNormal {
+		t.Fatalf("State=%q TerminationReason=%q, want completed/normal", res.State, res.TerminationReason)
 	}
 	if res.Reward == nil || res.Reward.Status != "pending_evaluation" {
 		t.Fatalf("expected pending_evaluation reward, got %+v", res.Reward)
@@ -197,19 +217,19 @@ path = "story.md"
 	}
 
 	// Verify deliverables & separated reasoning log.
-	storyBytes, err := os.ReadFile(filepath.Join(artifacts.TrialDir(job.ID, trial.ID), "workspace", "story.md"))
+	storyBytes, err := os.ReadFile(filepath.Join(attemptDir, "workspace", "story.md"))
 	if err != nil {
 		t.Fatalf("read materialized story.md: %v", err)
 	}
 	if !strings.Contains(string(storyBytes), "The Glass Meridian") {
 		t.Fatalf("unexpected story content: %q", string(storyBytes))
 	}
-	reasoningBytes, err := os.ReadFile(filepath.Join(artifacts.TrialDir(job.ID, trial.ID), "logs", "reasoning.txt"))
+	reasoningBytes, err := os.ReadFile(filepath.Join(attemptDir, "logs", "reasoning.txt"))
 	if err != nil || !strings.Contains(string(reasoningBytes), "Outline the sci-fi story") {
 		t.Fatalf("expected reasoning.txt saved separately, err=%v content=%q", err, string(reasoningBytes))
 	}
-	if len(res.Deliverables) == 0 || res.Deliverables[0].Name != "short_story" {
-		t.Fatalf("expected short_story deliverable collected, got %+v", res.Deliverables)
+	if len(res.Deliverables) == 0 || res.Deliverables[0].Name != "short_story" || res.Deliverables[0].AttemptID != attemptID {
+		t.Fatalf("expected short_story deliverable collected with AttemptID=%s, got %+v", attemptID, res.Deliverables)
 	}
 
 	emitMu.Lock()
@@ -264,25 +284,37 @@ func TestDirectLLMUpstreamErrorBecomesFailedWithTelemetry(t *testing.T) {
 		t.Fatalf("NewArtifactStore: %v", err)
 	}
 	runner := NewDockerTrialRunner(DockerRunnerConfig{
-		Store:        st,
-		Artifacts:    art,
+		AssetLookup:  st.GetAsset,
+		RunsDir:      art.RootDir(),
 		DataDir:      tmpDir,
 		WorkspaceDir: tmpDir,
 	})
 
-	res, runErr := runner.RunTrial(ctx, &domain.Job{ID: "job_err"}, &domain.Trial{
-		ID: "tr_err_001", JobID: "job_err",
-		Axes: map[string]string{
-			domain.AssetKindModel:     "broken-model",
-			domain.AssetKindHarness:   "no-harness",
-			domain.AssetKindBenchmark: "inline-task",
-		},
-	}, nil, nil)
-	if runErr == nil {
-		t.Fatalf("expected error on upstream 502, got nil")
+	attemptID := "att_err_001"
+	events, err := shim.NewEventLogWriter(art.EventsPath("job_err", attemptID), attemptID, "tr_err_001", 0)
+	if err != nil {
+		t.Fatalf("NewEventLogWriter: %v", err)
 	}
-	if res == nil || res.TerminationReason != domain.TerminationHarnessCrash {
-		t.Fatalf("expected TerminationHarnessCrash, got %+v", res)
+	defer events.Close()
+
+	res, _ := runner.RunAttempt(ctx, shim.AttemptSpec{
+		AttemptID:  attemptID,
+		TrialID:    "tr_err_001",
+		JobID:      "job_err",
+		SliceNo:    1,
+		AttemptDir: art.AttemptDir("job_err", attemptID),
+		Job:        &domain.Job{ID: "job_err"},
+		Trial: &domain.Trial{
+			ID: "tr_err_001", JobID: "job_err",
+			Axes: map[string]string{
+				domain.AssetKindModel:     "broken-model",
+				domain.AssetKindHarness:   "no-harness",
+				domain.AssetKindBenchmark: "inline-task",
+			},
+		},
+	}, shim.NewControlState(), events, nil, nil)
+	if res.State != domain.AttemptStateFailed || res.TerminationReason != domain.TerminationHarnessCrash || res.Error == "" {
+		t.Fatalf("expected failed/harness_crash on upstream 502, got %+v", res)
 	}
 }
 

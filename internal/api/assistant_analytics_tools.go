@@ -11,9 +11,9 @@ import (
 func (s *Server) buildAdvancedAnalyticsTools() []assistantToolSpec {
 	return []assistantToolSpec{
 		{
-			Name:     "run_analysis_python",
-			Source:   "prismbench",
-			Category: "read",
+			Name:        "run_analysis_python",
+			Source:      "prismbench",
+			Category:    "read",
 			Description: "Execute arbitrary Python 3 data analysis inside an isolated, read-only, network-disabled analytics sandbox (pre-installed: pandas, numpy, scipy, sqlite3). A fresh sanitized snapshot of all PrismBench jobs, trials, benchmarks, typed metrics, milestones, observations, and arena comparisons is mounted at /data/analytics.db with helper module `import prism` (`prism.load_trials(job_ids=None)`, `prism.load_metrics(job_ids=None)`, `prism.load_milestones(job_ids=None)`, `prism.load_observations(job_ids=None)`, `prism.load_comparisons(job_ids=None)`, `prism.load_jobs(job_ids=None)`, `prism.load_benchmarks()`, `prism.query_sql(sql)`, `prism.PINNED_JOB_IDS`). Use this for ANY custom filtering, cohort intersections, gated performance/geomean metrics, dataset-level metrics (F1/AUC), milestone progression, Arena comparisons, quantiles, Pareto frontiers, statistical tests, or ad-hoc aggregations. Print concise JSON or structured results to stdout.",
 			InputSchema: map[string]any{
 				"type":     "object",
@@ -37,9 +37,9 @@ func (s *Server) buildAdvancedAnalyticsTools() []assistantToolSpec {
 			Handler: s.toolRunAnalysisPython,
 		},
 		{
-			Name:     "render_chart",
-			Source:   "prismbench",
-			Category: "read",
+			Name:        "render_chart",
+			Source:      "prismbench",
+			Category:    "read",
 			Description: "Render a validated interactive chart card directly inside the chat stream (with hover tooltips, clickable legend toggles, Data Table toggle, and SVG/PNG export). ALWAYS compute exact numbers using run_analysis_python / aggregate_analytics / traj_analyze_funnel first; never fabricate numbers.",
 			InputSchema: map[string]any{
 				"type":     "object",

@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/reconciler"
 	"github.com/prismbench/prismbench/internal/store"
 )
 
@@ -36,7 +37,20 @@ func newJudgeTestServer(t *testing.T, llmHandler http.HandlerFunc) (*Server, fun
 		t.Fatalf("NewArtifactStore: %v", err)
 	}
 	bus := NewEventBus()
-	sched := NewScheduler(st, art, bus, NewDryRunRunner(0))
+	var rec *reconciler.Reconciler
+	dryExec := NewDryRunExecutor(0, func(string) {
+		if rec != nil {
+			rec.Poke()
+		}
+	})
+	rec = reconciler.New(reconciler.Config{
+		Store:           st,
+		Artifacts:       art,
+		Bus:             bus,
+		DataDir:         dir,
+		DefaultMode:     "dry_run",
+		DefaultExecutor: dryExec,
+	})
 	mockClient := &http.Client{
 		Transport: judgeMockRoundTripper(func(r *http.Request) (*http.Response, error) {
 			rec := httptest.NewRecorder()
@@ -46,19 +60,21 @@ func newJudgeTestServer(t *testing.T, llmHandler http.HandlerFunc) (*Server, fun
 	}
 	srv := NewServer(ServerConfig{
 		Version:         "test",
+		DataDir:         dir,
 		Store:           st,
 		Artifacts:       art,
-		Scheduler:       sched,
+		Reconciler:      rec,
 		Bus:             bus,
 		ProbeHTTPClient: mockClient,
 	})
+	rec.Start(context.Background())
 	// Verify registerJudgeRoutes works and is idempotent if called more than once.
 	srv.registerJudgeRoutes(srv.mux)
 	srv.registerJudgeRoutes(srv.mux)
 
 	cleanup := func() {
 		srv.JudgeManager().Wait()
-		sched.Wait()
+		rec.Stop()
 		srv.Close()
 		_ = st.Close()
 	}
@@ -125,40 +141,44 @@ func seedJudgeTestFixture(t *testing.T, srv *Server) (jobID string, trialIDs map
 
 	trials := []domain.Trial{
 		{
-			ID:          trialIDs["ui_g1"],
-			JobID:       jobID,
-			GroupKey:    "model=alpha",
-			Status:      domain.StatusCompleted,
-			Axes:        map[string]string{domain.AssetKindModel: "alpha", domain.AssetKindBenchmark: "task-ui"},
-			Reward:      &domain.Reward{Status: "pending_evaluation", Extra: map[string]any{"subjective": true}},
-			ArtifactDir: srv.artifacts.TrialDir(jobID, trialIDs["ui_g1"]),
+			ID:              trialIDs["ui_g1"],
+			JobID:           jobID,
+			ActiveAttemptID: "att_ui_g1",
+			GroupKey:        "model=alpha",
+			Status:          domain.StatusCompleted,
+			Axes:            map[string]string{domain.AssetKindModel: "alpha", domain.AssetKindBenchmark: "task-ui"},
+			Reward:          &domain.Reward{Status: "pending_evaluation", Extra: map[string]any{"subjective": true}},
+			ArtifactDir:     srv.artifacts.AttemptDir(jobID, "att_ui_g1"),
 		},
 		{
-			ID:          trialIDs["ui_g2"],
-			JobID:       jobID,
-			GroupKey:    "model=beta",
-			Status:      domain.StatusCompleted,
-			Axes:        map[string]string{domain.AssetKindModel: "beta", domain.AssetKindBenchmark: "task-ui"},
-			Reward:      &domain.Reward{Status: "pending_evaluation", Extra: map[string]any{"subjective": true}},
-			ArtifactDir: srv.artifacts.TrialDir(jobID, trialIDs["ui_g2"]),
+			ID:              trialIDs["ui_g2"],
+			JobID:           jobID,
+			ActiveAttemptID: "att_ui_g2",
+			GroupKey:        "model=beta",
+			Status:          domain.StatusCompleted,
+			Axes:            map[string]string{domain.AssetKindModel: "beta", domain.AssetKindBenchmark: "task-ui"},
+			Reward:          &domain.Reward{Status: "pending_evaluation", Extra: map[string]any{"subjective": true}},
+			ArtifactDir:     srv.artifacts.AttemptDir(jobID, "att_ui_g2"),
 		},
 		{
-			ID:          trialIDs["code_g1"],
-			JobID:       jobID,
-			GroupKey:    "model=alpha",
-			Status:      domain.StatusCompleted,
-			Axes:        map[string]string{domain.AssetKindModel: "alpha", domain.AssetKindBenchmark: "task-code"},
-			Reward:      &domain.Reward{Passed: true, Score: 1.0, Status: "passed"},
-			ArtifactDir: srv.artifacts.TrialDir(jobID, trialIDs["code_g1"]),
+			ID:              trialIDs["code_g1"],
+			JobID:           jobID,
+			ActiveAttemptID: "att_code_g1",
+			GroupKey:        "model=alpha",
+			Status:          domain.StatusCompleted,
+			Axes:            map[string]string{domain.AssetKindModel: "alpha", domain.AssetKindBenchmark: "task-code"},
+			Reward:          &domain.Reward{Passed: true, Score: 1.0, Status: "passed"},
+			ArtifactDir:     srv.artifacts.AttemptDir(jobID, "att_code_g1"),
 		},
 		{
-			ID:          trialIDs["code_g2"],
-			JobID:       jobID,
-			GroupKey:    "model=beta",
-			Status:      domain.StatusCompleted,
-			Axes:        map[string]string{domain.AssetKindModel: "beta", domain.AssetKindBenchmark: "task-code"},
-			Reward:      &domain.Reward{Passed: true, Score: 1.0, Status: "passed"},
-			ArtifactDir: srv.artifacts.TrialDir(jobID, trialIDs["code_g2"]),
+			ID:              trialIDs["code_g2"],
+			JobID:           jobID,
+			ActiveAttemptID: "att_code_g2",
+			GroupKey:        "model=beta",
+			Status:          domain.StatusCompleted,
+			Axes:            map[string]string{domain.AssetKindModel: "beta", domain.AssetKindBenchmark: "task-code"},
+			Reward:          &domain.Reward{Passed: true, Score: 1.0, Status: "passed"},
+			ArtifactDir:     srv.artifacts.AttemptDir(jobID, "att_code_g2"),
 		},
 	}
 
@@ -538,7 +558,7 @@ func TestJudgeSkipExistingByEvaluatorIDAutoFillAndRewardSync(t *testing.T) {
 
 	jobID := "job_eval_skip"
 	trialID := "tr_eval_1"
-	trialDir := srv.artifacts.TrialDir(jobID, trialID)
+	trialDir := srv.artifacts.AttemptDir(jobID, "att_eval_1")
 	logsDir := filepath.Join(trialDir, "logs")
 	if err := os.MkdirAll(logsDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -723,7 +743,7 @@ func TestBuildTrialTrajectoryDigestAndEndpoint(t *testing.T) {
 	ctx := context.Background()
 	jobID := "job_traj_digest"
 	trialID := "tr_secret_id_42"
-	trialDir := srv.artifacts.TrialDir(jobID, trialID)
+	trialDir := srv.artifacts.AttemptDir(jobID, "att_secret_42")
 	logsDir := filepath.Join(trialDir, "logs")
 	if err := os.MkdirAll(logsDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -820,7 +840,7 @@ func TestBuildTrialTrajectoryDigestAndEndpoint(t *testing.T) {
 
 	// Verify sparse trace fallback reads logs/harness.log tail cleanly.
 	sparseID := "tr_sparse_1"
-	sparseDir := srv.artifacts.TrialDir(jobID, sparseID)
+	sparseDir := srv.artifacts.AttemptDir(jobID, "att_sparse_1")
 	sparseLogs := filepath.Join(sparseDir, "logs")
 	if err := os.MkdirAll(sparseLogs, 0o755); err != nil {
 		t.Fatal(err)

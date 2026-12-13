@@ -8,7 +8,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,8 +19,8 @@ import (
 	"github.com/prismbench/prismbench/internal/compiler"
 	"github.com/prismbench/prismbench/internal/domain"
 	"github.com/prismbench/prismbench/internal/gateway"
+	"github.com/prismbench/prismbench/internal/reconciler"
 	"github.com/prismbench/prismbench/internal/store"
-	"github.com/prismbench/prismbench/internal/telemetry"
 )
 
 // OracleRunnerFunc executes a Harbor Oracle self-check for a benchmark task directory
@@ -26,14 +29,14 @@ type OracleRunnerFunc func(ctx context.Context, taskDir string) (any, error)
 
 // ServerConfig configures the PrismBench HTTP API & SSE server.
 type ServerConfig struct {
-	Version         string
-	WebDistDir      string
-	WorkspaceDir    string
-	DataDir         string
-	Store           *store.Store
-	Artifacts       *store.ArtifactStore
-	Scheduler       *Scheduler
-	Bus             *EventBus
+	Version             string
+	WebDistDir          string
+	WorkspaceDir        string
+	DataDir             string
+	Store               *store.Store
+	Artifacts           *store.ArtifactStore
+	Reconciler          *reconciler.Reconciler
+	Bus                 *EventBus
 	LeaseManager        *LeaseManager
 	ProbeHTTPClient     *http.Client
 	PrismTrajURL        string
@@ -51,7 +54,7 @@ type Server struct {
 	workspaceDir       string
 	store              *store.Store
 	artifacts          *store.ArtifactStore
-	scheduler          *Scheduler
+	reconciler         *reconciler.Reconciler
 	bus                *EventBus
 	leases             *LeaseManager
 	probeClient        *http.Client
@@ -63,6 +66,9 @@ type Server struct {
 	analyticsSandbox   *AnalyticsSandbox
 	oracleRunner       OracleRunnerFunc
 	onReloadRequest    func()
+	judgeOnce          sync.Once
+	judgeManager       *JudgeManager
+	judgeRoutesOnce    sync.Once
 	mux                *http.ServeMux
 }
 
@@ -77,14 +83,14 @@ func NewServer(cfg ServerConfig) *Server {
 		leases = NewLeaseManager()
 	}
 	s := &Server{
-		version:      ver,
-		startedAt:    time.Now().UTC(),
-		webDistDir:   cfg.WebDistDir,
-		workspaceDir: cfg.WorkspaceDir,
-		store:        cfg.Store,
-		artifacts:    cfg.Artifacts,
-		scheduler:    cfg.Scheduler,
-		bus:          cfg.Bus,
+		version:            ver,
+		startedAt:          time.Now().UTC(),
+		webDistDir:         cfg.WebDistDir,
+		workspaceDir:       cfg.WorkspaceDir,
+		store:              cfg.Store,
+		artifacts:          cfg.Artifacts,
+		reconciler:         cfg.Reconciler,
+		bus:                cfg.Bus,
 		leases:             leases,
 		probeClient:        cfg.ProbeHTTPClient,
 		prismTrajURL:       cfg.PrismTrajURL,
@@ -198,8 +204,9 @@ func (s *Server) registerRoutes() {
 	// Benchmarks Oracle self-check (Harbor solution/solve.sh + Isolated Grader)
 	s.mux.HandleFunc("POST /api/v1/benchmarks/{id}/oracle", s.handleBenchmarkOracle)
 
-	// Trials + Merged Three-Stream Traces + ATIF export + Deliverables + Observations
+	// Trials + Attempts + Merged Three-Stream Traces + ATIF export + Deliverables + Observations
 	s.mux.HandleFunc("GET /api/v1/trials/{id}", s.handleGetTrial)
+	s.mux.HandleFunc("GET /api/v1/trials/{id}/attempts", s.handleListTrialAttempts)
 	s.mux.HandleFunc("POST /api/v1/trials/{id}/pause", s.handlePauseTrial)
 	s.mux.HandleFunc("POST /api/v1/trials/{id}/resume", s.handleResumeTrial)
 	s.mux.HandleFunc("POST /api/v1/trials/{id}/cancel", s.handleCancelTrial)
@@ -226,7 +233,7 @@ func withCORS(next http.Handler) http.Handler {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Vary", "Origin")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, Accept")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, Accept, Last-Event-ID")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -243,8 +250,8 @@ func (s *Server) handleReloadExit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
-		"status":  "detaching",
-		"message": "prismd is detaching active trials without stopping containers and exiting for hot-reload",
+		"status":  "reloading",
+		"message": "prismd is stopping cleanly for reload while detached prism-shim processes continue running",
 	})
 	go s.onReloadRequest()
 }
@@ -415,12 +422,12 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 }
 
 type createJobRequest struct {
-	YAML     string               `json:"yaml"`
+	YAML     string                 `json:"yaml"`
 	Spec     *domain.ExperimentSpec `json:"spec"`
-	Manifest *domain.ManifestLock `json:"manifest"`
-	Mode     string               `json:"mode"`
-	Name     string               `json:"name"`
-	Strict   bool                 `json:"strict"`
+	Manifest *domain.ManifestLock   `json:"manifest"`
+	Mode     string                 `json:"mode"`
+	Name     string                 `json:"name"`
+	Strict   bool                   `json:"strict"`
 }
 
 func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
@@ -518,6 +525,8 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		Name:           jobName,
 		Description:    manifest.Description,
 		Status:         domain.StatusPending,
+		DesiredState:   domain.JobDesiredActive,
+		Concurrency:    manifest.Concurrency,
 		Mode:           mode,
 		ManifestDigest: manifest.LockDigest,
 		ExperimentYAML: expYAML,
@@ -546,13 +555,13 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 			GroupKey:        tl.GroupKey,
 			RepeatIndex:     tl.RepeatIndex,
 			Status:          domain.StatusPending,
+			DesiredState:    domain.TrialDesiredRun,
 			Axes:            tl.Axes,
 			Mounted:         tl.Mounted,
 			ModelSlots:      tl.ModelSlots,
 			ResolvedDigests: tl.ResolvedDigests,
 			Budget:          tl.Budget,
 			Resources:       tl.Resources,
-			ArtifactDir:     s.artifacts.TrialDir(jobID, trialID),
 			Extra:           trialExtra,
 		})
 	}
@@ -566,7 +575,15 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.scheduler.Enqueue(job, trials)
+	if refreshedJob, gErr := s.store.GetJob(r.Context(), jobID); gErr == nil && refreshedJob != nil {
+		job = refreshedJob
+	}
+	if refreshedTrials, tErr := s.store.ListTrialsByJob(r.Context(), jobID); tErr == nil && len(refreshedTrials) > 0 {
+		trials = refreshedTrials
+	}
+	if s.reconciler != nil {
+		s.reconciler.Poke()
+	}
 
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"id":       job.ID,
@@ -592,7 +609,6 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.backfillTrialLatencyMetrics(r.Context(), jobID, trials)
 	passRate := 0.0
 	if job.CompletedTrials > 0 {
 		passRate = float64(job.PassedTrials) / float64(job.CompletedTrials)
@@ -615,7 +631,7 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 	jobID := r.PathValue("id")
-	job, err := s.scheduler.CancelJob(r.Context(), jobID)
+	job, err := s.CancelJob(r.Context(), jobID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -645,18 +661,91 @@ func (s *Server) handleJobEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Parse optional Last-Event-ID header or ?last_event_id= query param (UnixNano commit timestamp).
+	rawLastID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if rawLastID == "" {
+		rawLastID = strings.TrimSpace(r.URL.Query().Get("last_event_id"))
+	}
+	var sinceNS int64
+	if rawLastID != "" {
+		if parsed, pErr := strconv.ParseInt(rawLastID, 10, 64); pErr == nil && parsed > 0 {
+			sinceNS = parsed
+		}
+	}
+
+	// Subscribe BEFORE replaying disk logs so live events emitted during replay are never lost.
+	ch, unsubscribe := s.bus.Subscribe(jobID)
+	defer unsubscribe()
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
 
-	// Send initial job snapshot right away so newly connected UI clients sync immediately.
-	initPayload, _ := json.Marshal(job)
-	fmt.Fprintf(w, "event: job.updated\ndata: %s\n\n", initPayload)
-	flusher.Flush()
+	writeSSEFrame := func(id, eventType string, payload []byte) {
+		if id != "" {
+			fmt.Fprintf(w, "id: %s\nevent: %s\ndata: %s\n\n", id, eventType, payload)
+		} else {
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventType, payload)
+		}
+		flusher.Flush()
+	}
 
-	ch, unsubscribe := s.bus.Subscribe(jobID)
-	defer unsubscribe()
+	// Send initial job snapshot right away so newly connected or reconnecting UI clients sync immediately.
+	// Snapshot frames intentionally omit SSE id so they never advance Last-Event-ID past events.jsonl timestamps.
+	initPayload, _ := json.Marshal(job)
+	writeSSEFrame("", "job.updated", initPayload)
+
+	seenTraces := make(map[string]bool)
+	if sinceNS > 0 {
+		trials, tErr := s.store.ListTrialsByJob(r.Context(), jobID)
+		if tErr == nil {
+			var replay []domain.TraceEvent
+			for _, tr := range trials {
+				trPayload, _ := json.Marshal(tr)
+				writeSSEFrame("", "trial.updated", trPayload)
+				if s.artifacts == nil || tr.ActiveAttemptID == "" {
+					continue
+				}
+				evs, rErr := s.artifacts.ReadAttemptEvents(jobID, tr.ActiveAttemptID, 0)
+				if rErr != nil {
+					continue
+				}
+				for _, ev := range evs {
+					if ev.TS.UnixNano() < sinceNS {
+						continue
+					}
+					if ev.AttemptID == "" {
+						ev.AttemptID = tr.ActiveAttemptID
+					}
+					if ev.TrialID == "" {
+						ev.TrialID = tr.ID
+					}
+					ev.Request = nil
+					ev.Response = nil
+					replay = append(replay, ev)
+				}
+			}
+			sort.Slice(replay, func(i, j int) bool {
+				if !replay[i].TS.Equal(replay[j].TS) {
+					return replay[i].TS.Before(replay[j].TS)
+				}
+				if replay[i].AttemptID != replay[j].AttemptID {
+					return replay[i].AttemptID < replay[j].AttemptID
+				}
+				return replay[i].Seq < replay[j].Seq
+			})
+			for _, ev := range replay {
+				key := traceDedupeKey(ev.AttemptID, ev.TrialID, ev.Seq)
+				if seenTraces[key] {
+					continue
+				}
+				seenTraces[key] = true
+				data, _ := json.Marshal(ev)
+				writeSSEFrame(strconv.FormatInt(ev.TS.UnixNano(), 10), "trace.event", data)
+			}
+		}
+	}
 
 	keepAlive := time.NewTicker(15 * time.Second)
 	defer keepAlive.Stop()
@@ -669,10 +758,36 @@ func (s *Server) handleJobEvents(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
 		case ev := <-ch:
-			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, ev.MarshalData())
-			flusher.Flush()
+			if ev.Type == "trace.event" {
+				if key, ok := sseTraceEventKey(ev.Data); ok {
+					if seenTraces[key] {
+						continue
+					}
+					seenTraces[key] = true
+				}
+			}
+			writeSSEFrame(ev.ID, ev.Type, ev.MarshalData())
 		}
 	}
+}
+
+func traceDedupeKey(attemptID, trialID string, seq int64) string {
+	if attemptID != "" {
+		return fmt.Sprintf("%s:%d", attemptID, seq)
+	}
+	return fmt.Sprintf("%s:%d", trialID, seq)
+}
+
+func sseTraceEventKey(data any) (string, bool) {
+	switch v := data.(type) {
+	case domain.TraceEvent:
+		return traceDedupeKey(v.AttemptID, v.TrialID, v.Seq), true
+	case *domain.TraceEvent:
+		if v != nil {
+			return traceDedupeKey(v.AttemptID, v.TrialID, v.Seq), true
+		}
+	}
+	return "", false
 }
 
 func (s *Server) handleJobAblation(w http.ResponseWriter, r *http.Request) {
@@ -700,9 +815,6 @@ func (s *Server) handleJobAblation(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	if len(trials) > 0 {
-		s.backfillTrialLatencyMetrics(r.Context(), jobID, trials)
 	}
 	comparisons, _ := s.store.ListComparisonsByJob(r.Context(), jobID)
 	report := analytics.ComputeAblation(job, trials, comparisons, groupBy)
@@ -757,38 +869,49 @@ func (s *Server) handleGetTrial(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", trialID))
 		return
 	}
-	single := []domain.Trial{*trial}
-	s.backfillTrialLatencyMetrics(r.Context(), trial.JobID, single)
-	*trial = single[0]
 	writeJSON(w, http.StatusOK, trial)
 }
 
-// backfillTrialLatencyMetrics lazily computes avg_ttft_ms and tps from llm_trace.jsonl
-// for legacy completed trials persisted before these columns existed, and saves them once.
-func (s *Server) backfillTrialLatencyMetrics(ctx context.Context, jobID string, trials []domain.Trial) {
-	if s.artifacts == nil || s.store == nil {
+func (s *Server) handleListTrialAttempts(w http.ResponseWriter, r *http.Request) {
+	trialID := r.PathValue("id")
+	trial, err := s.store.GetTrial(r.Context(), trialID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	for i := range trials {
-		tr := &trials[i]
-		if tr.Turns <= 0 || tr.AvgTTFTMS > 0 || tr.TPS > 0 {
-			continue
-		}
-		if tr.Status != domain.StatusCompleted && tr.Status != domain.StatusFailed && tr.Status != domain.StatusCancelled {
-			continue
-		}
-		events, err := s.artifacts.ReadMergedTraces(jobID, tr.ID)
-		if err != nil || len(events) == 0 {
-			continue
-		}
-		summary := telemetry.AnalyzeTrial(events)
-		if summary.AvgTTFTMS <= 0 && summary.TPS <= 0 {
-			continue
-		}
-		tr.AvgTTFTMS = summary.AvgTTFTMS
-		tr.TPS = summary.TPS
-		_ = s.store.UpdateTrial(ctx, tr)
+	if trial == nil {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", trialID))
+		return
 	}
+	attempts, err := s.store.ListAttemptsByTrial(r.Context(), trialID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if attempts == nil {
+		attempts = []domain.Attempt{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"trial_id":          trial.ID,
+		"active_attempt_id": trial.ActiveAttemptID,
+		"items":             attempts,
+		"attempts":          attempts,
+	})
+}
+
+func (s *Server) resolveTrialAttemptID(ctx context.Context, trial *domain.Trial, rawAttemptID string) (string, int, string) {
+	attemptID := strings.TrimSpace(rawAttemptID)
+	if attemptID == "" {
+		return trial.ActiveAttemptID, http.StatusOK, ""
+	}
+	att, err := s.store.GetAttempt(ctx, attemptID)
+	if err != nil {
+		return "", http.StatusInternalServerError, err.Error()
+	}
+	if att == nil || att.TrialID != trial.ID {
+		return "", http.StatusNotFound, fmt.Sprintf("attempt %q not found for trial %q", attemptID, trial.ID)
+	}
+	return att.ID, http.StatusOK, ""
 }
 
 func (s *Server) handleGetTrialTraces(w http.ResponseWriter, r *http.Request) {
@@ -803,10 +926,31 @@ func (s *Server) handleGetTrialTraces(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	events, err := s.artifacts.ReadMergedTraces(trial.JobID, trial.ID)
+	attemptID, code, errMsg := s.resolveTrialAttemptID(r.Context(), trial, r.URL.Query().Get("attempt_id"))
+	if code != http.StatusOK {
+		writeError(w, code, errMsg)
+		return
+	}
+
+	var afterSeq int64
+	if rawAfter := strings.TrimSpace(r.URL.Query().Get("after_seq")); rawAfter != "" {
+		if parsed, pErr := strconv.ParseInt(rawAfter, 10, 64); pErr == nil && parsed > 0 {
+			afterSeq = parsed
+		}
+	}
+
+	var events []domain.TraceEvent
+	if s.artifacts != nil && attemptID != "" {
+		events, err = s.artifacts.ReadAttemptEvents(trial.JobID, attemptID, afterSeq)
+	} else if trial.ArtifactDir != "" {
+		events, err = store.ReadAttemptEventsFromPath(filepath.Join(trial.ArtifactDir, "events.jsonl"), afterSeq)
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if events == nil {
+		events = []domain.TraceEvent{}
 	}
 
 	// Optional stream filter (?stream=llm|tool|net)
@@ -836,7 +980,7 @@ func (s *Server) handleGetTrialTraces(w http.ResponseWriter, r *http.Request) {
 			if ev.Stream == domain.StreamLLM && len(ev.Request) > 0 {
 				llmIdx = append(llmIdx, i)
 				llmRecs = append(llmRecs, gateway.TraceRecord{
-					Seq:     int64(ev.Seq),
+					Seq:     ev.Seq,
 					Request: ev.Request,
 				})
 			}
@@ -851,10 +995,11 @@ func (s *Server) handleGetTrialTraces(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"trial_id": trial.ID,
-		"job_id":   trial.JobID,
-		"count":    len(events),
-		"items":    events,
+		"trial_id":   trial.ID,
+		"job_id":     trial.JobID,
+		"attempt_id": attemptID,
+		"count":      len(events),
+		"items":      events,
 	})
 }
 
@@ -870,7 +1015,17 @@ func (s *Server) handleGetTrialATIF(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	events, err := s.artifacts.ReadMergedTraces(trial.JobID, trial.ID)
+	attemptID, code, errMsg := s.resolveTrialAttemptID(r.Context(), trial, r.URL.Query().Get("attempt_id"))
+	if code != http.StatusOK {
+		writeError(w, code, errMsg)
+		return
+	}
+	var events []domain.TraceEvent
+	if s.artifacts != nil && attemptID != "" {
+		events, err = s.artifacts.ReadAttemptEvents(trial.JobID, attemptID, 0)
+	} else if trial.ArtifactDir != "" {
+		events, err = store.ReadAttemptEventsFromPath(filepath.Join(trial.ArtifactDir, "events.jsonl"), 0)
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

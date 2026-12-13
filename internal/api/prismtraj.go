@@ -78,7 +78,7 @@ func (s *Server) prismTrajEndpointsForRequest(r *http.Request) (internalURL, pub
 }
 
 // deriveBrowserPrismTrajURL rewrites a loopback PrismTraj URL (e.g. http://127.0.0.1:8430)
-// to match the browser's incoming host (e.g. http://yangchengshuo.dev.biasmoe.com:8430)
+// to match the browser's incoming host (e.g. http://prism.example.com:8430)
 // whenever PrismBench is accessed over a remote hostname/IP instead of localhost.
 func deriveBrowserPrismTrajURL(r *http.Request, internalURL string) string {
 	if r == nil {
@@ -252,63 +252,30 @@ func (s *Server) handleOpenJobInPrismTraj(w http.ResponseWriter, r *http.Request
 		label = fmt.Sprintf("%s (%s)", label, jobID)
 	}
 
-	// Sync lightweight SQLite metadata files into data/runs/<job_id>/ so zero-copy local mount
-	// receives exact trial statuses, axes, latency metrics, human observations, and arena comparisons.
-	var absJobDir string
-	if s.artifacts != nil {
-		jobDir := s.artifacts.JobDir(jobID)
-		if err := syncJobMetadataToDisk(jobDir, bundle); err == nil {
-			if abs, absErr := filepath.Abs(jobDir); absErr == nil {
-				absJobDir = abs
-			}
-		}
-	}
-
+	// PrismBench v2 stores per-attempt trajectories in attempts/<attempt_id>/events.jsonl with zero
+	// duplicate trace files on disk. Hand off to PrismTraj via lossless in-memory zip_upload
+	// synthesizing traces/<trial_id>/{llm,tool,net}_trace.jsonl + events.jsonl.
 	client := s.prismTrajHTTPClient(30 * time.Second)
-	var ds *prismTrajDatasetDTO
-	mode := "local_mount"
-
-	if absJobDir != "" {
-		mounted, unreachable, mountErr := mountLocalDirInPrismTraj(ctx, client, internalURL, absJobDir, label)
-		if unreachable {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-				"error": fmt.Sprintf("Cannot reach PrismTraj at %s: %v", publicURL, mountErr),
-				"code":  "prismtraj_unreachable",
-				"url":   publicURL,
-				"hint":  "prismtraj --port 8430",
-			})
-			return
-		}
-		if mountErr == nil && mounted != nil {
-			ds = mounted
-		}
+	mode := "zip_upload"
+	zipBytes, zipErr := s.buildJobExportZIPBytes(bundle)
+	if zipErr != nil {
+		writeError(w, http.StatusInternalServerError, "build export zip for PrismTraj: "+zipErr.Error())
+		return
 	}
-
-	// Remote fallback: if PrismTraj runs on another host/container and cannot stat absJobDir,
-	// stream a lossless prismbench.export.v1 ZIP archive directly to /api/v1/datasets/upload.
-	if ds == nil {
-		mode = "zip_upload"
-		zipBytes, zipErr := s.buildJobExportZIPBytes(bundle)
-		if zipErr != nil {
-			writeError(w, http.StatusInternalServerError, "build export zip for PrismTraj: "+zipErr.Error())
-			return
-		}
-		filename := sanitizeFilenameSegment(jobID) + "-export.zip"
-		uploaded, unreachable, uploadErr := uploadZIPToPrismTraj(ctx, client, internalURL, filename, jobID, label, zipBytes)
-		if unreachable {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-				"error": fmt.Sprintf("Cannot reach PrismTraj at %s: %v", publicURL, uploadErr),
-				"code":  "prismtraj_unreachable",
-				"url":   publicURL,
-				"hint":  "prismtraj --port 8430",
-			})
-			return
-		}
-		if uploadErr != nil || uploaded == nil {
-			writeError(w, http.StatusBadGateway, fmt.Sprintf("PrismTraj rejected dataset upload: %v", uploadErr))
-			return
-		}
-		ds = uploaded
+	filename := sanitizeFilenameSegment(jobID) + "-export.zip"
+	ds, unreachable, uploadErr := uploadZIPToPrismTraj(ctx, client, internalURL, filename, jobID, label, zipBytes)
+	if unreachable {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error": fmt.Sprintf("Cannot reach PrismTraj at %s: %v", publicURL, uploadErr),
+			"code":  "prismtraj_unreachable",
+			"url":   publicURL,
+			"hint":  "prismtraj --port 8430",
+		})
+		return
+	}
+	if uploadErr != nil || ds == nil {
+		writeError(w, http.StatusBadGateway, fmt.Sprintf("PrismTraj rejected dataset upload: %v", uploadErr))
+		return
 	}
 
 	// Resolve exact trial IDs in PrismTraj (handling `<dsID>__<trialID>` disambiguation if another dataset already claimed the ID).
@@ -329,7 +296,6 @@ func (s *Server) handleOpenJobInPrismTraj(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	live := mode == "local_mount" && isJobLiveForPrismTraj(bundle)
 	deepLink := buildPrismTrajDeepLink(publicURL, ds.ID, openPrismTrajRequest{
 		TrialID: resolvedTrial,
 		TrialA:  resolvedTrialA,
@@ -337,7 +303,7 @@ func (s *Server) handleOpenJobInPrismTraj(w http.ResponseWriter, r *http.Request
 		View:    strings.TrimSpace(reqBody.View),
 		Sub:     strings.TrimSpace(reqBody.Sub),
 		Tab:     strings.TrimSpace(reqBody.Tab),
-	}, live)
+	}, false)
 
 	writeJSON(w, http.StatusOK, openPrismTrajResponse{
 		URL:             deepLink,
@@ -441,21 +407,6 @@ func writeFileAtomicIfChanged(path string, data []byte) error {
 
 func isActivePrismTrajStatus(st string) bool {
 	return st == domain.StatusPending || st == domain.StatusRunning || st == domain.StatusPaused
-}
-
-func isJobLiveForPrismTraj(b *jobExportBundle) bool {
-	if b == nil {
-		return false
-	}
-	if b.Job != nil && isActivePrismTrajStatus(b.Job.Status) {
-		return true
-	}
-	for i := range b.Trials {
-		if isActivePrismTrajStatus(b.Trials[i].Status) {
-			return true
-		}
-	}
-	return false
 }
 
 // liveMetadataSyncer observes EventBus job.updated and trial.updated events and keeps

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -272,12 +273,13 @@ volumes:
 	ipam := defNet["ipam"].(map[string]any)
 	cfgList := ipam["config"].([]any)
 	subnet, _ := cfgList[0].(map[string]any)["subnet"].(string)
-	if !strings.HasPrefix(subnet, "10.200.") || !strings.HasSuffix(subnet, "/28") {
-		t.Fatalf("expected injected /28 subnet in 10.200.0.0/14, got %q", subnet)
+	_, poolNet, _ := net.ParseCIDR(docker.DefaultSubnetPoolCIDR)
+	subIP, subNet, parseErr := net.ParseCIDR(subnet)
+	if parseErr != nil || !poolNet.Contains(subIP) {
+		t.Fatalf("expected injected /28 subnet in %s, got %q (err=%v)", docker.DefaultSubnetPoolCIDR, subnet, parseErr)
 	}
-	// Because attempt 1 overlapped on 10.200.0.0/28, attempt 2 should have used 10.200.0.16/28!
-	if subnet != "10.200.0.16/28" {
-		t.Fatalf("expected retry to advance to 10.200.0.16/28, got %q", subnet)
+	if ones, _ := subNet.Mask.Size(); ones != docker.DefaultSubnetPrefix {
+		t.Fatalf("expected /%d subnet, got %q", docker.DefaultSubnetPrefix, subnet)
 	}
 
 	// Cleanup must call compose down -v AND recycle the /28 subnet!

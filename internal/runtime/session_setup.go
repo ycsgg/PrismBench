@@ -7,10 +7,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/prismbench/prismbench/internal/domain"
-	"github.com/prismbench/prismbench/internal/execution"
 	"github.com/prismbench/prismbench/internal/gateway"
 	"github.com/prismbench/prismbench/internal/netdock"
 	"github.com/prismbench/prismbench/internal/runtime/benchdock"
@@ -19,21 +19,35 @@ import (
 	"github.com/prismbench/prismbench/internal/runtime/harness"
 	"github.com/prismbench/prismbench/internal/runtime/mcpdock"
 	"github.com/prismbench/prismbench/internal/runtime/tooldock"
+	"github.com/prismbench/prismbench/internal/shim"
+	"github.com/prismbench/prismbench/internal/telemetry"
 	"gopkg.in/yaml.v3"
 )
 
-// trialSession holds per-trial state across the setup, preemption/wait, grading, and teardown phases.
+// trialSession holds per-attempt slice state across setup, preemption/wait, grading, and teardown.
 type trialSession struct {
-	runner       *DockerTrialRunner
-	job          *domain.Job
-	trial        *domain.Trial
-	ctrl         *execution.TrialControl
-	emit         func(domain.TraceEvent)
-	startTime         time.Time
-	isColdResume      bool
-	isAdopt           bool
-	resumeCount       int
-	detachedForReload bool
+	runner    *DockerTrialRunner
+	spec      shim.AttemptSpec
+	job       *domain.Job
+	trial     *domain.Trial
+	attemptID string
+	sliceNo   int
+	ctrl      shim.ControlWatcher
+	events    *shim.EventLogWriter
+	onStatus  func(fn func(*shim.AttemptStatus))
+	onMetrics func(fn func(*shim.AttemptStatus))
+
+	startTime    time.Time
+	isColdResume bool
+	resumeCount  int
+
+	// Explicit slice accounting (guarded by sliceMu for status snapshots)
+	sliceMu           sync.Mutex
+	slices            []domain.AttemptSlice
+	sliceCounter      int
+	currentSliceOpen  bool
+	currentSliceStart time.Time
+	startedAt         *time.Time
 
 	// Resolved declarative assets
 	slotModels    map[string]*domain.Asset
@@ -48,9 +62,10 @@ type trialSession struct {
 	benchAsset    *domain.Asset
 
 	// Host directories
-	absTrialDir     string
+	absAttemptDir   string
 	configsDir      string
 	logsDir         string
+	rawLogsDir      string
 	workspaceDir    string
 	harnessStateDir string
 	caDir           string
@@ -60,12 +75,12 @@ type trialSession struct {
 	gwCfg       *gateway.Config
 	gwConfigDir string
 	gwSecretEnv []string
-	ndCfg        *netdock.Config
-	ndSecretEnv  []string
-	netEnabled   bool
-	wallTimeout  time.Duration
+	ndCfg       *netdock.Config
+	ndSecretEnv []string
+	netEnabled  bool
+	wallTimeout time.Duration
 
-	// Deterministic Docker resource names & labels
+	// Deterministic Docker resource names & labels (attempt-scoped)
 	slug        string
 	netName     string
 	gwName      string
@@ -91,44 +106,64 @@ type trialSession struct {
 	createdContainers []string
 	networkCreated    bool
 	tdCleanup         func(context.Context) error
-	tailer            *liveTraceTailer
-	stopTailer        func()
+	ingester          *sliceTraceIngester
+	stopIngester      func()
 	firstLLMCh        chan time.Time
 }
 
 func (r *DockerTrialRunner) newTrialSession(
-	job *domain.Job,
-	trial *domain.Trial,
-	ctrl *execution.TrialControl,
-	emit func(domain.TraceEvent),
+	spec shim.AttemptSpec,
+	ctrl shim.ControlWatcher,
+	events *shim.EventLogWriter,
+	onStatus func(fn func(*shim.AttemptStatus)),
+	onMetrics func(fn func(*shim.AttemptStatus)),
 ) *trialSession {
-	isColdResume := ctrl != nil && ctrl.IsColdResume()
-	isAdopt := ctrl != nil && ctrl.IsAdopt()
-	resumeCount := 0
-	if ctrl != nil {
-		resumeCount = ctrl.ResumeCount()
+	job := spec.Job
+	trial := spec.Trial
+	attemptID := spec.AttemptID
+	if attemptID == "" && trial != nil {
+		attemptID = trial.ID
+	}
+	sliceNo := spec.SliceNo
+	if sliceNo <= 0 {
+		sliceNo = 1
+	}
+	isColdResume := spec.Resume || spec.ResumeCount > 0
+	resumeCount := spec.ResumeCount
+	if isColdResume && resumeCount == 0 && len(spec.PriorSlices) > 0 {
+		resumeCount = len(spec.PriorSlices)
 	}
 
-	slug := sanitizeDockerName(trial.ID)
-	prevCheckpointImg := ""
-	if isColdResume && trial != nil {
-		if trial.Runtime != nil && trial.Runtime.ModeBCheckpointImage != "" {
-			prevCheckpointImg = trial.Runtime.ModeBCheckpointImage
-		} else if trial.Extra != nil {
-			prevCheckpointImg, _ = trial.Extra["mode_b_checkpoint_image"].(string)
-		}
+	slug := sanitizeDockerName(attemptID)
+	prevCheckpointImg := strings.TrimSpace(spec.CheckpointImage)
+	if prevCheckpointImg == "" && isColdResume && trial != nil && trial.Runtime != nil {
+		prevCheckpointImg = trial.Runtime.ModeBCheckpointImage
+	}
+
+	priorSlices := cloneAttemptSlices(spec.PriorSlices)
+	var startedAt *time.Time
+	if len(priorSlices) > 0 {
+		t := priorSlices[0].StartedAt
+		startedAt = &t
 	}
 
 	return &trialSession{
 		runner:       r,
+		spec:         spec,
 		job:          job,
 		trial:        trial,
+		attemptID:    attemptID,
+		sliceNo:      sliceNo,
 		ctrl:         ctrl,
-		emit:         emit,
+		events:       events,
+		onStatus:     onStatus,
+		onMetrics:    onMetrics,
 		startTime:    time.Now(),
 		isColdResume: isColdResume,
-		isAdopt:      isAdopt,
 		resumeCount:  resumeCount,
+		slices:       priorSlices,
+		sliceCounter: len(priorSlices),
+		startedAt:    startedAt,
 		slug:         slug,
 		netName:      fmt.Sprintf("prism-%s-net", slug),
 		gwName:       fmt.Sprintf("prism-%s-gw", slug),
@@ -139,23 +174,167 @@ func (r *DockerTrialRunner) newTrialSession(
 			docker.ManagedLabelKey: "true",
 			"prismbench.job":       job.ID,
 			"prismbench.trial":     trial.ID,
+			"prismbench.attempt":   attemptID,
 		},
 		prevCheckpointImg: prevCheckpointImg,
 		firstLLMCh:        make(chan time.Time, 1),
 	}
 }
 
-func (s *trialSession) cleanup() {
-	if s.stopTailer != nil {
-		s.stopTailer()
+func (s *trialSession) openSlice(startUTC time.Time) {
+	if startUTC.IsZero() {
+		startUTC = time.Now().UTC()
 	}
-	if s.detachedForReload {
+	s.sliceMu.Lock()
+	s.sliceCounter++
+	sl := domain.AttemptSlice{
+		SliceID:   fmt.Sprintf("slc_%s_%d", s.attemptID, s.sliceCounter),
+		AttemptID: s.attemptID,
+		SliceNo:   s.sliceCounter,
+		StartedAt: startUTC,
+	}
+	s.slices = append(s.slices, sl)
+	s.currentSliceOpen = true
+	s.currentSliceStart = startUTC
+	if s.startedAt == nil {
+		t := startUTC
+		s.startedAt = &t
+	}
+	s.sliceMu.Unlock()
+
+	s.emitStatus(s.buildStatus(domain.AttemptStateRunning, nil))
+}
+
+func (s *trialSession) closeSlice(endUTC time.Time, pauseReason, swapMode string) {
+	s.sliceMu.Lock()
+	defer s.sliceMu.Unlock()
+	if !s.currentSliceOpen {
 		return
+	}
+	if endUTC.IsZero() {
+		endUTC = time.Now().UTC()
+	}
+	if endUTC.Before(s.currentSliceStart) {
+		endUTC = s.currentSliceStart
+	}
+	if n := len(s.slices); n > 0 && s.slices[n-1].EndedAt == nil {
+		et := endUTC
+		s.slices[n-1].EndedAt = &et
+		s.slices[n-1].PauseReason = pauseReason
+		s.slices[n-1].SwapMode = swapMode
+	}
+	s.currentSliceOpen = false
+	s.currentSliceStart = time.Time{}
+}
+
+func (s *trialSession) buildStatus(state domain.AttemptState, mutate func(*shim.AttemptStatus)) shim.AttemptStatus {
+	s.sliceMu.Lock()
+	slicesCopy := cloneAttemptSlices(s.slices)
+	var startedAt *time.Time
+	if s.startedAt != nil {
+		t := *s.startedAt
+		startedAt = &t
+	}
+	s.sliceMu.Unlock()
+
+	desiredMode := shim.ModeRun
+	if s.ctrl != nil {
+		desiredMode = s.ctrl.Mode()
+	}
+	st := shim.AttemptStatus{
+		AttemptID:   s.attemptID,
+		SliceNo:     s.sliceNo,
+		PID:         os.Getpid(),
+		State:       state,
+		DesiredMode: desiredMode,
+		Slices:      slicesCopy,
+		StartedAt:   startedAt,
+		UpdatedAt:   time.Now().UTC(),
+	}
+	if n := len(slicesCopy); n > 0 {
+		last := slicesCopy[n-1]
+		t := last.StartedAt
+		st.SliceStartedAt = &t
+		if last.EndedAt != nil {
+			et := *last.EndedAt
+			st.SliceEndedAt = &et
+		}
+	}
+	if s.events != nil {
+		st.LastEventSeq = s.events.LastSeq()
+		st.ApplyTelemetry(s.events.Summary())
+	}
+	if mutate != nil {
+		mutate(&st)
+	}
+	return st
+}
+
+func (s *trialSession) emitStatus(st shim.AttemptStatus) {
+	if s.onStatus == nil {
+		return
+	}
+	s.onStatus(func(dst *shim.AttemptStatus) {
+		*dst = st.Clone()
+	})
+}
+
+func (s *trialSession) emitLiveMetrics() {
+	if s.onMetrics == nil || s.events == nil {
+		return
+	}
+	seq := s.events.LastSeq()
+	sum := s.events.Summary()
+	s.onMetrics(func(dst *shim.AttemptStatus) {
+		dst.LastEventSeq = seq
+		dst.ApplyTelemetry(sum)
+	})
+}
+
+func (s *trialSession) toTimeIntervals() []domain.TimeInterval {
+	s.sliceMu.Lock()
+	defer s.sliceMu.Unlock()
+	if len(s.slices) == 0 {
+		return nil
+	}
+	out := make([]domain.TimeInterval, 0, len(s.slices))
+	for _, sl := range s.slices {
+		var end *time.Time
+		if sl.EndedAt != nil {
+			t := *sl.EndedAt
+			end = &t
+		}
+		out = append(out, domain.TimeInterval{Start: sl.StartedAt, End: end})
+	}
+	return out
+}
+
+func (s *trialSession) pruneIfTerminal() {
+	if s.absAttemptDir == "" {
+		return
+	}
+	policy := strings.TrimSpace(s.spec.WorkspaceRetention)
+	if policy == "" {
+		policy = ResolveWorkspaceRetentionPolicy(s.job)
+	}
+	_, _ = PruneTrialArtifacts(s.absAttemptDir, policy)
+}
+
+func (s *trialSession) cleanupRawLogsDir() {
+	if s.rawLogsDir != "" {
+		_ = os.RemoveAll(s.rawLogsDir)
+		_ = os.Remove(filepath.Dir(s.rawLogsDir))
+	}
+}
+
+func (s *trialSession) cleanup() {
+	if s.stopIngester != nil {
+		s.stopIngester()
+		s.stopIngester = nil
 	}
 	cleanCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	// Remove in reverse order (harness -> sidecars -> single target -> tooldock pods -> benchmark compose -> internal network).
-	// ToolDock pods MUST be stopped BEFORE benchmark compose / internal network removal because pods attach to those networks.
 	for i := len(s.createdContainers) - 1; i >= 0; i-- {
 		_ = s.runner.docker.RemoveContainer(cleanCtx, s.createdContainers[i], true)
 	}
@@ -172,51 +351,154 @@ func (s *trialSession) cleanup() {
 	if s.prevCheckpointImg != "" && s.prevCheckpointImg != s.keepCheckpointImg {
 		_ = s.runner.docker.RemoveImage(cleanCtx, s.prevCheckpointImg, true)
 	}
+	s.cleanupRawLogsDir()
 	if s.runner.onTrialCleanup != nil {
-		s.runner.onTrialCleanup(s.trial.ID)
+		s.runner.onTrialCleanup(s.attemptID)
 	}
 }
 
+func (s *trialSession) lookupAsset(ctx context.Context, kind, id string) (*domain.Asset, error) {
+	if a := s.spec.LookupAsset(kind, id); a != nil {
+		return a, nil
+	}
+	if s.runner.assetLookup != nil {
+		return s.runner.assetLookup(ctx, kind, id)
+	}
+	return nil, nil
+}
+
 func (s *trialSession) resolveAssets(ctx context.Context) error {
-	slotModels, slotModelIDs, harnessAsset, promptAssets, contextAssets, toolsetAssets, mcpAssets, netAsset, benchAsset, err := s.runner.resolveAssets(ctx, s.trial)
+	slotModels := map[string]*domain.Asset{}
+	slotModelIDs := map[string]string{}
+
+	if len(s.trial.ModelSlots) > 0 {
+		for slot, mid := range s.trial.ModelSlots {
+			slotModelIDs[slot] = mid
+			asset, _ := s.lookupAsset(ctx, domain.AssetKindModel, mid)
+			slotModels[slot] = asset
+		}
+	} else if id := s.trial.Axes[domain.AssetKindModel]; id != "" {
+		asset, _ := s.lookupAsset(ctx, domain.AssetKindModel, id)
+		if stratSlots := asset.ModelSlotsSpec(); len(stratSlots) > 0 {
+			for slot, mid := range stratSlots {
+				slotModelIDs[slot] = mid
+				slotAsset, _ := s.lookupAsset(ctx, domain.AssetKindModel, mid)
+				slotModels[slot] = slotAsset
+			}
+		} else {
+			slotModelIDs["primary"] = id
+			slotModels["primary"] = asset
+		}
+	}
+
+	harnessID := s.trial.Axes[domain.AssetKindHarness]
+	if harnessID == "" {
+		return fmt.Errorf("trial %s missing harness axis", s.trial.ID)
+	}
+	harnessAsset, err := s.lookupAsset(ctx, domain.AssetKindHarness, harnessID)
 	if err != nil {
-		return err
+		return fmt.Errorf("lookup harness %q: %w", harnessID, err)
+	}
+	if harnessAsset == nil {
+		return fmt.Errorf("harness asset %q not found in spec or registry", harnessID)
 	}
 	adapter, err := harness.FromAsset(harnessAsset)
 	if err != nil {
 		return fmt.Errorf("load harness adapter: %w", err)
 	}
+
 	s.slotModels = slotModels
 	s.slotModelIDs = slotModelIDs
 	s.harnessAsset = harnessAsset
 	s.adapter = adapter
-	s.promptAssets = promptAssets
-	s.contextAssets = contextAssets
-	s.toolsetAssets = toolsetAssets
-	s.mcpAssets = mcpAssets
-	s.netAsset = netAsset
-	s.benchAsset = benchAsset
+	s.promptAssets = s.resolveMountedAssets(ctx, domain.AssetKindPrompt, domain.AssetKindPrompt)
+	s.contextAssets = s.resolveMountedAssets(ctx, domain.AssetKindContext, domain.AssetKindContext, "skills")
+	s.toolsetAssets = s.resolveMountedAssets(ctx, domain.AssetKindToolset, domain.AssetKindToolset, "tools")
+	s.mcpAssets = s.resolveMountedAssets(ctx, mcpdock.AssetKindMCP, mcpdock.AssetKindMCP, "mcp_servers")
+
+	if netID := s.trial.Axes[domain.AssetKindNetProfile]; netID != "" {
+		s.netAsset, _ = s.lookupAsset(ctx, domain.AssetKindNetProfile, netID)
+	}
+	if benchID := s.trial.Axes[domain.AssetKindBenchmark]; benchID != "" {
+		s.benchAsset, _ = s.lookupAsset(ctx, domain.AssetKindBenchmark, benchID)
+	}
 	return nil
 }
 
+func (s *trialSession) resolveMountedAssets(ctx context.Context, kind string, keys ...string) []*domain.Asset {
+	var ids []string
+	for _, k := range keys {
+		if len(s.trial.Mounted[k]) > 0 {
+			ids = s.trial.Mounted[k]
+			break
+		}
+	}
+	if len(ids) == 0 {
+		for _, k := range keys {
+			if single := s.trial.Axes[k]; single != "" && single != "none" {
+				ids = []string{single}
+				break
+			}
+		}
+	}
+	var out []*domain.Asset
+	for _, id := range ids {
+		if a, _ := s.lookupAsset(ctx, kind, id); a != nil {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func (s *trialSession) checkPreLaunchControl(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if s.ctrl == nil {
+		return nil
+	}
+	switch s.ctrl.Mode() {
+	case shim.ModeCancel:
+		return context.Canceled
+	case shim.ModePause:
+		s.keepCheckpointImg = s.prevCheckpointImg
+		return shim.ErrPreemptedPreLaunch
+	default:
+		return nil
+	}
+}
+
 func (s *trialSession) prepareWorkspaceAndConfigs(ctx context.Context) error {
-	// Prepare host trial directories (must be absolute paths for Docker -v).
-	trialDir := s.trial.ArtifactDir
-	if trialDir == "" && s.runner.artifacts != nil {
-		trialDir = s.runner.artifacts.TrialDir(s.job.ID, s.trial.ID)
+	if err := s.checkPreLaunchControl(ctx); err != nil {
+		return err
 	}
-	absTrialDir, err := filepath.Abs(trialDir)
+
+	attemptDir := s.spec.AttemptDir
+	if attemptDir == "" && s.trial != nil {
+		attemptDir = s.trial.ArtifactDir
+	}
+	if attemptDir == "" && s.runner.runsDir != "" {
+		attemptDir = filepath.Join(s.runner.runsDir, s.job.ID, "attempts", s.attemptID)
+	}
+	absAttemptDir, err := filepath.Abs(attemptDir)
 	if err != nil {
-		return fmt.Errorf("resolve trial dir: %w", err)
+		return fmt.Errorf("resolve attempt dir: %w", err)
 	}
-	s.absTrialDir = absTrialDir
-	s.configsDir = filepath.Join(absTrialDir, "configs")
-	s.logsDir = filepath.Join(absTrialDir, "logs")
-	s.workspaceDir = filepath.Join(absTrialDir, "workspace")
-	s.harnessStateDir = filepath.Join(absTrialDir, "harness-state")
-	s.caDir = filepath.Join(absTrialDir, "ca")
-	s.verifierDir = filepath.Join(absTrialDir, "verifier")
-	for _, d := range []string{s.configsDir, s.logsDir, s.workspaceDir, s.harnessStateDir, s.caDir, s.verifierDir} {
+	s.absAttemptDir = absAttemptDir
+	s.configsDir = filepath.Join(absAttemptDir, "configs")
+	s.logsDir = filepath.Join(absAttemptDir, "logs")
+	s.rawLogsDir = filepath.Join(absAttemptDir, "raw", fmt.Sprintf("slice_%d", s.sliceNo))
+	s.workspaceDir = filepath.Join(absAttemptDir, "workspace")
+	if s.spec.WorkspaceDir != "" {
+		s.workspaceDir = s.spec.WorkspaceDir
+	}
+	s.harnessStateDir = filepath.Join(absAttemptDir, "harness-state")
+	s.caDir = filepath.Join(absAttemptDir, "ca")
+	s.verifierDir = filepath.Join(absAttemptDir, "verifier")
+
+	// Start each slice with a clean raw sidecar log dir so sidecars always start from byte 0.
+	_ = os.RemoveAll(s.rawLogsDir)
+	for _, d := range []string{s.configsDir, s.logsDir, s.rawLogsDir, s.workspaceDir, s.harnessStateDir, s.caDir, s.verifierDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return fmt.Errorf("mkdir %s: %w", d, err)
 		}
@@ -230,12 +512,8 @@ func (s *trialSession) prepareWorkspaceAndConfigs(ctx context.Context) error {
 	}
 	if netEnabled && ndCfg != nil {
 		ApplyNetModuleOverrides(ndCfg, manifestExtra)
-		var lookup func(context.Context, string, string) (*domain.Asset, error)
-		if s.runner.store != nil {
-			lookup = s.runner.store.GetAsset
-		}
 		modelAssetID := ResolveReviewerModelAssetID(s.netAsset, manifestExtra)
-		s.ndSecretEnv = ResolveReviewerLLMAsset(ctx, ndCfg, modelAssetID, lookup)
+		s.ndSecretEnv = ResolveReviewerLLMAsset(ctx, ndCfg, modelAssetID, s.lookupAsset)
 	}
 	s.ndCfg = ndCfg
 	s.netEnabled = netEnabled
@@ -250,8 +528,8 @@ func (s *trialSession) prepareWorkspaceAndConfigs(ctx context.Context) error {
 		return fmt.Errorf("build gateway config: %w", err)
 	}
 	trialWallTimeout := time.Duration(gwCfg.Budget.WallTimeoutSec) * time.Second
-	if s.isColdResume && s.trial != nil {
-		adjustRemainingGatewayBudget(&gwCfg.Budget, s.trial)
+	if s.isColdResume {
+		s.adjustRemainingGatewayBudget(&gwCfg.Budget)
 		trialWallTimeout = time.Duration(gwCfg.Budget.WallTimeoutSec) * time.Second
 	}
 	if s.runner.coordinatorURL != "" && gatewayHasConcurrencyLimit(gwCfg) {
@@ -259,7 +537,6 @@ func (s *trialSession) prepareWorkspaceAndConfigs(ctx context.Context) error {
 	}
 
 	// BenchDock Harbor setup: build/cache task image & seed /workspace BEFORE Harness starts.
-	// tests/ and solution/ are NEVER mounted or copied into /workspace.
 	if s.runner.benchdock != nil && s.benchAsset != nil && s.benchAsset.SourcePath != "" {
 		if th, resolveErr := s.runner.benchdock.ResolveTask(s.benchAsset.SourcePath); resolveErr == nil {
 			s.taskHandle = th
@@ -278,7 +555,6 @@ func (s *trialSession) prepareWorkspaceAndConfigs(ctx context.Context) error {
 	if needsRootfs && !s.adapter.SupportsLayerInjection() {
 		return fmt.Errorf("incompatible pair: benchmark %q requires rootfs injection (needs_rootfs / inject_harness), but harness %q only defines a monolithic image (no spec.layer_image)", s.taskHandle.Task.ID, s.adapter.ID)
 	}
-	// Single-mode Harness: if adapter defines ONLY layer_image (no monolithic image), automatically use layer injection.
 	s.useModeB = needsRootfs || (!s.adapter.HasMonolithicImage() && s.adapter.SupportsLayerInjection())
 	s.baseModeBImage = harness.DefaultBaseImage
 	if s.taskHandle != nil && s.taskHandle.ImageTag != "" {
@@ -288,16 +564,12 @@ func (s *trialSession) prepareWorkspaceAndConfigs(ctx context.Context) error {
 		s.baseModeBImage = s.prevCheckpointImg
 	}
 
-	// For non-resumable Harnesses (Path B Hot-Freeze), enforce wall_timeout_sec via docker_runner's
+	// For non-resumable Harnesses (Path B Hot-Freeze), enforce wall_timeout_sec via our
 	// pause-aware timer rather than model-gateway's unpaused clock so frozen idle time never trips wall timeout.
 	if !s.adapter.SupportsColdResume(s.useModeB) {
 		gwCfg.Budget.WallTimeoutSec = 0
 	}
 
-	// Write gateway config into a dedicated isolated subdirectory and mount that directory
-	// (`/etc/gateway:ro`) rather than a single-file bind mount. Single-file bind mounts under
-	// VirtioFS/OrbStack cache the slice-1 file size on the host mount path and truncate larger
-	// slice-2 configs (which grow on cold-resume with initial_* budget fields).
 	s.gwConfigDir = filepath.Join(s.configsDir, "gateway")
 	if err := os.MkdirAll(s.gwConfigDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir gateway config dir: %w", err)
@@ -313,19 +585,18 @@ func (s *trialSession) prepareWorkspaceAndConfigs(ctx context.Context) error {
 	s.gwSecretEnv = gwSecretEnv
 	s.wallTimeout = trialWallTimeout
 
-	if s.ctrl != nil && s.ctrl.PauseRequested() {
-		s.keepCheckpointImg = s.prevCheckpointImg
-		return execution.ErrTrialPreemptedPreLaunch
-	}
-	return nil
+	return s.checkPreLaunchControl(ctx)
 }
 
 func (s *trialSession) startTargetNetworkAndBenchDock(ctx context.Context) error {
-	// Defensively reap any stale containers/networks left from an interrupted prior slice
-	// or ungraceful restart so cold-resume and trial retries are always idempotent.
-	if s.trial != nil && strings.TrimSpace(s.trial.ID) != "" {
+	if err := s.checkPreLaunchControl(ctx); err != nil {
+		return err
+	}
+
+	// Defensively reap any stale containers/networks left from an interrupted prior slice of this attempt.
+	if s.attemptID != "" {
 		reapCtx, reapCancel := context.WithTimeout(ctx, 15*time.Second)
-		_, _ = s.runner.docker.ReapManaged(reapCtx, map[string]string{"prismbench.trial": s.trial.ID})
+		_, _ = s.runner.docker.ReapManaged(reapCtx, map[string]string{"prismbench.attempt": s.attemptID})
 		_ = s.runner.docker.RemoveNetwork(reapCtx, s.netName)
 		reapCancel()
 	}
@@ -336,11 +607,8 @@ func (s *trialSession) startTargetNetworkAndBenchDock(ctx context.Context) error
 	}
 	s.networkCreated = true
 
-	// Resolve effective container resource limits: experiment-level overrides task prism.toml [runtime] defaults.
 	s.effectiveResources = resolveEffectiveResources(s.job, s.trial, s.taskHandle)
 
-	// Start optional Harbor multi-container Compose environment OR single target container
-	// (kept alive on internal-only networks until AFTER Isolated Grader finishes).
 	if s.taskHandle == nil {
 		return nil
 	}
@@ -350,7 +618,7 @@ func (s *trialSession) startTargetNetworkAndBenchDock(ctx context.Context) error
 	if s.taskHandle.ComposeFile != "" {
 		cs, err := s.runner.benchdock.StartCompose(ctx, s.taskHandle, benchdock.ComposeOptions{
 			ProjectName:     fmt.Sprintf("prism-%s-bench", s.slug),
-			TrialDir:        s.absTrialDir,
+			TrialDir:        s.absAttemptDir,
 			Labels:          s.labels,
 			Resources:       s.effectiveResources,
 			ReadyTimeoutSec: s.taskHandle.ReadyTimeoutSec,
@@ -372,7 +640,12 @@ func (s *trialSession) startTargetNetworkAndBenchDock(ctx context.Context) error
 }
 
 func (s *trialSession) startSidecars(ctx context.Context) error {
+	if err := s.checkPreLaunchControl(ctx); err != nil {
+		return err
+	}
+
 	// Launch Model Gateway Sidecar (dual-NIC: external bridge + internal net alias "model-gateway").
+	// Mounts ephemeral per-slice rawLogsDir as /logs so raw trace files start cleanly at byte 0.
 	gwLabels := cloneLabels(s.labels, "prismbench.role", "model-gateway")
 	if _, err := s.runner.docker.RunDetached(ctx, docker.RunOptions{
 		Name:         s.gwName,
@@ -383,7 +656,7 @@ func (s *trialSession) startSidecars(ctx context.Context) error {
 		Env:          s.gwSecretEnv,
 		Mounts: []docker.Mount{
 			{HostPath: s.gwConfigDir, ContainerPath: "/etc/gateway", ReadOnly: true},
-			{HostPath: s.logsDir, ContainerPath: "/logs", ReadOnly: false},
+			{HostPath: s.rawLogsDir, ContainerPath: "/logs", ReadOnly: false},
 		},
 		Cmd: []string{"--config", "/etc/gateway/config.yaml"},
 	}); err != nil {
@@ -415,7 +688,6 @@ func (s *trialSession) startSidecars(ctx context.Context) error {
 		return fmt.Errorf("model-gateway failed healthz: %w", err)
 	}
 
-	// Base mounts for Harness container
 	s.harnessMounts = []docker.Mount{
 		{HostPath: s.workspaceDir, ContainerPath: "/workspace", ReadOnly: false},
 		{HostPath: s.harnessStateDir, ContainerPath: harness.DefaultIsolatedHomeDir, ReadOnly: false},
@@ -425,8 +697,6 @@ func (s *trialSession) startSidecars(ctx context.Context) error {
 		return nil
 	}
 
-	// Collect benchmark target hostnames so NetDock can split-route & audit agent <-> target HTTP traffic
-	// without applying spoiler/time/LLM filters to the live challenge target.
 	var targetHosts []string
 	if s.composeStack != nil {
 		targetHosts = append(targetHosts, s.composeStack.TargetHosts...)
@@ -462,7 +732,7 @@ func (s *trialSession) startSidecars(ctx context.Context) error {
 		Env:          s.ndSecretEnv,
 		Mounts: []docker.Mount{
 			{HostPath: ndConfigDir, ContainerPath: "/etc/netdock", ReadOnly: true},
-			{HostPath: s.logsDir, ContainerPath: "/logs", ReadOnly: false},
+			{HostPath: s.rawLogsDir, ContainerPath: "/logs", ReadOnly: false},
 			{HostPath: s.caDir, ContainerPath: "/ca", ReadOnly: false},
 		},
 		Cmd: []string{"--config", "/etc/netdock/config.yaml"},
@@ -474,8 +744,6 @@ func (s *trialSession) startSidecars(ctx context.Context) error {
 	if err := s.runner.docker.ConnectNetwork(ctx, s.netName, s.ndName, "netdock-proxy"); err != nil {
 		return fmt.Errorf("attach netdock-proxy to internal net: %w", err)
 	}
-	// Attach netdock-proxy to benchmark agent target networks so all HTTP/HTTPS traffic
-	// to benchmark targets (hostname or internal IP) routes through NetDock for full auditing.
 	if s.composeStack != nil {
 		for _, agentNet := range s.composeStack.AgentNetworks {
 			if err := s.runner.docker.ConnectNetwork(ctx, agentNet, s.ndName, ""); err != nil {
@@ -505,7 +773,6 @@ func (s *trialSession) startSidecars(ctx context.Context) error {
 	}
 	s.proxyURL = "http://netdock-proxy:8081"
 
-	// Wait briefly for NetDock MITM CA cert (if generated by NetDock) and mount read-only into Harness
 	caHostPath := filepath.Join(s.caDir, "netdock-ca.crt")
 	caCtx, caCancel := context.WithTimeout(ctx, 3*time.Second)
 	caErr := docker.WaitForFile(caCtx, caHostPath, 100*time.Millisecond)
@@ -523,7 +790,10 @@ func (s *trialSession) startSidecars(ctx context.Context) error {
 }
 
 func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
-	// ToolDock setup: attach ephemeral pods ONLY to internal:true networks, wire shared NetDock proxy/CA env.
+	if err := s.checkPreLaunchControl(ctx); err != nil {
+		return err
+	}
+
 	var tdAttach *tooldock.Attachment
 	if s.runner.tooldock != nil && len(s.toolsetAssets) > 0 {
 		tdExtNets := []string{s.netName}
@@ -536,7 +806,7 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 		}
 		mergeEnvMap(tdPodEnv, ProxyEnv(s.proxyURL, nil))
 		tdPodMounts := []docker.Mount{
-			{HostPath: s.logsDir, ContainerPath: "/logs", ReadOnly: false},
+			{HostPath: s.rawLogsDir, ContainerPath: "/logs", ReadOnly: false},
 		}
 		if s.caHostPath != "" && s.caContainerPath != "" {
 			mergeEnvMap(tdPodEnv, CACertEnv(s.caContainerPath))
@@ -570,7 +840,7 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 			}
 		}
 
-		att, err := s.runner.tooldock.PrepareWithOptions(ctx, s.trial.ID, s.absTrialDir, s.toolsetAssets, tdOpts)
+		att, err := s.runner.tooldock.PrepareWithOptions(ctx, s.attemptID, s.absAttemptDir, s.toolsetAssets, tdOpts)
 		if err != nil {
 			return fmt.Errorf("tooldock prepare: %w", err)
 		}
@@ -578,12 +848,11 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 		s.tdCleanup = att.Cleanup
 	}
 
-	// ContextDock projection: tool discovery (none / catalog_hint / skill), skills, & preloaded corpus (:ro).
 	catalogPath := ""
 	if tdAttach != nil {
 		catalogPath = tdAttach.CatalogPath
 	}
-	ctxProj, err := contextdock.Prepare(s.absTrialDir, s.contextAssets, s.adapter, catalogPath)
+	ctxProj, err := contextdock.Prepare(s.absAttemptDir, s.contextAssets, s.adapter, catalogPath)
 	if err != nil {
 		return fmt.Errorf("contextdock prepare: %w", err)
 	}
@@ -625,7 +894,6 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 	if tdAttach != nil {
 		for k, v := range tdAttach.Env {
 			if s.useModeB && k == "PATH" {
-				// Mode B preserves BenchPod native PATH first; suffix hook handles ToolDock shims.
 				continue
 			}
 			if _, exists := extraEnv[k]; !exists {
@@ -634,7 +902,6 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 		}
 		for _, m := range tdAttach.Mounts {
 			if s.useModeB && m.ContainerPath == "/etc/profile.d/tooldock.sh" {
-				// Mode B mounts a suffix profile hook instead of ToolDock's prefix hook.
 				continue
 			}
 			s.harnessMounts = append(s.harnessMounts, m)
@@ -682,10 +949,9 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 		return fmt.Errorf("render harness invocation: %w", err)
 	}
 
-	// MCPDock projection: resolve composable MCP servers and project or merge into native Harness config.
 	if len(s.mcpAssets) > 0 {
 		mcpProj, err := mcpdock.Prepare(mcpdock.PrepareOptions{
-			TrialDir:        s.absTrialDir,
+			TrialDir:        s.absAttemptDir,
 			TrialID:         s.trial.ID,
 			WorkspaceDir:    s.runner.workspaceDir,
 			MCPAssets:       s.mcpAssets,
@@ -744,7 +1010,6 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 		}
 	}
 
-	// Optional rendered multi-model config file mounted read-only into Harness
 	if inv.ConfigFile != nil && inv.ConfigFile.ContainerPath != "" {
 		harnessCfgHostPath := filepath.Join(s.configsDir, "harness-model.conf")
 		if err := os.WriteFile(harnessCfgHostPath, []byte(inv.ConfigFile.Content), 0o644); err != nil {
@@ -790,36 +1055,39 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 		harnessEnv = append(append([]string(nil), s.composeStack.MainEnv...), harnessEnv...)
 	}
 
-	if s.ctrl != nil && s.ctrl.PauseRequested() {
-		s.keepCheckpointImg = s.prevCheckpointImg
-		return execution.ErrTrialPreemptedPreLaunch
+	if err := s.checkPreLaunchControl(ctx); err != nil {
+		return err
 	}
 
 	if _, err := s.runner.docker.RunDetached(ctx, docker.RunOptions{
 		Name:                s.harnessName,
 		Image:               runImage,
-		Network:             s.netName, // ONLY the internal:true network!
+		Network:             s.netName,
 		ExtraNetworks:       harnessExtraNets,
 		ExtraNetworkAliases: harnessExtraAliases,
-		WorkDir:       inv.WorkDir,
-		Entrypoint:    runEntrypoint,
-		Cmd:           runCmd,
-		Env:           harnessEnv,
-		Mounts:        s.harnessMounts,
-		Labels:        hLabels,
-		AutoRemove:    false,
-		MemoryMB:      s.effectiveResources.MemoryMB,
-		CPUs:          s.effectiveResources.CPUs,
-		PidsLimit:     s.effectiveResources.PidsLimit,
+		WorkDir:             inv.WorkDir,
+		Entrypoint:          runEntrypoint,
+		Cmd:                 runCmd,
+		Env:                 harnessEnv,
+		Mounts:              s.harnessMounts,
+		Labels:              hLabels,
+		AutoRemove:          false,
+		MemoryMB:            s.effectiveResources.MemoryMB,
+		CPUs:                s.effectiveResources.CPUs,
+		PidsLimit:           s.effectiveResources.PidsLimit,
 	}); err != nil {
 		return fmt.Errorf("start harness container: %w", err)
 	}
 	s.createdContainers = append(s.createdContainers, s.harnessName)
-	if s.ctrl != nil {
-		s.ctrl.NotifyHarnessStarted()
-	}
 
-	tailEmit := func(ev domain.TraceEvent) {
+	// Open the execution slice and transition status to running.
+	s.openSlice(time.Now().UTC())
+
+	// Reset per-slice raw LLM seq map and start ingesting raw sidecar JSONL into events.jsonl.
+	if s.events != nil {
+		s.events.ResetSliceSeqMap()
+	}
+	onIngested := func(ev domain.TraceEvent) {
 		if ev.Stream == domain.StreamLLM && s.firstLLMCh != nil {
 			reqStart := ev.TS
 			if reqStart.IsZero() {
@@ -833,104 +1101,20 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 			default:
 			}
 		}
-		if s.emit != nil {
-			s.emit(ev)
-		}
+		s.emitLiveMetrics()
 	}
-	s.tailer = newLiveTraceTailerWithOptions(s.logsDir, s.trial.ID, tailEmit, s.isColdResume)
-	s.stopTailer = s.tailer.Start(ctx, 400*time.Millisecond)
+	s.ingester = newSliceTraceIngester(s.rawLogsDir, s.trial.ID, s.events, onIngested)
+	s.stopIngester = s.ingester.Start(ctx, 250*time.Millisecond)
 	return nil
 }
 
-func (r *DockerTrialRunner) resolveAssets(ctx context.Context, trial *domain.Trial) (
-	slotModels map[string]*domain.Asset,
-	slotModelIDs map[string]string,
-	harnessAsset *domain.Asset,
-	promptAssets []*domain.Asset,
-	contextAssets []*domain.Asset,
-	toolsetAssets []*domain.Asset,
-	mcpAssets []*domain.Asset,
-	netAsset *domain.Asset,
-	benchAsset *domain.Asset,
-	err error,
-) {
-	if r.store == nil {
-		return nil, nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("docker runner requires non-nil store")
+func (s *trialSession) adjustRemainingGatewayBudget(b *gateway.BudgetConfig) {
+	var priorSum *telemetry.Summary
+	if s.events != nil {
+		sum := s.events.Summary()
+		priorSum = &sum
 	}
-
-	slotModels = map[string]*domain.Asset{}
-	slotModelIDs = map[string]string{}
-
-	if len(trial.ModelSlots) > 0 {
-		for slot, mid := range trial.ModelSlots {
-			slotModelIDs[slot] = mid
-			asset, _ := r.store.GetAsset(ctx, domain.AssetKindModel, mid)
-			slotModels[slot] = asset
-		}
-	} else if id := trial.Axes[domain.AssetKindModel]; id != "" {
-		asset, _ := r.store.GetAsset(ctx, domain.AssetKindModel, id)
-		if stratSlots := asset.ModelSlotsSpec(); len(stratSlots) > 0 {
-			for slot, mid := range stratSlots {
-				slotModelIDs[slot] = mid
-				slotAsset, _ := r.store.GetAsset(ctx, domain.AssetKindModel, mid)
-				slotModels[slot] = slotAsset
-			}
-		} else {
-			slotModelIDs["primary"] = id
-			slotModels["primary"] = asset
-		}
-	}
-
-	harnessID := trial.Axes[domain.AssetKindHarness]
-	if harnessID == "" {
-		return nil, nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("trial %s missing harness axis", trial.ID)
-	}
-	harnessAsset, err = r.store.GetAsset(ctx, domain.AssetKindHarness, harnessID)
-	if err != nil {
-		return nil, nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("lookup harness %q: %w", harnessID, err)
-	}
-	if harnessAsset == nil {
-		return nil, nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("harness asset %q not found in registry", harnessID)
-	}
-
-	promptAssets = r.resolveMountedAssets(ctx, trial, domain.AssetKindPrompt, domain.AssetKindPrompt)
-	contextAssets = r.resolveMountedAssets(ctx, trial, domain.AssetKindContext, domain.AssetKindContext, "skills")
-	toolsetAssets = r.resolveMountedAssets(ctx, trial, domain.AssetKindToolset, domain.AssetKindToolset, "tools")
-	mcpAssets = r.resolveMountedAssets(ctx, trial, mcpdock.AssetKindMCP, mcpdock.AssetKindMCP, "mcp_servers")
-
-	if netID := trial.Axes[domain.AssetKindNetProfile]; netID != "" {
-		netAsset, _ = r.store.GetAsset(ctx, domain.AssetKindNetProfile, netID)
-	}
-	if benchID := trial.Axes[domain.AssetKindBenchmark]; benchID != "" {
-		benchAsset, _ = r.store.GetAsset(ctx, domain.AssetKindBenchmark, benchID)
-	}
-
-	return slotModels, slotModelIDs, harnessAsset, promptAssets, contextAssets, toolsetAssets, mcpAssets, netAsset, benchAsset, nil
-}
-
-func (r *DockerTrialRunner) resolveMountedAssets(ctx context.Context, trial *domain.Trial, kind string, keys ...string) []*domain.Asset {
-	var ids []string
-	for _, k := range keys {
-		if len(trial.Mounted[k]) > 0 {
-			ids = trial.Mounted[k]
-			break
-		}
-	}
-	if len(ids) == 0 {
-		for _, k := range keys {
-			if single := trial.Axes[k]; single != "" && single != "none" {
-				ids = []string{single}
-				break
-			}
-		}
-	}
-	var out []*domain.Asset
-	for _, id := range ids {
-		if a, _ := r.store.GetAsset(ctx, kind, id); a != nil {
-			out = append(out, a)
-		}
-	}
-	return out
+	adjustRemainingGatewayBudget(b, s.trial, priorSum, s.spec.PriorDurationMS)
 }
 
 func collectHarnessExtraEnv(job *domain.Job, trial *domain.Trial) map[string]string {
@@ -989,12 +1173,10 @@ func extractTrialHarnessParams(job *domain.Job, trial *domain.Trial) map[string]
 }
 
 func adaptContextMountForModeB(m docker.Mount, workDir, isolatedHome, instructionFile string) docker.Mount {
-	// Remap /root/... (e.g. /root/.codex/skills) into isolated HOME so Harness finds mounted skills.
 	if strings.HasPrefix(m.ContainerPath, "/root/") && isolatedHome != "" {
 		m.ContainerPath = strings.TrimRight(isolatedHome, "/") + strings.TrimPrefix(m.ContainerPath, "/root")
 		return m
 	}
-	// Remap declared instruction file (e.g. /workspace/AGENTS.md -> /app/service/AGENTS.md) when BenchPod workdir differs.
 	instrBase := filepath.Base(strings.TrimSpace(instructionFile))
 	if workDir != "" && workDir != "/workspace" && strings.HasPrefix(m.ContainerPath, "/workspace/") && instrBase != "" && instrBase != "." && instrBase != "/" {
 		if filepath.Base(m.ContainerPath) == instrBase {
@@ -1038,6 +1220,21 @@ func cloneLabels(base map[string]string, k, v string) map[string]string {
 	return cp
 }
 
+func cloneAttemptSlices(in []domain.AttemptSlice) []domain.AttemptSlice {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]domain.AttemptSlice, len(in))
+	for i, sl := range in {
+		if sl.EndedAt != nil {
+			t := *sl.EndedAt
+			sl.EndedAt = &t
+		}
+		out[i] = sl
+	}
+	return out
+}
+
 func sanitizeDockerName(s string) string {
 	var b strings.Builder
 	for _, r := range strings.ToLower(s) {
@@ -1049,7 +1246,7 @@ func sanitizeDockerName(s string) string {
 	}
 	out := strings.Trim(b.String(), "-_")
 	if out == "" {
-		return "trial"
+		return "attempt"
 	}
 	if len(out) > 40 {
 		out = out[:40]
@@ -1058,23 +1255,61 @@ func sanitizeDockerName(s string) string {
 }
 
 // adjustRemainingGatewayBudget seeds prior slices' cumulative usage into BudgetConfig
-// so turn numbers stay strictly monotonic and hard budget caps enforce exact totals across
-// cold-swap slices without granting extra free turns/tokens/cost.
-func adjustRemainingGatewayBudget(b *gateway.BudgetConfig, trial *domain.Trial) {
-	if b == nil || trial == nil {
+// (merging priorSummary from events.jsonl with trial counters and priorDurationMS) so turn
+// numbers stay strictly monotonic and hard budget caps enforce exact totals across cold-swap slices.
+func adjustRemainingGatewayBudget(b *gateway.BudgetConfig, trial *domain.Trial, priorSummary *telemetry.Summary, priorDurationMS int64) {
+	if b == nil {
 		return
 	}
-	b.InitialTurns = trial.Turns
-	b.InitialInputTokens = trial.InputTokens
-	b.InitialOutputTokens = trial.OutputTokens
-	b.InitialCachedTokens = trial.CachedTokens
-	b.InitialCostNative = trial.CostNative
-	b.InitialCostUSD = trial.CostUSD
-	if trial.Currency != "" {
-		b.InitialCurrency = trial.Currency
+	var priorTurns, priorIn, priorOut, priorCached int
+	var priorCostNative, priorCostUSD float64
+	var priorCurrency string
+	if priorSummary != nil {
+		priorTurns = priorSummary.Turns
+		priorIn = priorSummary.InputTokens
+		priorOut = priorSummary.OutputTokens
+		priorCached = priorSummary.CachedTokens
+		priorCostNative = priorSummary.CostNative
+		priorCurrency = priorSummary.Currency
+		priorCostUSD = priorSummary.CostUSD
 	}
-	if b.WallTimeoutSec > 0 {
-		elapsedSec := int(trial.DurationMS / 1000)
+	if trial != nil {
+		if trial.Turns > priorTurns {
+			priorTurns = trial.Turns
+		}
+		if trial.InputTokens > priorIn {
+			priorIn = trial.InputTokens
+		}
+		if trial.OutputTokens > priorOut {
+			priorOut = trial.OutputTokens
+		}
+		if trial.CachedTokens > priorCached {
+			priorCached = trial.CachedTokens
+		}
+		if trial.CostNative > priorCostNative {
+			priorCostNative = trial.CostNative
+		}
+		if trial.CostUSD > priorCostUSD {
+			priorCostUSD = trial.CostUSD
+		}
+		if priorCurrency == "" && trial.Currency != "" {
+			priorCurrency = trial.Currency
+		}
+		if priorDurationMS <= 0 {
+			priorDurationMS = trial.DurationMS
+		}
+	}
+	b.InitialTurns = priorTurns
+	b.InitialInputTokens = priorIn
+	b.InitialOutputTokens = priorOut
+	b.InitialCachedTokens = priorCached
+	b.InitialCostNative = priorCostNative
+	b.InitialCostUSD = priorCostUSD
+	if priorCurrency != "" {
+		b.InitialCurrency = priorCurrency
+	}
+	if b.WallTimeoutSec > 0 && priorDurationMS > 0 {
+		elapsedSec := int(priorDurationMS / 1000)
 		rem := b.WallTimeoutSec - elapsedSec
 		if rem < 1 {
 			rem = 1
@@ -1083,9 +1318,6 @@ func adjustRemainingGatewayBudget(b *gateway.BudgetConfig, trial *domain.Trial) 
 	}
 }
 
-// buildColdResumePrompt produces the [System Note] injected into the Harness's resume command
-// after a cold-swap preemption so the agent understands preserved /workspace state and any
-// restarted target containers.
 func buildColdResumePrompt(statefulTarget, hasTarget bool, resumeCount int) string {
 	sliceNum := resumeCount + 1
 	if statefulTarget {
@@ -1112,8 +1344,6 @@ func buildColdResumePrompt(statefulTarget, hasTarget bool, resumeCount int) stri
 	)
 }
 
-// writeFileAtomic writes data to a temporary file in the target directory, syncs and closes it,
-// then atomically renames it into place so containers never observe partially written configs.
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
@@ -1156,8 +1386,6 @@ type instructionTemplateVars struct {
 	JobID          string
 }
 
-// renderInstructionTemplate performs safe literal substitution of known {{...}} trial
-// parameter placeholders in benchmark instructions without touching arbitrary template syntax.
 func renderInstructionTemplate(raw string, v instructionTemplateVars) string {
 	if !strings.Contains(raw, "{{") {
 		return raw
@@ -1202,11 +1430,6 @@ func renderInstructionTemplate(raw string, v instructionTemplateVars) string {
 	return replacer.Replace(raw)
 }
 
-// buildModeBProfileScript builds /etc/profile.d/tooldock.sh for Mode B BenchPods.
-// Debian's /etc/profile overwrites PATH on login shells (`bash -lc`), which otherwise wipes out
-// Docker ENV PATH entries such as /usr/local/cargo/bin or /usr/local/go/bin and lets ToolDock
-// shims shadow the BenchPod's native toolchain. Prepending nativePath restores the image's own
-// PATH ahead of any appended harness/ToolDock shim directories.
 func buildModeBProfileScript(nativePath string, suffixEntries []string) string {
 	nativePath = strings.TrimSpace(nativePath)
 	if nativePath == "" && len(suffixEntries) == 0 {

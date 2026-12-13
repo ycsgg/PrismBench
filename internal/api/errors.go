@@ -9,4 +9,5 @@ var (
 	ErrTrialTerminal = errors.New("trial is already in terminal state")
 	ErrTrialActive   = errors.New("trial is already active")
 	ErrNotFound      = errors.New("not found")
+	ErrBadRequest    = errors.New("bad request")
 )

@@ -193,6 +193,77 @@ func (b *BudgetTracker) newTrialState(now time.Time) *trialBudgetState {
 	}
 }
 
+func (b *BudgetTracker) evaluateLocked(trialID string, st *trialBudgetState, now time.Time, isAuxiliary bool) (trippedReason string, msg string) {
+	if b.cfg.WallTimeoutSec > 0 && now.Sub(st.startedAt) >= time.Duration(b.cfg.WallTimeoutSec)*time.Second {
+		return "wall_timeout_sec", fmt.Sprintf("trial %q exceeded wall_timeout_sec limit (%ds)", trialID, b.cfg.WallTimeoutSec)
+	}
+
+	countsTurn := !isAuxiliary || b.cfg.CountAuxiliaryTurns
+	if countsTurn && b.cfg.MaxTurns > 0 && st.turns >= b.cfg.MaxTurns {
+		return "max_turns", fmt.Sprintf("trial %q exceeded max_turns limit (%d)", trialID, b.cfg.MaxTurns)
+	}
+
+	countedTokens := st.inputTokens + st.outputTokens
+	if strings.EqualFold(strings.TrimSpace(b.cfg.TokenAccounting), "billable") {
+		uncached := st.inputTokens - st.cachedTokens
+		if uncached < 0 {
+			uncached = 0
+		}
+		countedTokens = uncached + st.outputTokens
+	}
+	if b.cfg.MaxTokens > 0 && countedTokens >= b.cfg.MaxTokens {
+		return "max_tokens", fmt.Sprintf("trial %q exceeded max_tokens limit (%d/%d, accounting=%s)", trialID, countedTokens, b.cfg.MaxTokens, firstNonEmpty(b.cfg.TokenAccounting, "total"))
+	}
+
+	maxCost := b.cfg.EffectiveMaxCost()
+	if maxCost > 0 && st.costNative >= maxCost {
+		reason := "max_cost"
+		if b.cfg.MaxCost == 0 && b.cfg.MaxCostUSD > 0 {
+			reason = "max_cost_usd"
+		}
+		cur := st.currency
+		if cur == "" {
+			cur = "USD"
+		}
+		return reason, fmt.Sprintf("trial %q exceeded %s limit (%.4f/%.4f %s)", trialID, reason, st.costNative, maxCost, cur)
+	}
+
+	return "", ""
+}
+
+// PreCheck performs a fail-fast read-only check before a request enters the concurrency
+// FIFO queue. It never increments turn or request counters when passing; if a hard limit
+// is already exhausted, it records the rejection so /metrics stays accurate and returns
+// the tripped reason immediately.
+func (b *BudgetTracker) PreCheck(trialID string, isAuxiliary bool) (turn int, trippedReason string, msg string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	now := b.nowFn()
+	st := b.trials[trialID]
+	ephemeral := false
+	if st == nil {
+		st = b.newTrialState(now)
+		ephemeral = true
+	}
+
+	if reason, errMsg := b.evaluateLocked(trialID, st, now, isAuxiliary); reason != "" {
+		if ephemeral {
+			b.trials[trialID] = st
+		}
+		st.lastTripped = reason
+		st.rejectedRequests++
+		return st.turns, reason, errMsg
+	}
+	return st.turns, "", ""
+}
+
+// BeginTurn atomically re-checks all hard limits and increments the turn/request counters.
+// Equivalent to CheckAndBegin.
+func (b *BudgetTracker) BeginTurn(trialID string, isAuxiliary bool) (turn int, trippedReason string, msg string) {
+	return b.CheckAndBegin(trialID, isAuxiliary)
+}
+
 // CheckAndBegin evaluates all hard limits before forwarding a request upstream.
 // If a limit is exceeded, it returns a non-empty trippedReason and message without incrementing turn count.
 func (b *BudgetTracker) CheckAndBegin(trialID string, isAuxiliary bool) (turn int, trippedReason string, msg string) {
@@ -206,48 +277,13 @@ func (b *BudgetTracker) CheckAndBegin(trialID string, isAuxiliary bool) (turn in
 		b.trials[trialID] = st
 	}
 
-	if b.cfg.WallTimeoutSec > 0 && now.Sub(st.startedAt) >= time.Duration(b.cfg.WallTimeoutSec)*time.Second {
-		st.lastTripped = "wall_timeout_sec"
+	if reason, errMsg := b.evaluateLocked(trialID, st, now, isAuxiliary); reason != "" {
+		st.lastTripped = reason
 		st.rejectedRequests++
-		return st.turns, "wall_timeout_sec", fmt.Sprintf("trial %q exceeded wall_timeout_sec limit (%ds)", trialID, b.cfg.WallTimeoutSec)
+		return st.turns, reason, errMsg
 	}
 
 	countsTurn := !isAuxiliary || b.cfg.CountAuxiliaryTurns
-	if countsTurn && b.cfg.MaxTurns > 0 && st.turns >= b.cfg.MaxTurns {
-		st.lastTripped = "max_turns"
-		st.rejectedRequests++
-		return st.turns, "max_turns", fmt.Sprintf("trial %q exceeded max_turns limit (%d)", trialID, b.cfg.MaxTurns)
-	}
-
-	countedTokens := st.inputTokens + st.outputTokens
-	if strings.EqualFold(strings.TrimSpace(b.cfg.TokenAccounting), "billable") {
-		uncached := st.inputTokens - st.cachedTokens
-		if uncached < 0 {
-			uncached = 0
-		}
-		countedTokens = uncached + st.outputTokens
-	}
-	if b.cfg.MaxTokens > 0 && countedTokens >= b.cfg.MaxTokens {
-		st.lastTripped = "max_tokens"
-		st.rejectedRequests++
-		return st.turns, "max_tokens", fmt.Sprintf("trial %q exceeded max_tokens limit (%d/%d, accounting=%s)", trialID, countedTokens, b.cfg.MaxTokens, firstNonEmpty(b.cfg.TokenAccounting, "total"))
-	}
-
-	maxCost := b.cfg.EffectiveMaxCost()
-	if maxCost > 0 && st.costNative >= maxCost {
-		reason := "max_cost"
-		if b.cfg.MaxCost == 0 && b.cfg.MaxCostUSD > 0 {
-			reason = "max_cost_usd"
-		}
-		st.lastTripped = reason
-		st.rejectedRequests++
-		cur := st.currency
-		if cur == "" {
-			cur = "USD"
-		}
-		return st.turns, reason, fmt.Sprintf("trial %q exceeded %s limit (%.4f/%.4f %s)", trialID, reason, st.costNative, maxCost, cur)
-	}
-
 	st.requests++
 	if isAuxiliary {
 		st.auxiliaryReqs++

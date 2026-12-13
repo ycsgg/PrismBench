@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/prismbench/prismbench/internal/domain"
+	"github.com/prismbench/prismbench/internal/shim"
+	"github.com/prismbench/prismbench/internal/store"
 )
 
 func uploadImportZIP(t *testing.T, handler http.Handler, filename string, zipBytes []byte, fields map[string]string) *httptest.ResponseRecorder {
@@ -52,51 +54,56 @@ func seedRichExportableJob(t *testing.T, srv *Server, jobID, name string, benchI
 	trials := make([]domain.Trial, 0, len(benchIDs))
 	for i, bench := range benchIDs {
 		tid := "tr_" + strings.TrimPrefix(jobID, "job_") + "_" + string(rune('a'+i))
-		trDir := srv.artifacts.TrialDir(jobID, tid)
+		aid := store.NewAttemptID()
+		trDir := srv.artifacts.AttemptDir(jobID, aid)
 		if err := os.MkdirAll(trDir, 0o755); err != nil {
 			t.Fatalf("MkdirAll(%s): %v", trDir, err)
 		}
-		if err := srv.artifacts.AppendTraceEvent(jobID, tid, domain.TraceEvent{
+		ew, err := shim.NewEventLogWriter(srv.artifacts.EventsPath(jobID, aid), aid, tid, 0)
+		if err != nil {
+			t.Fatalf("NewEventLogWriter: %v", err)
+		}
+		if _, err := ew.Append(domain.TraceEvent{
 			TS:      now.Add(time.Duration(i) * time.Second),
-			Seq:     1,
 			Stream:  domain.StreamLLM,
 			TrialID: tid,
 			Model:   "gpt-5",
 			Turn:    1,
 		}); err != nil {
-			t.Fatalf("AppendTraceEvent llm: %v", err)
+			t.Fatalf("Append llm: %v", err)
 		}
-		if err := srv.artifacts.AppendTraceEvent(jobID, tid, domain.TraceEvent{
+		if _, err := ew.Append(domain.TraceEvent{
 			TS:      now.Add(time.Duration(i)*time.Second + 500*time.Millisecond),
-			Seq:     2,
 			Stream:  domain.StreamTool,
 			TrialID: tid,
 			Cmd:     "bash",
 		}); err != nil {
-			t.Fatalf("AppendTraceEvent tool: %v", err)
+			t.Fatalf("Append tool: %v", err)
 		}
+		_ = ew.Close()
 		rw := &domain.Reward{Passed: i%2 == 0, Score: float64((i + 1) % 2), Status: "graded"}
-		if err := srv.artifacts.WriteReward(jobID, tid, rw); err != nil {
+		if err := srv.artifacts.WriteReward(jobID, aid, rw); err != nil {
 			t.Fatalf("WriteReward: %v", err)
 		}
 
 		trials = append(trials, domain.Trial{
-			ID:           tid,
-			JobID:        jobID,
-			GroupKey:     "model=gpt-5|harness=claude-code",
-			RepeatIndex:  1,
-			Status:       domain.StatusCompleted,
-			Axes:         map[string]string{"model": "gpt-5", "harness": "claude-code", "benchmark": bench},
-			Reward:       rw,
-			Turns:        3,
-			InputTokens:  1200,
-			OutputTokens: 300,
-			CostNative:   0.15,
-			Currency:     "USD",
-			CostUSD:      0.15,
-			DurationMS:   1500,
-			ToolCalls:    2,
-			ArtifactDir:  trDir,
+			ID:              tid,
+			JobID:           jobID,
+			ActiveAttemptID: aid,
+			GroupKey:        "model=gpt-5|harness=claude-code",
+			RepeatIndex:     1,
+			Status:          domain.StatusCompleted,
+			Axes:            map[string]string{"model": "gpt-5", "harness": "claude-code", "benchmark": bench},
+			Reward:          rw,
+			Turns:           3,
+			InputTokens:     1200,
+			OutputTokens:    300,
+			CostNative:      0.15,
+			Currency:        "USD",
+			CostUSD:         0.15,
+			DurationMS:      1500,
+			ToolCalls:       2,
+			ArtifactDir:     trDir,
 		})
 	}
 
@@ -191,8 +198,8 @@ func TestImportSingleJobRoundTripAndConflicts(t *testing.T) {
 	if resp1.Summary.RemappedIDs {
 		t.Fatalf("expected remapped_ids=false on clean import")
 	}
-	if resp1.Summary.TrialsImported != 2 || resp1.Summary.TraceFilesImported != 6 {
-		t.Fatalf("expected 2 trials and 6 trace files (2*3), got %+v", resp1.Summary)
+	if resp1.Summary.TrialsImported != 2 || resp1.Summary.TraceFilesImported != 4 {
+		t.Fatalf("expected 2 trials and 4 v2 artifact files (2*(events.jsonl+reward.json)), got %+v", resp1.Summary)
 	}
 	if resp1.Summary.ObservationsImported != 1 || resp1.Summary.ComparisonsImported != 1 || resp1.Summary.DeliverablesImported != 1 {
 		t.Fatalf("expected 1 obs/cmp/dlv, got %+v", resp1.Summary)
@@ -321,8 +328,8 @@ func TestImportAggregatedZIPRoundTrip(t *testing.T) {
 	if !resp.Summary.IsAggregate || !resp.Summary.RemappedIDs {
 		t.Fatalf("expected is_aggregate=true and remapped_ids=true, got %+v", resp.Summary)
 	}
-	if resp.Summary.TrialsImported != 2 || resp.Summary.TraceFilesImported != 6 {
-		t.Fatalf("expected 2 aligned trials and 6 trace files, got %+v", resp.Summary)
+	if resp.Summary.TrialsImported != 2 || resp.Summary.TraceFilesImported != 4 {
+		t.Fatalf("expected 2 aligned trials and 4 v2 artifact files, got %+v", resp.Summary)
 	}
 
 	// Every imported trial should preserve its axes["job"] and have readable traces
@@ -382,8 +389,8 @@ func TestImportJobSecurityAndValidation(t *testing.T) {
 
 	// 2. ZipSlip path traversal
 	slipZip := makeZip(map[string]string{
-		"../evil.txt": "pwned",
-		"job.json":    `{"id":"job_slip","name":"Slip"}`,
+		"../evil.txt":  "pwned",
+		"job.json":     `{"id":"job_slip","name":"Slip"}`,
 		"trials.jsonl": "",
 	})
 	rr = uploadImportZIP(t, h, "slip.zip", slipZip, nil)
@@ -426,7 +433,11 @@ func TestImportJobSecurityAndValidation(t *testing.T) {
 		Name:      "Active Running Job",
 		Status:    domain.StatusRunning,
 		CreatedAt: time.Now().UTC(),
-	}, nil)
+	}, []domain.Trial{{
+		ID:     "tr_active_run_1",
+		JobID:  "job_active_run",
+		Status: domain.StatusRunning,
+	}})
 	activeZip := makeZip(map[string]string{
 		"job.json":     `{"id":"job_active_run","name":"Overwrite Attempt","status":"completed"}`,
 		"trials.jsonl": "",

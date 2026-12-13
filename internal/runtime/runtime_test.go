@@ -16,6 +16,7 @@ import (
 	"github.com/prismbench/prismbench/internal/gateway"
 	"github.com/prismbench/prismbench/internal/netdock"
 	"github.com/prismbench/prismbench/internal/runtime/docker"
+	"github.com/prismbench/prismbench/internal/shim"
 	"github.com/prismbench/prismbench/internal/store"
 )
 
@@ -48,8 +49,8 @@ func newRuntimeTestEnv(t *testing.T) *runtimeTestEnv {
 
 func (e *runtimeTestEnv) newRunner(exec docker.Executor, opts ...func(*DockerRunnerConfig)) *DockerTrialRunner {
 	cfg := DockerRunnerConfig{
-		Store:               e.st,
-		Artifacts:           e.art,
+		AssetLookup:         e.st.GetAsset,
+		RunsDir:             e.art.RootDir(),
 		DataDir:             e.dir,
 		WorkspaceDir:        e.dir,
 		Docker:              docker.NewClientWithExecutor(exec),
@@ -408,18 +409,20 @@ func TestDockerTrialRunnerOrchestrationAndTraceIngestion(t *testing.T) {
 		},
 	})
 
-	trialDir := env.art.TrialDir("job_1", "tr_01")
+	attemptID := "att_01"
+	attemptDir := env.art.AttemptDir("job_1", attemptID)
 	fx := &fakeDockerExec{
 		onRunCalled: func(args []string) {
 			if len(args) > 0 && args[0] == "run" {
 				for _, a := range args {
-					if a == "prism-tr_01-netdock" {
-						_ = os.WriteFile(filepath.Join(trialDir, "ca", "netdock-ca.crt"), []byte("FAKE-CA"), 0o644)
+					if a == "prism-att_01-netdock" {
+						_ = os.WriteFile(filepath.Join(attemptDir, "ca", "netdock-ca.crt"), []byte("FAKE-CA"), 0o644)
 					}
-					if a == "prism-tr_01-harness" {
-						_ = os.WriteFile(filepath.Join(trialDir, "logs", "llm_trace.jsonl"),
+					if a == "prism-att_01-harness" {
+						rawDir := filepath.Join(attemptDir, "raw", "slice_1")
+						_ = os.WriteFile(filepath.Join(rawDir, "llm_trace.jsonl"),
 							[]byte(`{"seq":1,"trial_id":"tr_01","stream":"llm","turn":1,"input_tokens":100,"output_tokens":25,"cost_usd":0.002,"status_code":200}`+"\n"), 0o644)
-						_ = os.WriteFile(filepath.Join(trialDir, "logs", "net_trace.jsonl"),
+						_ = os.WriteFile(filepath.Join(rawDir, "net_trace.jsonl"),
 							[]byte(`{"seq":1,"trial_id":"tr_01","stream":"net","mode":"filtered_egress","method":"GET","url":"https://example.com","action":"allow","status_code":200}`+"\n"), 0o644)
 					}
 				}
@@ -430,9 +433,10 @@ func TestDockerTrialRunnerOrchestrationAndTraceIngestion(t *testing.T) {
 	runner := env.newRunner(fx)
 	job := &domain.Job{ID: "job_1", Name: "smoke-e2e"}
 	trial := &domain.Trial{
-		ID:          "tr_01",
-		JobID:       "job_1",
-		ArtifactDir: trialDir,
+		ID:              "tr_01",
+		JobID:           "job_1",
+		ActiveAttemptID: attemptID,
+		ArtifactDir:     attemptDir,
 		Axes: map[string]string{
 			domain.AssetKindModel:      "gpt-5-codex",
 			domain.AssetKindHarness:    "smoke-agent",
@@ -440,12 +444,28 @@ func TestDockerTrialRunnerOrchestrationAndTraceIngestion(t *testing.T) {
 		},
 	}
 
+	events, err := shim.NewEventLogWriter(env.art.EventsPath("job_1", attemptID), attemptID, trial.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer events.Close()
 	var emitted []domain.TraceEvent
-	res, err := runner.RunTrial(ctx, job, trial, nil, func(ev domain.TraceEvent) {
+	events.SetOnEvent(func(ev domain.TraceEvent) {
 		emitted = append(emitted, ev)
 	})
+
+	res, err := runner.RunAttempt(ctx, shim.AttemptSpec{
+		AttemptID:          attemptID,
+		TrialID:            trial.ID,
+		JobID:              job.ID,
+		SliceNo:            1,
+		AttemptDir:         attemptDir,
+		Job:                job,
+		Trial:              trial,
+		WorkspaceRetention: domain.WorkspaceRetentionKeepAll,
+	}, shim.NewControlState(), events, nil, nil)
 	if err != nil {
-		t.Fatalf("RunTrial: %v", err)
+		t.Fatalf("RunAttempt: %v", err)
 	}
 	if res.Turns != 1 || res.InputTokens != 100 || res.OutputTokens != 25 || res.NetRequests != 1 {
 		t.Fatalf("unexpected aggregated metrics: %+v", res)
@@ -461,16 +481,19 @@ func TestDockerTrialRunnerOrchestrationAndTraceIngestion(t *testing.T) {
 	sawHarnessRun := false
 	for _, call := range fx.calls {
 		joined := strings.Join(call, " ")
-		if strings.Contains(joined, "prism-tr_01-gw") && strings.Contains(joined, "OPENAI_API_KEY=sk-host-secret-must-not-leak") {
+		if strings.Contains(joined, "prism-att_01-gw") && strings.Contains(joined, "OPENAI_API_KEY=sk-host-secret-must-not-leak") {
 			sawGWSecret = true
 		}
-		if strings.Contains(joined, "prism-tr_01-harness") && call[0] == "run" {
+		if strings.Contains(joined, "prism-att_01-harness") && call[0] == "run" {
 			sawHarnessRun = true
 			if strings.Contains(joined, "sk-host-secret-must-not-leak") {
 				t.Fatalf("SECURITY VIOLATION: host API key leaked into harness container args: %s", joined)
 			}
-			if !strings.Contains(joined, "--network prism-tr_01-net") {
+			if !strings.Contains(joined, "--network prism-att_01-net") {
 				t.Fatalf("harness container must be attached to internal network: %s", joined)
+			}
+			if !strings.Contains(joined, "prismbench.attempt=att_01") {
+				t.Fatalf("harness container missing prismbench.attempt label: %s", joined)
 			}
 			if !strings.Contains(joined, "HTTP_PROXY=http://netdock-proxy:8081") {
 				t.Fatalf("harness container missing HTTP_PROXY: %s", joined)
@@ -624,18 +647,20 @@ func TestDockerTrialRunnerModeBInjectHarnessAndCommitGrade(t *testing.T) {
 		Spec:       map[string]any{"instruction": "Fix the service"},
 	})
 
-	trialDir := env.art.TrialDir("job_mb", "tr_mb")
+	attemptID := "att_mb"
+	attemptDir := env.art.AttemptDir("job_mb", attemptID)
 	fx := &fakeDockerExec{}
 	customExec := &modeBFakeExec{
 		inner:       fx,
-		verifierDir: filepath.Join(trialDir, "verifier"),
+		verifierDir: filepath.Join(attemptDir, "verifier"),
 	}
 	runner := env.newRunner(customExec)
 
 	trial := &domain.Trial{
-		ID:          "tr_mb",
-		JobID:       "job_mb",
-		ArtifactDir: trialDir,
+		ID:              "tr_mb",
+		JobID:           "job_mb",
+		ActiveAttemptID: attemptID,
+		ArtifactDir:     attemptDir,
 		Axes: map[string]string{
 			domain.AssetKindModel:      "deepseek-flash",
 			domain.AssetKindHarness:    "codex-cli",
@@ -645,15 +670,30 @@ func TestDockerTrialRunnerModeBInjectHarnessAndCommitGrade(t *testing.T) {
 		},
 	}
 
-	res, err := runner.RunTrial(ctx, &domain.Job{ID: "job_mb"}, trial, nil, nil)
+	events, err := shim.NewEventLogWriter(env.art.EventsPath("job_mb", attemptID), attemptID, trial.ID, 0)
 	if err != nil {
-		t.Fatalf("RunTrial Mode B: %v", err)
+		t.Fatal(err)
+	}
+	defer events.Close()
+
+	res, err := runner.RunAttempt(ctx, shim.AttemptSpec{
+		AttemptID:          attemptID,
+		TrialID:            trial.ID,
+		JobID:              "job_mb",
+		SliceNo:            1,
+		AttemptDir:         attemptDir,
+		Job:                &domain.Job{ID: "job_mb"},
+		Trial:              trial,
+		WorkspaceRetention: domain.WorkspaceRetentionKeepAll,
+	}, shim.NewControlState(), events, nil, nil)
+	if err != nil {
+		t.Fatalf("RunAttempt Mode B: %v", err)
 	}
 	if res.Reward == nil || !res.Reward.Passed {
 		t.Fatalf("expected passed Mode B reward, got %+v", res.Reward)
 	}
 
-	suffixBytes, err := os.ReadFile(filepath.Join(trialDir, "configs", "tooldock-suffix.sh"))
+	suffixBytes, err := os.ReadFile(filepath.Join(attemptDir, "configs", "tooldock-suffix.sh"))
 	if err != nil {
 		t.Fatalf("expected tooldock-suffix.sh written: %v", err)
 	}
@@ -664,7 +704,7 @@ func TestDockerTrialRunnerModeBInjectHarnessAndCommitGrade(t *testing.T) {
 	sawLayerMount, sawSuffixPATH, sawIsolatedHome, sawCommit, sawRmi := false, false, false, false, false
 	for _, call := range fx.calls {
 		joined := strings.Join(call, " ")
-		if call[0] == "run" && strings.Contains(joined, "prism-tr_mb-harness") {
+		if call[0] == "run" && strings.Contains(joined, "prism-att_mb-harness") {
 			if strings.Contains(joined, "--mount type=image,source=prismbench/harness-layer-codex:local,destination=/opt/prism-harness,readonly") {
 				sawLayerMount = true
 			}
@@ -681,10 +721,10 @@ func TestDockerTrialRunnerModeBInjectHarnessAndCommitGrade(t *testing.T) {
 				t.Fatalf("expected Mode B entrypoint override to /opt/prism-harness/bin/codex: %s", joined)
 			}
 		}
-		if call[0] == "commit" && strings.Contains(joined, "prismbench/trial-state-tr_mb:tmp") {
+		if call[0] == "commit" && strings.Contains(joined, "prismbench/trial-state-att_mb:tmp") {
 			sawCommit = true
 		}
-		if call[0] == "rmi" && strings.Contains(joined, "prismbench/trial-state-tr_mb:tmp") {
+		if call[0] == "rmi" && strings.Contains(joined, "prismbench/trial-state-att_mb:tmp") {
 			sawRmi = true
 		}
 	}
@@ -811,20 +851,22 @@ func TestDockerTrialRunnerSingleModeLayerOnlyAndSubjectiveTask(t *testing.T) {
 		},
 	})
 
-	trialDir := env.art.TrialDir("job_subj", "tr_subj")
+	attemptID := "att_subj"
+	attemptDir := env.art.AttemptDir("job_subj", attemptID)
 	fx := &fakeDockerExec{
 		onRunCalled: func(args []string) {
-			if len(args) > 0 && args[0] == "run" && strings.Contains(strings.Join(args, " "), "prism-tr_subj-harness") {
-				_ = os.WriteFile(filepath.Join(trialDir, "workspace", "index.html"), []byte("<html><body>Pricing UI</body></html>"), 0o644)
+			if len(args) > 0 && args[0] == "run" && strings.Contains(strings.Join(args, " "), "prism-att_subj-harness") {
+				_ = os.WriteFile(filepath.Join(attemptDir, "workspace", "index.html"), []byte("<html><body>Pricing UI</body></html>"), 0o644)
 			}
 		},
 	}
 	runner := env.newRunner(fx)
 
 	trial := &domain.Trial{
-		ID:          "tr_subj",
-		JobID:       "job_subj",
-		ArtifactDir: trialDir,
+		ID:              "tr_subj",
+		JobID:           "job_subj",
+		ActiveAttemptID: attemptID,
+		ArtifactDir:     attemptDir,
 		Axes: map[string]string{
 			domain.AssetKindModel:      "deepseek-flash",
 			domain.AssetKindHarness:    "layer-only-codex",
@@ -833,21 +875,36 @@ func TestDockerTrialRunnerSingleModeLayerOnlyAndSubjectiveTask(t *testing.T) {
 		},
 	}
 
-	res, err := runner.RunTrial(ctx, &domain.Job{ID: "job_subj"}, trial, nil, nil)
+	events, err := shim.NewEventLogWriter(env.art.EventsPath("job_subj", attemptID), attemptID, trial.ID, 0)
 	if err != nil {
-		t.Fatalf("RunTrial subjective: %v", err)
+		t.Fatal(err)
+	}
+	defer events.Close()
+
+	res, err := runner.RunAttempt(ctx, shim.AttemptSpec{
+		AttemptID:          attemptID,
+		TrialID:            trial.ID,
+		JobID:              "job_subj",
+		SliceNo:            1,
+		AttemptDir:         attemptDir,
+		Job:                &domain.Job{ID: "job_subj"},
+		Trial:              trial,
+		WorkspaceRetention: domain.WorkspaceRetentionKeepAll,
+	}, shim.NewControlState(), events, nil, nil)
+	if err != nil {
+		t.Fatalf("RunAttempt subjective: %v", err)
 	}
 	if res.Reward == nil || res.Reward.Status != "pending_evaluation" {
 		t.Fatalf("expected pending_evaluation reward for subjective task without test.sh, got %+v", res.Reward)
 	}
-	if len(res.Deliverables) == 0 || res.Deliverables[0].Kind != "web_preview" {
-		t.Fatalf("expected web_preview deliverable collected, got %+v", res.Deliverables)
+	if len(res.Deliverables) == 0 || res.Deliverables[0].Kind != "web_preview" || res.Deliverables[0].AttemptID != attemptID {
+		t.Fatalf("expected web_preview deliverable collected with AttemptID=%s, got %+v", attemptID, res.Deliverables)
 	}
 
 	sawStateMount, sawDefaultBase := false, false
 	for _, call := range fx.calls {
 		joined := strings.Join(call, " ")
-		if call[0] == "run" && strings.Contains(joined, "prism-tr_subj-harness") {
+		if call[0] == "run" && strings.Contains(joined, "prism-att_subj-harness") {
 			if strings.Contains(joined, "harness-state:/run/prism-harness-home:rw") {
 				sawStateMount = true
 			}
@@ -883,11 +940,12 @@ func TestDockerTrialRunnerWallTimeoutZeroIsUnlimited(t *testing.T) {
 
 	checkDeadline := func(t *testing.T, trialID string, wallTimeoutSec int, expectDeadline bool) {
 		t.Helper()
+		attemptID := "att_" + trialID
 		var waitHadDeadline bool
 		var sawWait bool
 		fx := &fakeDockerExec{
 			onRunCtx: func(runCtx context.Context, args []string) {
-				if len(args) >= 2 && args[0] == "wait" && strings.Contains(args[1], trialID) {
+				if len(args) >= 2 && args[0] == "wait" && strings.Contains(args[1], attemptID) {
 					_, waitHadDeadline = runCtx.Deadline()
 					sawWait = true
 				}
@@ -896,28 +954,44 @@ func TestDockerTrialRunnerWallTimeoutZeroIsUnlimited(t *testing.T) {
 		runner := env.newRunner(fx, func(c *DockerRunnerConfig) {
 			c.DefaultWallTimeout = 10 * time.Minute // must NOT be applied when WallTimeoutSec == 0!
 		})
+		attemptDir := env.art.AttemptDir("job_wt", attemptID)
 		trial := &domain.Trial{
-			ID:          trialID,
-			JobID:       "job_wt",
-			ArtifactDir: env.art.TrialDir("job_wt", trialID),
-			Budget:      domain.BudgetPolicy{WallTimeoutSec: wallTimeoutSec},
+			ID:              trialID,
+			JobID:           "job_wt",
+			ActiveAttemptID: attemptID,
+			ArtifactDir:     attemptDir,
+			Budget:          domain.BudgetPolicy{WallTimeoutSec: wallTimeoutSec},
 			Axes: map[string]string{
 				domain.AssetKindModel:      "deepseek-flash",
 				domain.AssetKindHarness:    "smoke-agent",
 				domain.AssetKindNetProfile: "offline",
 			},
 		}
-		if _, err := runner.RunTrial(ctx, &domain.Job{ID: "job_wt"}, trial, nil, nil); err != nil {
-			t.Fatalf("RunTrial(%d): %v", wallTimeoutSec, err)
+		events, err := shim.NewEventLogWriter(env.art.EventsPath("job_wt", attemptID), attemptID, trialID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer events.Close()
+		if _, err := runner.RunAttempt(ctx, shim.AttemptSpec{
+			AttemptID:          attemptID,
+			TrialID:            trialID,
+			JobID:              "job_wt",
+			SliceNo:            1,
+			AttemptDir:         attemptDir,
+			Job:                &domain.Job{ID: "job_wt"},
+			Trial:              trial,
+			WorkspaceRetention: domain.WorkspaceRetentionKeepAll,
+		}, shim.NewControlState(), events, nil, nil); err != nil {
+			t.Fatalf("RunAttempt(%d): %v", wallTimeoutSec, err)
 		}
 		if !sawWait {
-			t.Fatalf("expected docker wait call for %s", trialID)
+			t.Fatalf("expected docker wait call for %s", attemptID)
 		}
 		// Container wait must NEVER impose a premature wall deadline before the first LLM request starts billing.
 		if waitHadDeadline {
 			t.Fatalf("WallTimeoutSec=%d: waitHadDeadline=true before first LLM request, want false", wallTimeoutSec)
 		}
-		gwCfgBytes, err := os.ReadFile(filepath.Join(trial.ArtifactDir, "configs", "gateway", "config.yaml"))
+		gwCfgBytes, err := os.ReadFile(filepath.Join(attemptDir, "configs", "gateway", "config.yaml"))
 		if err != nil {
 			t.Fatalf("read gateway config.yaml: %v", err)
 		}
@@ -934,10 +1008,18 @@ func TestDockerTrialRunnerWallTimeoutZeroIsUnlimited(t *testing.T) {
 	checkDeadline(t, "tr_bounded", 45, true)
 }
 
-func TestLiveTraceTailerStreamsIncrementallyWithoutDuplicates(t *testing.T) {
-	logsDir := t.TempDir()
-	llmPath := filepath.Join(logsDir, "llm_trace.jsonl")
-	toolPath := filepath.Join(logsDir, "tool_trace.jsonl")
+func TestSliceTraceIngesterStreamsIncrementallyWithoutDuplicates(t *testing.T) {
+	dir := t.TempDir()
+	rawDir := filepath.Join(dir, "raw")
+	_ = os.MkdirAll(rawDir, 0o755)
+	llmPath := filepath.Join(rawDir, "llm_trace.jsonl")
+	toolPath := filepath.Join(rawDir, "tool_trace.jsonl")
+
+	events, err := shim.NewEventLogWriter(filepath.Join(dir, "events.jsonl"), "att_live", "tr_live", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer events.Close()
 
 	var mu sync.Mutex
 	var emitted []domain.TraceEvent
@@ -952,8 +1034,8 @@ func TestLiveTraceTailerStreamsIncrementallyWithoutDuplicates(t *testing.T) {
 		return len(emitted)
 	}
 
-	tailer := newLiveTraceTailer(logsDir, "tr_live", emit)
-	stop := tailer.Start(context.Background(), 20*time.Millisecond)
+	ing := newSliceTraceIngester(rawDir, "tr_live", events, emit)
+	stop := ing.Start(context.Background(), 20*time.Millisecond)
 	defer stop()
 
 	line1 := `{"seq":1,"stream":"llm","turn":1,"output_tokens":42,"duration_ms":500,"ttft_ms":100}` + "\n"
@@ -1000,20 +1082,17 @@ func TestLiveTraceTailerStreamsIncrementallyWithoutDuplicates(t *testing.T) {
 	_, _ = f2.WriteString(`{"seq":3,"stream":"llm","turn":3,"output_tokens":15,"duration_ms":200,"ttft_ms":50}`)
 	_ = f2.Close()
 
-	all := tailer.FlushFinal()
+	all := ing.FlushFinal()
 	if len(all) != 4 || countEmitted() != 4 {
 		t.Fatalf("expected exactly 4 unique events total (zero duplicates), all=%d emitted=%d", len(all), countEmitted())
 	}
 
-	seen := map[string]bool{}
-	for _, ev := range all {
-		key := ev.Stream + "#" + string(rune('0'+ev.Seq))
-		if seen[key] {
-			t.Fatalf("duplicate event emitted: %+v", ev)
+	for i, ev := range all {
+		if ev.Seq != int64(i+1) {
+			t.Fatalf("expected monotonic seq %d, got %d (%+v)", i+1, ev.Seq, ev)
 		}
-		seen[key] = true
-		if ev.TrialID != "tr_live" {
-			t.Fatalf("expected TrialID=tr_live, got %q", ev.TrialID)
+		if ev.TrialID != "tr_live" || ev.AttemptID != "att_live" {
+			t.Fatalf("expected TrialID=tr_live AttemptID=att_live, got %+v", ev)
 		}
 	}
 }
@@ -1186,19 +1265,35 @@ func TestDockerTrialRunnerMCPProjectionMultiHarnessAndToolDockBridge(t *testing.
 			runner := env.newRunner(fx, func(c *DockerRunnerConfig) {
 				c.ToolBusMCPBin = tc.toolBusBin
 			})
-			trialDir := env.art.TrialDir("job_mcp", tc.trialID)
-			if _, err := runner.RunTrial(ctx, &domain.Job{ID: "job_mcp"}, &domain.Trial{
-				ID:          tc.trialID,
-				JobID:       "job_mcp",
-				ArtifactDir: trialDir,
-				Axes:        tc.axes,
-				Mounted:     tc.mounted,
-			}, nil, nil); err != nil {
-				t.Fatalf("RunTrial %s: %v", tc.name, err)
+			attemptID := "att_" + tc.trialID
+			attemptDir := env.art.AttemptDir("job_mcp", attemptID)
+			events, err := shim.NewEventLogWriter(env.art.EventsPath("job_mcp", attemptID), attemptID, tc.trialID, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer events.Close()
+			if _, err := runner.RunAttempt(ctx, shim.AttemptSpec{
+				AttemptID:  attemptID,
+				TrialID:    tc.trialID,
+				JobID:      "job_mcp",
+				SliceNo:    1,
+				AttemptDir: attemptDir,
+				Job:        &domain.Job{ID: "job_mcp"},
+				Trial: &domain.Trial{
+					ID:              tc.trialID,
+					JobID:           "job_mcp",
+					ActiveAttemptID: attemptID,
+					ArtifactDir:     attemptDir,
+					Axes:            tc.axes,
+					Mounted:         tc.mounted,
+				},
+				WorkspaceRetention: domain.WorkspaceRetentionKeepAll,
+			}, shim.NewControlState(), events, nil, nil); err != nil {
+				t.Fatalf("RunAttempt %s: %v", tc.name, err)
 			}
 
 			if len(tc.wantMergedContains) > 0 {
-				cfgBytes, err := os.ReadFile(filepath.Join(trialDir, "configs", "harness-model.conf"))
+				cfgBytes, err := os.ReadFile(filepath.Join(attemptDir, "configs", "harness-model.conf"))
 				if err != nil {
 					t.Fatalf("read harness-model.conf: %v", err)
 				}
@@ -1214,13 +1309,13 @@ func TestDockerTrialRunnerMCPProjectionMultiHarnessAndToolDockBridge(t *testing.
 				var harnessRunLine string
 				for _, call := range fx.calls {
 					joined := strings.Join(call, " ")
-					if call[0] == "run" && strings.Contains(joined, "prism-"+tc.trialID+"-harness") {
+					if call[0] == "run" && strings.Contains(joined, "prism-"+attemptID+"-harness") {
 						harnessRunLine = joined
 						break
 					}
 				}
 				if harnessRunLine == "" {
-					t.Fatalf("missing harness docker run call for %s", tc.trialID)
+					t.Fatalf("missing harness docker run call for %s", attemptID)
 				}
 				for _, want := range tc.wantRunSubstrings {
 					if !strings.Contains(harnessRunLine, want) {

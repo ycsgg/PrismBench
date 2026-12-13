@@ -4,11 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -16,13 +17,25 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// Store manages PrismBench metadata (assets, jobs, trials, indexed metrics) in SQLite.
+const currentSchemaVersion = 5
+
+var (
+	// ErrNotFound is returned when a requested entity does not exist.
+	ErrNotFound = errors.New("not found")
+	// ErrTrialActive is returned by CreateRetryAttempt when a trial's active attempt is not terminal.
+	ErrTrialActive = errors.New("trial active attempt is not terminal")
+	// ErrInvalidTransition is returned when an attempt state transition violates lifecycle invariants.
+	ErrInvalidTransition = errors.New("invalid attempt state transition")
+)
+
+// Store manages PrismBench metadata (assets, jobs, trials, attempts, slices, grading) in SQLite.
+// In v2, prismd is the sole SQLite writer (SetMaxOpenConns(1), WAL, busy_timeout=5000, foreign_keys=ON).
 type Store struct {
 	db     *sql.DB
 	dbPath string
 }
 
-// OpenSQLite opens (or creates) a SQLite database at dbPath in WAL mode and applies schema migrations.
+// OpenSQLite opens (or creates) a SQLite database at dbPath in WAL mode and applies v2 schema migration.
 func OpenSQLite(dbPath string) (*Store, error) {
 	if dbPath != ":memory:" {
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
@@ -70,8 +83,8 @@ func (s *Store) Path() string {
 	return s.dbPath
 }
 
-func (s *Store) migrate() error {
-	ddl := `
+// preservedTablesDDL defines tables preserved intact across v1 -> v2 clean migration.
+const preservedTablesDDL = `
 CREATE TABLE IF NOT EXISTS assets (
 	kind        TEXT NOT NULL,
 	id          TEXT NOT NULL,
@@ -87,137 +100,13 @@ CREATE TABLE IF NOT EXISTS assets (
 );
 CREATE INDEX IF NOT EXISTS idx_assets_kind ON assets(kind);
 
-CREATE TABLE IF NOT EXISTS jobs (
-	id                  TEXT PRIMARY KEY,
-	name                TEXT NOT NULL,
-	description         TEXT NOT NULL DEFAULT '',
-	status              TEXT NOT NULL,
-	mode                TEXT NOT NULL DEFAULT 'dry_run',
-	manifest_digest     TEXT NOT NULL DEFAULT '',
-	experiment_yaml     TEXT NOT NULL DEFAULT '',
-	manifest_json       TEXT NOT NULL DEFAULT '{}',
-	total_trials        INTEGER NOT NULL DEFAULT 0,
-	completed_trials    INTEGER NOT NULL DEFAULT 0,
-	passed_trials       INTEGER NOT NULL DEFAULT 0,
-	failed_trials       INTEGER NOT NULL DEFAULT 0,
-	evaluated_trials    INTEGER NOT NULL DEFAULT 0,
-	binary_trials       INTEGER NOT NULL DEFAULT 0,
-	total_cost_native   REAL NOT NULL DEFAULT 0,
-	currency            TEXT NOT NULL DEFAULT '',
-	total_cost_usd      REAL NOT NULL DEFAULT 0,
-	total_input_tokens  INTEGER NOT NULL DEFAULT 0,
-	total_output_tokens INTEGER NOT NULL DEFAULT 0,
-	created_at          TEXT NOT NULL,
-	started_at          TEXT,
-	finished_at         TEXT,
-	error               TEXT NOT NULL DEFAULT '',
-	extra_json          TEXT NOT NULL DEFAULT '{}'
-);
-CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at DESC);
-
-CREATE TABLE IF NOT EXISTS trials (
-	id                    TEXT PRIMARY KEY,
-	job_id                TEXT NOT NULL,
-	lock_trial_id         TEXT NOT NULL DEFAULT '',
-	group_key             TEXT NOT NULL DEFAULT '',
-	repeat_index          INTEGER NOT NULL DEFAULT 0,
-	status                TEXT NOT NULL,
-	axes_json             TEXT NOT NULL DEFAULT '{}',
-	mounted_json          TEXT NOT NULL DEFAULT '{}',
-	model_slots_json      TEXT NOT NULL DEFAULT '{}',
-	digests_json          TEXT NOT NULL DEFAULT '{}',
-	budget_json           TEXT NOT NULL DEFAULT '{}',
-	reward_json           TEXT,
-	passed                INTEGER NOT NULL DEFAULT 0,
-	score                 REAL NOT NULL DEFAULT 0,
-	turns                 INTEGER NOT NULL DEFAULT 0,
-	input_tokens          INTEGER NOT NULL DEFAULT 0,
-	output_tokens         INTEGER NOT NULL DEFAULT 0,
-	cached_tokens         INTEGER NOT NULL DEFAULT 0,
-	cost_native           REAL NOT NULL DEFAULT 0,
-	currency              TEXT NOT NULL DEFAULT '',
-	cost_usd              REAL NOT NULL DEFAULT 0,
-	duration_ms           INTEGER NOT NULL DEFAULT 0,
-	avg_ttft_ms           REAL NOT NULL DEFAULT 0,
-	tps                   REAL NOT NULL DEFAULT 0,
-	tool_calls            INTEGER NOT NULL DEFAULT 0,
-	net_requests          INTEGER NOT NULL DEFAULT 0,
-	post_search_abandoned INTEGER NOT NULL DEFAULT 0,
-	artifact_dir          TEXT NOT NULL DEFAULT '',
-	started_at            TEXT,
-	finished_at           TEXT,
-	error                 TEXT NOT NULL DEFAULT '',
-	runtime_json          TEXT NOT NULL DEFAULT '{}',
-	extra_json            TEXT NOT NULL DEFAULT '{}',
-	FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_trials_job_id ON trials(job_id);
-CREATE INDEX IF NOT EXISTS idx_trials_group_key ON trials(job_id, group_key);
-
-CREATE TABLE IF NOT EXISTS deliverables (
-	id          TEXT PRIMARY KEY,
-	trial_id    TEXT NOT NULL,
-	job_id      TEXT NOT NULL,
-	name        TEXT NOT NULL,
-	kind        TEXT NOT NULL DEFAULT 'file',
-	path        TEXT NOT NULL DEFAULT '',
-	mime        TEXT NOT NULL DEFAULT '',
-	size_bytes  INTEGER NOT NULL DEFAULT 0,
-	preview_url TEXT NOT NULL DEFAULT '',
-	inline_text TEXT NOT NULL DEFAULT '',
-	created_at  TEXT NOT NULL,
-	FOREIGN KEY (trial_id) REFERENCES trials(id) ON DELETE CASCADE,
-	FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_deliverables_trial_id ON deliverables(trial_id);
-CREATE INDEX IF NOT EXISTS idx_deliverables_job_id ON deliverables(job_id);
-
-CREATE TABLE IF NOT EXISTS observations (
-	id              TEXT PRIMARY KEY,
-	trial_id        TEXT NOT NULL,
-	job_id          TEXT NOT NULL,
-	source          TEXT NOT NULL DEFAULT 'script',
-	judge_id        TEXT NOT NULL DEFAULT '',
-	evaluator_id    TEXT NOT NULL DEFAULT '',
-	input_scope     TEXT NOT NULL DEFAULT '',
-	passed          INTEGER,
-	score           REAL,
-	metrics_json    TEXT NOT NULL DEFAULT '{}',
-	milestones_json TEXT NOT NULL DEFAULT '[]',
-	rationale       TEXT NOT NULL DEFAULT '',
-	created_at      TEXT NOT NULL,
-	FOREIGN KEY (trial_id) REFERENCES trials(id) ON DELETE CASCADE,
-	FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_observations_trial_id ON observations(trial_id);
-CREATE INDEX IF NOT EXISTS idx_observations_job_id ON observations(job_id);
-
-CREATE TABLE IF NOT EXISTS comparisons (
-	id           TEXT PRIMARY KEY,
-	job_id       TEXT NOT NULL,
-	task_id      TEXT NOT NULL DEFAULT '',
-	mode         TEXT NOT NULL DEFAULT 'pairwise',
-	judge_kind   TEXT NOT NULL DEFAULT 'human',
-	judge_id     TEXT NOT NULL DEFAULT '',
-	blind        INTEGER NOT NULL DEFAULT 1,
-	trial_a_id   TEXT NOT NULL DEFAULT '',
-	trial_b_id   TEXT NOT NULL DEFAULT '',
-	winner       TEXT NOT NULL DEFAULT '',
-	ranking_json TEXT NOT NULL DEFAULT '[]',
-	rubric       TEXT NOT NULL DEFAULT '',
-	rationale    TEXT NOT NULL DEFAULT '',
-	created_at   TEXT NOT NULL,
-	FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_comparisons_job_id ON comparisons(job_id);
-
 CREATE TABLE IF NOT EXISTS benchmark_groups (
-	id           TEXT PRIMARY KEY,
-	name         TEXT NOT NULL,
-	description  TEXT NOT NULL DEFAULT '',
+	id            TEXT PRIMARY KEY,
+	name          TEXT NOT NULL,
+	description   TEXT NOT NULL DEFAULT '',
 	task_ids_json TEXT NOT NULL DEFAULT '[]',
-	created_at   TEXT NOT NULL,
-	updated_at   TEXT NOT NULL
+	created_at    TEXT NOT NULL,
+	updated_at    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_benchmark_groups_updated_at ON benchmark_groups(updated_at DESC, name ASC);
 
@@ -248,80 +137,222 @@ CREATE TABLE IF NOT EXISTS assistant_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_assistant_messages_session_seq ON assistant_messages(session_id, seq ASC);
 `
-	if _, err := s.db.Exec(ddl); err != nil {
-		return fmt.Errorf("migrate sqlite schema: %w", err)
-	}
 
+// executionTablesV2DDL defines the v2 desired-state + immutable-attempt + slice execution tables.
+const executionTablesV2DDL = `
+CREATE TABLE IF NOT EXISTS jobs (
+	id              TEXT PRIMARY KEY,
+	name            TEXT NOT NULL,
+	description     TEXT NOT NULL DEFAULT '',
+	mode            TEXT NOT NULL DEFAULT 'dry_run',
+	desired_state   TEXT NOT NULL DEFAULT 'active',
+	concurrency     INTEGER NOT NULL DEFAULT 0,
+	manifest_digest TEXT NOT NULL DEFAULT '',
+	experiment_yaml TEXT NOT NULL DEFAULT '',
+	manifest_json   TEXT NOT NULL DEFAULT '{}',
+	abort_reason    TEXT NOT NULL DEFAULT '',
+	extra_json      TEXT NOT NULL DEFAULT '{}',
+	created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_jobs_desired_state ON jobs(desired_state);
+
+CREATE TABLE IF NOT EXISTS trials (
+	id                TEXT PRIMARY KEY,
+	job_id            TEXT NOT NULL,
+	lock_trial_id     TEXT NOT NULL DEFAULT '',
+	group_key         TEXT NOT NULL DEFAULT '',
+	repeat_index      INTEGER NOT NULL DEFAULT 0,
+	desired_state     TEXT NOT NULL DEFAULT 'run',
+	active_attempt_id TEXT NOT NULL,
+	axes_json         TEXT NOT NULL DEFAULT '{}',
+	mounted_json      TEXT NOT NULL DEFAULT '{}',
+	model_slots_json  TEXT NOT NULL DEFAULT '{}',
+	digests_json      TEXT NOT NULL DEFAULT '{}',
+	budget_json       TEXT NOT NULL DEFAULT '{}',
+	resources_json    TEXT NOT NULL DEFAULT '{}',
+	extra_json        TEXT NOT NULL DEFAULT '{}',
+	FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_trials_job_id ON trials(job_id);
+CREATE INDEX IF NOT EXISTS idx_trials_group_key ON trials(job_id, group_key);
+
+CREATE TABLE IF NOT EXISTS attempts (
+	id                 TEXT PRIMARY KEY,
+	trial_id           TEXT NOT NULL,
+	job_id             TEXT NOT NULL,
+	attempt_no         INTEGER NOT NULL,
+	trigger            TEXT NOT NULL DEFAULT 'initial',
+	state              TEXT NOT NULL DEFAULT 'pending',
+	slice_no           INTEGER NOT NULL DEFAULT 0,
+	shim_pid           INTEGER NOT NULL DEFAULT 0,
+	shim_sock          TEXT NOT NULL DEFAULT '',
+	starting_since     TEXT,
+	swap_mode          TEXT NOT NULL DEFAULT '',
+	paused_reason      TEXT NOT NULL DEFAULT '',
+	frozen_memory_mb   INTEGER NOT NULL DEFAULT 0,
+	checkpoint_image   TEXT NOT NULL DEFAULT '',
+	turns              INTEGER NOT NULL DEFAULT 0,
+	input_tokens       INTEGER NOT NULL DEFAULT 0,
+	output_tokens      INTEGER NOT NULL DEFAULT 0,
+	cached_tokens      INTEGER NOT NULL DEFAULT 0,
+	cost_native        REAL NOT NULL DEFAULT 0,
+	currency           TEXT NOT NULL DEFAULT '',
+	cost_usd           REAL NOT NULL DEFAULT 0,
+	avg_ttft_ms        REAL NOT NULL DEFAULT 0,
+	tps                REAL NOT NULL DEFAULT 0,
+	tool_calls         INTEGER NOT NULL DEFAULT 0,
+	net_requests       INTEGER NOT NULL DEFAULT 0,
+	last_event_seq     INTEGER NOT NULL DEFAULT 0,
+	reward_json        TEXT,
+	termination_reason TEXT NOT NULL DEFAULT '',
+	error              TEXT NOT NULL DEFAULT '',
+	artifact_dir       TEXT NOT NULL DEFAULT '',
+	created_at         TEXT NOT NULL,
+	started_at         TEXT,
+	finished_at        TEXT,
+	FOREIGN KEY (trial_id) REFERENCES trials(id) ON DELETE CASCADE,
+	FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE,
+	UNIQUE (trial_id, attempt_no)
+);
+CREATE INDEX IF NOT EXISTS idx_attempts_trial_id ON attempts(trial_id, attempt_no ASC);
+CREATE INDEX IF NOT EXISTS idx_attempts_job_state ON attempts(job_id, state);
+
+CREATE TABLE IF NOT EXISTS attempt_slices (
+	slice_id     TEXT PRIMARY KEY,
+	attempt_id   TEXT NOT NULL,
+	slice_no     INTEGER NOT NULL,
+	started_at   TEXT NOT NULL,
+	ended_at     TEXT,
+	pause_reason TEXT NOT NULL DEFAULT '',
+	swap_mode    TEXT NOT NULL DEFAULT '',
+	FOREIGN KEY (attempt_id) REFERENCES attempts(id) ON DELETE CASCADE,
+	UNIQUE (attempt_id, slice_no)
+);
+CREATE INDEX IF NOT EXISTS idx_attempt_slices_attempt ON attempt_slices(attempt_id, slice_no ASC);
+
+CREATE TABLE IF NOT EXISTS deliverables (
+	id          TEXT PRIMARY KEY,
+	trial_id    TEXT NOT NULL,
+	attempt_id  TEXT NOT NULL DEFAULT '',
+	job_id      TEXT NOT NULL,
+	name        TEXT NOT NULL,
+	kind        TEXT NOT NULL DEFAULT 'file',
+	path        TEXT NOT NULL DEFAULT '',
+	mime        TEXT NOT NULL DEFAULT '',
+	size_bytes  INTEGER NOT NULL DEFAULT 0,
+	preview_url TEXT NOT NULL DEFAULT '',
+	inline_text TEXT NOT NULL DEFAULT '',
+	created_at  TEXT NOT NULL,
+	FOREIGN KEY (trial_id) REFERENCES trials(id) ON DELETE CASCADE,
+	FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_deliverables_trial_id ON deliverables(trial_id);
+CREATE INDEX IF NOT EXISTS idx_deliverables_attempt_id ON deliverables(attempt_id);
+CREATE INDEX IF NOT EXISTS idx_deliverables_job_id ON deliverables(job_id);
+
+CREATE TABLE IF NOT EXISTS observations (
+	id              TEXT PRIMARY KEY,
+	trial_id        TEXT NOT NULL,
+	attempt_id      TEXT NOT NULL DEFAULT '',
+	job_id          TEXT NOT NULL,
+	source          TEXT NOT NULL DEFAULT 'script',
+	judge_id        TEXT NOT NULL DEFAULT '',
+	evaluator_id    TEXT NOT NULL DEFAULT '',
+	input_scope     TEXT NOT NULL DEFAULT '',
+	passed          INTEGER,
+	score           REAL,
+	metrics_json    TEXT NOT NULL DEFAULT '{}',
+	milestones_json TEXT NOT NULL DEFAULT '[]',
+	rationale       TEXT NOT NULL DEFAULT '',
+	created_at      TEXT NOT NULL,
+	FOREIGN KEY (trial_id) REFERENCES trials(id) ON DELETE CASCADE,
+	FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_observations_trial_id ON observations(trial_id);
+CREATE INDEX IF NOT EXISTS idx_observations_attempt_id ON observations(attempt_id);
+CREATE INDEX IF NOT EXISTS idx_observations_job_id ON observations(job_id);
+
+CREATE TABLE IF NOT EXISTS comparisons (
+	id           TEXT PRIMARY KEY,
+	job_id       TEXT NOT NULL,
+	task_id      TEXT NOT NULL DEFAULT '',
+	mode         TEXT NOT NULL DEFAULT 'pairwise',
+	judge_kind   TEXT NOT NULL DEFAULT 'human',
+	judge_id     TEXT NOT NULL DEFAULT '',
+	blind        INTEGER NOT NULL DEFAULT 1,
+	trial_a_id   TEXT NOT NULL DEFAULT '',
+	trial_b_id   TEXT NOT NULL DEFAULT '',
+	winner       TEXT NOT NULL DEFAULT '',
+	ranking_json TEXT NOT NULL DEFAULT '[]',
+	rubric       TEXT NOT NULL DEFAULT '',
+	rationale    TEXT NOT NULL DEFAULT '',
+	created_at   TEXT NOT NULL,
+	FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_comparisons_job_id ON comparisons(job_id);
+`
+
+func (s *Store) migrate() error {
 	var curVersion int
 	if err := s.db.QueryRow(`PRAGMA user_version;`).Scan(&curVersion); err != nil {
 		return fmt.Errorf("read sqlite user_version: %w", err)
 	}
 
-	type schemaMigration struct {
-		version int
-		apply   func(db *sql.DB) error
-	}
-	migrations := []schemaMigration{
-		{
-			version: 1,
-			apply: func(db *sql.DB) error {
-				cols := [][3]string{
-					{"jobs", "total_cost_native", "REAL NOT NULL DEFAULT 0"},
-					{"jobs", "currency", "TEXT NOT NULL DEFAULT ''"},
-					{"trials", "mounted_json", "TEXT NOT NULL DEFAULT '{}'"},
-					{"trials", "model_slots_json", "TEXT NOT NULL DEFAULT '{}'"},
-					{"trials", "cost_native", "REAL NOT NULL DEFAULT 0"},
-					{"trials", "currency", "TEXT NOT NULL DEFAULT ''"},
-					{"trials", "avg_ttft_ms", "REAL NOT NULL DEFAULT 0"},
-					{"trials", "tps", "REAL NOT NULL DEFAULT 0"},
-				}
-				for _, c := range cols {
-					if err := ensureColumn(db, c[0], c[1], c[2]); err != nil {
-						return err
-					}
-				}
-				return nil
-			},
-		},
-		{
-			version: 2,
-			apply: func(db *sql.DB) error {
-				return ensureColumn(db, "trials", "runtime_json", "TEXT NOT NULL DEFAULT '{}'")
-			},
-		},
-		{
-			version: 3,
-			apply: func(db *sql.DB) error {
-				cols := [][3]string{
-					{"observations", "evaluator_id", "TEXT NOT NULL DEFAULT ''"},
-					{"observations", "input_scope", "TEXT NOT NULL DEFAULT ''"},
-					{"observations", "milestones_json", "TEXT NOT NULL DEFAULT '[]'"},
-					{"jobs", "evaluated_trials", "INTEGER NOT NULL DEFAULT 0"},
-					{"jobs", "binary_trials", "INTEGER NOT NULL DEFAULT 0"},
-				}
-				for _, c := range cols {
-					if err := ensureColumn(db, c[0], c[1], c[2]); err != nil {
-						return err
-					}
-				}
-				return nil
-			},
-		},
+	if curVersion >= currentSchemaVersion {
+		if _, err := s.db.Exec(preservedTablesDDL + executionTablesV2DDL); err != nil {
+			return fmt.Errorf("verify v2 sqlite schema: %w", err)
+		}
+		return nil
 	}
 
-	for _, m := range migrations {
-		if m.version <= curVersion {
-			continue
+	// Detect legacy execution tables (either 0 < user_version < 5, or pre-versioned v0 DB that already has a jobs table).
+	hasLegacyJobs := false
+	if curVersion > 0 {
+		hasLegacyJobs = true
+	} else {
+		var name string
+		err := s.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='jobs'`).Scan(&name)
+		if err == nil && name == "jobs" {
+			hasLegacyJobs = true
 		}
-		if err := m.apply(s.db); err != nil {
-			return fmt.Errorf("apply sqlite migration v%d: %w", m.version, err)
-		}
-		if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA user_version = %d;`, m.version)); err != nil {
-			return fmt.Errorf("set sqlite user_version=%d: %w", m.version, err)
-		}
-		curVersion = m.version
 	}
-	return nil
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin v2 migration tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if hasLegacyJobs {
+		log.Printf("[store] migrating legacy v1 SQLite database (user_version=%d) to v2 (user_version=%d): dropping legacy execution tables while preserving assets, benchmark_groups, assistant_sessions, assistant_messages", curVersion, currentSchemaVersion)
+		dropStmts := []string{
+			`DROP TABLE IF EXISTS comparisons;`,
+			`DROP TABLE IF EXISTS observations;`,
+			`DROP TABLE IF EXISTS deliverables;`,
+			`DROP TABLE IF EXISTS attempt_slices;`,
+			`DROP TABLE IF EXISTS attempts;`,
+			`DROP TABLE IF EXISTS trials;`,
+			`DROP TABLE IF EXISTS jobs;`,
+		}
+		for _, stmt := range dropStmts {
+			if _, err := tx.Exec(stmt); err != nil {
+				return fmt.Errorf("drop legacy table (%s): %w", stmt, err)
+			}
+		}
+	}
+
+	if _, err := tx.Exec(preservedTablesDDL); err != nil {
+		return fmt.Errorf("create preserved tables: %w", err)
+	}
+	if _, err := tx.Exec(executionTablesV2DDL); err != nil {
+		return fmt.Errorf("create v2 execution tables: %w", err)
+	}
+	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d;`, currentSchemaVersion)); err != nil {
+		return fmt.Errorf("set sqlite user_version=%d: %w", currentSchemaVersion, err)
+	}
+
+	return tx.Commit()
 }
 
 // SchemaVersion returns the current SQLite PRAGMA user_version.
@@ -331,40 +362,6 @@ func (s *Store) SchemaVersion(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	return v, nil
-}
-
-func ensureColumn(db *sql.DB, table, column, definition string) error {
-	rows, err := db.Query(fmt.Sprintf(`PRAGMA table_info(%s);`, table))
-	if err != nil {
-		return fmt.Errorf("inspect table_info(%s): %w", table, err)
-	}
-	exists := false
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notNull int
-		var dflt sql.NullString
-		var pk int
-		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("scan table_info(%s): %w", table, err)
-		}
-		if strings.EqualFold(name, column) {
-			exists = true
-		}
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	_ = rows.Close()
-	if exists {
-		return nil
-	}
-	if _, err := db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, definition)); err != nil {
-		return fmt.Errorf("add column %s.%s: %w", table, column, err)
-	}
-	return nil
 }
 
 // --- Asset Operations (implements compiler.AssetResolver) ---
@@ -467,14 +464,32 @@ func (s *Store) CountAssets(ctx context.Context) (int, error) {
 	return n, err
 }
 
-// --- Job Operations ---
+// --- Job Operations (Desired State + Projections) ---
 
+// CreateJob atomically creates a Job, all of its Trial matrix cells, and Attempt #1 for every Trial.
+// Every trial is guaranteed to have a non-empty ActiveAttemptID after CreateJob succeeds.
 func (s *Store) CreateJob(ctx context.Context, job *domain.Job, trials []domain.Trial) error {
 	if job == nil || job.ID == "" {
 		return fmt.Errorf("job id is required")
 	}
 	if job.CreatedAt.IsZero() {
 		job.CreatedAt = time.Now().UTC()
+	}
+	if job.Mode == "" {
+		job.Mode = "dry_run"
+	}
+	if job.DesiredState == "" {
+		switch job.Status {
+		case domain.StatusPaused:
+			job.DesiredState = domain.JobDesiredPaused
+		case domain.StatusCancelled:
+			job.DesiredState = domain.JobDesiredCancelled
+		default:
+			job.DesiredState = domain.JobDesiredActive
+		}
+	}
+	if job.Concurrency == 0 && job.Manifest != nil && job.Manifest.Concurrency > 0 {
+		job.Concurrency = job.Manifest.Concurrency
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -483,29 +498,16 @@ func (s *Store) CreateJob(ctx context.Context, job *domain.Job, trials []domain.
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	_, err = tx.ExecContext(ctx, `
-INSERT INTO jobs (
-	id, name, description, status, mode, manifest_digest, experiment_yaml, manifest_json,
-	total_trials, completed_trials, passed_trials, failed_trials, evaluated_trials, binary_trials,
-	total_cost_native, currency, total_cost_usd, total_input_tokens, total_output_tokens,
-	created_at, started_at, finished_at, error, extra_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-`,
-		job.ID, job.Name, job.Description, job.Status, job.Mode, job.ManifestDigest, job.ExperimentYAML,
-		mustJSON(job.Manifest, "{}"),
-		job.TotalTrials, job.CompletedTrials, job.PassedTrials, job.FailedTrials, job.EvaluatedTrials, job.BinaryTrials,
-		job.TotalCostNative, job.Currency, job.TotalCostUSD, job.TotalInputTokens, job.TotalOutputTokens,
-		job.CreatedAt.UTC().Format(time.RFC3339Nano),
-		formatNullableTime(job.StartedAt), formatNullableTime(job.FinishedAt),
-		job.Error, mustJSON(job.Extra, "{}"),
-	)
-	if err != nil {
-		return fmt.Errorf("insert job: %w", err)
+	if err := insertJobTx(ctx, tx, job); err != nil {
+		return err
 	}
 
 	for i := range trials {
 		tr := &trials[i]
-		if err := insertTrialTx(ctx, tx, tr); err != nil {
+		if tr.JobID == "" {
+			tr.JobID = job.ID
+		}
+		if err := insertTrialWithInitialAttemptTx(ctx, tx, tr, domain.AttemptTriggerInitial, job.CreatedAt); err != nil {
 			return fmt.Errorf("insert trial %s: %w", tr.ID, err)
 		}
 	}
@@ -513,117 +515,360 @@ INSERT INTO jobs (
 	return tx.Commit()
 }
 
-func insertTrialTx(ctx context.Context, tx *sql.Tx, tr *domain.Trial) error {
-	var rewardJSON sql.NullString
-	var passed int
-	var score float64
-	if tr.Reward != nil {
-		rewardJSON = sql.NullString{String: mustJSON(tr.Reward, "{}"), Valid: true}
-		if tr.Reward.Passed {
-			passed = 1
-		}
-		score = tr.Reward.Score
+func insertJobTx(ctx context.Context, tx *sql.Tx, job *domain.Job) error {
+	_, err := tx.ExecContext(ctx, `
+INSERT INTO jobs (
+	id, name, description, mode, desired_state, concurrency,
+	manifest_digest, experiment_yaml, manifest_json, abort_reason, extra_json, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`,
+		job.ID, job.Name, job.Description, job.Mode, string(job.DesiredState), job.Concurrency,
+		job.ManifestDigest, job.ExperimentYAML, mustJSON(job.Manifest, "{}"),
+		job.AbortReason, mustJSON(job.Extra, "{}"),
+		job.CreatedAt.UTC().Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return fmt.Errorf("insert job: %w", err)
 	}
+	return nil
+}
+
+func insertTrialWithInitialAttemptTx(ctx context.Context, tx *sql.Tx, tr *domain.Trial, trigger string, defaultNow time.Time) error {
+	if tr.DesiredState == "" {
+		switch tr.Status {
+		case domain.StatusPaused:
+			tr.DesiredState = domain.TrialDesiredPause
+		case domain.StatusCancelled:
+			tr.DesiredState = domain.TrialDesiredCancel
+		default:
+			tr.DesiredState = domain.TrialDesiredRun
+		}
+	}
+	if tr.ActiveAttemptID == "" {
+		tr.ActiveAttemptID = NewAttemptID()
+	}
+	if tr.AttemptNo <= 0 {
+		tr.AttemptNo = 1
+	}
+
+	if err := insertTrialRowTx(ctx, tx, tr); err != nil {
+		return err
+	}
+
+	state := domain.AttemptState(tr.Status)
+	if state == "" {
+		state = domain.AttemptStatePending
+	}
+	att := &domain.Attempt{
+		ID:           tr.ActiveAttemptID,
+		TrialID:      tr.ID,
+		JobID:        tr.JobID,
+		AttemptNo:    tr.AttemptNo,
+		Trigger:      trigger,
+		State:        state,
+		Turns:        tr.Turns,
+		InputTokens:  tr.InputTokens,
+		OutputTokens: tr.OutputTokens,
+		CachedTokens: tr.CachedTokens,
+		CostNative:   tr.CostNative,
+		Currency:     tr.Currency,
+		CostUSD:      tr.CostUSD,
+		AvgTTFTMS:    tr.AvgTTFTMS,
+		TPS:          tr.TPS,
+		ToolCalls:    tr.ToolCalls,
+		NetRequests:  tr.NetRequests,
+		Reward:       tr.Reward,
+		Error:        tr.Error,
+		ArtifactDir:  tr.ArtifactDir,
+		CreatedAt:    defaultNow,
+		StartedAt:    tr.StartedAt,
+		FinishedAt:   tr.FinishedAt,
+	}
+	if tr.Runtime != nil {
+		att.SwapMode = tr.Runtime.SwapMode
+		att.PausedReason = tr.Runtime.PausedReason
+		att.FrozenMemoryMB = tr.Runtime.FrozenMemoryMB
+		att.CheckpointImage = tr.Runtime.ModeBCheckpointImage
+		att.TerminationReason = tr.Runtime.TerminationReason
+		for idx, iv := range tr.Runtime.ActiveSlices {
+			slNo := idx + 1
+			sl := domain.AttemptSlice{
+				SliceID:   NewSliceID(att.ID, slNo),
+				AttemptID: att.ID,
+				SliceNo:   slNo,
+				StartedAt: iv.Start.UTC(),
+				EndedAt:   iv.End,
+			}
+			if idx < tr.Runtime.PauseCount {
+				sl.PauseReason = tr.Runtime.PausedReason
+				if sl.PauseReason == "" {
+					sl.PauseReason = "time_slice"
+				}
+			}
+			if idx < tr.Runtime.ColdSwapCount {
+				sl.SwapMode = "cold_swap"
+			}
+			att.Slices = append(att.Slices, sl)
+		}
+		att.SliceNo = len(att.Slices)
+	}
+	// If no explicit slices were supplied but DurationMS > 0 (e.g. imported/seeded trials),
+	// synthesize a single closed slice so attempt_slices stays the single source of truth.
+	if len(att.Slices) == 0 && tr.DurationMS > 0 {
+		start := defaultNow.UTC()
+		if tr.StartedAt != nil && !tr.StartedAt.IsZero() {
+			start = tr.StartedAt.UTC()
+		}
+		end := start.Add(time.Duration(tr.DurationMS) * time.Millisecond)
+		att.Slices = []domain.AttemptSlice{{
+			SliceID:   NewSliceID(att.ID, 1),
+			AttemptID: att.ID,
+			SliceNo:   1,
+			StartedAt: start,
+			EndedAt:   &end,
+		}}
+		att.SliceNo = 1
+	}
+
+	return insertAttemptTx(ctx, tx, att)
+}
+
+func insertTrialRowTx(ctx context.Context, tx *sql.Tx, tr *domain.Trial) error {
 	_, err := tx.ExecContext(ctx, `
 INSERT INTO trials (
-	id, job_id, lock_trial_id, group_key, repeat_index, status,
-	axes_json, mounted_json, model_slots_json, digests_json, budget_json, reward_json,
-	passed, score, turns, input_tokens, output_tokens, cached_tokens,
-	cost_native, currency, cost_usd, duration_ms, avg_ttft_ms, tps, tool_calls, net_requests,
-	artifact_dir, started_at, finished_at, error, runtime_json, extra_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	id, job_id, lock_trial_id, group_key, repeat_index, desired_state, active_attempt_id,
+	axes_json, mounted_json, model_slots_json, digests_json, budget_json, resources_json, extra_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
-		tr.ID, tr.JobID, tr.LockTrialID, tr.GroupKey, tr.RepeatIndex, tr.Status,
-		mustJSON(tr.Axes, "{}"), mustJSON(tr.Mounted, "{}"), mustJSON(tr.ModelSlots, "{}"), mustJSON(tr.ResolvedDigests, "{}"), mustJSON(tr.Budget, "{}"), rewardJSON,
-		passed, score, tr.Turns, tr.InputTokens, tr.OutputTokens, tr.CachedTokens,
-		tr.CostNative, tr.Currency, tr.CostUSD, tr.DurationMS, tr.AvgTTFTMS, tr.TPS, tr.ToolCalls, tr.NetRequests,
-		tr.ArtifactDir, formatNullableTime(tr.StartedAt), formatNullableTime(tr.FinishedAt),
-		tr.Error, marshalRuntimeJSON(tr.Runtime), mustJSON(tr.Extra, "{}"),
+		tr.ID, tr.JobID, tr.LockTrialID, tr.GroupKey, tr.RepeatIndex,
+		string(tr.DesiredState), tr.ActiveAttemptID,
+		mustJSON(tr.Axes, "{}"), mustJSON(tr.Mounted, "{}"),
+		mustJSON(tr.ModelSlots, "{}"), mustJSON(tr.ResolvedDigests, "{}"),
+		mustJSON(tr.Budget, "{}"), mustJSON(tr.Resources, "{}"),
+		mustJSON(tr.Extra, "{}"),
 	)
 	return err
 }
 
-func (s *Store) UpdateJob(ctx context.Context, job *domain.Job) error {
-	_, err := s.db.ExecContext(ctx, `
-UPDATE jobs SET
-	status              = ?,
-	total_trials        = ?,
-	completed_trials    = ?,
-	passed_trials       = ?,
-	failed_trials       = ?,
-	evaluated_trials    = ?,
-	binary_trials       = ?,
-	total_cost_native   = ?,
-	currency            = ?,
-	total_cost_usd      = ?,
-	total_input_tokens  = ?,
-	total_output_tokens = ?,
-	started_at          = ?,
-	finished_at         = ?,
-	error               = ?,
-	extra_json          = ?
-WHERE id = ?
-`,
-		job.Status, job.TotalTrials, job.CompletedTrials, job.PassedTrials, job.FailedTrials,
-		job.EvaluatedTrials, job.BinaryTrials,
-		job.TotalCostNative, job.Currency, job.TotalCostUSD, job.TotalInputTokens, job.TotalOutputTokens,
-		formatNullableTime(job.StartedAt), formatNullableTime(job.FinishedAt),
-		job.Error, mustJSON(job.Extra, "{}"), job.ID,
-	)
-	return err
-}
-
-// UpdateJobManifest persists an updated ManifestLock (e.g. after live concurrency tuning)
-// without racing against summary/status columns written by UpdateJob.
-func (s *Store) UpdateJobManifest(ctx context.Context, jobID string, manifest *domain.ManifestLock) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET manifest_json = ? WHERE id = ?`, mustJSON(manifest, "{}"), jobID)
-	return err
-}
-
+// GetJob returns a projected Job derived deterministically from its row and active trial attempts.
 func (s *Store) GetJob(ctx context.Context, id string) (*domain.Job, error) {
+	raw, err := s.getRawJob(ctx, id)
+	if err != nil || raw == nil {
+		return nil, err
+	}
+	trials, err := s.ListTrialsByJob(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	proj := ProjectJob(*raw, trials)
+	return &proj, nil
+}
+
+func (s *Store) getRawJob(ctx context.Context, id string) (*domain.Job, error) {
 	row := s.db.QueryRowContext(ctx, `
-SELECT id, name, description, status, mode, manifest_digest, experiment_yaml, manifest_json,
-	total_trials, completed_trials, passed_trials, failed_trials, evaluated_trials, binary_trials,
-	total_cost_native, currency, total_cost_usd, total_input_tokens, total_output_tokens,
-	created_at, started_at, finished_at, error, extra_json
+SELECT id, name, description, mode, desired_state, concurrency,
+	manifest_digest, experiment_yaml, manifest_json, abort_reason, extra_json, created_at
 FROM jobs WHERE id = ?
 `, id)
-	j, err := scanJob(row)
+	j, err := scanRawJob(row)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	return j, err
 }
 
+// ListJobs returns all jobs ordered by created_at DESC with projected status and summary counters.
+// Manifest and ExperimentYAML are omitted on list view to keep payloads lean.
 func (s *Store) ListJobs(ctx context.Context) ([]domain.Job, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, name, description, status, mode, manifest_digest, experiment_yaml, manifest_json,
-	total_trials, completed_trials, passed_trials, failed_trials, evaluated_trials, binary_trials,
-	total_cost_native, currency, total_cost_usd, total_input_tokens, total_output_tokens,
-	created_at, started_at, finished_at, error, extra_json
+SELECT id, name, description, mode, desired_state, concurrency,
+	manifest_digest, experiment_yaml, manifest_json, abort_reason, extra_json, created_at
 FROM jobs ORDER BY created_at DESC
 `)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	var rawJobs []domain.Job
+	for rows.Next() {
+		j, err := scanRawJob(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		rawJobs = append(rawJobs, *j)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	if len(rawJobs) == 0 {
+		return []domain.Job{}, nil
+	}
+
+	trialsByJob, err := s.listAllProjectedTrialsByJob(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]domain.Job, 0, len(rawJobs))
+	for _, raw := range rawJobs {
+		proj := ProjectJob(raw, trialsByJob[raw.ID])
+		proj.Manifest = nil
+		proj.ExperimentYAML = ""
+		out = append(out, proj)
+	}
+	return out, nil
+}
+
+// ListJobsNeedingReconcile returns full projected Jobs (with Manifest hydrated) that either:
+//  1. Have at least one trial whose active attempt is not in a terminal state, OR
+//  2. Have desired_state='active' with AutoRetryErrors enabled and at least one failed trial
+//     still eligible for automatic retry (auto_retry_count < max_error_retries).
+func (s *Store) ListJobsNeedingReconcile(ctx context.Context) ([]domain.Job, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, name, description, mode, desired_state, concurrency,
+	manifest_digest, experiment_yaml, manifest_json, abort_reason, extra_json, created_at
+FROM jobs
+WHERE EXISTS (
+	SELECT 1 FROM trials t
+	JOIN attempts a ON a.id = t.active_attempt_id
+	WHERE t.job_id = jobs.id AND a.state NOT IN ('completed', 'failed', 'cancelled')
+) OR (
+	jobs.desired_state = 'active' AND EXISTS (
+		SELECT 1 FROM trials t
+		JOIN attempts a ON a.id = t.active_attempt_id
+		WHERE t.job_id = jobs.id AND a.state = 'failed'
+	)
+)
+ORDER BY created_at ASC
+`)
+	if err != nil {
+		return nil, err
+	}
+	var candidates []domain.Job
+	for rows.Next() {
+		j, err := scanRawJob(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		candidates = append(candidates, *j)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
 
 	out := []domain.Job{}
-	for rows.Next() {
-		j, err := scanJob(rows)
+	for _, raw := range candidates {
+		trials, err := s.ListTrialsByJob(ctx, raw.ID)
 		if err != nil {
 			return nil, err
 		}
-		// Keep list payload lean by omitting full manifest/yaml on list view
-		j.Manifest = nil
-		j.ExperimentYAML = ""
-		out = append(out, *j)
+		hasNonTerminal := false
+		hasRetryableFailed := false
+		maxRetries := 0
+		if raw.DesiredState == domain.JobDesiredActive && raw.Manifest != nil && raw.Manifest.Preemption.AutoRetryErrors {
+			maxRetries = raw.Manifest.Preemption.MaxErrorRetries
+			if maxRetries <= 0 {
+				maxRetries = 1
+			}
+		}
+		for _, tr := range trials {
+			st := domain.AttemptState(tr.Status)
+			if !st.IsTerminal() {
+				hasNonTerminal = true
+				break
+			}
+			if maxRetries > 0 && tr.Status == domain.StatusFailed {
+				autoRetries := 0
+				if tr.Runtime != nil {
+					autoRetries = tr.Runtime.AutoRetryCount
+				}
+				if autoRetries < maxRetries {
+					hasRetryableFailed = true
+				}
+			}
+		}
+		if hasNonTerminal || hasRetryableFailed {
+			out = append(out, ProjectJob(raw, trials))
+		}
 	}
-	return out, rows.Err()
+	return out, nil
+}
+
+// SetJobDesiredState updates a Job's desired_state and returns the freshly projected Job.
+func (s *Store) SetJobDesiredState(ctx context.Context, jobID string, state domain.JobDesiredState) (*domain.Job, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE jobs SET desired_state = ? WHERE id = ?`, string(state), jobID)
+	if err != nil {
+		return nil, fmt.Errorf("set job %q desired_state=%q: %w", jobID, state, err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, nil
+	}
+	return s.GetJob(ctx, jobID)
+}
+
+// SetJobConcurrency updates a Job's live concurrency limit without mutating manifest_json
+// and returns the freshly projected Job (with Manifest.Concurrency hydrated).
+func (s *Store) SetJobConcurrency(ctx context.Context, jobID string, concurrency int) (*domain.Job, error) {
+	if concurrency < 0 {
+		concurrency = 0
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE jobs SET concurrency = ? WHERE id = ?`, concurrency, jobID)
+	if err != nil {
+		return nil, fmt.Errorf("set job %q concurrency=%d: %w", jobID, concurrency, err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, nil
+	}
+	return s.GetJob(ctx, jobID)
+}
+
+// SetJobAbortReason atomically records an abort reason (e.g. "job_budget_exceeded") and,
+// when reason is non-empty, transitions desired_state to cancelled.
+func (s *Store) SetJobAbortReason(ctx context.Context, jobID, reason string) (*domain.Job, error) {
+	var (
+		res sql.Result
+		err error
+	)
+	if strings.TrimSpace(reason) != "" {
+		res, err = s.db.ExecContext(ctx, `UPDATE jobs SET desired_state = ?, abort_reason = ? WHERE id = ?`,
+			string(domain.JobDesiredCancelled), reason, jobID)
+	} else {
+		res, err = s.db.ExecContext(ctx, `UPDATE jobs SET abort_reason = '' WHERE id = ?`, jobID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("set job %q abort_reason: %w", jobID, err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, nil
+	}
+	return s.GetJob(ctx, jobID)
+}
+
+// SetTrialDesiredState updates a Trial's desired_state ('run' | 'pause' | 'cancel')
+// and returns the freshly projected Trial.
+func (s *Store) SetTrialDesiredState(ctx context.Context, trialID string, state domain.TrialDesiredState) (*domain.Trial, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE trials SET desired_state = ? WHERE id = ?`, string(state), trialID)
+	if err != nil {
+		return nil, fmt.Errorf("set trial %q desired_state=%q: %w", trialID, state, err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, nil
+	}
+	return s.GetTrial(ctx, trialID)
 }
 
 // DeleteJob removes a job and all dependent rows (comparisons, observations,
-// deliverables, trials, and jobs) inside a single SQLite transaction.
+// deliverables, attempt_slices, attempts, trials, and jobs) inside a single SQLite transaction.
 func (s *Store) DeleteJob(ctx context.Context, jobID string) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -635,6 +880,8 @@ func (s *Store) DeleteJob(ctx context.Context, jobID string) (bool, error) {
 		`DELETE FROM comparisons WHERE job_id = ?`,
 		`DELETE FROM observations WHERE job_id = ?`,
 		`DELETE FROM deliverables WHERE job_id = ?`,
+		`DELETE FROM attempt_slices WHERE attempt_id IN (SELECT id FROM attempts WHERE job_id = ?)`,
+		`DELETE FROM attempts WHERE job_id = ?`,
 		`DELETE FROM trials WHERE job_id = ?`,
 	} {
 		if _, err := tx.ExecContext(ctx, stmt, jobID); err != nil {
@@ -656,438 +903,133 @@ func (s *Store) DeleteJob(ctx context.Context, jobID string) (bool, error) {
 	return n > 0, nil
 }
 
-// --- Trial Operations ---
+// --- Trial Queries (Projected from Active Attempt + Slices) ---
 
-func (s *Store) UpdateTrial(ctx context.Context, tr *domain.Trial) error {
-	var rewardJSON sql.NullString
-	var passed int
-	var score float64
-	if tr.Reward != nil {
-		rewardJSON = sql.NullString{String: mustJSON(tr.Reward, "{}"), Valid: true}
-		if tr.Reward.Passed {
-			passed = 1
-		}
-		score = tr.Reward.Score
-	}
-	_, err := s.db.ExecContext(ctx, `
-UPDATE trials SET
-	status                = ?,
-	reward_json           = ?,
-	passed                = ?,
-	score                 = ?,
-	turns                 = ?,
-	input_tokens          = ?,
-	output_tokens         = ?,
-	cached_tokens         = ?,
-	cost_native           = ?,
-	currency              = ?,
-	cost_usd              = ?,
-	duration_ms           = ?,
-	avg_ttft_ms           = ?,
-	tps                   = ?,
-	tool_calls            = ?,
-	net_requests          = ?,
-	artifact_dir          = ?,
-	started_at            = ?,
-	finished_at           = ?,
-	error                 = ?,
-	runtime_json          = ?,
-	extra_json            = ?
-WHERE id = ?
-`,
-		tr.Status, rewardJSON, passed, score,
-		tr.Turns, tr.InputTokens, tr.OutputTokens, tr.CachedTokens,
-		tr.CostNative, tr.Currency, tr.CostUSD, tr.DurationMS, tr.AvgTTFTMS, tr.TPS, tr.ToolCalls, tr.NetRequests,
-		tr.ArtifactDir, formatNullableTime(tr.StartedAt), formatNullableTime(tr.FinishedAt),
-		tr.Error, marshalRuntimeJSON(tr.Runtime), mustJSON(tr.Extra, "{}"), tr.ID,
-	)
-	return err
-}
-
+// GetTrial returns a projected Trial joined with its active Attempt and AttemptSlices.
 func (s *Store) GetTrial(ctx context.Context, id string) (*domain.Trial, error) {
 	row := s.db.QueryRowContext(ctx, `
-SELECT id, job_id, lock_trial_id, group_key, repeat_index, status,
-	axes_json, mounted_json, model_slots_json, digests_json, budget_json, reward_json,
-	turns, input_tokens, output_tokens, cached_tokens,
-	cost_native, currency, cost_usd, duration_ms, avg_ttft_ms, tps, tool_calls, net_requests,
-	artifact_dir, started_at, finished_at, error, runtime_json, extra_json
+SELECT id, job_id, lock_trial_id, group_key, repeat_index, desired_state, active_attempt_id,
+	axes_json, mounted_json, model_slots_json, digests_json, budget_json, resources_json, extra_json
 FROM trials WHERE id = ?
 `, id)
-	tr, err := scanTrial(row)
+	raw, err := scanRawTrial(row)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
-	return tr, err
-}
-
-// ResetTrialForRetry resets a single trial back to pending and clears execution
-// metrics, reward, timestamps, errors, and dependent deliverables/observations so
-// it can be cleanly re-executed without affecting sibling trials.
-func (s *Store) ResetTrialForRetry(ctx context.Context, trialID string) (*domain.Trial, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM deliverables WHERE trial_id = ?`, trialID); err != nil {
-		return nil, fmt.Errorf("clear deliverables for trial %q: %w", trialID, err)
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM observations WHERE trial_id = ?`, trialID); err != nil {
-		return nil, fmt.Errorf("clear observations for trial %q: %w", trialID, err)
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM comparisons WHERE trial_a_id = ? OR trial_b_id = ?`, trialID, trialID); err != nil {
-		return nil, fmt.Errorf("clear comparisons for trial %q: %w", trialID, err)
-	}
-	// Also clear any ranking comparisons whose ranking_json references this trial.
-	rankRows, rErr := tx.QueryContext(ctx, `SELECT id, ranking_json FROM comparisons WHERE mode = 'ranking' AND ranking_json LIKE ?`, "%"+trialID+"%")
-	if rErr != nil {
-		return nil, fmt.Errorf("query ranking comparisons for trial %q: %w", trialID, rErr)
-	}
-	var staleRankIDs []string
-	for rankRows.Next() {
-		var cmpID, rankingJSON string
-		if sErr := rankRows.Scan(&cmpID, &rankingJSON); sErr != nil {
-			_ = rankRows.Close()
-			return nil, fmt.Errorf("scan ranking comparison for trial %q: %w", trialID, sErr)
+	var active *domain.Attempt
+	var slices []domain.AttemptSlice
+	if raw.ActiveAttemptID != "" {
+		active, err = s.GetAttempt(ctx, raw.ActiveAttemptID)
+		if err != nil {
+			return nil, err
 		}
-		var ids []string
-		if json.Unmarshal([]byte(rankingJSON), &ids) == nil {
-			for _, id := range ids {
-				if id == trialID {
-					staleRankIDs = append(staleRankIDs, cmpID)
-					break
-				}
-			}
+		if active != nil {
+			slices = active.Slices
 		}
 	}
-	_ = rankRows.Close()
-	for _, cmpID := range staleRankIDs {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM comparisons WHERE id = ?`, cmpID); err != nil {
-			return nil, fmt.Errorf("clear ranking comparison %q for trial %q: %w", cmpID, trialID, err)
-		}
-	}
-
-	// Read existing extra_json so we clear runtime preemption keys while preserving static user keys.
-	var rawExtra sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT extra_json FROM trials WHERE id = ?`, trialID).Scan(&rawExtra); err != nil {
-		if err == sql.ErrNoRows {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("read extra_json for trial %q: %w", trialID, err)
-	}
-	cleanedExtraJSON := "{}"
-	if rawExtra.Valid && strings.TrimSpace(rawExtra.String) != "" {
-		extraMap := map[string]any{}
-		if json.Unmarshal([]byte(rawExtra.String), &extraMap) == nil {
-			for _, k := range []string{
-				"pause_count", "cold_swap_count", "paused_reason",
-				"swap_mode", "frozen_memory_mb", "slice_started_at", "mode_b_checkpoint_image",
-				"auto_retry_count",
-			} {
-				delete(extraMap, k)
-			}
-			if b, mErr := json.Marshal(extraMap); mErr == nil {
-				cleanedExtraJSON = string(b)
-			}
-		}
-	}
-
-	res, err := tx.ExecContext(ctx, `
-UPDATE trials SET
-	status                = ?,
-	reward_json           = NULL,
-	passed                = 0,
-	score                 = 0,
-	turns                 = 0,
-	input_tokens          = 0,
-	output_tokens         = 0,
-	cached_tokens         = 0,
-	cost_native           = 0,
-	currency              = '',
-	cost_usd              = 0,
-	duration_ms           = 0,
-	avg_ttft_ms           = 0,
-	tps                   = 0,
-	tool_calls            = 0,
-	net_requests          = 0,
-	started_at            = NULL,
-	finished_at           = NULL,
-	error                 = '',
-	runtime_json          = '{}',
-	extra_json            = ?
-WHERE id = ?
-`, domain.StatusPending, cleanedExtraJSON, trialID)
-	if err != nil {
-		return nil, fmt.Errorf("reset trial %q: %w", trialID, err)
-	}
-	n, err := res.RowsAffected()
+	autoRetries, err := s.countAutoRetriesForTrial(ctx, raw.ID)
 	if err != nil {
 		return nil, err
 	}
-	if n == 0 {
-		return nil, nil
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return s.GetTrial(ctx, trialID)
+	proj := ProjectTrial(*raw, active, slices, autoRetries, time.Now().UTC())
+	return &proj, nil
 }
 
-// SetJobStatusIfIn atomically transitions a job's status only when its current status is in allowedCurrent,
-// preventing stale read-modify-write clobbering of concurrently updated counters or terminal states.
-func (s *Store) SetJobStatusIfIn(ctx context.Context, jobID, newStatus string, allowedCurrent ...string) (*domain.Job, bool, error) {
-	if len(allowedCurrent) == 0 {
-		job, err := s.GetJob(ctx, jobID)
-		return job, false, err
-	}
-	placeholders := make([]string, len(allowedCurrent))
-	args := make([]any, 0, len(allowedCurrent)+2)
-	args = append(args, newStatus, jobID)
-	for i, st := range allowedCurrent {
-		placeholders[i] = "?"
-		args = append(args, st)
-	}
-	query := fmt.Sprintf(`UPDATE jobs SET status = ? WHERE id = ? AND status IN (%s)`, strings.Join(placeholders, ", "))
-	res, err := s.db.ExecContext(ctx, query, args...)
-	if err != nil {
-		return nil, false, fmt.Errorf("conditional update job %q status: %w", jobID, err)
-	}
-	n, _ := res.RowsAffected()
-	job, err := s.GetJob(ctx, jobID)
-	return job, n > 0, err
-}
-
+// ListTrialsByJob returns all projected Trials for a Job ordered by group_key, repeat_index, id.
 func (s *Store) ListTrialsByJob(ctx context.Context, jobID string) ([]domain.Trial, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, job_id, lock_trial_id, group_key, repeat_index, status,
-	axes_json, mounted_json, model_slots_json, digests_json, budget_json, reward_json,
-	turns, input_tokens, output_tokens, cached_tokens,
-	cost_native, currency, cost_usd, duration_ms, avg_ttft_ms, tps, tool_calls, net_requests,
-	artifact_dir, started_at, finished_at, error, runtime_json, extra_json
+SELECT id, job_id, lock_trial_id, group_key, repeat_index, desired_state, active_attempt_id,
+	axes_json, mounted_json, model_slots_json, digests_json, budget_json, resources_json, extra_json
 FROM trials WHERE job_id = ? ORDER BY group_key ASC, repeat_index ASC, id ASC
 `, jobID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	out := []domain.Trial{}
+	var rawTrials []domain.Trial
 	for rows.Next() {
-		tr, err := scanTrial(rows)
+		tr, err := scanRawTrial(rows)
 		if err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
-		out = append(out, *tr)
+		rawTrials = append(rawTrials, *tr)
 	}
-	return out, rows.Err()
-}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
 
-// RecalculateJobSummary refreshes aggregated counters on the Job row from its Trials.
-func (s *Store) RecalculateJobSummary(ctx context.Context, jobID string) (*domain.Job, error) {
-	job, err := s.GetJob(ctx, jobID)
-	if err != nil || job == nil {
-		return job, err
+	if len(rawTrials) == 0 {
+		return []domain.Trial{}, nil
 	}
-	trials, err := s.ListTrialsByJob(ctx, jobID)
+
+	attemptsByID, autoRetriesByTrial, err := s.loadActiveAttemptsAndAutoRetriesByJob(ctx, jobID)
 	if err != nil {
 		return nil, err
 	}
-	var completed, passed, failed, evaluated, binary, inTok, outTok int
-	var totalCostNative, totalCostUSD float64
-	jobCurrency := ""
-	for _, tr := range trials {
-		switch tr.Status {
-		case domain.StatusCompleted:
-			completed++
-			if tr.Reward != nil {
-				if ps := tr.Reward.PassedState(); ps != nil {
-					binary++
-					evaluated++
-					if *ps {
-						passed++
-					}
-				} else if strings.EqualFold(strings.TrimSpace(tr.Reward.Status), "evaluated") {
-					evaluated++
-				}
-			}
-		case domain.StatusFailed:
-			completed++
-			failed++
-		case domain.StatusCancelled:
-			completed++
-		}
-		cn, cur := effectiveTrialCost(tr)
-		totalCostNative += cn
-		jobCurrency = mergeCurrency(jobCurrency, cur)
-		if cur == "USD" {
-			totalCostUSD += cn
-		}
-		inTok += tr.InputTokens
-		outTok += tr.OutputTokens
-	}
-	job.TotalTrials = len(trials)
-	job.CompletedTrials = completed
-	job.PassedTrials = passed
-	job.FailedTrials = failed
-	job.EvaluatedTrials = evaluated
-	job.BinaryTrials = binary
-	job.TotalCostNative = round4(totalCostNative)
-	job.Currency = jobCurrency
-	job.TotalCostUSD = round4(totalCostUSD)
-	job.TotalInputTokens = inTok
-	job.TotalOutputTokens = outTok
-	if err := s.UpdateJob(ctx, job); err != nil {
-		return nil, err
-	}
-	return job, nil
-}
-
-// RecoverySummary reports interrupted jobs and zombie trials recovered during prismd startup.
-type RecoverySummary struct {
-	RecoveredJobs   []string `json:"recovered_jobs"`
-	RecoveredTrials int      `json:"recovered_trials"`
-}
-
-// isDurableColdPausedJob reports whether a persisted paused job has cleanly released all
-// trial containers (no running/grading trials and no hot-frozen memory-resident trials)
-// and therefore can survive a prismd restart intact for later ResumeJob.
-func isDurableColdPausedJob(job *domain.Job, trials []domain.Trial) bool {
-	if job == nil || job.Status != domain.StatusPaused {
-		return false
-	}
-	hasResumable := false
-	for i := range trials {
-		tr := trials[i]
-		switch tr.Status {
-		case domain.StatusCompleted, domain.StatusFailed, domain.StatusCancelled:
-			continue
-		case domain.StatusPending:
-			hasResumable = true
-		case domain.StatusPaused:
-			if tr.Runtime != nil && tr.Runtime.SwapMode == "hot_freeze" {
-				return false
-			}
-			hasResumable = true
-		default:
-			// StatusRunning, StatusGrading, or unknown active state cannot survive restart.
-			return false
-		}
-	}
-	return hasResumable
-}
-
-// isDetachedForReloadJob reports whether a running job was cleanly detached by prismd
-// during a zero-downtime hot-reload (SIGUSR2 / reload-exit) so the new process can adopt
-// its live Docker containers rather than reaping them as zombies.
-func isDetachedForReloadJob(job *domain.Job, trials []domain.Trial) bool {
-	if job == nil || job.Status != domain.StatusRunning {
-		return false
-	}
-	hasDetached := false
-	for i := range trials {
-		tr := trials[i]
-		if tr.Status == domain.StatusRunning {
-			if tr.Runtime == nil || !tr.Runtime.DetachedForReload {
-				return false
-			}
-			hasDetached = true
-		} else if tr.Status == domain.StatusGrading {
-			return false
-		}
-	}
-	return hasDetached
-}
-
-// RecoverInterruptedRuns marks any jobs/trials left in running/grading/pending state from a
-// previous prismd crash or ungraceful restart as failed so they don't remain stuck forever,
-// allowing the user to resume them cleanly via POST /api/v1/jobs/{id}/retry-failed.
-// Cleanly paused jobs whose trials have already released their containers (cold-swap or pending)
-// are preserved intact so users can resume them across prismd restarts without losing progress.
-func (s *Store) RecoverInterruptedRuns(ctx context.Context) (*RecoverySummary, error) {
-	summary := &RecoverySummary{RecoveredJobs: []string{}}
-	affected := map[string]bool{}
-
-	// 1. Find all jobs stuck in running/pending/paused
-	jRows, err := s.db.QueryContext(ctx, `SELECT id FROM jobs WHERE status IN (?, ?, ?)`, domain.StatusRunning, domain.StatusPending, domain.StatusPaused)
-	if err != nil {
-		return nil, fmt.Errorf("query interrupted jobs: %w", err)
-	}
-	for jRows.Next() {
-		var id string
-		if err := jRows.Scan(&id); err == nil && id != "" {
-			affected[id] = true
-		}
-	}
-	_ = jRows.Close()
-
-	// 2. Also find any job owning trials stuck in running/grading/paused
-	tRows, err := s.db.QueryContext(ctx, `SELECT DISTINCT job_id FROM trials WHERE status IN (?, ?, ?)`, domain.StatusRunning, domain.StatusGrading, domain.StatusPaused)
-	if err != nil {
-		return nil, fmt.Errorf("query interrupted trials: %w", err)
-	}
-	for tRows.Next() {
-		var jid string
-		if err := tRows.Scan(&jid); err == nil && jid != "" {
-			affected[jid] = true
-		}
-	}
-	_ = tRows.Close()
-
-	if len(affected) == 0 {
-		return summary, nil
-	}
-
-	jobIDs := make([]string, 0, len(affected))
-	for jid := range affected {
-		jobIDs = append(jobIDs, jid)
-	}
-	sort.Strings(jobIDs)
 
 	now := time.Now().UTC()
-	for _, jid := range jobIDs {
-		jobRec, err := s.GetJob(ctx, jid)
-		if err != nil {
-			return summary, err
+	out := make([]domain.Trial, 0, len(rawTrials))
+	for _, raw := range rawTrials {
+		att := attemptsByID[raw.ActiveAttemptID]
+		var slices []domain.AttemptSlice
+		if att != nil {
+			slices = att.Slices
 		}
-		trials, err := s.ListTrialsByJob(ctx, jid)
-		if err != nil {
-			return summary, err
-		}
-		if isDurableColdPausedJob(jobRec, trials) || isDetachedForReloadJob(jobRec, trials) {
-			continue
-		}
-		for i := range trials {
-			tr := trials[i]
-			if tr.Status == domain.StatusRunning || tr.Status == domain.StatusGrading || tr.Status == domain.StatusPending || tr.Status == domain.StatusPaused {
-				tr.Status = domain.StatusFailed
-				tr.FinishedAt = &now
-				if tr.Error == "" {
-					tr.Error = "interrupted by prismd restart (zombie recovery)"
-				}
-				if err := s.UpdateTrial(ctx, &tr); err != nil {
-					return summary, err
-				}
-				summary.RecoveredTrials++
-			}
-		}
-		job, err := s.RecalculateJobSummary(ctx, jid)
-		if err != nil {
-			return summary, err
-		}
-		if job != nil {
-			job.Status = domain.StatusFailed
-			job.FinishedAt = &now
-			if job.Error == "" {
-				job.Error = "interrupted by prismd restart; use retry-failed to resume"
-			}
-			if err := s.UpdateJob(ctx, job); err != nil {
-				return summary, err
-			}
-		}
-		summary.RecoveredJobs = append(summary.RecoveredJobs, jid)
+		out = append(out, ProjectTrial(raw, att, slices, autoRetriesByTrial[raw.ID], now))
 	}
-	return summary, nil
+	return out, nil
+}
+
+func (s *Store) listAllProjectedTrialsByJob(ctx context.Context) (map[string][]domain.Trial, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, job_id, lock_trial_id, group_key, repeat_index, desired_state, active_attempt_id,
+	axes_json, mounted_json, model_slots_json, digests_json, budget_json, resources_json, extra_json
+FROM trials ORDER BY job_id ASC, group_key ASC, repeat_index ASC, id ASC
+`)
+	if err != nil {
+		return nil, err
+	}
+	var rawTrials []domain.Trial
+	for rows.Next() {
+		tr, err := scanRawTrial(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		rawTrials = append(rawTrials, *tr)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	if len(rawTrials) == 0 {
+		return map[string][]domain.Trial{}, nil
+	}
+
+	attemptsByID, autoRetriesByTrial, err := s.loadAllActiveAttemptsAndAutoRetries(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC()
+	byJob := make(map[string][]domain.Trial)
+	for _, raw := range rawTrials {
+		att := attemptsByID[raw.ActiveAttemptID]
+		var slices []domain.AttemptSlice
+		if att != nil {
+			slices = att.Slices
+		}
+		byJob[raw.JobID] = append(byJob[raw.JobID], ProjectTrial(raw, att, slices, autoRetriesByTrial[raw.ID], now))
+	}
+	return byJob, nil
 }
 
 // --- SQL Row Scanners & Helpers ---
@@ -1118,18 +1060,18 @@ func scanAsset(r rowScanner) (*domain.Asset, error) {
 	return &a, nil
 }
 
-func scanJob(r rowScanner) (*domain.Job, error) {
+func scanRawJob(r rowScanner) (*domain.Job, error) {
 	var j domain.Job
-	var manifestJSON, createdAt, extraJSON string
-	var startedAt, finishedAt sql.NullString
+	var desiredState, manifestJSON, extraJSON, createdAt string
 	if err := r.Scan(
-		&j.ID, &j.Name, &j.Description, &j.Status, &j.Mode, &j.ManifestDigest,
-		&j.ExperimentYAML, &manifestJSON,
-		&j.TotalTrials, &j.CompletedTrials, &j.PassedTrials, &j.FailedTrials, &j.EvaluatedTrials, &j.BinaryTrials,
-		&j.TotalCostNative, &j.Currency, &j.TotalCostUSD, &j.TotalInputTokens, &j.TotalOutputTokens,
-		&createdAt, &startedAt, &finishedAt, &j.Error, &extraJSON,
+		&j.ID, &j.Name, &j.Description, &j.Mode, &desiredState, &j.Concurrency,
+		&j.ManifestDigest, &j.ExperimentYAML, &manifestJSON, &j.AbortReason, &extraJSON, &createdAt,
 	); err != nil {
 		return nil, err
+	}
+	j.DesiredState = domain.JobDesiredState(desiredState)
+	if j.DesiredState == "" {
+		j.DesiredState = domain.JobDesiredActive
 	}
 	if manifestJSON != "" && manifestJSON != "{}" && manifestJSON != "null" {
 		var m domain.ManifestLock
@@ -1140,8 +1082,6 @@ func scanJob(r rowScanner) (*domain.Job, error) {
 	if t, err := time.Parse(time.RFC3339Nano, createdAt); err == nil {
 		j.CreatedAt = t
 	}
-	j.StartedAt = parseNullableTime(startedAt)
-	j.FinishedAt = parseNullableTime(finishedAt)
 	_ = json.Unmarshal([]byte(extraJSON), &j.Extra)
 	if len(j.Extra) == 0 {
 		j.Extra = nil
@@ -1149,18 +1089,20 @@ func scanJob(r rowScanner) (*domain.Job, error) {
 	return &j, nil
 }
 
-func scanTrial(r rowScanner) (*domain.Trial, error) {
+func scanRawTrial(r rowScanner) (*domain.Trial, error) {
 	var tr domain.Trial
-	var axesJSON, mountedJSON, modelSlotsJSON, digestsJSON, budgetJSON, runtimeJSON, extraJSON string
-	var rewardJSON, startedAt, finishedAt sql.NullString
+	var desiredState string
+	var axesJSON, mountedJSON, modelSlotsJSON, digestsJSON, budgetJSON, resourcesJSON, extraJSON string
 	if err := r.Scan(
-		&tr.ID, &tr.JobID, &tr.LockTrialID, &tr.GroupKey, &tr.RepeatIndex, &tr.Status,
-		&axesJSON, &mountedJSON, &modelSlotsJSON, &digestsJSON, &budgetJSON, &rewardJSON,
-		&tr.Turns, &tr.InputTokens, &tr.OutputTokens, &tr.CachedTokens,
-		&tr.CostNative, &tr.Currency, &tr.CostUSD, &tr.DurationMS, &tr.AvgTTFTMS, &tr.TPS, &tr.ToolCalls, &tr.NetRequests,
-		&tr.ArtifactDir, &startedAt, &finishedAt, &tr.Error, &runtimeJSON, &extraJSON,
+		&tr.ID, &tr.JobID, &tr.LockTrialID, &tr.GroupKey, &tr.RepeatIndex,
+		&desiredState, &tr.ActiveAttemptID,
+		&axesJSON, &mountedJSON, &modelSlotsJSON, &digestsJSON, &budgetJSON, &resourcesJSON, &extraJSON,
 	); err != nil {
 		return nil, err
+	}
+	tr.DesiredState = domain.TrialDesiredState(desiredState)
+	if tr.DesiredState == "" {
+		tr.DesiredState = domain.TrialDesiredRun
 	}
 	_ = json.Unmarshal([]byte(axesJSON), &tr.Axes)
 	_ = json.Unmarshal([]byte(mountedJSON), &tr.Mounted)
@@ -1173,76 +1115,12 @@ func scanTrial(r rowScanner) (*domain.Trial, error) {
 	}
 	_ = json.Unmarshal([]byte(digestsJSON), &tr.ResolvedDigests)
 	_ = json.Unmarshal([]byte(budgetJSON), &tr.Budget)
-	if rewardJSON.Valid && rewardJSON.String != "" && rewardJSON.String != "null" {
-		var rw domain.Reward
-		if err := json.Unmarshal([]byte(rewardJSON.String), &rw); err == nil {
-			tr.Reward = &rw
-		}
-	}
-	tr.StartedAt = parseNullableTime(startedAt)
-	tr.FinishedAt = parseNullableTime(finishedAt)
+	_ = json.Unmarshal([]byte(resourcesJSON), &tr.Resources)
 	_ = json.Unmarshal([]byte(extraJSON), &tr.Extra)
 	if len(tr.Extra) == 0 {
 		tr.Extra = nil
 	}
-
-	// Load typed TrialRuntimeState from runtime_json; fall back to hydrating legacy extra_json keys.
-	trimmedRT := strings.TrimSpace(runtimeJSON)
-	if trimmedRT != "" && trimmedRT != "{}" && trimmedRT != "null" {
-		var rt domain.TrialRuntimeState
-		if err := json.Unmarshal([]byte(trimmedRT), &rt); err == nil && !rt.IsZero() {
-			tr.Runtime = &rt
-		}
-	}
-	if tr.Runtime == nil && len(tr.Extra) > 0 {
-		tr.Runtime = hydrateLegacyRuntimeFromExtra(tr.Extra)
-	}
 	return &tr, nil
-}
-
-func marshalRuntimeJSON(rt *domain.TrialRuntimeState) string {
-	if rt == nil || rt.IsZero() {
-		return "{}"
-	}
-	return mustJSON(rt, "{}")
-}
-
-func hydrateLegacyRuntimeFromExtra(extra map[string]any) *domain.TrialRuntimeState {
-	if len(extra) == 0 {
-		return nil
-	}
-	rt := &domain.TrialRuntimeState{
-		PauseCount:           extraInt(extra, "pause_count"),
-		ColdSwapCount:        extraInt(extra, "cold_swap_count"),
-		SwapMode:             extraString(extra, "swap_mode"),
-		PausedReason:         extraString(extra, "paused_reason"),
-		FrozenMemoryMB:       extraInt(extra, "frozen_memory_mb"),
-		SliceStartedAt:       extraString(extra, "slice_started_at"),
-		ModeBCheckpointImage: extraString(extra, "mode_b_checkpoint_image"),
-		AutoRetryCount:       extraInt(extra, "auto_retry_count"),
-	}
-	if rt.IsZero() {
-		return nil
-	}
-	return rt
-}
-
-func extraInt(m map[string]any, key string) int {
-	switch v := m[key].(type) {
-	case int:
-		return v
-	case int64:
-		return int(v)
-	case float64:
-		return int(v)
-	default:
-		return 0
-	}
-}
-
-func extraString(m map[string]any, key string) string {
-	s, _ := m[key].(string)
-	return s
 }
 
 func mustJSON(v any, fallback string) string {

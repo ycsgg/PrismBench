@@ -60,9 +60,9 @@ type assetFileListEntry struct {
 func (s *Server) buildAssetFileTools() []assistantToolSpec {
 	return []assistantToolSpec{
 		{
-			Name:     "list_asset_files",
-			Source:   "prismbench",
-			Category: "read",
+			Name:        "list_asset_files",
+			Source:      "prismbench",
+			Category:    "read",
 			Description: "List read-only backing files on disk for any registered non-model PrismBench asset (e.g., benchmark task directory with instructions/tests/solutions/Dockerfiles/attachments, context corpus/skills directories, or harness/prompt/toolset/net_profile/mcp YAML definitions). Always call this before read_asset_file to discover exact relative paths.",
 			InputSchema: map[string]any{
 				"type":     "object",
@@ -93,9 +93,9 @@ func (s *Server) buildAssetFileTools() []assistantToolSpec {
 			Handler: s.toolListAssetFiles,
 		},
 		{
-			Name:     "read_asset_file",
-			Source:   "prismbench",
-			Category: "read",
+			Name:        "read_asset_file",
+			Source:      "prismbench",
+			Category:    "read",
 			Description: "Read a line-bounded, read-only slice of a text backing file belonging to a registered non-model PrismBench asset (e.g., benchmark instruction.md, solution/solve.sh, tests/test.sh, environment/Dockerfile, context corpus/skills files, or adapter YAML). Automatically detects binary files and returns metadata instead of raw bytes. Output is capped at 400 lines / 32 KiB per call; paginate with start_line and end_line for larger files.",
 			InputSchema: map[string]any{
 				"type":     "object",

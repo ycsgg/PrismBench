@@ -12,7 +12,7 @@ import (
 	"github.com/prismbench/prismbench/internal/domain"
 )
 
-// --- Deliverable CRUD ---
+// --- Deliverable CRUD (Attempt-Scoped) ---
 
 func (s *Store) CreateDeliverable(ctx context.Context, d *domain.Deliverable) error {
 	if d == nil {
@@ -24,11 +24,18 @@ func (s *Store) CreateDeliverable(ctx context.Context, d *domain.Deliverable) er
 	if d.CreatedAt.IsZero() {
 		d.CreatedAt = time.Now().UTC()
 	}
+	if d.AttemptID == "" && d.TrialID != "" {
+		var activeID string
+		if err := s.db.QueryRowContext(ctx, `SELECT active_attempt_id FROM trials WHERE id = ?`, d.TrialID).Scan(&activeID); err == nil {
+			d.AttemptID = activeID
+		}
+	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO deliverables (
-	id, trial_id, job_id, name, kind, path, mime, size_bytes, preview_url, inline_text, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	id, trial_id, attempt_id, job_id, name, kind, path, mime, size_bytes, preview_url, inline_text, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
+	attempt_id  = excluded.attempt_id,
 	name        = excluded.name,
 	kind        = excluded.kind,
 	path        = excluded.path,
@@ -37,17 +44,36 @@ ON CONFLICT(id) DO UPDATE SET
 	preview_url = excluded.preview_url,
 	inline_text = excluded.inline_text
 `,
-		d.ID, d.TrialID, d.JobID, d.Name, d.Kind, d.Path, d.MIME, d.SizeBytes, d.PreviewURL, d.InlineText,
+		d.ID, d.TrialID, d.AttemptID, d.JobID, d.Name, d.Kind, d.Path, d.MIME, d.SizeBytes, d.PreviewURL, d.InlineText,
 		d.CreatedAt.UTC().Format(time.RFC3339Nano),
 	)
 	return err
 }
 
-func (s *Store) ListDeliverablesByTrial(ctx context.Context, trialID string) ([]domain.Deliverable, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT id, trial_id, job_id, name, kind, path, mime, size_bytes, preview_url, inline_text, created_at
-FROM deliverables WHERE trial_id = ? ORDER BY created_at ASC, id ASC
+// ListDeliverablesByTrial returns deliverables for trialID.
+// When attemptID is empty, it defaults to filtering by the trial's active_attempt_id
+// (matching legacy rows with empty attempt_id as well).
+func (s *Store) ListDeliverablesByTrial(ctx context.Context, trialID, attemptID string) ([]domain.Deliverable, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if strings.TrimSpace(attemptID) == "" {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT d.id, d.trial_id, d.attempt_id, d.job_id, d.name, d.kind, d.path, d.mime, d.size_bytes, d.preview_url, d.inline_text, d.created_at
+FROM deliverables d
+JOIN trials t ON t.id = d.trial_id
+WHERE d.trial_id = ? AND (d.attempt_id = '' OR d.attempt_id = t.active_attempt_id)
+ORDER BY d.created_at ASC, d.id ASC
 `, trialID)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT id, trial_id, attempt_id, job_id, name, kind, path, mime, size_bytes, preview_url, inline_text, created_at
+FROM deliverables
+WHERE trial_id = ? AND attempt_id = ?
+ORDER BY created_at ASC, id ASC
+`, trialID, attemptID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -55,10 +81,14 @@ FROM deliverables WHERE trial_id = ? ORDER BY created_at ASC, id ASC
 	return scanDeliverables(rows)
 }
 
+// ListDeliverablesByJob returns deliverables for jobID filtered to each trial's active_attempt_id.
 func (s *Store) ListDeliverablesByJob(ctx context.Context, jobID string) ([]domain.Deliverable, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, trial_id, job_id, name, kind, path, mime, size_bytes, preview_url, inline_text, created_at
-FROM deliverables WHERE job_id = ? ORDER BY trial_id ASC, created_at ASC, id ASC
+SELECT d.id, d.trial_id, d.attempt_id, d.job_id, d.name, d.kind, d.path, d.mime, d.size_bytes, d.preview_url, d.inline_text, d.created_at
+FROM deliverables d
+JOIN trials t ON t.id = d.trial_id
+WHERE d.job_id = ? AND (d.attempt_id = '' OR d.attempt_id = t.active_attempt_id)
+ORDER BY d.trial_id ASC, d.created_at ASC, d.id ASC
 `, jobID)
 	if err != nil {
 		return nil, err
@@ -73,7 +103,7 @@ func scanDeliverables(rows *sql.Rows) ([]domain.Deliverable, error) {
 		var d domain.Deliverable
 		var createdAt string
 		if err := rows.Scan(
-			&d.ID, &d.TrialID, &d.JobID, &d.Name, &d.Kind, &d.Path, &d.MIME,
+			&d.ID, &d.TrialID, &d.AttemptID, &d.JobID, &d.Name, &d.Kind, &d.Path, &d.MIME,
 			&d.SizeBytes, &d.PreviewURL, &d.InlineText, &createdAt,
 		); err != nil {
 			return nil, err
@@ -86,7 +116,7 @@ func scanDeliverables(rows *sql.Rows) ([]domain.Deliverable, error) {
 	return out, rows.Err()
 }
 
-// --- Observation CRUD ---
+// --- Observation CRUD (Attempt-Scoped) ---
 
 func (s *Store) CreateObservation(ctx context.Context, o *domain.Observation) error {
 	if o == nil {
@@ -97,6 +127,12 @@ func (s *Store) CreateObservation(ctx context.Context, o *domain.Observation) er
 	}
 	if o.CreatedAt.IsZero() {
 		o.CreatedAt = time.Now().UTC()
+	}
+	if o.AttemptID == "" && o.TrialID != "" {
+		var activeID string
+		if err := s.db.QueryRowContext(ctx, `SELECT active_attempt_id FROM trials WHERE id = ?`, o.TrialID).Scan(&activeID); err == nil {
+			o.AttemptID = activeID
+		}
 	}
 	var passed sql.NullInt64
 	if o.Passed != nil {
@@ -112,20 +148,39 @@ func (s *Store) CreateObservation(ctx context.Context, o *domain.Observation) er
 	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO observations (
-	id, trial_id, job_id, source, judge_id, evaluator_id, input_scope, passed, score, metrics_json, milestones_json, rationale, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	id, trial_id, attempt_id, job_id, source, judge_id, evaluator_id, input_scope, passed, score, metrics_json, milestones_json, rationale, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
-		o.ID, o.TrialID, o.JobID, o.Source, o.JudgeID, o.EvaluatorID, o.InputScope, passed, score,
+		o.ID, o.TrialID, o.AttemptID, o.JobID, o.Source, o.JudgeID, o.EvaluatorID, o.InputScope, passed, score,
 		mustJSON(o.Metrics, "{}"), mustJSON(o.Milestones, "[]"), o.Rationale, o.CreatedAt.UTC().Format(time.RFC3339Nano),
 	)
 	return err
 }
 
-func (s *Store) ListObservationsByTrial(ctx context.Context, trialID string) ([]domain.Observation, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT id, trial_id, job_id, source, judge_id, evaluator_id, input_scope, passed, score, metrics_json, milestones_json, rationale, created_at
-FROM observations WHERE trial_id = ? ORDER BY created_at ASC, id ASC
+// ListObservationsByTrial returns observations for trialID.
+// When attemptID is empty, it defaults to filtering by the trial's active_attempt_id
+// (matching legacy rows with empty attempt_id as well).
+func (s *Store) ListObservationsByTrial(ctx context.Context, trialID, attemptID string) ([]domain.Observation, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if strings.TrimSpace(attemptID) == "" {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT o.id, o.trial_id, o.attempt_id, o.job_id, o.source, o.judge_id, o.evaluator_id, o.input_scope, o.passed, o.score, o.metrics_json, o.milestones_json, o.rationale, o.created_at
+FROM observations o
+JOIN trials t ON t.id = o.trial_id
+WHERE o.trial_id = ? AND (o.attempt_id = '' OR o.attempt_id = t.active_attempt_id)
+ORDER BY o.created_at ASC, o.id ASC
 `, trialID)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT id, trial_id, attempt_id, job_id, source, judge_id, evaluator_id, input_scope, passed, score, metrics_json, milestones_json, rationale, created_at
+FROM observations
+WHERE trial_id = ? AND attempt_id = ?
+ORDER BY created_at ASC, id ASC
+`, trialID, attemptID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -133,10 +188,14 @@ FROM observations WHERE trial_id = ? ORDER BY created_at ASC, id ASC
 	return scanObservations(rows)
 }
 
+// ListObservationsByJob returns observations for jobID filtered to each trial's active_attempt_id.
 func (s *Store) ListObservationsByJob(ctx context.Context, jobID string) ([]domain.Observation, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, trial_id, job_id, source, judge_id, evaluator_id, input_scope, passed, score, metrics_json, milestones_json, rationale, created_at
-FROM observations WHERE job_id = ? ORDER BY trial_id ASC, created_at ASC, id ASC
+SELECT o.id, o.trial_id, o.attempt_id, o.job_id, o.source, o.judge_id, o.evaluator_id, o.input_scope, o.passed, o.score, o.metrics_json, o.milestones_json, o.rationale, o.created_at
+FROM observations o
+JOIN trials t ON t.id = o.trial_id
+WHERE o.job_id = ? AND (o.attempt_id = '' OR o.attempt_id = t.active_attempt_id)
+ORDER BY o.trial_id ASC, o.created_at ASC, o.id ASC
 `, jobID)
 	if err != nil {
 		return nil, err
@@ -153,7 +212,7 @@ func scanObservations(rows *sql.Rows) ([]domain.Observation, error) {
 		var score sql.NullFloat64
 		var metricsJSON, milestonesJSON, createdAt string
 		if err := rows.Scan(
-			&o.ID, &o.TrialID, &o.JobID, &o.Source, &o.JudgeID, &o.EvaluatorID, &o.InputScope,
+			&o.ID, &o.TrialID, &o.AttemptID, &o.JobID, &o.Source, &o.JudgeID, &o.EvaluatorID, &o.InputScope,
 			&passed, &score, &metricsJSON, &milestonesJSON, &o.Rationale, &createdAt,
 		); err != nil {
 			return nil, err

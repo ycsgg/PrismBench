@@ -384,6 +384,73 @@ export type DisplayTrialStatus =
   | 'error'
   | 'cancelled';
 
+export type JobDesiredState = 'active' | 'paused' | 'cancelled' | string;
+export type TrialDesiredState = 'run' | 'pause' | 'cancel' | string;
+export type AttemptState =
+  | 'pending'
+  | 'starting'
+  | 'running'
+  | 'paused'
+  | 'grading'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | string;
+export type AttemptTrigger = 'initial' | 'manual_retry' | 'auto_retry' | 'import' | string;
+
+export interface AttemptSlice {
+  slice_id: string;
+  attempt_id: string;
+  slice_no: number;
+  started_at: string;
+  ended_at?: string | null;
+  pause_reason?: string;
+  swap_mode?: string;
+}
+
+export interface Attempt {
+  id: string;
+  trial_id: string;
+  job_id: string;
+  attempt_no: number;
+  trigger?: AttemptTrigger;
+  state: AttemptState;
+  slice_no?: number;
+  shim_pid?: number;
+  shim_sock?: string;
+  swap_mode?: string;
+  paused_reason?: string;
+  frozen_memory_mb?: number;
+  checkpoint_image?: string;
+  turns: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  cost_native?: number;
+  currency?: string;
+  cost_usd: number;
+  duration_ms?: number;
+  avg_ttft_ms?: number;
+  tps?: number;
+  tool_calls: number;
+  net_requests: number;
+  last_event_seq?: number;
+  reward?: Reward | null;
+  termination_reason?: string;
+  error?: string;
+  artifact_dir?: string;
+  slices?: AttemptSlice[];
+  created_at: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
+export interface TrialAttemptsResponse {
+  trial_id: string;
+  active_attempt_id: string;
+  items: Attempt[];
+}
+
 export interface TrialRuntimeState {
   pause_count?: number;
   cold_swap_count?: number;
@@ -404,6 +471,10 @@ export interface Trial {
   group_key: string;
   repeat_index: number;
   status: string;
+  desired_state?: TrialDesiredState;
+  active_attempt_id?: string;
+  attempt_no?: number;
+  attempt_count?: number;
   axes: Record<string, string>;
   mounted?: Record<string, string[]>;
   model_slots?: Record<string, string>;
@@ -436,6 +507,9 @@ export interface Job {
   name: string;
   description?: string;
   status: string;
+  desired_state?: JobDesiredState;
+  concurrency?: number;
+  abort_reason?: string;
   mode: string;
   manifest_digest: string;
   manifest?: {
@@ -610,6 +684,7 @@ export interface TraceEvent {
   ts: string;
   offset_ms?: number;
   trial_id: string;
+  attempt_id?: string;
   stream: 'llm' | 'tool' | 'net' | string;
   duration_ms: number;
 
@@ -683,6 +758,7 @@ export interface LiveTickerEvent {
 export interface Deliverable {
   id: string;
   trial_id?: string;
+  attempt_id?: string;
   name: string;
   kind: 'web_preview' | 'markdown' | 'text' | 'code' | 'diff' | 'image' | 'file' | string;
   path?: string;
@@ -696,6 +772,7 @@ export interface Deliverable {
 export interface Observation {
   id: string;
   trial_id: string;
+  attempt_id?: string;
   job_id?: string;
   source: 'script' | 'llm' | 'human' | string;
   judge_id?: string;

@@ -19,15 +19,16 @@ func TestGetTrialTracesExpandRefs(t *testing.T) {
 
 	jobID := "job_expand"
 	trialID := "tr_expand_001"
-	trialDir := srv.artifacts.TrialDir(jobID, trialID)
+	attemptID := "att_expand01"
+	trialDir := srv.artifacts.AttemptDir(jobID, attemptID)
 
 	job := &domain.Job{ID: jobID, Name: "expand-refs-test", Status: domain.StatusCompleted, Mode: "docker", TotalTrials: 1, CreatedAt: time.Now().UTC()}
-	trials := []domain.Trial{{ID: trialID, JobID: jobID, Status: domain.StatusCompleted, ArtifactDir: trialDir}}
+	trials := []domain.Trial{{ID: trialID, JobID: jobID, ActiveAttemptID: attemptID, Status: domain.StatusCompleted, ArtifactDir: trialDir}}
 	if err := srv.store.CreateJob(ctx, job, trials); err != nil {
 		t.Fatalf("CreateJob: %v", err)
 	}
 
-	tracePath := filepath.Join(trialDir, "llm_trace.jsonl")
+	tracePath := filepath.Join(trialDir, "events.jsonl")
 	tw := gateway.NewTraceWriter(tracePath, "")
 	tools := []map[string]any{{"type": "function", "name": "bash", "description": "Run bash"}}
 	m0 := map[string]any{"role": "user", "parts": []map[string]any{{"kind": "text", "text": "step 1"}}}

@@ -262,7 +262,9 @@ func buildAnthropicRequest(req *Request, upstreamModel string) ([]byte, error) {
 					blocks = append(blocks, anthropicBlock{Type: "text", Text: txt})
 				}
 			case PartThinking:
-				if role == "assistant" && (p.Text != "" || p.Signature != "") {
+				// Anthropic requires a cryptographic signature on every replayed
+				// thinking block; never emit an unsigned thinking block (magpie pattern).
+				if role == "assistant" && p.Signature != "" {
 					blocks = append(blocks, anthropicBlock{
 						Type:      "thinking",
 						Thinking:  p.Text,
@@ -319,6 +321,7 @@ func buildAnthropicRequest(req *Request, upstreamModel string) ([]byte, error) {
 	if len(msgs) == 0 {
 		msgs = []anthropicMessage{{Role: "user", Content: []anthropicBlock{{Type: "text", Text: " "}}}}
 	}
+	applyAnthropicMessageCacheBreakpoint(msgs)
 
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
@@ -331,14 +334,14 @@ func buildAnthropicRequest(req *Request, upstreamModel string) ([]byte, error) {
 		"max_tokens": maxTokens,
 		"stream":     req.Stream,
 	}
-	if req.System != "" {
+	if strings.TrimSpace(req.System) != "" {
 		out["system"] = []anthropicBlock{{
 			Type:         "text",
 			Text:         req.System,
 			CacheControl: map[string]string{"type": "ephemeral"},
 		}}
 	}
-	if req.Thinking {
+	if req.Thinking && canEnableAnthropicThinking(msgs) {
 		budget := req.ThinkingBudget
 		if budget <= 0 {
 			switch req.Effort {
@@ -346,7 +349,7 @@ func buildAnthropicRequest(req *Request, upstreamModel string) ([]byte, error) {
 				budget = 2048
 			case "medium":
 				budget = 8192
-			case "high", "max":
+			case "high", "xhigh", "max":
 				budget = 16384
 			default:
 				budget = 4096
@@ -369,31 +372,21 @@ func buildAnthropicRequest(req *Request, upstreamModel string) ([]byte, error) {
 		out["stop_sequences"] = req.Stop
 	}
 
-	if len(req.Tools) > 0 {
-		var tools []any
-		for _, t := range req.Tools {
-			if t.Type != "" && t.Type != "function" {
-				if len(t.Raw) > 0 {
-					tools = append(tools, t.Raw)
-				}
-				continue
-			}
-			schema := t.Schema
-			if len(schema) == 0 {
-				schema = json.RawMessage(`{"type":"object","properties":{}}`)
-			}
-			tools = append(tools, map[string]any{
-				"name":         t.Name,
-				"description":  t.Description,
-				"input_schema": schema,
-			})
-		}
-		if len(tools) > 0 {
-			out["tools"] = tools
-		}
+	flatTools := flattenFunctionTools(req.Tools)
+	var tools []map[string]any
+	for _, t := range flatTools {
+		tools = append(tools, map[string]any{
+			"name":         t.Name,
+			"description":  t.Description,
+			"input_schema": t.Schema,
+		})
+	}
+	if len(tools) > 0 {
+		tools[len(tools)-1]["cache_control"] = map[string]string{"type": "ephemeral"}
+		out["tools"] = tools
 	}
 
-	if req.ToolChoice != "" && len(req.Tools) > 0 {
+	if req.ToolChoice != "" && len(tools) > 0 {
 		var tc map[string]any
 		switch {
 		case req.ToolChoice == "none":
@@ -489,17 +482,90 @@ func pairAnthropicToolBlocks(msgs []anthropicMessage) []anthropicMessage {
 	return out
 }
 
+// isAnthropicCacheableBlock reports whether b may carry an Anthropic
+// cache_control marker (thinking/redacted_thinking and whitespace-only text
+// blocks are rejected by Anthropic when marked).
+func isAnthropicCacheableBlock(b anthropicBlock) bool {
+	switch b.Type {
+	case "text":
+		return strings.TrimSpace(b.Text) != ""
+	case "tool_result", "tool_use", "image":
+		return true
+	default:
+		return false
+	}
+}
+
+// applyAnthropicMessageCacheBreakpoint marks the last cacheable content block
+// in msgs with ephemeral cache_control (scanning in reverse so thinking blocks
+// and whitespace-only fallback text blocks are skipped safely).
+func applyAnthropicMessageCacheBreakpoint(msgs []anthropicMessage) {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		c := msgs[i].Content
+		for j := len(c) - 1; j >= 0; j-- {
+			if isAnthropicCacheableBlock(c[j]) {
+				c[j].CacheControl = map[string]string{"type": "ephemeral"}
+				return
+			}
+		}
+	}
+}
+
+// canEnableAnthropicThinking checks Anthropic's multi-turn extended thinking
+// invariant: every assistant message after the last real non-tool-result user
+// message must start with a thinking or redacted_thinking block. If a prior
+// assistant message in the active tool loop has no signed thinking block (e.g.
+// translated from OpenAI Responses/Chat), omitting thinking for this turn avoids
+// 400 errors on Claude 3.7/4.0/4.5 while keeping Claude 4.6 behavior identical.
+func canEnableAnthropicThinking(msgs []anthropicMessage) bool {
+	lastRealUser := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role != "user" {
+			continue
+		}
+		hasToolResult := false
+		for _, b := range msgs[i].Content {
+			if b.Type == "tool_result" {
+				hasToolResult = true
+				break
+			}
+		}
+		if !hasToolResult {
+			lastRealUser = i
+			break
+		}
+	}
+	for i := lastRealUser + 1; i < len(msgs); i++ {
+		if msgs[i].Role != "assistant" {
+			continue
+		}
+		if len(msgs[i].Content) == 0 {
+			return false
+		}
+		first := msgs[i].Content[0].Type
+		if first != "thinking" && first != "redacted_thinking" {
+			return false
+		}
+	}
+	return true
+}
+
 type anthropicCacheCreationWire struct {
 	Ephemeral5mInputTokens int `json:"ephemeral_5m_input_tokens"`
 	Ephemeral1hInputTokens int `json:"ephemeral_1h_input_tokens"`
 }
 
+type anthropicOutputTokensDetailsWire struct {
+	ThinkingTokens int `json:"thinking_tokens"`
+}
+
 type anthropicUsageWire struct {
-	InputTokens              int                         `json:"input_tokens"`
-	OutputTokens             int                         `json:"output_tokens"`
-	CacheReadInputTokens     int                         `json:"cache_read_input_tokens"`
-	CacheCreationInputTokens int                         `json:"cache_creation_input_tokens"`
-	CacheCreation            *anthropicCacheCreationWire `json:"cache_creation,omitempty"`
+	InputTokens              int                               `json:"input_tokens"`
+	OutputTokens             int                               `json:"output_tokens"`
+	CacheReadInputTokens     int                               `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int                               `json:"cache_creation_input_tokens"`
+	CacheCreation            *anthropicCacheCreationWire       `json:"cache_creation,omitempty"`
+	OutputTokensDetails      *anthropicOutputTokensDetailsWire `json:"output_tokens_details,omitempty"`
 }
 
 func (u anthropicUsageWire) toUsage() Usage {
@@ -512,12 +578,17 @@ func (u anthropicUsageWire) toUsage() Usage {
 			cw5m += rem
 		}
 	}
+	reasoning := 0
+	if u.OutputTokensDetails != nil {
+		reasoning = u.OutputTokensDetails.ThinkingTokens
+	}
 	return Usage{
 		UncachedInput: u.InputTokens,
 		CacheRead:     u.CacheReadInputTokens,
 		CacheWrite:    cw5m,
 		CacheWrite1h:  cw1h,
 		Output:        u.OutputTokens,
+		Reasoning:     reasoning,
 	}
 }
 

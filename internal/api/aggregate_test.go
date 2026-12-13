@@ -25,9 +25,6 @@ func seedAggregateJob(t *testing.T, srv *Server, job *domain.Job, trials []domai
 	if err := srv.store.CreateJob(ctx, job, trials); err != nil {
 		t.Fatalf("CreateJob(%s): %v", job.ID, err)
 	}
-	if _, err := srv.store.RecalculateJobSummary(ctx, job.ID); err != nil {
-		t.Fatalf("RecalculateJobSummary(%s): %v", job.ID, err)
-	}
 }
 
 func TestAggregateAnalyticsMultiJobUnionAndIntersection(t *testing.T) {
@@ -327,13 +324,13 @@ func TestAggregateAnalyticsSingleJobComparisonsAndCSVExport(t *testing.T) {
 	seedAggregateJob(t, srv, job, []domain.Trial{
 		{
 			ID: "tr_s_1", JobID: job.ID, GroupKey: "model=m1|harness=h1", RepeatIndex: 1, Status: domain.StatusCompleted,
-			Axes: map[string]string{"model": "m1", "harness": "h1", "benchmark": "b1"},
+			Axes:   map[string]string{"model": "m1", "harness": "h1", "benchmark": "b1"},
 			Reward: &domain.Reward{Passed: true, Score: 1.0}, Turns: 3, InputTokens: 500, OutputTokens: 100,
 			CostNative: 0.02, Currency: "USD", CostUSD: 0.02, DurationMS: 1000, ToolCalls: 2, NetRequests: 1,
 		},
 		{
 			ID: "tr_s_2", JobID: job.ID, GroupKey: "model=m1|harness=h2", RepeatIndex: 1, Status: domain.StatusCompleted,
-			Axes: map[string]string{"model": "m1", "harness": "h2", "benchmark": "b1"},
+			Axes:   map[string]string{"model": "m1", "harness": "h2", "benchmark": "b1"},
 			Reward: &domain.Reward{Passed: false, Score: 0.4}, Turns: 5, InputTokens: 700, OutputTokens: 150,
 			CostNative: 0.04, Currency: "USD", CostUSD: 0.04, DurationMS: 1800, ToolCalls: 4, NetRequests: 2,
 		},
@@ -501,36 +498,36 @@ func TestAggregateAnalyticsZIPExport(t *testing.T) {
 	now := time.Now().UTC()
 
 	// Seed trace files on disk for two separate jobs (one shared benchmark "b_common", one disjoint "b_only_a")
-	dirA1 := srv.artifacts.TrialDir("job_zip_a", "tr_za_1")
-	dirA2 := srv.artifacts.TrialDir("job_zip_a", "tr_za_2")
-	dirB1 := srv.artifacts.TrialDir("job_zip_b", "tr_zb_1")
-	for _, d := range []string{filepath.Join(dirA1, "logs"), filepath.Join(dirA2, "logs"), filepath.Join(dirB1, "logs")} {
+	dirA1 := srv.artifacts.AttemptDir("job_zip_a", "att_za_1")
+	dirA2 := srv.artifacts.AttemptDir("job_zip_a", "att_za_2")
+	dirB1 := srv.artifacts.AttemptDir("job_zip_b", "att_zb_1")
+	for _, d := range []string{dirA1, dirA2, dirB1} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
-	_ = os.WriteFile(filepath.Join(dirA1, "logs", "llm_trace.jsonl"), []byte(`{"seq":1,"trial_id":"tr_za_1","stream":"llm"}`+"\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(dirA2, "logs", "llm_trace.jsonl"), []byte(`{"seq":1,"trial_id":"tr_za_2","stream":"llm"}`+"\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(dirB1, "logs", "llm_trace.jsonl"), []byte(`{"seq":1,"trial_id":"tr_zb_1","stream":"llm"}`+"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dirA1, "events.jsonl"), []byte(`{"seq":1,"trial_id":"tr_za_1","attempt_id":"att_za_1","stream":"llm"}`+"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dirA2, "events.jsonl"), []byte(`{"seq":1,"trial_id":"tr_za_2","attempt_id":"att_za_2","stream":"llm"}`+"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dirB1, "events.jsonl"), []byte(`{"seq":1,"trial_id":"tr_zb_1","attempt_id":"att_zb_1","stream":"llm"}`+"\n"), 0o644)
 
 	jobA := &domain.Job{ID: "job_zip_a", Name: "Exp A", Status: domain.StatusCompleted, Mode: "docker", CreatedAt: now}
 	jobB := &domain.Job{ID: "job_zip_b", Name: "Exp B", Status: domain.StatusCompleted, Mode: "docker", CreatedAt: now}
 	seedAggregateJob(t, srv, jobA, []domain.Trial{
 		{
-			ID: "tr_za_1", JobID: jobA.ID, GroupKey: "harness=claude-code|model=m1", RepeatIndex: 1, Status: domain.StatusCompleted,
-			Axes: map[string]string{"harness": "claude-code", "model": "m1", "benchmark": "b_common", "toolset": "web+crypto"},
+			ID: "tr_za_1", JobID: jobA.ID, ActiveAttemptID: "att_za_1", GroupKey: "harness=claude-code|model=m1", RepeatIndex: 1, Status: domain.StatusCompleted,
+			Axes:   map[string]string{"harness": "claude-code", "model": "m1", "benchmark": "b_common", "toolset": "web+crypto"},
 			Reward: &domain.Reward{Passed: true, Score: 1.0}, ArtifactDir: dirA1,
 		},
 		{
-			ID: "tr_za_2", JobID: jobA.ID, GroupKey: "harness=claude-code|model=m1", RepeatIndex: 1, Status: domain.StatusCompleted,
-			Axes: map[string]string{"harness": "claude-code", "model": "m1", "benchmark": "b_only_a", "toolset": "web+crypto"},
+			ID: "tr_za_2", JobID: jobA.ID, ActiveAttemptID: "att_za_2", GroupKey: "harness=claude-code|model=m1", RepeatIndex: 1, Status: domain.StatusCompleted,
+			Axes:   map[string]string{"harness": "claude-code", "model": "m1", "benchmark": "b_only_a", "toolset": "web+crypto"},
 			Reward: &domain.Reward{Passed: false, Score: 0.0}, ArtifactDir: dirA2,
 		},
 	})
 	seedAggregateJob(t, srv, jobB, []domain.Trial{
 		{
-			ID: "tr_zb_1", JobID: jobB.ID, GroupKey: "harness=codex-cli|model=m2", RepeatIndex: 1, Status: domain.StatusCompleted,
-			Axes: map[string]string{"harness": "codex-cli", "model": "m2", "benchmark": "b_common", "toolset": "crypto+web"},
+			ID: "tr_zb_1", JobID: jobB.ID, ActiveAttemptID: "att_zb_1", GroupKey: "harness=codex-cli|model=m2", RepeatIndex: 1, Status: domain.StatusCompleted,
+			Axes:   map[string]string{"harness": "codex-cli", "model": "m2", "benchmark": "b_common", "toolset": "crypto+web"},
 			Reward: &domain.Reward{Passed: true, Score: 1.0}, ArtifactDir: dirB1,
 		},
 	})

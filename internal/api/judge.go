@@ -219,44 +219,36 @@ func normalizeJudgeConcurrency(requested, total int) int {
 	return c
 }
 
-// --- Server Wiring (zero modifications to Server struct required) ---
-
-var (
-	serverJudgeManagers  sync.Map // map[*Server]*JudgeManager
-	registeredJudgeMuxes sync.Map // map[*http.ServeMux]struct{}
-)
+// --- Server Wiring ---
 
 // JudgeManager returns the per-Server LLM-as-a-Judge run manager, initializing it lazily.
 func (s *Server) JudgeManager() *JudgeManager {
-	if existing, ok := serverJudgeManagers.Load(s); ok {
-		return existing.(*JudgeManager)
-	}
-	jm := NewJudgeManager(s.store, s.artifacts, s.bus, s.probeClient)
-	actual, _ := serverJudgeManagers.LoadOrStore(s, jm)
-	return actual.(*JudgeManager)
+	s.judgeOnce.Do(func() {
+		s.judgeManager = NewJudgeManager(s.store, s.artifacts, s.bus, s.probeClient)
+	})
+	return s.judgeManager
 }
 
 // registerJudgeRoutes registers the Layer 7 LLM-as-a-Judge HTTP routes on mux and wires
-// the Scheduler's asynchronous AutoJudgeHook for auto-triggered LLM evaluators.
-// It is idempotent per mux to avoid duplicate pattern panics.
+// the Reconciler's asynchronous AutoJudgeHook for auto-triggered LLM evaluators.
+// It is idempotent per Server to avoid duplicate pattern panics.
 func (s *Server) registerJudgeRoutes(mux *http.ServeMux) {
-	if s.scheduler != nil {
-		s.scheduler.SetAutoJudgeHook(func(job *domain.Job, trial *domain.Trial, evalSpec *domain.EvaluationSpec) {
+	if s.reconciler != nil {
+		s.reconciler.SetAutoJudgeHook(func(job *domain.Job, trial *domain.Trial, evalSpec *domain.EvaluationSpec) {
 			s.handleAutoJudgeTrigger(context.Background(), job, trial, evalSpec)
 		})
 	}
 	if mux == nil {
 		return
 	}
-	if _, loaded := registeredJudgeMuxes.LoadOrStore(mux, struct{}{}); loaded {
-		return
-	}
-	// Ensure manager is initialized alongside route registration.
-	_ = s.JudgeManager()
-	mux.HandleFunc("POST /api/v1/jobs/{id}/judge/rubric", s.handleJudgeRubric)
-	mux.HandleFunc("POST /api/v1/jobs/{id}/judge/pairwise", s.handleJudgePairwise)
-	mux.HandleFunc("GET /api/v1/jobs/{id}/judge/runs", s.handleListJudgeRuns)
-	mux.HandleFunc("GET /api/v1/trials/{id}/trajectory-digest", s.handleGetTrialTrajectoryDigest)
+	s.judgeRoutesOnce.Do(func() {
+		// Ensure manager is initialized alongside route registration.
+		_ = s.JudgeManager()
+		mux.HandleFunc("POST /api/v1/jobs/{id}/judge/rubric", s.handleJudgeRubric)
+		mux.HandleFunc("POST /api/v1/jobs/{id}/judge/pairwise", s.handleJudgePairwise)
+		mux.HandleFunc("GET /api/v1/jobs/{id}/judge/runs", s.handleListJudgeRuns)
+		mux.HandleFunc("GET /api/v1/trials/{id}/trajectory-digest", s.handleGetTrialTrajectoryDigest)
+	})
 }
 
 // handleAutoJudgeTrigger dispatches asynchronous LLM judge runs for every evaluator in evalSpec
@@ -284,7 +276,7 @@ func (s *Server) handleAutoJudgeTrigger(ctx context.Context, job *domain.Job, tr
 	}
 
 	trialCopy := *trial
-	delivs, _ := s.store.ListDeliverablesByTrial(ctx, trialCopy.ID)
+	delivs, _ := s.store.ListDeliverablesByTrial(ctx, trialCopy.ID, trialCopy.ActiveAttemptID)
 	taskID := trialCopy.Axes[domain.AssetKindBenchmark]
 	meta := s.loadTaskMetaMap(ctx, []domain.Trial{trialCopy})[taskID]
 	jm := s.JudgeManager()
@@ -345,6 +337,9 @@ func (s *Server) handleAutoJudgeTrigger(ctx context.Context, job *domain.Job, tr
 				if evalErr != nil {
 					log.Printf("auto-judge: trial=%s evaluator=%s model=%s error: %v", localTrial.ID, evalID, modelAsset.ID, evalErr)
 					return evalErr
+				}
+				if obs.AttemptID == "" {
+					obs.AttemptID = localTrial.ActiveAttemptID
 				}
 				if err := s.store.CreateObservation(workCtx, obs); err != nil {
 					return err
@@ -574,6 +569,9 @@ func (s *Server) handleJudgeRubric(w http.ResponseWriter, r *http.Request) {
 			})
 			if evalErr != nil {
 				return evalErr
+			}
+			if obs.AttemptID == "" {
+				obs.AttemptID = tr.ActiveAttemptID
 			}
 			if err := s.store.CreateObservation(workCtx, obs); err != nil {
 				return err
@@ -901,7 +899,7 @@ func (s *Server) buildTrialTrajectoryDigest(ctx context.Context, jobID string, t
 
 	var delivs []domain.Deliverable
 	if s.store != nil {
-		delivs, _ = s.store.ListDeliverablesByTrial(ctx, tr.ID)
+		delivs, _ = s.store.ListDeliverablesByTrial(ctx, tr.ID, tr.ActiveAttemptID)
 	}
 
 	// 1. Execution Summary Header (blind-safe: no trial_id / group_key / axes).
@@ -953,10 +951,24 @@ func (s *Server) buildTrialTrajectoryDigest(ctx context.Context, jobID string, t
 		return truncateDigestUTF8(headerStr, maxBytes)
 	}
 
-	// 2. Load trace streams from <trialDir>/logs/*_trace.jsonl (falling back to <trialDir>/*_trace.jsonl).
-	toolEvents := readTrialTraceStream(trialDir, "tool_trace.jsonl")
-	netEvents := readTrialTraceStream(trialDir, "net_trace.jsonl")
-	llmEvents := readTrialTraceStream(trialDir, "llm_trace.jsonl")
+	// 2. Load trace streams from v2 <attemptDir>/events.jsonl first, falling back to legacy *_trace.jsonl.
+	var toolEvents, netEvents, llmEvents []domain.TraceEvent
+	if unified, uErr := store.ReadAttemptEventsFromPath(filepath.Join(trialDir, "events.jsonl"), 0); uErr == nil && len(unified) > 0 {
+		for _, ev := range unified {
+			switch ev.Stream {
+			case domain.StreamTool:
+				toolEvents = append(toolEvents, ev)
+			case domain.StreamNet:
+				netEvents = append(netEvents, ev)
+			case domain.StreamLLM:
+				llmEvents = append(llmEvents, ev)
+			}
+		}
+	} else {
+		toolEvents = readTrialTraceStream(trialDir, "tool_trace.jsonl")
+		netEvents = readTrialTraceStream(trialDir, "net_trace.jsonl")
+		llmEvents = readTrialTraceStream(trialDir, "llm_trace.jsonl")
+	}
 
 	type digestSection struct {
 		title  string
@@ -1501,8 +1513,8 @@ func (s *Server) resolveTrialDir(tr domain.Trial) string {
 	if strings.TrimSpace(tr.ArtifactDir) != "" {
 		return tr.ArtifactDir
 	}
-	if s.artifacts != nil {
-		return s.artifacts.TrialDir(tr.JobID, tr.ID)
+	if s.artifacts != nil && tr.ActiveAttemptID != "" {
+		return s.artifacts.AttemptDir(tr.JobID, tr.ActiveAttemptID)
 	}
 	return ""
 }

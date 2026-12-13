@@ -3,22 +3,29 @@ import {
   ApiError,
   PrismTrajUnavailableError,
   compileExperimentRemote,
+  computeAttemptDurationMs,
+  createTrialObservation,
   deleteHarnessPreset,
   deleteJob,
   fetchAllAssetsBundle,
+  fetchTrialAttempts,
   fetchTrialTraces,
   formatNativeCost,
+  getAttemptDisplayStatus,
   getHarnessBuiltInPresets,
   getHarnessParamSpecs,
   getJobAblation,
+  getTrialAttempts,
+  getTrialDeliverables,
   getTrialDisplayStatus,
+  getTrialObservations,
   getTrialTrajectoryDigest,
-  createTrialObservation,
   normalizePresetParams,
   openJobInPrismTraj,
   pauseTrial,
   retryTrial,
   saveHarnessPreset,
+  subscribeJobEvents,
   updateJobConcurrency,
 } from '../apiClient';
 
@@ -452,5 +459,203 @@ describe('harness presets API & spec extractors', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ concurrency: 16 }),
     });
+  });
+});
+
+describe('PrismBench v2 attempts & SSE Last-Event-ID client helpers', () => {
+  it('fetches trial attempt history with slices via getTrialAttempts / fetchTrialAttempts', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      mockJsonResponse(200, {
+        trial_id: 'tr_42',
+        active_attempt_id: 'att_00000002',
+        items: [
+          {
+            id: 'att_00000001',
+            trial_id: 'tr_42',
+            job_id: 'job_1',
+            attempt_no: 1,
+            trigger: 'initial',
+            state: 'failed',
+            turns: 4,
+            input_tokens: 1000,
+            output_tokens: 200,
+            cached_tokens: 400,
+            cost_usd: 0.01,
+            tool_calls: 2,
+            net_requests: 0,
+            error: 'shim_crash',
+            slices: [
+              {
+                slice_id: 'slc_att_00000001_1',
+                attempt_id: 'att_00000001',
+                slice_no: 1,
+                started_at: '2026-12-13T00:00:00.000Z',
+                ended_at: '2026-12-13T00:00:12.500Z',
+                swap_mode: 'cold_swap',
+                pause_reason: 'time_slice',
+              },
+              {
+                slice_id: 'slc_att_00000001_2',
+                attempt_id: 'att_00000001',
+                slice_no: 2,
+                started_at: '2026-12-13T00:01:00.000Z',
+                ended_at: '2026-12-13T00:01:05.000Z',
+              },
+            ],
+            created_at: '2026-12-13T00:00:00.000Z',
+          },
+          {
+            id: 'att_00000002',
+            trial_id: 'tr_42',
+            job_id: 'job_1',
+            attempt_no: 2,
+            trigger: 'manual_retry',
+            state: 'starting',
+            turns: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: 0,
+            cost_usd: 0,
+            tool_calls: 0,
+            net_requests: 0,
+            created_at: '2026-12-13T00:02:00.000Z',
+          },
+        ],
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    expect(getTrialAttempts).toBe(fetchTrialAttempts);
+    const res = await getTrialAttempts('tr_42');
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/trials/tr_42/attempts', undefined);
+    expect(res.active_attempt_id).toBe('att_00000002');
+    expect(res.items).toHaveLength(2);
+    expect(computeAttemptDurationMs(res.items[0])).toBe(17500);
+    expect(getAttemptDisplayStatus(res.items[0])).toBe('error');
+    expect(getAttemptDisplayStatus(res.items[1])).toBe('running');
+  });
+
+  it('forwards optional attempt_id on traces, deliverables, and observations fetches', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        mockJsonResponse(200, {
+          items: [
+            {
+              seq: 5,
+              ts: '2026-12-13T00:00:05.000Z',
+              trial_id: 'tr_42',
+              attempt_id: 'att_00000001',
+              stream: 'llm',
+              duration_ms: 420,
+            },
+          ],
+        })
+      )
+      .mockResolvedValueOnce(mockJsonResponse(200, { items: [{ id: 'del_1', name: 'out.md', kind: 'markdown' }] }))
+      .mockResolvedValueOnce(mockJsonResponse(200, { items: [{ id: 'obs_1', trial_id: 'tr_42', source: 'script' }] }))
+      .mockResolvedValueOnce(mockJsonResponse(200, { items: [] }))
+      .mockResolvedValueOnce(mockJsonResponse(200, { items: [] }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const traces = await fetchTrialTraces('tr_42', {
+      expandRefs: true,
+      attemptId: 'att_00000001',
+      afterSeq: 4,
+      stream: 'llm',
+    });
+    expect(traces).toHaveLength(1);
+    expect(traces[0].attempt_id).toBe('att_00000001');
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      '/api/v1/trials/tr_42/traces?expand_refs=true&attempt_id=att_00000001&after_seq=4&stream=llm',
+      undefined
+    );
+
+    const delivs = await getTrialDeliverables('tr_42', 'att_00000001');
+    expect(delivs).toHaveLength(1);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      '/api/v1/trials/tr_42/deliverables?attempt_id=att_00000001',
+      undefined
+    );
+
+    const obs = await getTrialObservations('tr_42', 'att_00000001');
+    expect(obs).toHaveLength(1);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      '/api/v1/trials/tr_42/observations?attempt_id=att_00000001',
+      undefined
+    );
+
+    await getTrialDeliverables('tr_42');
+    expect(fetchMock).toHaveBeenNthCalledWith(4, '/api/v1/trials/tr_42/deliverables', undefined);
+
+    await getTrialObservations('tr_42');
+    expect(fetchMock).toHaveBeenNthCalledWith(5, '/api/v1/trials/tr_42/observations', undefined);
+  });
+
+  it('passes last_event_id query param and reports MessageEvent.lastEventId on SSE events', () => {
+    const instances: Array<{
+      url: string;
+      listeners: Record<string, (e: Event) => void>;
+      closed: boolean;
+    }> = [];
+
+    class MockEventSource {
+      url: string;
+      listeners: Record<string, (e: Event) => void> = {};
+      closed = false;
+      onopen: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+
+      constructor(url: string) {
+        this.url = url;
+        instances.push(this);
+      }
+
+      addEventListener(type: string, cb: (e: Event) => void) {
+        this.listeners[type] = cb;
+      }
+
+      close() {
+        this.closed = true;
+      }
+    }
+
+    vi.stubGlobal('EventSource', MockEventSource);
+
+    const seenIds: string[] = [];
+    const seenTraces: string[] = [];
+
+    const unsub = subscribeJobEvents(
+      'job_9',
+      {
+        onEventId: (id) => seenIds.push(id),
+        onTraceEvent: (ev) => seenTraces.push(`${ev.attempt_id}:${ev.seq}`),
+      },
+      { lastEventId: '1765584000000000000' }
+    );
+
+    expect(instances).toHaveLength(1);
+    expect(instances[0].url).toBe('/api/v1/jobs/job_9/events?last_event_id=1765584000000000000');
+
+    instances[0].listeners['trace.event']?.({
+      data: JSON.stringify({
+        seq: 7,
+        ts: '2026-12-13T00:00:07.000Z',
+        trial_id: 'tr_42',
+        attempt_id: 'att_00000002',
+        stream: 'llm',
+        duration_ms: 120,
+      }),
+      lastEventId: '1765584007000000000',
+    } as unknown as Event);
+
+    expect(seenIds).toEqual(['1765584007000000000']);
+    expect(seenTraces).toEqual(['att_00000002:7']);
+
+    unsub();
+    expect(instances[0].closed).toBe(true);
   });
 });

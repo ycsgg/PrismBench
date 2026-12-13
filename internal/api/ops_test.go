@@ -15,20 +15,32 @@ import (
 	"time"
 
 	"github.com/prismbench/prismbench/internal/domain"
-	"github.com/prismbench/prismbench/internal/execution"
+	"github.com/prismbench/prismbench/internal/reconciler"
+	"github.com/prismbench/prismbench/internal/shim"
 	"github.com/prismbench/prismbench/internal/store"
 )
+
+type opsTrialResult struct {
+	Reward       *domain.Reward
+	Turns        int
+	InputTokens  int
+	OutputTokens int
+	CostNative   float64
+	Currency     string
+	CostUSD      float64
+	DurationMS   int64
+}
 
 type controllableTrialRunner struct {
 	mu       sync.Mutex
 	runCount map[string]int
 	started  map[string]chan struct{}
 	release  map[string]chan struct{}
-	handler  func(ctx context.Context, trial *domain.Trial, attempt int, emit func(domain.TraceEvent)) (*execution.TrialRunResult, error)
+	handler  func(ctx context.Context, trial *domain.Trial, attempt int, emit func(domain.TraceEvent)) (*opsTrialResult, error)
 }
 
 func newControllableTrialRunner(
-	handler func(ctx context.Context, trial *domain.Trial, attempt int, emit func(domain.TraceEvent)) (*execution.TrialRunResult, error),
+	handler func(ctx context.Context, trial *domain.Trial, attempt int, emit func(domain.TraceEvent)) (*opsTrialResult, error),
 ) *controllableTrialRunner {
 	return &controllableTrialRunner{
 		runCount: make(map[string]int),
@@ -38,41 +50,157 @@ func newControllableTrialRunner(
 	}
 }
 
-func (r *controllableTrialRunner) RunTrial(ctx context.Context, _ *domain.Job, trial *domain.Trial, _ *execution.TrialControl, emit func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
-	r.mu.Lock()
-	r.runCount[trial.ID]++
-	attempt := r.runCount[trial.ID]
-	startCh := r.started[trial.ID]
-	relCh := r.release[trial.ID]
-	r.mu.Unlock()
+func (r *controllableTrialRunner) runFunc() shim.InProcessRunFunc {
+	return func(ctx context.Context, spec shim.AttemptSpec, ctrl shim.ControlWatcher, events *shim.EventLogWriter, updateStatus func(func(*shim.AttemptStatus))) error {
+		trial := spec.Trial
+		if trial == nil {
+			trial = &domain.Trial{ID: spec.TrialID, JobID: spec.JobID}
+		}
+		now := time.Now().UTC()
+		updateStatus(func(st *shim.AttemptStatus) {
+			st.State = domain.AttemptStateRunning
+			st.StartedAt = &now
+			st.Slices = append(st.Slices, domain.AttemptSlice{
+				SliceID:   store.NewSliceID(spec.AttemptID, spec.SliceNo),
+				AttemptID: spec.AttemptID,
+				SliceNo:   spec.SliceNo,
+				StartedAt: now,
+			})
+		})
 
-	if startCh != nil {
-		select {
-		case <-startCh:
-		default:
-			close(startCh)
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stopWatch := make(chan struct{})
+		defer close(stopWatch)
+		if ctrl != nil {
+			go func() {
+				for {
+					if ctrl.Mode() == shim.ModeCancel {
+						cancel()
+						return
+					}
+					select {
+					case <-stopWatch:
+						return
+					case <-runCtx.Done():
+						return
+					case <-ctrl.Changed():
+					}
+				}
+			}()
 		}
-	}
-	if relCh != nil {
-		select {
-		case <-relCh:
-		case <-ctx.Done():
-			return nil, ctx.Err()
+
+		r.mu.Lock()
+		r.runCount[trial.ID]++
+		attempt := r.runCount[trial.ID]
+		startCh := r.started[trial.ID]
+		relCh := r.release[trial.ID]
+		r.mu.Unlock()
+
+		if startCh != nil {
+			select {
+			case <-startCh:
+			default:
+				close(startCh)
+			}
 		}
+		if relCh != nil {
+			select {
+			case <-relCh:
+			case <-runCtx.Done():
+				fin := time.Now().UTC()
+				updateStatus(func(st *shim.AttemptStatus) {
+					st.State = domain.AttemptStateCancelled
+					st.TerminationReason = domain.TerminationCancelled
+					st.Error = "cancelled"
+					st.FinishedAt = &fin
+				})
+				return nil
+			}
+		}
+
+		emit := func(ev domain.TraceEvent) {
+			if events != nil {
+				_, _ = events.Append(ev)
+			}
+		}
+
+		var res *opsTrialResult
+		var err error
+		if r.handler != nil {
+			res, err = r.handler(runCtx, trial, attempt, emit)
+		} else {
+			res = &opsTrialResult{
+				Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
+				Turns:        2,
+				InputTokens:  1000,
+				OutputTokens: 200,
+				CostNative:   0.01,
+				Currency:     "USD",
+				CostUSD:      0.01,
+				DurationMS:   50,
+			}
+		}
+
+		fin := time.Now().UTC()
+		if runCtx.Err() != nil || (ctrl != nil && ctrl.Mode() == shim.ModeCancel) {
+			updateStatus(func(st *shim.AttemptStatus) {
+				st.State = domain.AttemptStateCancelled
+				st.TerminationReason = domain.TerminationCancelled
+				st.Error = "cancelled"
+				st.FinishedAt = &fin
+			})
+			return nil
+		}
+		if err != nil {
+			updateStatus(func(st *shim.AttemptStatus) {
+				st.State = domain.AttemptStateFailed
+				st.TerminationReason = domain.TerminationHarnessCrash
+				st.Error = err.Error()
+				st.FinishedAt = &fin
+			})
+			return nil
+		}
+		if res != nil && events != nil && res.Turns > 0 {
+			_, _ = events.Append(domain.TraceEvent{
+				Stream:       domain.StreamLLM,
+				Turn:         res.Turns,
+				InputTokens:  res.InputTokens,
+				OutputTokens: res.OutputTokens,
+				CostNative:   res.CostNative,
+				Currency:     res.Currency,
+				CostUSD:      res.CostUSD,
+				DurationMS:   res.DurationMS,
+			})
+		}
+		updateStatus(func(st *shim.AttemptStatus) {
+			st.State = domain.AttemptStateCompleted
+			st.TerminationReason = domain.TerminationNormal
+			if res != nil {
+				st.Reward = res.Reward
+				if res.Turns > 0 {
+					st.Turns = res.Turns
+				}
+				if res.InputTokens > 0 {
+					st.InputTokens = res.InputTokens
+				}
+				if res.OutputTokens > 0 {
+					st.OutputTokens = res.OutputTokens
+				}
+				if res.CostNative > 0 {
+					st.CostNative = res.CostNative
+				}
+				if res.Currency != "" {
+					st.Currency = res.Currency
+				}
+				if res.CostUSD > 0 {
+					st.CostUSD = res.CostUSD
+				}
+			}
+			st.FinishedAt = &fin
+		})
+		return nil
 	}
-	if r.handler != nil {
-		return r.handler(ctx, trial, attempt, emit)
-	}
-	return &execution.TrialRunResult{
-		Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
-		Turns:        2,
-		InputTokens:  1000,
-		OutputTokens: 200,
-		CostNative:   0.01,
-		Currency:     "USD",
-		CostUSD:      0.01,
-		DurationMS:   50,
-	}, nil
 }
 
 func (r *controllableTrialRunner) count(trialID string) int {
@@ -81,7 +209,7 @@ func (r *controllableTrialRunner) count(trialID string) int {
 	return r.runCount[trialID]
 }
 
-func newOpsTestServer(t *testing.T, workspaceDir string, runner execution.TrialRunner) (*Server, *Scheduler, *store.Store, *store.ArtifactStore, func()) {
+func newOpsTestServer(t *testing.T, workspaceDir string, runner *controllableTrialRunner) (*Server, *reconciler.Reconciler, *store.Store, *store.ArtifactStore, func()) {
 	t.Helper()
 	dir := t.TempDir()
 	st, err := store.OpenSQLite(filepath.Join(dir, "test.db"))
@@ -93,25 +221,56 @@ func newOpsTestServer(t *testing.T, workspaceDir string, runner execution.TrialR
 		t.Fatalf("NewArtifactStore: %v", err)
 	}
 	bus := NewEventBus()
+	var rec *reconciler.Reconciler
+	var exec shim.AttemptExecutor
 	if runner == nil {
-		runner = NewDryRunRunner(0)
+		exec = NewDryRunExecutor(0, func(string) {
+			if rec != nil {
+				rec.Poke()
+			}
+		})
+	} else {
+		exec = shim.NewInProcessExecutor(shim.InProcessExecutorConfig{
+			RunFunc: runner.runFunc(),
+			OnNotify: func(string) {
+				if rec != nil {
+					rec.Poke()
+				}
+			},
+		})
 	}
-	sched := NewScheduler(st, art, bus, runner)
+	rec = reconciler.New(reconciler.Config{
+		Store:              st,
+		Artifacts:          art,
+		Bus:                bus,
+		DataDir:            dir,
+		WorkspaceDir:       workspaceDir,
+		DefaultMode:        "dry_run",
+		DefaultExecutor:    exec,
+		ActivePollInterval: 20 * time.Millisecond,
+		IdlePollInterval:   200 * time.Millisecond,
+	})
+	rec.RegisterExecutor("dry_run", exec)
 	srv := NewServer(ServerConfig{
 		Version:      "test-ops",
 		WorkspaceDir: workspaceDir,
+		DataDir:      dir,
 		Store:        st,
 		Artifacts:    art,
-		Scheduler:    sched,
+		Reconciler:   rec,
 		Bus:          bus,
 		LeaseManager: NewLeaseManager(),
 	})
+	rec.Start(context.Background())
 	cleanup := func() {
-		sched.Wait()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rec.WaitIdle(ctx)
+		cancel()
+		rec.Stop()
 		srv.Close()
 		_ = st.Close()
 	}
-	return srv, sched, st, art, cleanup
+	return srv, rec, st, art, cleanup
 }
 
 func createOpsJob(t *testing.T, h http.Handler, benchmarks []string, concurrency int) (string, []domain.Trial) {
@@ -150,11 +309,11 @@ func TestCancelSingleTrialLeavesSiblingsRunning(t *testing.T) {
 	gate := make(chan struct{})
 	startedCh := make(chan string, 3)
 
-	runner := newControllableTrialRunner(func(ctx context.Context, trial *domain.Trial, _ int, _ func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
+	runner := newControllableTrialRunner(func(ctx context.Context, trial *domain.Trial, _ int, _ func(domain.TraceEvent)) (*opsTrialResult, error) {
 		startedCh <- trial.ID
 		select {
 		case <-gate:
-			return &execution.TrialRunResult{
+			return &opsTrialResult{
 				Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
 				Turns:        2,
 				InputTokens:  500,
@@ -211,16 +370,20 @@ func TestCancelSingleTrialLeavesSiblingsRunning(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &cancelled); err != nil {
 		t.Fatalf("decode cancel trial: %v", err)
 	}
-	if cancelled.Status != domain.StatusCancelled {
-		t.Fatalf("expected status=cancelled, got %q", cancelled.Status)
+	if cancelled.DesiredState != domain.TrialDesiredCancel {
+		t.Fatalf("expected desired_state=cancel, got %q (status=%q)", cancelled.DesiredState, cancelled.Status)
 	}
+	waitUntilAPI(t, 3*time.Second, "cancelled trial reaches cancelled status", func() bool {
+		tr, _ := srv.store.GetTrial(context.Background(), targetTrial.ID)
+		return tr != nil && tr.Status == domain.StatusCancelled
+	})
 	if srv.LeaseManager().ActiveCount() != 0 {
 		t.Fatalf("expected lease released after trial cancel, active=%d", srv.LeaseManager().ActiveCount())
 	}
 
 	// Unblock sibling trials and wait for job to finish
 	close(gate)
-	sched.Wait()
+	waitReconcilerIdle(t, sched)
 
 	recJob := doReq(h, http.MethodGet, "/api/v1/jobs/"+jobID, nil, "")
 	if recJob.Code != http.StatusOK {
@@ -257,7 +420,7 @@ func TestRetryFailedTrialsPreservesPassedAndRerunsFailures(t *testing.T) {
 	blockCh := make(chan struct{})
 	firstStart := make(chan struct{}, 3)
 
-	runner := newControllableTrialRunner(func(ctx context.Context, trial *domain.Trial, attempt int, _ func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
+	runner := newControllableTrialRunner(func(ctx context.Context, trial *domain.Trial, attempt int, _ func(domain.TraceEvent)) (*opsTrialResult, error) {
 		bench := trial.Axes[domain.AssetKindBenchmark]
 		if attempt == 1 {
 			firstStart <- struct{}{}
@@ -269,7 +432,7 @@ func TestRetryFailedTrialsPreservesPassedAndRerunsFailures(t *testing.T) {
 		}
 		switch bench {
 		case "task-pass":
-			return &execution.TrialRunResult{
+			return &opsTrialResult{
 				Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
 				Turns:        3,
 				InputTokens:  1200,
@@ -283,7 +446,7 @@ func TestRetryFailedTrialsPreservesPassedAndRerunsFailures(t *testing.T) {
 			if attempt == 1 {
 				return nil, errors.New("transient docker error")
 			}
-			return &execution.TrialRunResult{
+			return &opsTrialResult{
 				Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
 				Turns:        4,
 				InputTokens:  1500,
@@ -295,7 +458,7 @@ func TestRetryFailedTrialsPreservesPassedAndRerunsFailures(t *testing.T) {
 			}, nil
 		case "task-timeout":
 			if attempt == 1 {
-				return &execution.TrialRunResult{
+				return &opsTrialResult{
 					Reward:       &domain.Reward{Passed: false, Score: 0.0, Status: "timeout", GradedAt: time.Now().UTC()},
 					Turns:        10,
 					InputTokens:  5000,
@@ -306,7 +469,7 @@ func TestRetryFailedTrialsPreservesPassedAndRerunsFailures(t *testing.T) {
 					DurationMS:   500,
 				}, nil
 			}
-			return &execution.TrialRunResult{
+			return &opsTrialResult{
 				Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
 				Turns:        2,
 				InputTokens:  900,
@@ -348,7 +511,7 @@ func TestRetryFailedTrialsPreservesPassedAndRerunsFailures(t *testing.T) {
 
 	// Let attempt 1 finish
 	close(blockCh)
-	sched.Wait()
+	waitReconcilerIdle(t, sched)
 
 	// Retry failed/cancelled ONLY (default include_timeout=false)
 	recRetry1 := doReq(h, http.MethodPost, "/api/v1/jobs/"+jobID+"/retry-failed", strings.NewReader(`{}`), "application/json")
@@ -365,7 +528,7 @@ func TestRetryFailedTrialsPreservesPassedAndRerunsFailures(t *testing.T) {
 	if len(retryResp1.RetriedTrialIDs) != 1 || retryResp1.RetriedTrialIDs[0] != trialByBench["task-fail"].ID {
 		t.Fatalf("expected only task-fail retried, got %v", retryResp1.RetriedTrialIDs)
 	}
-	sched.Wait()
+	waitReconcilerIdle(t, sched)
 
 	// Verify task-pass was NOT re-executed and task-fail now passed
 	if runner.count(trialByBench["task-pass"].ID) != 1 {
@@ -391,7 +554,7 @@ func TestRetryFailedTrialsPreservesPassedAndRerunsFailures(t *testing.T) {
 	if len(retryResp2.RetriedTrialIDs) != 1 || retryResp2.RetriedTrialIDs[0] != trialByBench["task-timeout"].ID {
 		t.Fatalf("expected only task-timeout retried, got %v", retryResp2.RetriedTrialIDs)
 	}
-	sched.Wait()
+	waitReconcilerIdle(t, sched)
 
 	// Verify final job summary: all 3 passed, 0 failed!
 	recJob := doReq(h, http.MethodGet, "/api/v1/jobs/"+jobID, nil, "")
@@ -416,7 +579,7 @@ func TestRetryFailedTrialsPreservesPassedAndRerunsFailures(t *testing.T) {
 	if recExplicit.Code != http.StatusOK {
 		t.Fatalf("explicit trial_ids retry status=%d body=%s", recExplicit.Code, recExplicit.Body.String())
 	}
-	sched.Wait()
+	waitReconcilerIdle(t, sched)
 	if runner.count(trialByBench["task-pass"].ID) != 2 {
 		t.Fatalf("expected explicit trial_id to re-run, count=%d", runner.count(trialByBench["task-pass"].ID))
 	}
@@ -424,7 +587,7 @@ func TestRetryFailedTrialsPreservesPassedAndRerunsFailures(t *testing.T) {
 
 func TestDeleteJobConflictForceAndCascadeCleanup(t *testing.T) {
 	started := make(chan struct{}, 2)
-	runner := newControllableTrialRunner(func(ctx context.Context, _ *domain.Trial, _ int, _ func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
+	runner := newControllableTrialRunner(func(ctx context.Context, _ *domain.Trial, _ int, _ func(domain.TraceEvent)) (*opsTrialResult, error) {
 		started <- struct{}{}
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -488,7 +651,7 @@ func TestDeleteJobConflictForceAndCascadeCleanup(t *testing.T) {
 		t.Fatalf("unexpected delete response: %+v", delResp)
 	}
 
-	sched.Wait()
+	waitReconcilerIdle(t, sched)
 
 	// Verify job & dependent rows are gone
 	if got, _ := st.GetJob(ctx, runningJobID); got != nil {
@@ -497,10 +660,10 @@ func TestDeleteJobConflictForceAndCascadeCleanup(t *testing.T) {
 	if trials, _ := st.ListTrialsByJob(ctx, runningJobID); len(trials) != 0 {
 		t.Fatalf("expected 0 trials remaining, got %d", len(trials))
 	}
-	if dlvs, _ := st.ListDeliverablesByTrial(ctx, runningTrials[0].ID); len(dlvs) != 0 {
+	if dlvs, _ := st.ListDeliverablesByTrial(ctx, runningTrials[0].ID, ""); len(dlvs) != 0 {
 		t.Fatalf("expected 0 deliverables remaining, got %d", len(dlvs))
 	}
-	if obs, _ := st.ListObservationsByTrial(ctx, runningTrials[0].ID); len(obs) != 0 {
+	if obs, _ := st.ListObservationsByTrial(ctx, runningTrials[0].ID, ""); len(obs) != 0 {
 		t.Fatalf("expected 0 observations remaining, got %d", len(obs))
 	}
 	if cmps, _ := st.ListComparisonsByJob(ctx, runningJobID); len(cmps) != 0 {
@@ -596,11 +759,11 @@ func TestOpsControlPlaneSentinelHTTPStatusTable(t *testing.T) {
 	gate := make(chan struct{})
 	started := make(chan string, 4)
 
-	runner := newControllableTrialRunner(func(rCtx context.Context, tr *domain.Trial, _ int, _ func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
+	runner := newControllableTrialRunner(func(rCtx context.Context, tr *domain.Trial, _ int, _ func(domain.TraceEvent)) (*opsTrialResult, error) {
 		started <- tr.ID
 		select {
 		case <-gate:
-			return &execution.TrialRunResult{
+			return &opsTrialResult{
 				Reward: &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
 				Turns:  1,
 			}, nil
@@ -609,7 +772,7 @@ func TestOpsControlPlaneSentinelHTTPStatusTable(t *testing.T) {
 		}
 	})
 
-	srv, sched, st, _, cleanup := newOpsTestServer(t, "", runner)
+	srv, _, st, _, cleanup := newOpsTestServer(t, "", runner)
 	defer func() {
 		select {
 		case <-gate:
@@ -636,22 +799,22 @@ func TestOpsControlPlaneSentinelHTTPStatusTable(t *testing.T) {
 		t.Fatalf("timed out waiting for active trial to start")
 	}
 
-	// Verify typed sentinel error wrapping on Scheduler methods directly.
-	if _, err := sched.PauseJob(ctx, doneJob.ID); !errors.Is(err, ErrJobNotActive) {
+	// Verify typed sentinel error wrapping on Server control-plane methods directly.
+	if _, err := srv.PauseJob(ctx, doneJob.ID); !errors.Is(err, ErrJobNotActive) {
 		t.Fatalf("expected ErrJobNotActive from PauseJob on completed job, got %v", err)
 	}
-	if _, err := sched.ResumeJob(ctx, doneJob.ID); !errors.Is(err, ErrJobNotActive) {
+	if _, err := srv.ResumeJob(ctx, doneJob.ID); !errors.Is(err, ErrJobNotActive) {
 		t.Fatalf("expected ErrJobNotActive from ResumeJob on completed job, got %v", err)
 	}
-	if _, err := sched.PauseTrial(ctx, doneTrial.ID); !errors.Is(err, ErrTrialTerminal) {
+	if _, err := srv.PauseTrial(ctx, doneTrial.ID); !errors.Is(err, ErrTrialTerminal) {
 		t.Fatalf("expected ErrTrialTerminal from PauseTrial on completed trial, got %v", err)
 	}
-	if _, err := sched.ResumeTrial(ctx, doneTrial.ID); !errors.Is(err, ErrTrialTerminal) {
+	if _, err := srv.ResumeTrial(ctx, doneTrial.ID); !errors.Is(err, ErrTrialTerminal) {
 		t.Fatalf("expected ErrTrialTerminal from ResumeTrial on completed trial, got %v", err)
 	}
 
-	// Seed an inactive job with a pending (non-terminal) trial to test ErrJobNotActive on trial endpoints.
-	staleJob := &domain.Job{ID: "job_stale_ops", Name: "stale", Status: domain.StatusFailed, Mode: "dry_run", TotalTrials: 1, CreatedAt: now}
+	// Seed a cancelled (inactive) job with a pending (non-terminal) trial to test ErrJobNotActive on trial endpoints.
+	staleJob := &domain.Job{ID: "job_stale_ops", Name: "stale", Status: domain.StatusCancelled, DesiredState: domain.JobDesiredCancelled, Mode: "dry_run", TotalTrials: 1, CreatedAt: now}
 	staleTrial := domain.Trial{ID: "tr_stale_ops", JobID: staleJob.ID, GroupKey: "g1", Status: domain.StatusPending, Axes: map[string]string{"benchmark": "t2"}}
 	if err := st.CreateJob(ctx, staleJob, []domain.Trial{staleTrial}); err != nil {
 		t.Fatalf("CreateJob stale: %v", err)
@@ -719,7 +882,7 @@ func TestOpsControlPlaneSentinelHTTPStatusTable(t *testing.T) {
 	if rec := doReq(h, http.MethodPost, "/api/v1/jobs/"+activeJobID+"/pause", nil, ""); rec.Code != http.StatusOK {
 		t.Fatalf("pause active job failed: %d %s", rec.Code, rec.Body.String())
 	}
-	if _, err := sched.ResumeTrial(ctx, activeTrials[0].ID); !errors.Is(err, ErrJobPaused) {
+	if _, err := srv.ResumeTrial(ctx, activeTrials[0].ID); !errors.Is(err, ErrJobPaused) {
 		t.Fatalf("expected ErrJobPaused from ResumeTrial while job paused, got %v", err)
 	}
 	if rec := doReq(h, http.MethodPost, "/api/v1/trials/"+activeTrials[0].ID+"/resume", nil, ""); rec.Code != http.StatusConflict {
@@ -735,7 +898,7 @@ func TestRetrySingleTrialCompletedAndWhileSiblingRunning(t *testing.T) {
 		slowUp   = make(chan struct{}, 1)
 		fastDone = make(chan struct{}, 2)
 	)
-	runner := newControllableTrialRunner(func(rCtx context.Context, trial *domain.Trial, _ int, _ func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
+	runner := newControllableTrialRunner(func(rCtx context.Context, trial *domain.Trial, _ int, _ func(domain.TraceEvent)) (*opsTrialResult, error) {
 		task := trial.Axes[domain.AssetKindBenchmark]
 		mu.Lock()
 		attempts[task]++
@@ -749,7 +912,7 @@ func TestRetrySingleTrialCompletedAndWhileSiblingRunning(t *testing.T) {
 			}
 			select {
 			case <-blockCh:
-				return &execution.TrialRunResult{Reward: &domain.Reward{Passed: true, Score: 1, Status: "pass"}, Turns: 1}, nil
+				return &opsTrialResult{Reward: &domain.Reward{Passed: true, Score: 1, Status: "pass"}, Turns: 1}, nil
 			case <-rCtx.Done():
 				return nil, rCtx.Err()
 			}
@@ -763,7 +926,7 @@ func TestRetrySingleTrialCompletedAndWhileSiblingRunning(t *testing.T) {
 		if att == 1 {
 			return nil, errors.New("simulated transient error")
 		}
-		return &execution.TrialRunResult{Reward: &domain.Reward{Passed: true, Score: 1, Status: "pass"}, Turns: 2}, nil
+		return &opsTrialResult{Reward: &domain.Reward{Passed: true, Score: 1, Status: "pass"}, Turns: 2}, nil
 	})
 
 	srv, sched, st, _, cleanup := newOpsTestServer(t, "", runner)
@@ -813,7 +976,7 @@ func TestRetrySingleTrialCompletedAndWhileSiblingRunning(t *testing.T) {
 	close(blockCh)
 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if !sched.WaitJob(waitCtx, jobID) {
+	if !sched.WaitJobTerminal(waitCtx, jobID) {
 		t.Fatalf("job did not finish after live single-trial retry")
 	}
 	gotJob, _ := st.GetJob(ctx, jobID)
@@ -828,7 +991,7 @@ func TestRetrySingleTrialCompletedAndWhileSiblingRunning(t *testing.T) {
 	}
 	waitCtx2, cancel2 := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel2()
-	if !sched.WaitJob(waitCtx2, jobID) {
+	if !sched.WaitJobTerminal(waitCtx2, jobID) {
 		t.Fatalf("job did not finish after terminal single-trial retry")
 	}
 
@@ -849,14 +1012,14 @@ func TestUpdateJobConcurrencyLiveScaleUp(t *testing.T) {
 	started := make(chan string, 10)
 	release := make(chan struct{})
 
-	runner := newControllableTrialRunner(func(ctx context.Context, trial *domain.Trial, _ int, _ func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
+	runner := newControllableTrialRunner(func(ctx context.Context, trial *domain.Trial, _ int, _ func(domain.TraceEvent)) (*opsTrialResult, error) {
 		started <- trial.ID
 		select {
 		case <-release:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		return &execution.TrialRunResult{
+		return &opsTrialResult{
 			Reward:     &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
 			Turns:      1,
 			DurationMS: 10,
@@ -933,7 +1096,7 @@ func TestUpdateJobConcurrencyLiveScaleUp(t *testing.T) {
 	}
 
 	close(release)
-	sched.Wait()
+	waitReconcilerIdle(t, sched)
 
 	persisted, err := st.GetJob(context.Background(), jobID)
 	if err != nil || persisted == nil || persisted.Manifest == nil || persisted.Manifest.Concurrency != 0 {

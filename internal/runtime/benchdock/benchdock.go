@@ -2,6 +2,8 @@ package benchdock
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -11,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -47,15 +50,15 @@ type TaskHandle struct {
 	HasSolveScript    bool
 	SupportsNoHarness bool
 	NoHarness         NoHarnessConfig
-	VerifierTimeout time.Duration
-	SolveTimeout    time.Duration
-	BenchPodMode    string // "external" (Mode A default) | "inject_harness" (Mode B)
-	BenchPodWorkDir string // Working directory inside BenchPod (default "/workspace")
-	TargetCmd       []string
-	TargetPort      int
-	ComposeFile     string
-	AgentNetworks   []string
-	ReadyTimeoutSec int
+	VerifierTimeout   time.Duration
+	SolveTimeout      time.Duration
+	BenchPodMode      string // "external" (Mode A default) | "inject_harness" (Mode B)
+	BenchPodWorkDir   string // Working directory inside BenchPod (default "/workspace")
+	TargetCmd         []string
+	TargetPort        int
+	ComposeFile       string
+	AgentNetworks     []string
+	ReadyTimeoutSec   int
 	StatefulTarget    bool
 	GraderAllowPtrace bool
 	Resources         domain.ResourceLimits
@@ -65,6 +68,7 @@ type TaskHandle struct {
 type GradeOptions struct {
 	JobID         string
 	TrialID       string
+	AttemptID     string
 	NetworkName   string   // internal:true trial network (or empty -> --network none)
 	ExtraNetworks []string // Optional compose internal networks attached BEFORE grader start
 	WorkspaceDir  string
@@ -267,15 +271,15 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 		HasSolveScript:    fileExists(solveScriptPath),
 		SupportsNoHarness: supportsNoHarness,
 		NoHarness:         noHarnessCfg,
-		VerifierTimeout: verifierTimeout,
-		SolveTimeout:    solveTimeout,
-		BenchPodMode:    benchPodMode,
-		BenchPodWorkDir: benchPodWorkDir,
-		TargetCmd:       targetCmd,
-		TargetPort:      targetPort,
-		ComposeFile:     composeFile,
-		AgentNetworks:   agentNetworks,
-		ReadyTimeoutSec: readyTimeoutSec,
+		VerifierTimeout:   verifierTimeout,
+		SolveTimeout:      solveTimeout,
+		BenchPodMode:      benchPodMode,
+		BenchPodWorkDir:   benchPodWorkDir,
+		TargetCmd:         targetCmd,
+		TargetPort:        targetPort,
+		ComposeFile:       composeFile,
+		AgentNetworks:     agentNetworks,
+		ReadyTimeoutSec:   readyTimeoutSec,
 		StatefulTarget:    statefulTarget,
 		GraderAllowPtrace: graderAllowPtrace,
 		Resources:         taskRes,
@@ -310,10 +314,60 @@ func (m *Manager) EnsureImage(ctx context.Context, handle *TaskHandle) (string, 
 	if m.docker.ImageExists(ctx, tag) {
 		return tag, nil
 	}
+
+	// Cross-process OS file lock prevents simultaneous docker builds of the same task image
+	// across sibling detached prism-shim processes.
+	unlockFile, flockErr := acquireBuildFileLock(ctx, tag)
+	if flockErr != nil {
+		return "", fmt.Errorf("acquire build file lock for %q: %w", tag, flockErr)
+	}
+	defer unlockFile()
+
+	if m.docker.ImageExists(ctx, tag) {
+		return tag, nil
+	}
 	if err := m.docker.BuildImage(ctx, tag, envDir, filepath.Join(envDir, "Dockerfile")); err != nil {
 		return "", err
 	}
 	return tag, nil
+}
+
+// acquireBuildFileLock acquires an exclusive cross-process flock on
+// <os.TempDir()>/prism-build-locks/build-<sha256(tag)[:12]>.lock while respecting ctx cancellation.
+func acquireBuildFileLock(ctx context.Context, tag string) (func(), error) {
+	lockDir := filepath.Join(os.TempDir(), "prism-build-locks")
+	if err := os.MkdirAll(lockDir, 0o755); err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256([]byte(tag))
+	lockPath := filepath.Join(lockDir, fmt.Sprintf("build-%s.lock", hex.EncodeToString(sum[:6])))
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+
+	fd := int(f.Fd())
+	for {
+		err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if err != syscall.EWOULDBLOCK && err != syscall.EAGAIN && err != syscall.EINTR {
+			_ = f.Close()
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			_ = f.Close()
+			return nil, ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+
+	return func() {
+		_ = syscall.Flock(fd, syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }
 
 // SeedWorkspace copies initial `/workspace` files from the built task image into hostWorkspaceDir
@@ -425,7 +479,11 @@ func (m *Manager) Grade(ctx context.Context, handle *TaskHandle, opts GradeOptio
 		}
 	}
 
-	slug := sanitizeImageName(opts.TrialID)
+	slugSource := opts.AttemptID
+	if strings.TrimSpace(slugSource) == "" {
+		slugSource = opts.TrialID
+	}
+	slug := sanitizeImageName(slugSource)
 	if slug == "" {
 		slug = strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
 	}
@@ -439,6 +497,9 @@ func (m *Manager) Grade(ctx context.Context, handle *TaskHandle, opts GradeOptio
 	}
 	if opts.TrialID != "" {
 		labels["prismbench.trial"] = opts.TrialID
+	}
+	if opts.AttemptID != "" {
+		labels["prismbench.attempt"] = opts.AttemptID
 	}
 
 	defer func() {
@@ -524,7 +585,11 @@ func (m *Manager) CommitAndGrade(
 	if handle == nil {
 		return nil, fmt.Errorf("task handle is nil")
 	}
-	slug := sanitizeImageName(opts.TrialID)
+	slugSource := opts.AttemptID
+	if strings.TrimSpace(slugSource) == "" {
+		slugSource = opts.TrialID
+	}
+	slug := sanitizeImageName(slugSource)
 	if slug == "" {
 		slug = strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
 	}

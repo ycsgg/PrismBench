@@ -41,10 +41,12 @@ export interface MonitorTrialDetailState {
 export function useMonitorTrialDetail(
   trial: Trial | null,
   opts?: {
+    attemptId?: string | null;
     evaluationSpec?: EvaluationSpec | null;
     onObservationCreated?: () => void;
   }
 ): MonitorTrialDetailState {
+  const attemptId = opts?.attemptId ?? null;
   const evaluationSpec = opts?.evaluationSpec ?? null;
   const onObservationCreated = opts?.onObservationCreated;
 
@@ -112,8 +114,8 @@ export function useMonitorTrialDetail(
     setLoading(true);
     setObsError(null);
     Promise.all([
-      getTrialDeliverables(trial.id).catch(() => []),
-      getTrialObservations(trial.id).catch(() => []),
+      getTrialDeliverables(trial.id, attemptId || undefined).catch(() => []),
+      getTrialObservations(trial.id, attemptId || undefined).catch(() => []),
     ])
       .then(([delivs, obs]) => {
         if (cancelled) return;
@@ -126,7 +128,7 @@ export function useMonitorTrialDetail(
     return () => {
       cancelled = true;
     };
-  }, [trial?.id, trial?.status]);
+  }, [trial?.id, trial?.status, trial?.active_attempt_id, attemptId]);
 
   const setDimensionValue = (dimName: string, value: string) => {
     setDimensionValues((prev) => ({ ...prev, [dimName]: value }));

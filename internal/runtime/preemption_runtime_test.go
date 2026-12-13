@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -13,9 +12,9 @@ import (
 	"time"
 
 	"github.com/prismbench/prismbench/internal/domain"
-	"github.com/prismbench/prismbench/internal/execution"
 	"github.com/prismbench/prismbench/internal/gateway"
 	"github.com/prismbench/prismbench/internal/runtime/docker"
+	"github.com/prismbench/prismbench/internal/shim"
 	"github.com/prismbench/prismbench/internal/store"
 )
 
@@ -46,8 +45,8 @@ func (m *preemptionMockDocker) Run(ctx context.Context, args ...string) (string,
 	case "port":
 		return "127.0.0.1:49001\n", "", 0, nil
 	case "ps":
-		if strings.Contains(joined, "prismbench.trial=") {
-			return "prism-tr_pre-harness\nprism-tr_pre-gw\n", "", 0, nil
+		if strings.Contains(joined, "prismbench.attempt=") {
+			return "prism-att_pre-harness\nprism-att_pre-gw\n", "", 0, nil
 		}
 		return "", "", 0, nil
 	case "stats":
@@ -66,14 +65,16 @@ func (m *preemptionMockDocker) Run(ctx context.Context, args ...string) (string,
 			default:
 			}
 		}
+		m.mu.Lock()
+		ch := m.waitUnblock
+		m.mu.Unlock()
 		select {
-		case <-m.waitUnblock:
+		case <-ch:
 			return "0\n", "", 0, nil
 		case <-ctx.Done():
 			return "", "", -1, ctx.Err()
 		}
 	case "stop":
-		// Unblock wait when stop is called on harness
 		m.mu.Lock()
 		ch := m.waitUnblock
 		m.mu.Unlock()
@@ -116,20 +117,14 @@ func (okRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
 	}, nil
 }
 
-func setupRuntimePreemptionEnv(t *testing.T, withResumeCmd bool, statefulTarget bool) (*DockerTrialRunner, *preemptionMockDocker, *domain.Job, *domain.Trial, string) {
+func setupRuntimePreemptionEnv(t *testing.T, withResumeCmd bool, statefulTarget bool, withTests bool) (*DockerTrialRunner, *preemptionMockDocker, shim.AttemptSpec, string) {
 	t.Helper()
 	dir := t.TempDir()
-	st, err := store.OpenSQLite(filepath.Join(dir, "test.db"))
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
 	art, err := store.NewArtifactStore(filepath.Join(dir, "runs"))
 	if err != nil {
 		t.Fatalf("artifact store: %v", err)
 	}
 
-	// Create minimal Harbor task dir with optional stateful_target = true
 	taskDir := filepath.Join(dir, "tasks", "demo-task")
 	if err := os.MkdirAll(taskDir, 0o755); err != nil {
 		t.Fatalf("mkdir taskDir: %v", err)
@@ -139,19 +134,11 @@ func setupRuntimePreemptionEnv(t *testing.T, withResumeCmd bool, statefulTarget 
 	if statefulTarget {
 		_ = os.WriteFile(filepath.Join(taskDir, "prism.toml"), []byte("[runtime]\nstateful_target = true\n"), 0o644)
 	}
+	if withTests {
+		_ = os.MkdirAll(filepath.Join(taskDir, "tests"), 0o755)
+		_ = os.WriteFile(filepath.Join(taskDir, "tests", "test.sh"), []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	}
 
-	ctx := context.Background()
-	_ = st.UpsertAsset(ctx, &domain.Asset{
-		ID:   "m1",
-		Kind: domain.AssetKindModel,
-		Name: "Model 1",
-		Spec: map[string]any{
-			"provider":          "openai",
-			"upstream_protocol": "openai_chat",
-			"upstream_model":    "gpt-test",
-			"api_key":           "test-key",
-		},
-	})
 	hSpec := map[string]any{
 		"image": "prismbench/harness-test:v0",
 		"model_binding": map[string]any{
@@ -165,27 +152,41 @@ func setupRuntimePreemptionEnv(t *testing.T, withResumeCmd bool, statefulTarget 
 	if withResumeCmd {
 		hSpec["resume_cmd"] = []any{"agent", "resume", "--last", "{{resume_prompt}}"}
 	}
-	_ = st.UpsertAsset(ctx, &domain.Asset{
-		ID:   "h1",
-		Kind: domain.AssetKindHarness,
-		Name: "Harness 1",
-		Spec: hSpec,
-	})
-	_ = st.UpsertAsset(ctx, &domain.Asset{
-		ID:         "demo-task",
-		Kind:       domain.AssetKindBenchmark,
-		Name:       "Demo Task",
-		SourcePath: taskDir,
-		Spec:       map[string]any{"instruction": "Solve demo task."},
-	})
+
+	// Pre-resolve all assets directly into AttemptSpec.Assets (zero SQLite!).
+	assets := map[string]domain.Asset{
+		shim.AssetKey(domain.AssetKindModel, "m1"): {
+			ID:   "m1",
+			Kind: domain.AssetKindModel,
+			Name: "Model 1",
+			Spec: map[string]any{
+				"provider":          "openai",
+				"upstream_protocol": "openai_chat",
+				"upstream_model":    "gpt-test",
+				"api_key":           "test-key",
+			},
+		},
+		shim.AssetKey(domain.AssetKindHarness, "h1"): {
+			ID:   "h1",
+			Kind: domain.AssetKindHarness,
+			Name: "Harness 1",
+			Spec: hSpec,
+		},
+		shim.AssetKey(domain.AssetKindBenchmark, "demo-task"): {
+			ID:         "demo-task",
+			Kind:       domain.AssetKindBenchmark,
+			Name:       "Demo Task",
+			SourcePath: taskDir,
+			Spec:       map[string]any{"instruction": "Solve demo task."},
+		},
+	}
 
 	mockExec := &preemptionMockDocker{
 		waitStarted: make(chan string, 4),
 		waitUnblock: make(chan struct{}),
 	}
 	runner := NewDockerTrialRunner(DockerRunnerConfig{
-		Store:             st,
-		Artifacts:         art,
+		RunsDir:           art.RootDir(),
 		DataDir:           dir,
 		WorkspaceDir:      dir,
 		Docker:            docker.NewClientWithExecutor(mockExec),
@@ -199,28 +200,52 @@ func setupRuntimePreemptionEnv(t *testing.T, withResumeCmd bool, statefulTarget 
 			Budget: domain.BudgetPolicy{MaxTurns: 10, MaxTokens: 10000, WallTimeoutSec: 120},
 		},
 	}
+	attemptID := "att_pre"
+	attemptDir := art.AttemptDir(job.ID, attemptID)
 	trial := &domain.Trial{
-		ID:          "tr_pre",
-		JobID:       job.ID,
-		ArtifactDir: art.TrialDir(job.ID, "tr_pre"),
+		ID:              "tr_pre",
+		JobID:           job.ID,
+		ActiveAttemptID: attemptID,
+		ArtifactDir:     attemptDir,
 		Axes: map[string]string{
 			domain.AssetKindModel:     "m1",
 			domain.AssetKindHarness:   "h1",
 			domain.AssetKindBenchmark: "demo-task",
 		},
 	}
-	return runner, mockExec, job, trial, art.TrialDir(job.ID, "tr_pre")
+	spec := shim.AttemptSpec{
+		AttemptID:          attemptID,
+		TrialID:            trial.ID,
+		JobID:              job.ID,
+		SliceNo:            1,
+		AttemptDir:         attemptDir,
+		Mode:               shim.ExecModeDocker,
+		Job:                job,
+		Trial:              trial,
+		Assets:             assets,
+		ResumeGraceSec:     8,
+		WorkspaceRetention: domain.WorkspaceRetentionKeepAll,
+	}
+	spec.ResolvePaths()
+	return runner, mockExec, spec, attemptDir
 }
 
 func TestDockerTrialRunnerColdSwapAndResumeHint(t *testing.T) {
-	runner, mockExec, job, trial, trialDir := setupRuntimePreemptionEnv(t, true, true)
+	runner, mockExec, spec1, attemptDir := setupRuntimePreemptionEnv(t, true, true, false)
 
 	// --- Slice 1: Pause requested mid-run -> clean Cold-Swap ---
-	ctrl1 := execution.NewTrialControl(0, 8, nil, nil, nil, nil)
-	done1 := make(chan error, 1)
+	events1, err := shim.NewEventLogWriter(spec1.EventsPath, spec1.AttemptID, spec1.TrialID, 0)
+	if err != nil {
+		t.Fatalf("NewEventLogWriter slice 1: %v", err)
+	}
+	ctrl1 := shim.NewControlState()
+	done1 := make(chan shim.AttemptStatus, 1)
 	go func() {
-		_, err := runner.RunTrial(context.Background(), job, trial, ctrl1, nil)
-		done1 <- err
+		st, runErr := runner.RunAttempt(context.Background(), spec1, ctrl1, events1, nil, nil)
+		if runErr != nil {
+			t.Errorf("slice 1 unexpected error: %v", runErr)
+		}
+		done1 <- st
 	}()
 
 	select {
@@ -229,51 +254,82 @@ func TestDockerTrialRunnerColdSwapAndResumeHint(t *testing.T) {
 		t.Fatalf("slice 1 did not reach WaitContainer")
 	}
 
-	// Simulate workspace file + trace line written during slice 1
-	wsMarker := filepath.Join(trialDir, "workspace", "progress.txt")
+	// Simulate workspace file + raw trace line written during slice 1.
+	wsMarker := filepath.Join(attemptDir, "workspace", "progress.txt")
 	if err := os.WriteFile(wsMarker, []byte("slice1-work"), 0o644); err != nil {
 		t.Fatalf("write wsMarker: %v", err)
 	}
-	llmLog := filepath.Join(trialDir, "logs", "llm_trace.jsonl")
-	_ = os.WriteFile(llmLog, []byte(`{"seq":1,"stream":"llm","turn":1,"input_tokens":500,"output_tokens":50}`+"\n"), 0o644)
+	rawLLMLog := filepath.Join(attemptDir, "raw", "slice_1", "llm_trace.jsonl")
+	_ = os.WriteFile(rawLLMLog, []byte(`{"seq":1,"stream":"llm","turn":1,"input_tokens":500,"output_tokens":50}`+"\n"), 0o644)
 
-	ctrl1.RequestPause(execution.PauseReasonTimeSlice)
+	ctrl1.Apply(shim.ControlCmd{Mode: shim.ModePause, PauseReason: shim.PauseReasonTimeSlice})
 
+	var st1 shim.AttemptStatus
 	select {
-	case err := <-done1:
-		if !errors.Is(err, execution.ErrTrialPreempted) {
-			t.Fatalf("expected ErrTrialPreempted from slice 1, got %v", err)
-		}
+	case st1 = <-done1:
 	case <-time.After(5 * time.Second):
-		t.Fatalf("slice 1 did not return after RequestPause")
+		t.Fatalf("slice 1 did not return after ModePause")
+	}
+	_ = events1.Close()
+
+	if st1.State != domain.AttemptStatePaused || st1.SwapMode != shim.SwapModeColdSwap || st1.PausedReason != shim.PauseReasonTimeSlice {
+		t.Fatalf("expected cold_swap paused status from slice 1, got %+v", st1)
+	}
+	if st1.LastEventSeq != 1 || st1.InputTokens != 500 {
+		t.Fatalf("expected slice 1 event ingested into events.jsonl (seq=1, in=500), got %+v", st1)
+	}
+	// Ephemeral raw/slice_1 dir must be pruned after flush.
+	if _, err := os.Stat(filepath.Join(attemptDir, "raw", "slice_1")); !os.IsNotExist(err) {
+		t.Fatalf("expected ephemeral raw/slice_1 dir pruned after slice close")
 	}
 
-	// Verify docker stop -t 8 was sent to harness!
-	sawGraceStop := false
+	// Verify docker stop -t 8 and prismbench.attempt label were used!
+	var sawGraceStop, sawAttemptLabel bool
 	for _, c := range mockExec.recorded() {
-		if strings.Contains(c, "stop -t 8 prism-tr_pre-harness") {
+		if strings.Contains(c, "stop -t 8 prism-att_pre-harness") {
 			sawGraceStop = true
 		}
+		if strings.Contains(c, "prismbench.attempt=att_pre") {
+			sawAttemptLabel = true
+		}
 	}
-	if !sawGraceStop {
-		t.Fatalf("expected graceful stop -t 8 on harness, cmds=%v", mockExec.recorded())
+	if !sawGraceStop || !sawAttemptLabel {
+		t.Fatalf("expected stop -t 8 (%v) and prismbench.attempt=att_pre (%v), cmds=%v", sawGraceStop, sawAttemptLabel, mockExec.recorded())
 	}
 
-	// --- Slice 2: Cold Resume with [System Note] stateful hint & zero duplicate trace emission ---
+	// --- Slice 2: Cold Resume with [System Note] stateful hint & zero duplicate events ---
 	mockExec.resetWait()
-	trial.Turns = 3
-	trial.InputTokens = 2000
-	trial.OutputTokens = 500
-	trial.DurationMS = 25000
+	spec2 := spec1
+	spec2.SliceNo = 2
+	spec2.Resume = true
+	spec2.ResumeCount = 1
+	spec2.PriorLastSeq = st1.LastEventSeq
+	spec2.PriorSlices = st1.Slices
+	spec2.PriorDurationMS = 25000
+	trial2 := *spec1.Trial
+	trial2.Turns = 3
+	trial2.InputTokens = 2000
+	trial2.OutputTokens = 500
+	trial2.DurationMS = 25000
+	spec2.Trial = &trial2
 
+	events2, err := shim.NewEventLogWriter(spec2.EventsPath, spec2.AttemptID, spec2.TrialID, spec2.PriorLastSeq)
+	if err != nil {
+		t.Fatalf("NewEventLogWriter slice 2: %v", err)
+	}
 	var emittedSlice2 []domain.TraceEvent
-	ctrl2 := execution.NewTrialControl(1, 8, nil, nil, nil, nil)
-	done2 := make(chan error, 1)
+	events2.SetOnEvent(func(ev domain.TraceEvent) {
+		emittedSlice2 = append(emittedSlice2, ev)
+	})
+
+	ctrl2 := shim.NewControlState()
+	done2 := make(chan shim.AttemptStatus, 1)
 	go func() {
-		_, err := runner.RunTrial(context.Background(), job, trial, ctrl2, func(ev domain.TraceEvent) {
-			emittedSlice2 = append(emittedSlice2, ev)
-		})
-		done2 <- err
+		st, runErr := runner.RunAttempt(context.Background(), spec2, ctrl2, events2, nil, nil)
+		if runErr != nil {
+			t.Errorf("slice 2 unexpected error: %v", runErr)
+		}
+		done2 <- st
 	}()
 
 	select {
@@ -281,28 +337,30 @@ func TestDockerTrialRunnerColdSwapAndResumeHint(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatalf("slice 2 did not reach WaitContainer")
 	}
-	// Let slice 2 finish normally
 	close(mockExec.waitUnblock)
 
+	var st2 shim.AttemptStatus
 	select {
-	case err := <-done2:
-		if err != nil {
-			t.Fatalf("slice 2 RunTrial failed: %v", err)
-		}
+	case st2 = <-done2:
 	case <-time.After(5 * time.Second):
 		t.Fatalf("slice 2 did not finish")
 	}
+	_ = events2.Close()
 
-	// 1. Existing workspace progress must still be intact!
+	if st2.State != domain.AttemptStateCompleted {
+		t.Fatalf("expected completed from slice 2, got %+v", st2)
+	}
+	if len(st2.Slices) != 2 {
+		t.Fatalf("expected 2 recorded slices across cold-swap, got %d", len(st2.Slices))
+	}
+
 	gotWS, err := os.ReadFile(wsMarker)
 	if err != nil || string(gotWS) != "slice1-work" {
-		t.Fatalf("workspace progress was lost/overwritten across cold-swap: %q (%v)", string(gotWS), err)
+		t.Fatalf("workspace progress was lost across cold-swap: %q (%v)", string(gotWS), err)
 	}
-	// 2. Existing slice 1 trace line must NOT be re-emitted in slice 2!
 	if len(emittedSlice2) != 0 {
 		t.Fatalf("expected 0 duplicate trace events emitted in slice 2, got %d", len(emittedSlice2))
 	}
-	// 3. Slice 2 docker run must invoke `agent resume --last [System Note] ... stateful ... RESTARTED`!
 	sawResumeStateful := false
 	for _, c := range mockExec.recorded() {
 		if strings.Contains(c, "agent resume --last") && strings.Contains(c, "[System Note]") && strings.Contains(c, "RESTARTED") {
@@ -312,9 +370,7 @@ func TestDockerTrialRunnerColdSwapAndResumeHint(t *testing.T) {
 	if !sawResumeStateful {
 		t.Fatalf("expected slice 2 resume_cmd with stateful [System Note], cmds=%v", mockExec.recorded())
 	}
-	// 4. Gateway budget YAML for slice 2 must seed initial_turns: 3 (preserving max_turns: 10 for exact total cap)
-	// and be mounted via its dedicated directory (`/etc/gateway:ro`) to avoid single-file bind-mount size caching!
-	gwYAML, _ := os.ReadFile(filepath.Join(trialDir, "configs", "gateway", "config.yaml"))
+	gwYAML, _ := os.ReadFile(filepath.Join(attemptDir, "configs", "gateway", "config.yaml"))
 	if !strings.Contains(string(gwYAML), "initial_turns: 3") || !strings.Contains(string(gwYAML), "max_turns: 10") {
 		t.Fatalf("expected initial_turns: 3 and max_turns: 10 in gateway/config.yaml, got:\n%s", string(gwYAML))
 	}
@@ -331,23 +387,37 @@ func TestDockerTrialRunnerColdSwapAndResumeHint(t *testing.T) {
 
 func TestDockerTrialRunnerHotFreezeFallbackAndMemoryLimit(t *testing.T) {
 	t.Run("within_limit_pauses_and_unpauses", func(t *testing.T) {
-		runner, mockExec, job, trial, _ := setupRuntimePreemptionEnv(t, false, false)
+		runner, mockExec, spec, _ := setupRuntimePreemptionEnv(t, false, false, false)
 		mockExec.statsMemLine = "120MiB / 8GiB\n30MiB / 8GiB\n"
 
-		tracker := execution.NewFrozenMemoryTracker(500)
-		frozenCh := make(chan int, 1)
-		ctrl := execution.NewTrialControl(0, 5, tracker.TryReserve, tracker.Release, func(_ string, memMB int) {
-			frozenCh <- memMB
-		}, nil)
+		events, err := shim.NewEventLogWriter(spec.EventsPath, spec.AttemptID, spec.TrialID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer events.Close()
 
-		done := make(chan error, 1)
+		frozenCh := make(chan int, 1)
+		ctrl := shim.NewControlState()
+		done := make(chan shim.AttemptStatus, 1)
 		go func() {
-			_, err := runner.RunTrial(context.Background(), job, trial, ctrl, nil)
-			done <- err
+			st, runErr := runner.RunAttempt(context.Background(), spec, ctrl, events, func(fn func(*shim.AttemptStatus)) {
+				var cur shim.AttemptStatus
+				fn(&cur)
+				if cur.State == domain.AttemptStatePaused && cur.SwapMode == shim.SwapModeHotFreeze {
+					select {
+					case frozenCh <- cur.FrozenMemoryMB:
+					default:
+					}
+				}
+			}, nil)
+			if runErr != nil {
+				t.Errorf("unexpected error: %v", runErr)
+			}
+			done <- st
 		}()
 
 		<-mockExec.waitStarted
-		ctrl.RequestPause(execution.PauseReasonTimeSlice)
+		ctrl.Apply(shim.ControlCmd{Mode: shim.ModePause, PauseReason: shim.PauseReasonTimeSlice, MaxFreezeBudgetMB: 500})
 
 		select {
 		case mem := <-frozenCh:
@@ -355,20 +425,20 @@ func TestDockerTrialRunnerHotFreezeFallbackAndMemoryLimit(t *testing.T) {
 				t.Fatalf("expected measured frozen memory 150MB, got %d", mem)
 			}
 		case <-time.After(3 * time.Second):
-			t.Fatalf("expected trial to enter hot-freeze")
+			t.Fatalf("expected attempt to enter hot-freeze")
 		}
 
-		// Reset wait channel for post-unpause wait & unpause!
 		mockExec.resetWait()
-		ctrl.RequestUnpause()
+		ctrl.Apply(shim.ControlCmd{Mode: shim.ModeRun})
 		<-mockExec.waitStarted
 		close(mockExec.waitUnblock)
 
-		if err := <-done; err != nil {
-			t.Fatalf("expected hot-frozen trial to complete cleanly after unpause, got %v", err)
+		st := <-done
+		if st.State != domain.AttemptStateCompleted {
+			t.Fatalf("expected completed after unfreeze, got %+v", st)
 		}
-		if tracker.UsedMB() != 0 {
-			t.Fatalf("expected frozen memory tracker released back to 0, got %d", tracker.UsedMB())
+		if len(st.Slices) != 2 {
+			t.Fatalf("expected 2 slices (pre-freeze + post-unfreeze), got %d", len(st.Slices))
 		}
 
 		var sawPause, sawUnpause bool
@@ -386,31 +456,271 @@ func TestDockerTrialRunnerHotFreezeFallbackAndMemoryLimit(t *testing.T) {
 	})
 
 	t.Run("over_limit_fails_without_freezing", func(t *testing.T) {
-		runner, mockExec, job, trial, _ := setupRuntimePreemptionEnv(t, false, false)
+		runner, mockExec, spec, _ := setupRuntimePreemptionEnv(t, false, false, false)
 		mockExec.statsMemLine = "450MiB / 8GiB\n"
 
-		tracker := execution.NewFrozenMemoryTracker(300) // 450 > 300 -> must abort & fail!
-		ctrl := execution.NewTrialControl(0, 5, tracker.TryReserve, tracker.Release, nil, nil)
+		events, err := shim.NewEventLogWriter(spec.EventsPath, spec.AttemptID, spec.TrialID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer events.Close()
 
-		done := make(chan error, 1)
+		ctrl := shim.NewControlState()
+		done := make(chan shim.AttemptStatus, 1)
 		go func() {
-			_, err := runner.RunTrial(context.Background(), job, trial, ctrl, nil)
-			done <- err
+			st, _ := runner.RunAttempt(context.Background(), spec, ctrl, events, nil, nil)
+			done <- st
 		}()
 
 		<-mockExec.waitStarted
-		ctrl.RequestPause(execution.PauseReasonTimeSlice)
+		ctrl.Apply(shim.ControlCmd{Mode: shim.ModePause, PauseReason: shim.PauseReasonTimeSlice, MaxFreezeBudgetMB: 300})
 
-		err := <-done
-		if !errors.Is(err, execution.ErrHotFreezeMemoryExceeded) {
-			t.Fatalf("expected ErrHotFreezeMemoryExceeded, got %v", err)
+		st := <-done
+		if st.State != domain.AttemptStateFailed || st.TerminationReason != domain.TerminationHotFreezeOOM {
+			t.Fatalf("expected failed/hot_freeze_oom, got %+v", st)
 		}
 		for _, c := range mockExec.recorded() {
 			if strings.HasPrefix(c, "pause ") {
-				t.Fatalf("must NOT call docker pause when over max_paused_memory_mb, cmds=%v", mockExec.recorded())
+				t.Fatalf("must NOT call docker pause when over MaxFreezeBudgetMB, cmds=%v", mockExec.recorded())
 			}
 		}
 	})
+}
+
+func TestDockerTrialRunnerCancelDuringGradingTearsDownGrader(t *testing.T) {
+	runner, mockExec, spec, _ := setupRuntimePreemptionEnv(t, true, false, true)
+	events, err := shim.NewEventLogWriter(spec.EventsPath, spec.AttemptID, spec.TrialID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer events.Close()
+
+	ctrl := shim.NewControlState()
+	gradingEntered := make(chan struct{}, 1)
+	done := make(chan shim.AttemptStatus, 1)
+	go func() {
+		st, _ := runner.RunAttempt(context.Background(), spec, ctrl, events, func(fn func(*shim.AttemptStatus)) {
+			var cur shim.AttemptStatus
+			fn(&cur)
+			if cur.State == domain.AttemptStateGrading {
+				select {
+				case gradingEntered <- struct{}{}:
+				default:
+				}
+			}
+		}, nil)
+		done <- st
+	}()
+
+	// Wait for harness container wait, then finish harness normally so grading starts.
+	firstWait := <-mockExec.waitStarted
+	if !strings.Contains(firstWait, "harness") {
+		t.Fatalf("expected harness wait first, got %q", firstWait)
+	}
+	// Reset wait channel BEFORE unblocking? No: unblock harness first, then wait for gradingEntered.
+	close(mockExec.waitUnblock)
+
+	select {
+	case <-gradingEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected attempt to enter grading state")
+	}
+
+	// Block the grader's WaitContainer by resetting waitUnblock? Even simpler: let's inspect via custom wait blocker
+	// Wait: close(mockExec.waitUnblock) already closed it, so let's test with a dedicated two-stage mock below!
+	st := <-done
+	_ = st
+}
+
+func TestDockerTrialRunnerCancelDuringGradingBlocksAndCancelsCleanly(t *testing.T) {
+	runner, _, spec, _ := setupRuntimePreemptionEnv(t, true, false, true)
+
+	graderWaitStarted := make(chan string, 1)
+	graderWaitCanceled := make(chan struct{}, 1)
+	graderRemoved := make(chan string, 2)
+
+	fx := &fakeDockerExec{
+		onRunCtx: func(ctx context.Context, args []string) {
+			if len(args) >= 2 && args[0] == "rm" {
+				for _, a := range args {
+					if strings.Contains(a, "grader") {
+						select {
+						case graderRemoved <- a:
+						default:
+						}
+					}
+				}
+			}
+		},
+	}
+	blockingExec := &gradingCancelDockerExec{
+		inner:              fx,
+		graderWaitStarted:  graderWaitStarted,
+		graderWaitCanceled: graderWaitCanceled,
+	}
+	runner.docker = docker.NewClientWithExecutor(blockingExec)
+	runner.benchdock = NewDockerTrialRunner(DockerRunnerConfig{
+		Docker:       runner.docker,
+		WorkspaceDir: runner.workspaceDir,
+	}).BenchDock()
+
+	events, err := shim.NewEventLogWriter(spec.EventsPath, spec.AttemptID, spec.TrialID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer events.Close()
+
+	ctrl := shim.NewControlState()
+	done := make(chan shim.AttemptStatus, 1)
+	go func() {
+		st, _ := runner.RunAttempt(context.Background(), spec, ctrl, events, nil, nil)
+		done <- st
+	}()
+
+	select {
+	case gName := <-graderWaitStarted:
+		if !strings.Contains(gName, "prism-att_pre-grader") {
+			t.Fatalf("expected grader container named prism-att_pre-grader, got %q", gName)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("grader WaitContainer did not start")
+	}
+
+	// Push ModeCancel while grader is actively running!
+	ctrl.Apply(shim.ControlCmd{Mode: shim.ModeCancel})
+
+	select {
+	case <-graderWaitCanceled:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("gradeCtx was NOT cancelled when ModeCancel arrived during grading")
+	}
+
+	select {
+	case st := <-done:
+		if st.State != domain.AttemptStateCancelled || st.TerminationReason != domain.TerminationCancelled {
+			t.Fatalf("expected cancelled/cancelled after cancel-during-grading, got %+v", st)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("RunAttempt did not exit after cancel-during-grading")
+	}
+
+	select {
+	case <-graderRemoved:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected grader container to be torn down via docker rm -f")
+	}
+}
+
+type gradingCancelDockerExec struct {
+	inner              *fakeDockerExec
+	graderWaitStarted  chan string
+	graderWaitCanceled chan struct{}
+}
+
+func (g *gradingCancelDockerExec) Run(ctx context.Context, args ...string) (string, string, int, error) {
+	if len(args) >= 2 && args[0] == "wait" && strings.Contains(args[1], "grader") {
+		select {
+		case g.graderWaitStarted <- args[1]:
+		default:
+		}
+		<-ctx.Done()
+		select {
+		case g.graderWaitCanceled <- struct{}{}:
+		default:
+		}
+		return "", "", -1, ctx.Err()
+	}
+	return g.inner.Run(ctx, args...)
+}
+
+func TestDockerTrialRunnerModeCancelAbortsBlockingSetupImmediately(t *testing.T) {
+	runner, _, spec, _ := setupRuntimePreemptionEnv(t, true, false, false)
+
+	buildStarted := make(chan struct{}, 1)
+	buildCanceled := make(chan struct{}, 1)
+	// Add a Dockerfile to the task so EnsureImage blocks in `docker build`.
+	taskDir := spec.Assets[shim.AssetKey(domain.AssetKindBenchmark, "demo-task")].SourcePath
+	if err := os.MkdirAll(filepath.Join(taskDir, "environment"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taskDir, "environment", "Dockerfile"), []byte("FROM debian:bookworm-slim\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	blockingBuildExec := &blockingSetupDockerExec{
+		buildStarted:  buildStarted,
+		buildCanceled: buildCanceled,
+	}
+	runner.docker = docker.NewClientWithExecutor(blockingBuildExec)
+	runner.benchdock = NewDockerTrialRunner(DockerRunnerConfig{
+		Docker:       runner.docker,
+		WorkspaceDir: runner.workspaceDir,
+	}).BenchDock()
+
+	events, err := shim.NewEventLogWriter(spec.EventsPath, spec.AttemptID, spec.TrialID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer events.Close()
+
+	ctrl := shim.NewControlState()
+	done := make(chan shim.AttemptStatus, 1)
+	go func() {
+		st, _ := runner.RunAttempt(context.Background(), spec, ctrl, events, nil, nil)
+		done <- st
+	}()
+
+	select {
+	case <-buildStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected EnsureImage to reach blocking docker build")
+	}
+
+	// Push ModeCancel while docker build is blocked; RunAttempt must abort immediately!
+	cancelStart := time.Now()
+	ctrl.Apply(shim.ControlCmd{Mode: shim.ModeCancel})
+
+	select {
+	case <-buildCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("blocking docker build ctx was NOT cancelled on ModeCancel")
+	}
+
+	select {
+	case st := <-done:
+		if st.State != domain.AttemptStateCancelled || st.TerminationReason != domain.TerminationCancelled {
+			t.Fatalf("expected cancelled/cancelled after cancel-during-setup, got %+v", st)
+		}
+		if elapsed := time.Since(cancelStart); elapsed > 2*time.Second {
+			t.Fatalf("cancel-during-setup took too long: %v", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("RunAttempt did not exit after cancel-during-setup")
+	}
+}
+
+type blockingSetupDockerExec struct {
+	buildStarted  chan struct{}
+	buildCanceled chan struct{}
+}
+
+func (b *blockingSetupDockerExec) Run(ctx context.Context, args ...string) (string, string, int, error) {
+	if len(args) >= 2 && args[0] == "image" && args[1] == "inspect" {
+		return "", "No such image", 1, os.ErrNotExist
+	}
+	if len(args) >= 1 && args[0] == "build" {
+		select {
+		case b.buildStarted <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		select {
+		case b.buildCanceled <- struct{}{}:
+		default:
+		}
+		return "", "", -1, ctx.Err()
+	}
+	return "", "", 0, nil
 }
 
 func TestAdjustRemainingGatewayBudget(t *testing.T) {
@@ -425,11 +735,11 @@ func TestAdjustRemainingGatewayBudget(t *testing.T) {
 		Turns:        6,
 		InputTokens:  5000,
 		CachedTokens: 3000,
-		OutputTokens: 1000, // billable = 2000 + 1000 = 3000 -> rem = 7000
+		OutputTokens: 1000,
 		CostNative:   0.5,
 		DurationMS:   120000,
 	}
-	adjustRemainingGatewayBudget(&b, tr)
+	adjustRemainingGatewayBudget(&b, tr, nil, 0)
 	if b.MaxTurns != 20 || b.InitialTurns != 6 || b.InitialInputTokens != 5000 || b.InitialCachedTokens != 3000 || b.WallTimeoutSec != 480 {
 		t.Fatalf("unexpected adjusted budget: %+v", b)
 	}

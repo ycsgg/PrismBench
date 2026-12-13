@@ -3,6 +3,7 @@ package docker
 import (
 	"encoding/binary"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"strings"
 	"sync"
@@ -36,13 +37,13 @@ func DefaultSubnetPool() *SubnetPool {
 // SubnetPool allocates non-overlapping IPv4 CIDR blocks (e.g. /28) in a thread-safe manner
 // and recycles them via an idempotent release callback.
 type SubnetPool struct {
-	mu      sync.Mutex
-	base    uint32
-	prefix  int
-	stride  uint32
-	total   int
-	inUse   map[int]bool
-	cursor  int
+	mu     sync.Mutex
+	base   uint32
+	prefix int
+	stride uint32
+	total  int
+	inUse  map[int]bool
+	cursor int
 }
 
 // NewSubnetPool carves baseCIDR (e.g. "10.200.0.0/14") into subnets of length subnetPrefix (e.g. 28).
@@ -73,6 +74,7 @@ func NewSubnetPool(baseCIDR string, subnetPrefix int) (*SubnetPool, error) {
 		stride: stride,
 		total:  total,
 		inUse:  make(map[int]bool),
+		cursor: rand.IntN(total),
 	}, nil
 }
 

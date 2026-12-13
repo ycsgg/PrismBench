@@ -75,6 +75,7 @@ type Request struct {
 	ThinkingBudget      int
 	ParallelToolCalls   *bool
 	HasWebSearchOptions bool
+	PromptCacheKey      string
 }
 
 // Usage tracks normalized token counts across OpenAI and Anthropic conventions.
@@ -338,4 +339,60 @@ func extractStringOrTextBlocks(raw json.RawMessage) string {
 		return strings.Join(parts, "\n")
 	}
 	return ""
+}
+
+// flattenFunctionTools normalizes cross-protocol tool definitions into plain
+// function tools:
+//   - "function" (or empty type) tools with non-empty names are kept
+//   - OpenAI Responses "namespace" tools (Codex CLI v0.174+) are flattened into
+//     their member function tools
+//   - foreign non-function server tools (e.g. Anthropic web_search_20250305,
+//     OpenAI web_search_preview) are dropped cleanly (same-protocol requests
+//     use passThrough and preserve vendor server tools verbatim)
+func flattenFunctionTools(rawTools []Tool) []Tool {
+	if len(rawTools) == 0 {
+		return nil
+	}
+	out := make([]Tool, 0, len(rawTools))
+	addFn := func(name, desc string, schema json.RawMessage, strict bool) {
+		if strings.TrimSpace(name) == "" {
+			return
+		}
+		if len(schema) == 0 || strings.TrimSpace(string(schema)) == "" || strings.TrimSpace(string(schema)) == "null" {
+			schema = json.RawMessage(`{"type":"object","properties":{}}`)
+		}
+		out = append(out, Tool{
+			Type:        "function",
+			Name:        name,
+			Description: desc,
+			Schema:      schema,
+			Strict:      strict,
+		})
+	}
+	for _, t := range rawTools {
+		if t.Type == "namespace" && len(t.Raw) > 0 {
+			var ns struct {
+				Tools []struct {
+					Type        string          `json:"type"`
+					Name        string          `json:"name"`
+					Description string          `json:"description"`
+					Parameters  json.RawMessage `json:"parameters"`
+					Strict      bool            `json:"strict"`
+				} `json:"tools"`
+			}
+			if json.Unmarshal(t.Raw, &ns) == nil {
+				for _, sub := range ns.Tools {
+					if sub.Type == "" || sub.Type == "function" {
+						addFn(sub.Name, sub.Description, sub.Parameters, sub.Strict)
+					}
+				}
+			}
+			continue
+		}
+		if t.Type != "" && t.Type != "function" {
+			continue
+		}
+		addFn(t.Name, t.Description, t.Schema, t.Strict)
+	}
+	return out
 }

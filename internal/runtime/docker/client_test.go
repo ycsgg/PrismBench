@@ -64,15 +64,23 @@ func TestDockerClientNetworkAndDualNIC(t *testing.T) {
 	if err := cli.CreateInternalNetwork(ctx, "prism-tr_01-net", labels); err != nil {
 		t.Fatalf("CreateInternalNetwork: %v", err)
 	}
-	wantNet := []string{
-		"network", "create", "--driver", "bridge", "--internal",
-		"--subnet", "10.200.0.0/28",
-		"--label", "prismbench.managed=true",
-		"--label", "prismbench.trial=tr_01",
-		"prism-tr_01-net",
+	gotArgs := fx.calls[0].args
+	if len(gotArgs) != 12 ||
+		gotArgs[0] != "network" || gotArgs[1] != "create" ||
+		gotArgs[2] != "--driver" || gotArgs[3] != "bridge" ||
+		gotArgs[4] != "--internal" || gotArgs[5] != "--subnet" ||
+		gotArgs[7] != "--label" || gotArgs[8] != "prismbench.managed=true" ||
+		gotArgs[9] != "--label" || gotArgs[10] != "prismbench.trial=tr_01" ||
+		gotArgs[11] != "prism-tr_01-net" {
+		t.Fatalf("network create args = %v", gotArgs)
 	}
-	if !reflect.DeepEqual(fx.calls[0].args, wantNet) {
-		t.Fatalf("network create args = %v, want %v", fx.calls[0].args, wantNet)
+	_, poolNet, _ := net.ParseCIDR(DefaultSubnetPoolCIDR)
+	subIP, subNet, parseErr := net.ParseCIDR(gotArgs[6])
+	if parseErr != nil || !poolNet.Contains(subIP) {
+		t.Fatalf("expected /28 subnet inside %s, got %q (err=%v)", DefaultSubnetPoolCIDR, gotArgs[6], parseErr)
+	}
+	if ones, _ := subNet.Mask.Size(); ones != DefaultSubnetPrefix {
+		t.Fatalf("expected /%d subnet, got %q", DefaultSubnetPrefix, gotArgs[6])
 	}
 
 	cid, err := cli.RunDetached(ctx, RunOptions{
@@ -351,12 +359,14 @@ func TestSubnetPoolAllocationRecyclingAndConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSubnetPool tiny: %v", err)
 	}
+	var tinyCIDRs []string
 	var tinyRel []func()
 	for i := 0; i < 4; i++ {
-		_, rel, err := tiny.Allocate()
+		c, rel, err := tiny.Allocate()
 		if err != nil {
 			t.Fatalf("tiny alloc %d: %v", i, err)
 		}
+		tinyCIDRs = append(tinyCIDRs, c)
 		tinyRel = append(tinyRel, rel)
 	}
 	if _, _, err := tiny.Allocate(); err == nil {
@@ -364,8 +374,8 @@ func TestSubnetPoolAllocationRecyclingAndConcurrency(t *testing.T) {
 	}
 	tinyRel[1]()
 	recycled, relAgain, err := tiny.Allocate()
-	if err != nil || recycled != "10.200.0.16/28" {
-		t.Fatalf("expected recycled 10.200.0.16/28, got %q (err=%v)", recycled, err)
+	if err != nil || recycled != tinyCIDRs[1] {
+		t.Fatalf("expected recycled %s, got %q (err=%v)", tinyCIDRs[1], recycled, err)
 	}
 	relAgain()
 }
@@ -525,6 +535,8 @@ func TestSubnetPoolSkipCIDRs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSubnetPool: %v", err)
 	}
+	// Pin cursor to 0 to deterministically exercise jumping past a contiguous occupied block.
+	pool.cursor = 0
 	// Simulate an entire /24 (16 /28s: 10.200.0.0/28..10.200.0.240/28) plus 10.200.1.0/28
 	// plus an unrelated Docker network (172.17.0.0/16) already present in Docker.
 	matched := pool.SkipCIDRs([]string{"172.17.0.0/16", "10.200.0.0/24", "10.200.1.0/28"})
@@ -541,12 +553,54 @@ func TestSubnetPoolSkipCIDRs(t *testing.T) {
 	}
 }
 
+func TestSubnetPoolRandomizesInitialCursor(t *testing.T) {
+	firstCIDRs := make(map[string]bool)
+	for i := 0; i < 16; i++ {
+		p, err := NewSubnetPool(DefaultSubnetPoolCIDR, DefaultSubnetPrefix)
+		if err != nil {
+			t.Fatalf("NewSubnetPool: %v", err)
+		}
+		c, rel, err := p.Allocate()
+		if err != nil {
+			t.Fatalf("Allocate: %v", err)
+		}
+		rel()
+		firstCIDRs[c] = true
+	}
+	if len(firstCIDRs) < 2 {
+		t.Fatalf("expected randomized SubnetPool initial cursors across instances, got only %v", firstCIDRs)
+	}
+}
+
+func TestCreateInternalNetworkRetryUpTo32(t *testing.T) {
+	attempts := 0
+	fx := &fakeExecutor{
+		fn: func(args []string) (string, string, int, error) {
+			if len(args) >= 2 && args[0] == "network" && args[1] == "create" {
+				attempts++
+				if attempts < 20 {
+					return "", "Error response from daemon: Pool overlaps with other one on this address space", 1, errors.New("exit status 1")
+				}
+				return "", "", 0, nil
+			}
+			return "", "", 0, nil
+		},
+	}
+	cli := NewClientWithExecutor(fx)
+	if err := cli.CreateInternalNetwork(context.Background(), "prism-retry-20-net", map[string]string{ManagedLabelKey: "true"}); err != nil {
+		t.Fatalf("CreateInternalNetwork should succeed within 32 retries: %v", err)
+	}
+	if attempts != 20 {
+		t.Fatalf("attempts = %d, want 20", attempts)
+	}
+}
+
 func TestCreateInternalNetworkSkipsLargeOccupiedBlockFromDocker(t *testing.T) {
-	// Simulate 50 contiguous /28 subnets already occupied in Docker (e.g. surviving detached
-	// trials after prismd hot-reload), which would exhaust 8 blind retries without SkipCIDRs.
+	// Simulate 50 contiguous /28 subnets already occupied in Docker starting at slot 0.
 	occupied := map[string]bool{}
 	var liveList []string
 	tmpPool, _ := NewSubnetPool(DefaultSubnetPoolCIDR, DefaultSubnetPrefix)
+	tmpPool.cursor = 0
 	for i := 0; i < 50; i++ {
 		cidr, _, _ := tmpPool.Allocate()
 		occupied[cidr] = true
@@ -581,6 +635,8 @@ func TestCreateInternalNetworkSkipsLargeOccupiedBlockFromDocker(t *testing.T) {
 	}
 
 	cli := NewClientWithExecutor(fx)
+	// Start cursor inside the occupied block so attempt 1 collides and triggers SkipCIDRs(ListLiveSubnets).
+	cli.SubnetPool().cursor = 0
 	if err := cli.CreateInternalNetwork(context.Background(), "prism-tr_058-net", map[string]string{ManagedLabelKey: "true"}); err != nil {
 		t.Fatalf("CreateInternalNetwork should jump past 50 occupied /28s on attempt 2: %v", err)
 	}

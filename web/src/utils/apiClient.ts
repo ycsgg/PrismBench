@@ -11,6 +11,7 @@ import type {
   AssistantMessage,
   AssistantSession,
   AssistantToolInfo,
+  Attempt,
   BenchmarkGroup,
   BenchmarkGroupInput,
   ComparisonRecord,
@@ -48,6 +49,7 @@ import type {
   TraceEvent,
   TrajectoryDigestResponse,
   Trial,
+  TrialAttemptsResponse,
 } from '../types/prism';
 
 // =========================================================================
@@ -529,13 +531,26 @@ export async function streamAssistantChat(
   }
 }
 
+export interface FetchTrialTracesOptions {
+  includeRaw?: boolean;
+  expandRefs?: boolean;
+  attemptId?: string;
+  afterSeq?: number;
+  stream?: string;
+}
+
 export async function fetchTrialTraces(
   trialId: string,
-  opts?: { includeRaw?: boolean; expandRefs?: boolean }
+  opts?: FetchTrialTracesOptions
 ): Promise<TraceEvent[]> {
   const params = new URLSearchParams();
   if (opts?.includeRaw) params.set('include_raw', 'true');
   if (opts?.expandRefs) params.set('expand_refs', 'true');
+  if (opts?.attemptId) params.set('attempt_id', opts.attemptId);
+  if (typeof opts?.afterSeq === 'number' && opts.afterSeq > 0) {
+    params.set('after_seq', String(opts.afterSeq));
+  }
+  if (opts?.stream) params.set('stream', opts.stream);
   const qs = params.toString();
   const data = await apiJson<{ count?: number; items?: TraceEvent[] }>(
     `/api/v1/trials/${encodeURIComponent(trialId)}/traces${qs ? `?${qs}` : ''}`
@@ -544,6 +559,19 @@ export async function fetchTrialTraces(
 }
 
 export const getTrialTraces = fetchTrialTraces;
+
+export async function fetchTrialAttempts(trialId: string): Promise<TrialAttemptsResponse> {
+  const data = await apiJson<Partial<TrialAttemptsResponse>>(
+    `/api/v1/trials/${encodeURIComponent(trialId)}/attempts`
+  );
+  return {
+    trial_id: data.trial_id ?? trialId,
+    active_attempt_id: data.active_attempt_id ?? '',
+    items: Array.isArray(data.items) ? data.items : [],
+  };
+}
+
+export const getTrialAttempts = fetchTrialAttempts;
 
 export function downloadTrialAtif(trialId: string): void {
   const url = `/api/v1/trials/${encodeURIComponent(trialId)}/atif`;
@@ -559,16 +587,24 @@ export function downloadTrialAtif(trialId: string): void {
 // Layer 7: Deliverables, Observations & Blind Arena API
 // =========================================================================
 
-export async function getTrialDeliverables(trialId: string): Promise<Deliverable[]> {
+export async function getTrialDeliverables(
+  trialId: string,
+  attemptId?: string
+): Promise<Deliverable[]> {
+  const qs = attemptId ? `?attempt_id=${encodeURIComponent(attemptId)}` : '';
   const data = await apiJson<{ items?: Deliverable[] }>(
-    `/api/v1/trials/${encodeURIComponent(trialId)}/deliverables`
+    `/api/v1/trials/${encodeURIComponent(trialId)}/deliverables${qs}`
   );
   return data.items ?? [];
 }
 
-export async function getTrialObservations(trialId: string): Promise<Observation[]> {
+export async function getTrialObservations(
+  trialId: string,
+  attemptId?: string
+): Promise<Observation[]> {
+  const qs = attemptId ? `?attempt_id=${encodeURIComponent(attemptId)}` : '';
   const data = await apiJson<{ items?: Observation[] }>(
-    `/api/v1/trials/${encodeURIComponent(trialId)}/observations`
+    `/api/v1/trials/${encodeURIComponent(trialId)}/observations${qs}`
   );
   return data.items ?? [];
 }
@@ -1222,20 +1258,40 @@ export async function openJobInPrismTraj(
 
 export interface JobEventHandlers {
   onOpen?: () => void;
+  onEventId?: (lastEventId: string) => void;
   onJobUpdated?: (job: Job) => void;
   onTrialUpdated?: (trial: Trial) => void;
   onTraceEvent?: (ev: TraceEvent) => void;
   onError?: () => void;
 }
 
-export function subscribeJobEvents(jobId: string, handlers: JobEventHandlers): () => void {
-  const es = new EventSource(`/api/v1/jobs/${encodeURIComponent(jobId)}/events`);
+export interface SubscribeJobEventsOptions {
+  lastEventId?: string | null;
+}
+
+export function subscribeJobEvents(
+  jobId: string,
+  handlers: JobEventHandlers,
+  opts?: SubscribeJobEventsOptions
+): () => void {
+  const qs = opts?.lastEventId
+    ? `?last_event_id=${encodeURIComponent(opts.lastEventId)}`
+    : '';
+  const es = new EventSource(`/api/v1/jobs/${encodeURIComponent(jobId)}/events${qs}`);
+
+  const trackEventId = (e: Event) => {
+    const evId = (e as MessageEvent).lastEventId;
+    if (typeof evId === 'string' && evId.length > 0) {
+      handlers.onEventId?.(evId);
+    }
+  };
 
   es.onopen = () => {
     handlers.onOpen?.();
   };
 
   es.addEventListener('job.updated', (e) => {
+    trackEventId(e);
     try {
       const payload = JSON.parse((e as MessageEvent).data) as Job;
       handlers.onJobUpdated?.(payload);
@@ -1245,6 +1301,7 @@ export function subscribeJobEvents(jobId: string, handlers: JobEventHandlers): (
   });
 
   es.addEventListener('trial.updated', (e) => {
+    trackEventId(e);
     try {
       const payload = JSON.parse((e as MessageEvent).data) as Trial;
       handlers.onTrialUpdated?.(payload);
@@ -1254,6 +1311,7 @@ export function subscribeJobEvents(jobId: string, handlers: JobEventHandlers): (
   });
 
   es.addEventListener('trace.event', (e) => {
+    trackEventId(e);
     try {
       const payload = JSON.parse((e as MessageEvent).data) as TraceEvent;
       handlers.onTraceEvent?.(payload);
@@ -1603,9 +1661,9 @@ export function getBenchmarkEvaluationSpec(
   return rawEval as EvaluationSpec;
 }
 
-export function getTrialDisplayStatus(trial: Trial): DisplayTrialStatus {
+export function getTrialDisplayStatus(trial: Pick<Trial, 'status' | 'reward'>): DisplayTrialStatus {
   if (trial.status === 'pending') return 'pending';
-  if (trial.status === 'running') return 'running';
+  if (trial.status === 'running' || trial.status === 'starting') return 'running';
   if (trial.status === 'paused') return 'paused';
   if (trial.status === 'grading') return 'grading';
   if (trial.status === 'cancelled' || trial.status === 'canceled') return 'cancelled';
@@ -1622,6 +1680,41 @@ export function getTrialDisplayStatus(trial: Trial): DisplayTrialStatus {
     return 'failed';
   }
   return 'error';
+}
+
+export function getAttemptDisplayStatus(attempt: Pick<Attempt, 'state' | 'reward'>): DisplayTrialStatus {
+  return getTrialDisplayStatus({ status: attempt.state, reward: attempt.reward });
+}
+
+export function computeAttemptDurationMs(attempt: Attempt, nowMs?: number): number {
+  if (Array.isArray(attempt.slices) && attempt.slices.length > 0) {
+    let total = 0;
+    const now = nowMs ?? Date.now();
+    for (const slice of attempt.slices) {
+      const start = Date.parse(slice.started_at || '');
+      if (Number.isNaN(start) || start <= 0) continue;
+      if (slice.ended_at) {
+        const end = Date.parse(slice.ended_at);
+        if (!Number.isNaN(end) && end >= start) {
+          total += end - start;
+        }
+      } else if (attempt.state === 'running') {
+        total += Math.max(0, now - start);
+      }
+    }
+    if (total > 0) return total;
+  }
+  if (typeof attempt.duration_ms === 'number' && attempt.duration_ms > 0) {
+    return attempt.duration_ms;
+  }
+  if (attempt.started_at && attempt.finished_at) {
+    const start = Date.parse(attempt.started_at);
+    const end = Date.parse(attempt.finished_at);
+    if (!Number.isNaN(start) && !Number.isNaN(end) && end >= start) {
+      return end - start;
+    }
+  }
+  return 0;
 }
 
 export function computeTraceOffsets(events: TraceEvent[]): TraceEvent[] {

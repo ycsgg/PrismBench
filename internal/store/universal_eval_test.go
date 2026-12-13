@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -10,98 +9,30 @@ import (
 	"github.com/prismbench/prismbench/internal/domain"
 )
 
-func TestUniversalEvalMigrationImportRecalcAndResetComparisons(t *testing.T) {
+func TestUniversalEvalImportProjectAndRetryComparisons(t *testing.T) {
 	ctx := context.Background()
-	dbPath := filepath.Join(t.TempDir(), "v2_upgrade.db")
-
-	// 1. Seed a legacy v2 SQLite database without the 5 new columns (observations + jobs)
-	rawDB, err := sql.Open("sqlite", dbPath)
+	st, err := OpenSQLite(filepath.Join(t.TempDir(), "universal_v2.db"))
 	if err != nil {
-		t.Fatalf("open raw sqlite: %v", err)
-	}
-	v2DDL := `
-CREATE TABLE jobs (
-	id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
-	status TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'dry_run', manifest_digest TEXT NOT NULL DEFAULT '',
-	experiment_yaml TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '{}',
-	total_trials INTEGER NOT NULL DEFAULT 0, completed_trials INTEGER NOT NULL DEFAULT 0,
-	passed_trials INTEGER NOT NULL DEFAULT 0, failed_trials INTEGER NOT NULL DEFAULT 0,
-	total_cost_native REAL NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT '',
-	total_cost_usd REAL NOT NULL DEFAULT 0, total_input_tokens INTEGER NOT NULL DEFAULT 0,
-	total_output_tokens INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
-	started_at TEXT, finished_at TEXT, error TEXT NOT NULL DEFAULT '', extra_json TEXT NOT NULL DEFAULT '{}'
-);
-CREATE TABLE trials (
-	id TEXT PRIMARY KEY, job_id TEXT NOT NULL, lock_trial_id TEXT NOT NULL DEFAULT '',
-	group_key TEXT NOT NULL DEFAULT '', repeat_index INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL,
-	axes_json TEXT NOT NULL DEFAULT '{}', mounted_json TEXT NOT NULL DEFAULT '{}',
-	model_slots_json TEXT NOT NULL DEFAULT '{}', digests_json TEXT NOT NULL DEFAULT '{}',
-	budget_json TEXT NOT NULL DEFAULT '{}', reward_json TEXT, passed INTEGER NOT NULL DEFAULT 0,
-	score REAL NOT NULL DEFAULT 0, turns INTEGER NOT NULL DEFAULT 0,
-	input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
-	cached_tokens INTEGER NOT NULL DEFAULT 0, cost_native REAL NOT NULL DEFAULT 0,
-	currency TEXT NOT NULL DEFAULT '', cost_usd REAL NOT NULL DEFAULT 0,
-	duration_ms INTEGER NOT NULL DEFAULT 0, avg_ttft_ms REAL NOT NULL DEFAULT 0,
-	tps REAL NOT NULL DEFAULT 0, tool_calls INTEGER NOT NULL DEFAULT 0,
-	net_requests INTEGER NOT NULL DEFAULT 0, post_search_abandoned INTEGER NOT NULL DEFAULT 0,
-	artifact_dir TEXT NOT NULL DEFAULT '', started_at TEXT, finished_at TEXT,
-	error TEXT NOT NULL DEFAULT '', runtime_json TEXT NOT NULL DEFAULT '{}', extra_json TEXT NOT NULL DEFAULT '{}'
-);
-CREATE TABLE observations (
-	id TEXT PRIMARY KEY, trial_id TEXT NOT NULL, job_id TEXT NOT NULL,
-	source TEXT NOT NULL DEFAULT 'script', judge_id TEXT NOT NULL DEFAULT '',
-	passed INTEGER, score REAL, metrics_json TEXT NOT NULL DEFAULT '{}',
-	rationale TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
-);
-INSERT INTO jobs (id, name, status, created_at) VALUES ('job_v2', 'v2-job', 'completed', '2026-12-10T00:00:00Z');
-INSERT INTO trials (id, job_id, status) VALUES ('tr_v2', 'job_v2', 'completed');
-INSERT INTO observations (id, trial_id, job_id, source, judge_id, passed, score, metrics_json, rationale, created_at)
-VALUES ('obs_legacy', 'tr_v2', 'job_v2', 'llm', 'gpt-5', 1, 0.9, '{"accuracy": 0.9}', 'legacy obs', '2026-12-10T00:01:00Z');
-PRAGMA user_version = 2;
-`
-	if _, err := rawDB.Exec(v2DDL); err != nil {
-		t.Fatalf("seed v2 db: %v", err)
-	}
-	_ = rawDB.Close()
-
-	// 2. OpenSQLite runs idempotent v3 migration
-	st, err := OpenSQLite(dbPath)
-	if err != nil {
-		t.Fatalf("OpenSQLite upgrade to v3: %v", err)
+		t.Fatalf("OpenSQLite: %v", err)
 	}
 	defer st.Close()
 
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver < 3 {
-		t.Fatalf("expected schema version >= 3, got %d (err=%v)", ver, err)
+	if err != nil || ver != 5 {
+		t.Fatalf("expected schema version 5, got %d (err=%v)", ver, err)
 	}
 
-	// Verify legacy observation with float64 metrics_json reads cleanly as typed MetricValue!
-	legacyObs, err := st.ListObservationsByTrial(ctx, "tr_v2")
-	if err != nil || len(legacyObs) != 1 {
-		t.Fatalf("ListObservationsByTrial legacy: %+v err=%v", legacyObs, err)
-	}
-	if legacyObs[0].Metrics["accuracy"].Number == nil || *legacyObs[0].Metrics["accuracy"].Number != 0.9 {
-		t.Fatalf("expected legacy float metric decoded, got %+v", legacyObs[0].Metrics)
-	}
-
-	// 3. Test ImportJobBundle (insertObservationTx) preserves evaluator_id, input_scope, milestones_json
+	// 1. Test ImportJobBundle preserves evaluator_id, input_scope, milestones_json and binds attempt_id
 	now := time.Now().UTC()
 	val := 50.0
 	ms := int64(12345)
 	bundle := &ImportedJobBundle{
 		Job: &domain.Job{
-			ID:              "job_imp",
-			Name:            "imported-universal",
-			Status:          domain.StatusCompleted,
-			Mode:            "docker",
-			TotalTrials:     4,
-			CompletedTrials: 4,
-			PassedTrials:    1,
-			FailedTrials:    1,
-			EvaluatedTrials: 3,
-			BinaryTrials:    2,
-			CreatedAt:       now,
+			ID:        "job_imp",
+			Name:      "imported-universal",
+			Status:    domain.StatusCompleted,
+			Mode:      "docker",
+			CreatedAt: now,
 		},
 		Trials: []domain.Trial{
 			{ID: "tr_pass", JobID: "job_imp", GroupKey: "g1", Status: domain.StatusCompleted, Axes: map[string]string{"benchmark": "b1"}, Reward: &domain.Reward{Passed: true, Score: 1.0, Status: "pass"}},
@@ -140,39 +71,54 @@ PRAGMA user_version = 2;
 		t.Fatalf("ImportJobBundle: %v", err)
 	}
 
-	gotObs, err := st.ListObservationsByTrial(ctx, "tr_eval")
+	gotObs, err := st.ListObservationsByTrial(ctx, "tr_eval", "")
 	if err != nil || len(gotObs) != 1 {
 		t.Fatalf("ListObservationsByTrial imported: %+v err=%v", gotObs, err)
 	}
 	if gotObs[0].EvaluatorID != "harbor_script" || gotObs[0].InputScope != "environment" || len(gotObs[0].Milestones) != 1 || gotObs[0].Milestones[0].ID != "stage1" || *gotObs[0].Milestones[0].AchievedAtMS != 12345 {
-		t.Fatalf("imported observation lost new columns: %+v", gotObs[0])
+		t.Fatalf("imported observation lost columns: %+v", gotObs[0])
+	}
+	att1ID := gotObs[0].AttemptID
+	if att1ID == "" {
+		t.Fatalf("expected imported observation auto-bound to attempt_id")
 	}
 
-	// 4. RecalculateJobSummary distinguishes BinaryTrials (2: pass+fail), PassedTrials (1), EvaluatedTrials (3: pass+fail+evaluated), FailedTrials (1)
-	recalc, err := st.RecalculateJobSummary(ctx, "job_imp")
-	if err != nil || recalc == nil {
-		t.Fatalf("RecalculateJobSummary: %v", err)
+	// 2. Projected Job distinguishes BinaryTrials (2: pass+fail), PassedTrials (1), EvaluatedTrials (3: pass+fail+evaluated), FailedTrials (1)
+	projJob, err := st.GetJob(ctx, "job_imp")
+	if err != nil || projJob == nil {
+		t.Fatalf("GetJob: %v", err)
 	}
-	if recalc.TotalTrials != 5 || recalc.CompletedTrials != 5 || recalc.PassedTrials != 1 || recalc.FailedTrials != 1 || recalc.BinaryTrials != 2 || recalc.EvaluatedTrials != 3 {
-		t.Fatalf("unexpected job counters: total=%d completed=%d passed=%d failed=%d binary=%d evaluated=%d",
-			recalc.TotalTrials, recalc.CompletedTrials, recalc.PassedTrials, recalc.FailedTrials, recalc.BinaryTrials, recalc.EvaluatedTrials)
+	if projJob.TotalTrials != 5 || projJob.CompletedTrials != 5 || projJob.PassedTrials != 1 || projJob.FailedTrials != 1 || projJob.BinaryTrials != 2 || projJob.EvaluatedTrials != 3 {
+		t.Fatalf("unexpected projected job counters: total=%d completed=%d passed=%d failed=%d binary=%d evaluated=%d",
+			projJob.TotalTrials, projJob.CompletedTrials, projJob.PassedTrials, projJob.FailedTrials, projJob.BinaryTrials, projJob.EvaluatedTrials)
 	}
 
-	// 5. CountComparisonsForTrial counts both pairwise and ranking matches
+	// 3. CountComparisonsForTrial counts both pairwise and ranking matches
 	cnt, err := st.CountComparisonsForTrial(ctx, "job_imp", "tr_eval")
 	if err != nil || cnt != 2 {
 		t.Fatalf("CountComparisonsForTrial(tr_eval) = %d (err=%v), want 2", cnt, err)
 	}
 
-	// 6. ResetTrialForRetry clears stale pairwise AND ranking comparisons for tr_eval without deleting cmp_other!
-	if _, err := st.ResetTrialForRetry(ctx, "tr_eval"); err != nil {
-		t.Fatalf("ResetTrialForRetry: %v", err)
+	// 4. CreateRetryAttempt clears stale pairwise AND ranking comparisons for tr_eval without deleting cmp_other,
+	// while keeping Attempt #1's observation completely intact!
+	if _, err := st.CreateRetryAttempt(ctx, "tr_eval", domain.AttemptTriggerManualRetry); err != nil {
+		t.Fatalf("CreateRetryAttempt: %v", err)
 	}
 	remainingCmps, err := st.ListComparisonsByJob(ctx, "job_imp")
 	if err != nil {
 		t.Fatalf("ListComparisonsByJob: %v", err)
 	}
 	if len(remainingCmps) != 1 || remainingCmps[0].ID != "cmp_other" {
-		t.Fatalf("expected only unrelated cmp_other to remain after ResetTrialForRetry, got %+v", remainingCmps)
+		t.Fatalf("expected only unrelated cmp_other to remain after retry, got %+v", remainingCmps)
+	}
+
+	// Default observation query now filters to Attempt #2 (empty), while Attempt #1 observation is still queryable by att1ID!
+	activeObs, err := st.ListObservationsByTrial(ctx, "tr_eval", "")
+	if err != nil || len(activeObs) != 0 {
+		t.Fatalf("expected 0 observations on new Attempt #2, got %+v err=%v", activeObs, err)
+	}
+	histObs, err := st.ListObservationsByTrial(ctx, "tr_eval", att1ID)
+	if err != nil || len(histObs) != 1 || histObs[0].ID != "obs_imp_1" {
+		t.Fatalf("expected Attempt #1 observation preserved intact, got %+v err=%v", histObs, err)
 	}
 }

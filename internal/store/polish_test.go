@@ -21,12 +21,11 @@ func TestComputeAblationPassAtKAndRepeatStdDev(t *testing.T) {
 
 	now := time.Now().UTC()
 	job := &domain.Job{
-		ID:          "job_rep3",
-		Name:        "repeats-3-ablation",
-		Status:      domain.StatusCompleted,
-		Mode:        "docker",
-		TotalTrials: 6,
-		CreatedAt:   now,
+		ID:        "job_rep3",
+		Name:      "repeats-3-ablation",
+		Status:    domain.StatusCompleted,
+		Mode:      "docker",
+		CreatedAt: now,
 		Manifest: &domain.ManifestLock{
 			Repeats:   3,
 			AxesOrder: []string{"model", "benchmark"},
@@ -49,11 +48,15 @@ func TestComputeAblationPassAtKAndRepeatStdDev(t *testing.T) {
 	if err := st.CreateJob(ctx, job, trials); err != nil {
 		t.Fatalf("CreateJob: %v", err)
 	}
+	loadedJob, err := st.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("GetJob: %v", err)
+	}
 	loadedTrials, err := st.ListTrialsByJob(ctx, job.ID)
 	if err != nil {
 		t.Fatalf("ListTrialsByJob: %v", err)
 	}
-	report := analytics.ComputeAblation(job, loadedTrials, nil, nil)
+	report := analytics.ComputeAblation(loadedJob, loadedTrials, nil, nil)
 	if report == nil {
 		t.Fatalf("ComputeAblation returned nil")
 	}
@@ -78,16 +81,17 @@ func TestComputeAblationPassAtKAndRepeatStdDev(t *testing.T) {
 	}
 
 	// Single-repeat job must keep PassAtK == nil
-	singleJob := &domain.Job{ID: "job_rep1", Name: "single", Status: domain.StatusCompleted, Mode: "docker", TotalTrials: 1, CreatedAt: now, Manifest: &domain.ManifestLock{Repeats: 1}}
+	singleJob := &domain.Job{ID: "job_rep1", Name: "single", Status: domain.StatusCompleted, Mode: "docker", CreatedAt: now, Manifest: &domain.ManifestLock{Repeats: 1}}
 	singleTrials := []domain.Trial{{ID: "s1", JobID: singleJob.ID, GroupKey: "model=m1", RepeatIndex: 1, Status: domain.StatusCompleted, Axes: map[string]string{"model": "m1", "benchmark": "task-a"}, Reward: &domain.Reward{Passed: true, Score: 1}}}
 	if err := st.CreateJob(ctx, singleJob, singleTrials); err != nil {
 		t.Fatalf("CreateJob single: %v", err)
 	}
+	loadedSingleJob, _ := st.GetJob(ctx, singleJob.ID)
 	loadedSingle, err := st.ListTrialsByJob(ctx, singleJob.ID)
 	if err != nil {
 		t.Fatalf("ListTrialsByJob single: %v", err)
 	}
-	singleRep := analytics.ComputeAblation(singleJob, loadedSingle, nil, nil)
+	singleRep := analytics.ComputeAblation(loadedSingleJob, loadedSingle, nil, nil)
 	if singleRep == nil {
 		t.Fatalf("ComputeAblation single returned nil")
 	}
@@ -96,80 +100,9 @@ func TestComputeAblationPassAtKAndRepeatStdDev(t *testing.T) {
 	}
 }
 
-func TestRecoverInterruptedRuns(t *testing.T) {
+func TestListJobsNeedingReconcile(t *testing.T) {
 	ctx := context.Background()
-	st, err := OpenSQLite(filepath.Join(t.TempDir(), "test.db"))
-	if err != nil {
-		t.Fatalf("OpenSQLite: %v", err)
-	}
-	defer st.Close()
-
-	now := time.Now().UTC()
-	doneJob := &domain.Job{ID: "job_done", Name: "already-done", Status: domain.StatusCompleted, Mode: "docker", TotalTrials: 1, CompletedTrials: 1, PassedTrials: 1, CreatedAt: now}
-	doneTrials := []domain.Trial{{ID: "td1", JobID: doneJob.ID, Status: domain.StatusCompleted, Reward: &domain.Reward{Passed: true, Score: 1}}}
-	if err := st.CreateJob(ctx, doneJob, doneTrials); err != nil {
-		t.Fatalf("CreateJob done: %v", err)
-	}
-
-	stuckJob := &domain.Job{ID: "job_stuck", Name: "crashed-mid-run", Status: domain.StatusRunning, Mode: "docker", TotalTrials: 4, CreatedAt: now}
-	stuckTrials := []domain.Trial{
-		{ID: "ts1", JobID: stuckJob.ID, Status: domain.StatusCompleted, Reward: &domain.Reward{Passed: true, Score: 1}},
-		{ID: "ts2", JobID: stuckJob.ID, Status: domain.StatusRunning},
-		{ID: "ts3", JobID: stuckJob.ID, Status: domain.StatusGrading},
-		{ID: "ts4", JobID: stuckJob.ID, Status: domain.StatusPending},
-	}
-	if err := st.CreateJob(ctx, stuckJob, stuckTrials); err != nil {
-		t.Fatalf("CreateJob stuck: %v", err)
-	}
-
-	rec, err := st.RecoverInterruptedRuns(ctx)
-	if err != nil {
-		t.Fatalf("RecoverInterruptedRuns: %v", err)
-	}
-	if len(rec.RecoveredJobs) != 1 || rec.RecoveredJobs[0] != "job_stuck" {
-		t.Fatalf("expected recovered_jobs=[job_stuck], got %+v", rec.RecoveredJobs)
-	}
-	if rec.RecoveredTrials != 3 {
-		t.Fatalf("expected 3 recovered zombie trials, got %d", rec.RecoveredTrials)
-	}
-
-	// Done job must remain untouched
-	gotDone, _ := st.GetJob(ctx, doneJob.ID)
-	if gotDone.Status != domain.StatusCompleted {
-		t.Fatalf("expected job_done unchanged, got %s", gotDone.Status)
-	}
-
-	// Stuck job must be marked failed with 1 passed and 3 failed trials
-	gotStuck, _ := st.GetJob(ctx, stuckJob.ID)
-	if gotStuck.Status != domain.StatusFailed || gotStuck.PassedTrials != 1 || gotStuck.FailedTrials != 3 {
-		t.Fatalf("unexpected recovered job state: %+v", gotStuck)
-	}
-	gotTrials, _ := st.ListTrialsByJob(ctx, stuckJob.ID)
-	for _, tr := range gotTrials {
-		if tr.ID == "ts1" {
-			if tr.Status != domain.StatusCompleted {
-				t.Fatalf("expected ts1 to remain completed, got %s", tr.Status)
-			}
-		} else {
-			if tr.Status != domain.StatusFailed || tr.Error == "" || tr.FinishedAt == nil {
-				t.Fatalf("expected zombie trial %s failed with error+finished_at, got %+v", tr.ID, tr)
-			}
-		}
-	}
-
-	// Running recovery a second time is a no-op
-	rec2, err := st.RecoverInterruptedRuns(ctx)
-	if err != nil {
-		t.Fatalf("second RecoverInterruptedRuns: %v", err)
-	}
-	if len(rec2.RecoveredJobs) != 0 || rec2.RecoveredTrials != 0 {
-		t.Fatalf("expected idempotent 0 recovery on second call, got %+v", rec2)
-	}
-}
-
-func TestRecoverInterruptedRunsPreservesColdPausedJobs(t *testing.T) {
-	ctx := context.Background()
-	st, err := OpenSQLite(filepath.Join(t.TempDir(), "durable_pause.db"))
+	st, err := OpenSQLite(filepath.Join(t.TempDir(), "reconcile.db"))
 	if err != nil {
 		t.Fatalf("OpenSQLite: %v", err)
 	}
@@ -177,56 +110,57 @@ func TestRecoverInterruptedRunsPreservesColdPausedJobs(t *testing.T) {
 
 	now := time.Now().UTC()
 
-	// 1. Cleanly paused job with cold-swapped paused trial + pending trial + completed trial -> MUST survive restart!
-	coldJob := &domain.Job{ID: "job_cold_paused", Name: "cold-paused", Status: domain.StatusPaused, Mode: "docker", TotalTrials: 3, CreatedAt: now}
-	coldTrials := []domain.Trial{
-		{ID: "tc1", JobID: coldJob.ID, Status: domain.StatusCompleted, Reward: &domain.Reward{Passed: true, Score: 1}},
-		{
-			ID: "tc2", JobID: coldJob.ID, Status: domain.StatusPaused,
-			Runtime: &domain.TrialRuntimeState{PauseCount: 2, ColdSwapCount: 2, SwapMode: "cold_swap"},
-		},
-		{ID: "tc3", JobID: coldJob.ID, Status: domain.StatusPending},
-	}
-	if err := st.CreateJob(ctx, coldJob, coldTrials); err != nil {
-		t.Fatalf("CreateJob cold: %v", err)
-	}
+	// 1. Terminal completed job -> excluded.
+	_ = st.CreateJob(ctx, &domain.Job{ID: "job_done", Name: "done", CreatedAt: now}, []domain.Trial{
+		{ID: "t_done", Status: domain.StatusCompleted, Reward: &domain.Reward{Passed: true, Score: 1}},
+	})
 
-	// 2. Paused job with a hot-frozen trial -> container cannot survive restart -> MUST be recovered as failed!
-	hotJob := &domain.Job{ID: "job_hot_paused", Name: "hot-paused", Status: domain.StatusPaused, Mode: "docker", TotalTrials: 1, CreatedAt: now}
-	hotTrials := []domain.Trial{
-		{
-			ID: "th1", JobID: hotJob.ID, Status: domain.StatusPaused,
-			Runtime: &domain.TrialRuntimeState{PauseCount: 1, SwapMode: "hot_freeze", FrozenMemoryMB: 512},
-		},
-	}
-	if err := st.CreateJob(ctx, hotJob, hotTrials); err != nil {
-		t.Fatalf("CreateJob hot: %v", err)
-	}
+	// 2. Active job with pending trial -> included.
+	_ = st.CreateJob(ctx, &domain.Job{ID: "job_active", Name: "active", CreatedAt: now.Add(time.Second)}, []domain.Trial{
+		{ID: "t_pend", Status: domain.StatusPending},
+	})
 
-	rec, err := st.RecoverInterruptedRuns(ctx)
+	// 3. Failed job WITHOUT auto_retry_errors -> excluded.
+	_ = st.CreateJob(ctx, &domain.Job{ID: "job_failed_no_retry", Name: "failed", CreatedAt: now.Add(2 * time.Second)}, []domain.Trial{
+		{ID: "t_fail1", Status: domain.StatusFailed},
+	})
+
+	// 4. Failed job WITH auto_retry_errors (max=1) and 0 auto retries -> included until exhausted.
+	_ = st.CreateJob(ctx, &domain.Job{
+		ID:        "job_auto_retry",
+		Name:      "auto-retry",
+		CreatedAt: now.Add(3 * time.Second),
+		Manifest:  &domain.ManifestLock{Preemption: domain.PreemptionPolicy{AutoRetryErrors: true, MaxErrorRetries: 1}},
+	}, []domain.Trial{
+		{ID: "t_fail2", Status: domain.StatusFailed},
+	})
+
+	needing, err := st.ListJobsNeedingReconcile(ctx)
 	if err != nil {
-		t.Fatalf("RecoverInterruptedRuns: %v", err)
+		t.Fatalf("ListJobsNeedingReconcile: %v", err)
 	}
-	if len(rec.RecoveredJobs) != 1 || rec.RecoveredJobs[0] != hotJob.ID || rec.RecoveredTrials != 1 {
-		t.Fatalf("expected only hot-frozen job recovered, got %+v", rec)
+	gotIDs := map[string]bool{}
+	for _, j := range needing {
+		gotIDs[j.ID] = true
 	}
-
-	gotCold, _ := st.GetJob(ctx, coldJob.ID)
-	if gotCold.Status != domain.StatusPaused {
-		t.Fatalf("expected cold-paused job preserved as paused, got %s", gotCold.Status)
-	}
-	gotTC2, _ := st.GetTrial(ctx, "tc2")
-	gotTC3, _ := st.GetTrial(ctx, "tc3")
-	if gotTC2.Status != domain.StatusPaused || gotTC2.Runtime == nil || gotTC2.Runtime.ColdSwapCount != 2 {
-		t.Fatalf("expected tc2 preserved as paused with ColdSwapCount=2, got %+v", gotTC2)
-	}
-	if gotTC3.Status != domain.StatusPending {
-		t.Fatalf("expected tc3 preserved as pending, got %s", gotTC3.Status)
+	if !gotIDs["job_active"] || !gotIDs["job_auto_retry"] || gotIDs["job_done"] || gotIDs["job_failed_no_retry"] {
+		t.Fatalf("unexpected jobs needing reconcile: %+v", gotIDs)
 	}
 
-	gotHot, _ := st.GetJob(ctx, hotJob.ID)
-	gotTH1, _ := st.GetTrial(ctx, "th1")
-	if gotHot.Status != domain.StatusFailed || gotTH1.Status != domain.StatusFailed {
-		t.Fatalf("expected hot-frozen job/trial recovered as failed, got job=%s trial=%s", gotHot.Status, gotTH1.Status)
+	// After 1 auto-retry fails, job_auto_retry is exhausted and excluded!
+	att2, err := st.CreateRetryAttempt(ctx, "t_fail2", domain.AttemptTriggerAutoRetry)
+	if err != nil {
+		t.Fatalf("CreateRetryAttempt auto: %v", err)
+	}
+	if _, err := st.FinalizeAttempt(ctx, att2.ID, AttemptFinalization{State: domain.AttemptStateFailed, FinishedAt: now.Add(5 * time.Second)}); err != nil {
+		t.Fatalf("FinalizeAttempt att2: %v", err)
+	}
+
+	needing2, err := st.ListJobsNeedingReconcile(ctx)
+	if err != nil {
+		t.Fatalf("ListJobsNeedingReconcile #2: %v", err)
+	}
+	if len(needing2) != 1 || needing2[0].ID != "job_active" {
+		t.Fatalf("expected only job_active after auto_retry exhausted, got %+v", needing2)
 	}
 }

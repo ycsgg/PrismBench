@@ -132,7 +132,11 @@ func TestAssistantSessionCRUDAndToolLoopWithDraftAndApproval(t *testing.T) {
 		Name:      "Active Test Job",
 		Status:    domain.StatusRunning,
 		CreatedAt: time.Now().UTC(),
-	}, nil)
+	}, []domain.Trial{{
+		ID:     "tr_target_1",
+		JobID:  "job_target_1",
+		Status: domain.StatusRunning,
+	}})
 
 	h := srv.Handler()
 

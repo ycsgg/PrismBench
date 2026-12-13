@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -18,18 +17,21 @@ import (
 	"github.com/prismbench/prismbench/internal/domain"
 )
 
-// ArtifactStore manages immutable lockfiles, three-stream JSONL traces, and reward files on disk:
+// ArtifactStore manages immutable lockfiles, per-attempt event logs, state/spec snapshots,
+// and reward files on disk using the v2 per-attempt layout:
 //
 //	<rootDir>/
 //	  <job_id>/
 //	    experiment.yaml
 //	    manifest.lock.json
-//	    trials/
-//	      <trial_id>/
-//	        llm_trace.jsonl
-//	        tool_trace.jsonl
-//	        net_trace.jsonl
+//	    attempts/
+//	      <attempt_id>/
+//	        events.jsonl
+//	        state.<slice_no>.json
+//	        spec.json
 //	        reward.json
+//	        workspace/
+//	        deliverables/
 type ArtifactStore struct {
 	rootDir string
 	mu      sync.Mutex
@@ -53,17 +55,47 @@ func (a *ArtifactStore) JobDir(jobID string) string {
 	return filepath.Join(a.rootDir, jobID)
 }
 
-// TrialDir returns the directory for a given trial inside a job.
-func (a *ArtifactStore) TrialDir(jobID, trialID string) string {
-	return filepath.Join(a.rootDir, jobID, "trials", trialID)
+// AttemptDir returns the per-attempt artifact directory: <rootDir>/<jobID>/attempts/<attemptID>.
+func (a *ArtifactStore) AttemptDir(jobID, attemptID string) string {
+	return filepath.Join(a.rootDir, jobID, "attempts", attemptID)
 }
 
-// RemoveTrialDir completely removes a trial's artifact directory (workspace, harness-state,
-// logs, traces, etc.). When host os.RemoveAll fails on Linux due to root-owned files written
-// by Docker containers, it falls back to a scoped ephemeral container cleanup before retrying
-// os.RemoveAll so retried trials NEVER inherit stale workspace files (such as an old flag.txt).
-func (a *ArtifactStore) RemoveTrialDir(jobID, trialID string) error {
-	return a.removeManagedDir(a.TrialDir(jobID, trialID))
+// EventsPath returns the unified flat TraceEvent JSONL log path for an attempt.
+func (a *ArtifactStore) EventsPath(jobID, attemptID string) string {
+	return filepath.Join(a.AttemptDir(jobID, attemptID), "events.jsonl")
+}
+
+// SliceStatePath returns the immutable per-slice state snapshot path for an attempt
+// (<attemptDir>/state.<slice_no>.json).
+func (a *ArtifactStore) SliceStatePath(jobID, attemptID string, sliceNo int) string {
+	return filepath.Join(a.AttemptDir(jobID, attemptID), fmt.Sprintf("state.%d.json", sliceNo))
+}
+
+// SpecPath returns the self-contained shim spec path for an attempt (<attemptDir>/spec.json).
+func (a *ArtifactStore) SpecPath(jobID, attemptID string) string {
+	return filepath.Join(a.AttemptDir(jobID, attemptID), "spec.json")
+}
+
+// RewardPath returns the reward snapshot path for an attempt (<attemptDir>/reward.json).
+func (a *ArtifactStore) RewardPath(jobID, attemptID string) string {
+	return filepath.Join(a.AttemptDir(jobID, attemptID), "reward.json")
+}
+
+// WorkspaceDir returns the workspace directory for an attempt (<attemptDir>/workspace).
+func (a *ArtifactStore) WorkspaceDir(jobID, attemptID string) string {
+	return filepath.Join(a.AttemptDir(jobID, attemptID), "workspace")
+}
+
+// DeliverablesDir returns the deliverables directory for an attempt (<attemptDir>/deliverables).
+func (a *ArtifactStore) DeliverablesDir(jobID, attemptID string) string {
+	return filepath.Join(a.AttemptDir(jobID, attemptID), "deliverables")
+}
+
+// RemoveAttemptDir completely removes an attempt's artifact directory (workspace, harness-state,
+// logs, events, etc.), falling back to a scoped ephemeral Docker cleanup on Linux if root-owned
+// container files prevent direct host removal.
+func (a *ArtifactStore) RemoveAttemptDir(jobID, attemptID string) error {
+	return a.removeManagedDir(a.AttemptDir(jobID, attemptID))
 }
 
 // RemoveJobDir completely removes a job's artifact directory under rootDir.
@@ -203,44 +235,12 @@ func (a *ArtifactStore) ReadManifestLock(jobID string) (*domain.ManifestLock, er
 	return &m, nil
 }
 
-// AppendTraceEvent appends a TraceEvent to its stream-specific JSONL file
-// (llm_trace.jsonl, tool_trace.jsonl, net_trace.jsonl, or <stream>_trace.jsonl).
-func (a *ArtifactStore) AppendTraceEvent(jobID, trialID string, ev domain.TraceEvent) error {
-	dir := a.TrialDir(jobID, trialID)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	stream := ev.Stream
-	if stream == "" {
-		stream = domain.StreamLLM
-	}
-	fileName := fmt.Sprintf("%s_trace.jsonl", stream)
-	path := filepath.Join(dir, fileName)
-
-	line, err := json.Marshal(ev)
-	if err != nil {
-		return err
-	}
-	line = append(line, '\n')
-
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	_, err = f.Write(line)
-	return err
-}
-
-// WriteReward writes reward.json to the trial's artifact directory.
-func (a *ArtifactStore) WriteReward(jobID, trialID string, reward *domain.Reward) error {
+// WriteReward atomically writes reward.json into the attempt's artifact directory.
+func (a *ArtifactStore) WriteReward(jobID, attemptID string, reward *domain.Reward) error {
 	if reward == nil {
 		return nil
 	}
-	dir := a.TrialDir(jobID, trialID)
+	dir := a.AttemptDir(jobID, attemptID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -248,12 +248,17 @@ func (a *ArtifactStore) WriteReward(jobID, trialID string, reward *domain.Reward
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "reward.json"), b, 0o644)
+	target := filepath.Join(dir, "reward.json")
+	tmp := target + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, target)
 }
 
-// ReadReward reads reward.json from a trial's artifact directory.
-func (a *ArtifactStore) ReadReward(jobID, trialID string) (*domain.Reward, error) {
-	b, err := os.ReadFile(filepath.Join(a.TrialDir(jobID, trialID), "reward.json"))
+// ReadReward reads reward.json from an attempt's artifact directory.
+func (a *ArtifactStore) ReadReward(jobID, attemptID string) (*domain.Reward, error) {
+	b, err := os.ReadFile(a.RewardPath(jobID, attemptID))
 	if err != nil {
 		return nil, err
 	}
@@ -264,66 +269,36 @@ func (a *ArtifactStore) ReadReward(jobID, trialID string) (*domain.Reward, error
 	return &rw, nil
 }
 
-// ReadMergedTraces reads llm_trace.jsonl, tool_trace.jsonl, and net_trace.jsonl (plus any
-// future *_trace.jsonl files) for a trial, returning them merged and sorted chronologically.
-func (a *ArtifactStore) ReadMergedTraces(jobID, trialID string) ([]domain.TraceEvent, error) {
-	dir := a.TrialDir(jobID, trialID)
-	entries, err := os.ReadDir(dir)
+// ReadAttemptEvents reads flat domain.TraceEvent entries with Seq > afterSeq from
+// `<rootDir>/<jobID>/attempts/<attemptID>/events.jsonl` using a lossless reader safe for >200KB lines.
+// Returns an empty slice (nil error) if events.jsonl does not exist yet.
+func (a *ArtifactStore) ReadAttemptEvents(jobID, attemptID string, afterSeq int64) ([]domain.TraceEvent, error) {
+	return ReadAttemptEventsFromPath(a.EventsPath(jobID, attemptID), afterSeq)
+}
+
+// ReadAttemptEventsFromPath reads all flat domain.TraceEvent lines with Seq > afterSeq
+// from the given events.jsonl path using an unbounded line reader (safe for >200KB payloads).
+func ReadAttemptEventsFromPath(path string, afterSeq int64) ([]domain.TraceEvent, error) {
+	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return []domain.TraceEvent{}, nil
 		}
 		return nil, err
 	}
-
-	var events []domain.TraceEvent
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if filepath.Ext(name) != ".jsonl" {
-			continue
-		}
-		evList, err := readJSONLFile(filepath.Join(dir, name))
-		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", name, err)
-		}
-		events = append(events, evList...)
-	}
-
-	sort.SliceStable(events, func(i, j int) bool {
-		if !events[i].TS.Equal(events[j].TS) {
-			return events[i].TS.Before(events[j].TS)
-		}
-		if events[i].Seq != events[j].Seq {
-			return events[i].Seq < events[j].Seq
-		}
-		return events[i].Stream < events[j].Stream
-	})
-
-	if events == nil {
-		events = []domain.TraceEvent{}
-	}
-	return events, nil
-}
-
-func readJSONLFile(path string) ([]domain.TraceEvent, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
 	defer f.Close()
 
-	var out []domain.TraceEvent
+	out := []domain.TraceEvent{}
 	reader := bufio.NewReaderSize(f, 256*1024)
 	for {
 		line, readErr := reader.ReadBytes('\n')
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {
 			var ev domain.TraceEvent
-			if err := json.Unmarshal(trimmed, &ev); err == nil {
-				out = append(out, ev)
+			if uErr := json.Unmarshal(trimmed, &ev); uErr == nil {
+				if afterSeq <= 0 || ev.Seq > afterSeq {
+					out = append(out, ev)
+				}
 			}
 		}
 		if readErr != nil {
@@ -336,7 +311,51 @@ func readJSONLFile(path string) ([]domain.TraceEvent, error) {
 	return out, nil
 }
 
-// ExportATIF converts a Trial and its merged three-stream telemetry into a
+// ReadAttemptEventsFromOffset incrementally reads complete newline-terminated TraceEvent lines
+// starting at byte offset in path. It only advances nextOffset past complete '\n'-terminated
+// lines so partially flushed concurrent writes from prism-shim are never skipped or corrupted.
+func ReadAttemptEventsFromOffset(path string, offset int64) ([]domain.TraceEvent, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []domain.TraceEvent{}, offset, nil
+		}
+		return nil, offset, err
+	}
+	defer f.Close()
+
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return nil, offset, err
+		}
+	}
+
+	out := []domain.TraceEvent{}
+	nextOffset := offset
+	reader := bufio.NewReaderSize(f, 256*1024)
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		if readErr != nil {
+			if readErr == io.EOF {
+				// Do NOT advance nextOffset past an incomplete trailing line without '\n'.
+				break
+			}
+			return out, nextOffset, readErr
+		}
+		nextOffset += int64(len(line))
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		var ev domain.TraceEvent
+		if uErr := json.Unmarshal(trimmed, &ev); uErr == nil {
+			out = append(out, ev)
+		}
+	}
+	return out, nextOffset, nil
+}
+
+// ExportATIF converts a Trial and its chronological telemetry into a
 // Harbor-compatible ATIF (Agent Trajectory Interchange Format) trajectory.json document.
 func ExportATIF(trial *domain.Trial, traces []domain.TraceEvent) *domain.ATIFTrajectory {
 	steps := make([]domain.ATIFStep, 0, len(traces))
@@ -368,16 +387,16 @@ func ExportATIF(trial *domain.Trial, traces []domain.TraceEvent) *domain.ATIFTra
 				})
 			}
 			step.Metrics = map[string]any{
-				"turn":            ev.Turn,
-				"ttft_ms":         ev.TTFTMS,
-				"duration_ms":     ev.DurationMS,
-				"input_tokens":    ev.InputTokens,
-				"output_tokens":   ev.OutputTokens,
-				"cached_tokens":   ev.CachedTokens,
-				"cost_usd":        ev.CostUSD,
-				"stop_reason":     ev.StopReason,
+				"turn":             ev.Turn,
+				"ttft_ms":          ev.TTFTMS,
+				"duration_ms":      ev.DurationMS,
+				"input_tokens":     ev.InputTokens,
+				"output_tokens":    ev.OutputTokens,
+				"cached_tokens":    ev.CachedTokens,
+				"cost_usd":         ev.CostUSD,
+				"stop_reason":      ev.StopReason,
 				"prompt_mutations": ev.PromptMutations,
-				"stripped_tools":  ev.StrippedTools,
+				"stripped_tools":   ev.StrippedTools,
 			}
 		case domain.StreamTool:
 			step.Source = "tool"
@@ -427,12 +446,12 @@ func ExportATIF(trial *domain.Trial, traces []domain.TraceEvent) *domain.ATIFTra
 	}
 
 	finalMetrics := map[string]any{
-		"turns":                 trial.Turns,
-		"total_input_tokens":    trial.InputTokens,
-		"total_output_tokens":   trial.OutputTokens,
-		"total_cached_tokens":   trial.CachedTokens,
-		"total_cost_usd":        trial.CostUSD,
-		"duration_ms":           trial.DurationMS,
+		"turns":               trial.Turns,
+		"total_input_tokens":  trial.InputTokens,
+		"total_output_tokens": trial.OutputTokens,
+		"total_cached_tokens": trial.CachedTokens,
+		"total_cost_usd":      trial.CostUSD,
+		"duration_ms":         trial.DurationMS,
 		"tool_calls":          trial.ToolCalls,
 		"net_requests":        trial.NetRequests,
 	}
@@ -442,6 +461,17 @@ func ExportATIF(trial *domain.Trial, traces []domain.TraceEvent) *domain.ATIFTra
 		finalMetrics["reward"] = trial.Reward
 	}
 
+	meta := map[string]any{
+		"job_id":           trial.JobID,
+		"group_key":        trial.GroupKey,
+		"repeat_index":     trial.RepeatIndex,
+		"resolved_digests": trial.ResolvedDigests,
+		"prismbench_atif":  true,
+	}
+	if trial.ActiveAttemptID != "" {
+		meta["attempt_id"] = trial.ActiveAttemptID
+	}
+
 	return &domain.ATIFTrajectory{
 		SchemaVersion: "ATIF-v1.2",
 		SessionID:     trial.ID,
@@ -449,15 +479,9 @@ func ExportATIF(trial *domain.Trial, traces []domain.TraceEvent) *domain.ATIFTra
 			"name":    trial.Axes[domain.AssetKindHarness],
 			"version": trial.ResolvedDigests[domain.AssetKindHarness],
 		},
-		Model: trial.Axes[domain.AssetKindModel],
-		Axes:  trial.Axes,
-		Metadata: map[string]any{
-			"job_id":           trial.JobID,
-			"group_key":        trial.GroupKey,
-			"repeat_index":     trial.RepeatIndex,
-			"resolved_digests": trial.ResolvedDigests,
-			"prismbench_atif":  true,
-		},
+		Model:        trial.Axes[domain.AssetKindModel],
+		Axes:         trial.Axes,
+		Metadata:     meta,
 		Steps:        steps,
 		FinalMetrics: finalMetrics,
 	}

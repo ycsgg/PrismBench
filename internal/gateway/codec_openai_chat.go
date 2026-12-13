@@ -256,9 +256,11 @@ func buildOpenAIChatRequest(req *Request, upstreamModel string) ([]byte, error) 
 	for _, m := range req.Messages {
 		switch m.Role {
 		case "system", "developer":
+			// Normalize mid-conversation "developer" to "system" for broad
+			// OpenAI-compatible provider support (e.g. Gemini, DeepSeek, vLLM).
 			txt := joinTextParts(m.Parts)
 			if txt != "" {
-				msgs = append(msgs, map[string]any{"role": m.Role, "content": txt})
+				msgs = append(msgs, map[string]any{"role": "system", "content": txt})
 			}
 		case "assistant":
 			msg := map[string]any{"role": "assistant"}
@@ -374,59 +376,24 @@ func buildOpenAIChatRequest(req *Request, upstreamModel string) ([]byte, error) 
 		out["parallel_tool_calls"] = *req.ParallelToolCalls
 	}
 
-	if len(req.Tools) > 0 {
-		var tools []any
-		appendFunctionTool := func(name, desc string, schema json.RawMessage, strict bool) {
-			if strings.TrimSpace(name) == "" {
-				return
-			}
-			if len(schema) == 0 {
-				schema = json.RawMessage(`{"type":"object","properties":{}}`)
-			}
-			fn := map[string]any{
-				"name":        name,
-				"description": desc,
-				"parameters":  schema,
-			}
-			if strict {
-				fn["strict"] = true
-			}
-			tools = append(tools, map[string]any{"type": "function", "function": fn})
+	flatTools := flattenFunctionTools(req.Tools)
+	var tools []any
+	for _, t := range flatTools {
+		fn := map[string]any{
+			"name":        t.Name,
+			"description": t.Description,
+			"parameters":  t.Schema,
 		}
-		for _, t := range req.Tools {
-			if t.Type == "namespace" && len(t.Raw) > 0 {
-				// Flatten OpenAI Responses API namespace tools (used by Codex CLI v0.174+)
-				// into standard OpenAI Chat function tools.
-				var ns struct {
-					Tools []struct {
-						Type        string          `json:"type"`
-						Name        string          `json:"name"`
-						Description string          `json:"description"`
-						Parameters  json.RawMessage `json:"parameters"`
-						Strict      bool            `json:"strict"`
-					} `json:"tools"`
-				}
-				if json.Unmarshal(t.Raw, &ns) == nil {
-					for _, sub := range ns.Tools {
-						if sub.Type == "" || sub.Type == "function" {
-							appendFunctionTool(sub.Name, sub.Description, sub.Parameters, sub.Strict)
-						}
-					}
-				}
-				continue
-			}
-			if t.Type != "" && t.Type != "function" {
-				// OpenAI Chat Completions only accepts type="function"; drop non-function tools safely.
-				continue
-			}
-			appendFunctionTool(t.Name, t.Description, t.Schema, t.Strict)
+		if t.Strict {
+			fn["strict"] = true
 		}
-		if len(tools) > 0 {
-			out["tools"] = tools
-		}
+		tools = append(tools, map[string]any{"type": "function", "function": fn})
+	}
+	if len(tools) > 0 {
+		out["tools"] = tools
 	}
 
-	if req.ToolChoice != "" {
+	if req.ToolChoice != "" && len(tools) > 0 {
 		switch {
 		case req.ToolChoice == "auto" || req.ToolChoice == "none" || req.ToolChoice == "required":
 			out["tool_choice"] = req.ToolChoice

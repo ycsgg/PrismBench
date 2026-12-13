@@ -19,10 +19,11 @@ import (
 	"github.com/prismbench/prismbench/internal/api"
 	"github.com/prismbench/prismbench/internal/compiler"
 	"github.com/prismbench/prismbench/internal/domain"
-	"github.com/prismbench/prismbench/internal/execution"
+	"github.com/prismbench/prismbench/internal/reconciler"
 	"github.com/prismbench/prismbench/internal/runtime"
 	"github.com/prismbench/prismbench/internal/runtime/benchdock"
 	"github.com/prismbench/prismbench/internal/runtime/docker"
+	"github.com/prismbench/prismbench/internal/shim"
 	"github.com/prismbench/prismbench/internal/store"
 )
 
@@ -528,8 +529,9 @@ func runServe(args []string) error {
 	dataDir := fs.String("data-dir", "./data", "Data directory for SQLite and run artifacts")
 	workspace := fs.String("workspace", ".", "Workspace directory for adapters/ and examples/tasks/")
 	webDist := fs.String("web-dist", "./web/dist", "Built WebUI static directory")
-	stepDelayMS := fs.Int("dry-run-step-ms", 150, "Per-step simulated latency (ms) for dry_run runner")
+	stepDelayMS := fs.Int("dry-run-step-ms", 150, "Per-step simulated latency (ms) for dry_run executor")
 	defaultRunnerMode := fs.String("default-runner", "dry_run", "Default trial runner mode (dry_run | docker)")
+	shimBin := fs.String("shim-bin", os.Getenv("PRISM_SHIM_BIN"), "Optional path to prism-shim executable")
 	gatewayImage := fs.String("gateway-image", runtime.DefaultGatewayImage, "Docker image for Model Gateway Sidecar")
 	netDockImage := fs.String("netdock-image", runtime.DefaultNetDockImage, "Docker image for NetDock Egress Sidecar")
 	toolDockBin := fs.String("tooldock-bin", "", "Optional path to ToolDock CLI binary")
@@ -556,12 +558,22 @@ func runServe(args []string) error {
 
 	bus := api.NewEventBus()
 	leaseMgr := api.NewLeaseManager()
-	dryRunner := api.NewDryRunRunner(time.Duration(*stepDelayMS) * time.Millisecond)
-	dockerRunner := runtime.NewDockerTrialRunner(runtime.DockerRunnerConfig{
+	dockerClient := docker.NewClient()
+	benchDockMgr := benchdock.NewManager(dockerClient, *workspace)
+	shimExec := shim.NewShimExecutor(shim.ShimExecutorConfig{
+		DataDir: *dataDir,
+		ShimBin: *shimBin,
+		Docker:  dockerClient,
+	})
+
+	defaultMode := strings.ToLower(strings.TrimSpace(*defaultRunnerMode))
+	rec := reconciler.New(reconciler.Config{
 		Store:         st,
 		Artifacts:     art,
+		Bus:           bus,
 		DataDir:       *dataDir,
 		WorkspaceDir:  *workspace,
+		DefaultMode:   defaultMode,
 		GatewayImage:  *gatewayImage,
 		NetDockImage:  *netDockImage,
 		ToolDockBin:   *toolDockBin,
@@ -569,34 +581,38 @@ func runServe(args []string) error {
 		OnTrialCleanup: func(trialID string) {
 			leaseMgr.ReleaseTrialLeases(trialID)
 		},
+		DockerReaper: func(ctx context.Context, jobID string) error {
+			_, err := dockerClient.ReapManaged(ctx, map[string]string{"prismbench.job": jobID})
+			return err
+		},
 	})
-
-	defaultMode := strings.ToLower(strings.TrimSpace(*defaultRunnerMode))
-	var defaultRunner execution.TrialRunner = dryRunner
-	if defaultMode == "docker" {
-		defaultRunner = dockerRunner
-	}
-	sched := api.NewScheduler(st, art, bus, defaultRunner)
-	sched.RegisterRunner("docker", dockerRunner)
-	if defaultMode != "docker" {
-		sched.RegisterRunner("dry_run", dryRunner)
+	dryExec := api.NewDryRunExecutor(time.Duration(*stepDelayMS)*time.Millisecond, func(string) {
+		rec.Poke()
+	})
+	rec.RegisterExecutor(shim.ExecModeDocker, shimExec)
+	rec.RegisterExecutor(shim.ExecModeDryRun, dryExec)
+	rec.RegisterExecutor("mock", dryExec)
+	if defaultMode == shim.ExecModeDocker {
+		rec.RegisterExecutor("", shimExec)
 	} else {
-		sched.RegisterRunner("mock", dryRunner)
+		rec.RegisterExecutor("", dryExec)
 	}
 
 	srv := api.NewServer(api.ServerConfig{
 		Version:      cliVersion,
 		WebDistDir:   *webDist,
 		WorkspaceDir: *workspace,
+		DataDir:      *dataDir,
 		Store:        st,
 		Artifacts:    art,
-		Scheduler:    sched,
+		Reconciler:   rec,
 		Bus:          bus,
 		LeaseManager: leaseMgr,
 		OracleRunner: func(ctx context.Context, taskDir string) (any, error) {
-			return dockerRunner.BenchDock().RunOracle(ctx, taskDir)
+			return benchDockMgr.RunOracle(ctx, taskDir)
 		},
 	})
+	rec.Start(context.Background())
 
 	httpServer := &http.Server{Addr: *addr, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
@@ -612,6 +628,7 @@ func runServe(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(ctx)
-	sched.Wait()
+	rec.Stop()
+	srv.Close()
 	return nil
 }

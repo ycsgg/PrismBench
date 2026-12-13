@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -278,9 +279,40 @@ func ProbeProtocols(ctx context.Context, client *http.Client, req ProbeRequest) 
 	}
 	if len(out.SupportedProtocols) > 0 {
 		out.OK = true
-		out.RecommendedProtocol = out.SupportedProtocols[0]
+		out.RecommendedProtocol = recommendProtocolForModel(model, out.SupportedProtocols)
 	}
 	return out
+}
+
+var openAIReasoningSeriesRe = regexp.MustCompile(`(?i)(?:^|[/\-_:.])o[134](?:$|[/\-_:.])`)
+
+// recommendProtocolForModel selects the preferred wire protocol for a model family
+// from the protocols actually verified as supported by the upstream probe.
+func recommendProtocolForModel(model string, supported []string) string {
+	if len(supported) == 0 {
+		return ""
+	}
+	has := make(map[string]bool, len(supported))
+	for _, p := range supported {
+		has[p] = true
+	}
+	m := strings.ToLower(strings.TrimSpace(model))
+	var pref []Protocol
+	switch {
+	case strings.Contains(m, "claude") || strings.Contains(m, "anthropic"):
+		pref = []Protocol{ProtocolAnthropicMessages, ProtocolOpenAIChat, ProtocolOpenAIResponses}
+	case strings.Contains(m, "gpt") || strings.Contains(m, "codex") || strings.Contains(m, "openai/") || openAIReasoningSeriesRe.MatchString(m):
+		pref = []Protocol{ProtocolOpenAIResponses, ProtocolOpenAIChat, ProtocolAnthropicMessages}
+	default:
+		// Google (gemini / google/) and all other model families prefer openai_chat.
+		pref = []Protocol{ProtocolOpenAIChat, ProtocolOpenAIResponses, ProtocolAnthropicMessages}
+	}
+	for _, p := range pref {
+		if has[string(p)] {
+			return string(p)
+		}
+	}
+	return supported[0]
 }
 
 func probeSingleProtocol(ctx context.Context, client *http.Client, baseURL, apiKey, model string, proto Protocol) ProtocolProbeResult {

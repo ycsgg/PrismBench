@@ -2,12 +2,16 @@ package api
 
 import (
 	"encoding/json"
+	"strconv"
 	"sync"
 	"time"
+
+	"github.com/prismbench/prismbench/internal/domain"
 )
 
 // SSEEvent is an event pushed to connected SSE clients on /api/v1/jobs/:id/events.
 type SSEEvent struct {
+	ID        string    `json:"id,omitempty"`
 	Type      string    `json:"type"`
 	JobID     string    `json:"job_id"`
 	Timestamp time.Time `json:"ts"`
@@ -31,7 +35,7 @@ func NewEventBus() *EventBus {
 // Subscribe registers a buffered channel for events matching jobID.
 // The returned unsubscribe function must be called when the client disconnects.
 func (b *EventBus) Subscribe(jobID string) (<-chan SSEEvent, func()) {
-	ch := make(chan SSEEvent, 128)
+	ch := make(chan SSEEvent, 256)
 	b.mu.Lock()
 	if b.subscribers[jobID] == nil {
 		b.subscribers[jobID] = make(map[chan SSEEvent]struct{})
@@ -64,14 +68,30 @@ func (b *EventBus) AddListener(fn func(SSEEvent)) {
 }
 
 // Publish broadcasts an event to all active subscribers of jobID without blocking.
+// Trace events carry an SSE id equal to the TraceEvent commit timestamp (UnixNano)
+// for lossless Last-Event-ID replay; snapshot events (job.updated/trial.updated) omit id
+// so they never advance the browser's Last-Event-ID past uncommitted events.jsonl entries.
 func (b *EventBus) Publish(jobID, eventType string, data any) {
 	if b == nil {
 		return
 	}
+	now := time.Now().UTC()
+	var evID string
+	switch v := data.(type) {
+	case domain.TraceEvent:
+		if !v.TS.IsZero() {
+			evID = strconv.FormatInt(v.TS.UnixNano(), 10)
+		}
+	case *domain.TraceEvent:
+		if v != nil && !v.TS.IsZero() {
+			evID = strconv.FormatInt(v.TS.UnixNano(), 10)
+		}
+	}
 	ev := SSEEvent{
+		ID:        evID,
 		Type:      eventType,
 		JobID:     jobID,
-		Timestamp: time.Now().UTC(),
+		Timestamp: now,
 		Data:      data,
 	}
 	b.mu.RLock()

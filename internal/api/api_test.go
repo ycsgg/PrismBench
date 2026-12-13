@@ -17,11 +17,21 @@ import (
 	"time"
 
 	"github.com/prismbench/prismbench/internal/domain"
-	"github.com/prismbench/prismbench/internal/execution"
+	"github.com/prismbench/prismbench/internal/reconciler"
+	"github.com/prismbench/prismbench/internal/shim"
 	"github.com/prismbench/prismbench/internal/store"
 )
 
-func newTestServer(t *testing.T, stepDelay time.Duration) (*Server, *Scheduler, func()) {
+func waitReconcilerIdle(t *testing.T, rec *reconciler.Reconciler) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if !rec.WaitIdle(ctx) {
+		t.Fatalf("timed out waiting for reconciler to become idle")
+	}
+}
+
+func newTestServer(t *testing.T, stepDelay time.Duration) (*Server, *reconciler.Reconciler, func()) {
 	t.Helper()
 	dir := t.TempDir()
 	st, err := store.OpenSQLite(filepath.Join(dir, "test.db"))
@@ -33,21 +43,41 @@ func newTestServer(t *testing.T, stepDelay time.Duration) (*Server, *Scheduler, 
 		t.Fatalf("NewArtifactStore: %v", err)
 	}
 	bus := NewEventBus()
-	sched := NewScheduler(st, art, bus, NewDryRunRunner(stepDelay))
-	srv := NewServer(ServerConfig{
-		Version:   "test",
-		DataDir:   dir,
-		Store:     st,
-		Artifacts: art,
-		Scheduler: sched,
-		Bus:       bus,
+	var rec *reconciler.Reconciler
+	dryExec := NewDryRunExecutor(stepDelay, func(string) {
+		if rec != nil {
+			rec.Poke()
+		}
 	})
+	rec = reconciler.New(reconciler.Config{
+		Store:              st,
+		Artifacts:          art,
+		Bus:                bus,
+		DataDir:            dir,
+		DefaultMode:        "dry_run",
+		DefaultExecutor:    dryExec,
+		ActivePollInterval: 20 * time.Millisecond,
+		IdlePollInterval:   200 * time.Millisecond,
+	})
+	rec.RegisterExecutor("dry_run", dryExec)
+	srv := NewServer(ServerConfig{
+		Version:    "test",
+		DataDir:    dir,
+		Store:      st,
+		Artifacts:  art,
+		Reconciler: rec,
+		Bus:        bus,
+	})
+	rec.Start(context.Background())
 	cleanup := func() {
-		sched.Wait()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rec.WaitIdle(ctx)
+		cancel()
+		rec.Stop()
 		srv.Close()
 		_ = st.Close()
 	}
-	return srv, sched, cleanup
+	return srv, rec, cleanup
 }
 
 func doReq(handler http.Handler, method, target string, body io.Reader, contentType string) *httptest.ResponseRecorder {
@@ -179,7 +209,7 @@ exclude:
 	}
 
 	// Wait for dry-run job to finish
-	sched.Wait()
+	waitReconcilerIdle(t, sched)
 
 	// 3. Get Job detail
 	rec3 := doReq(h, http.MethodGet, "/api/v1/jobs/"+createOut.ID, nil, "")
@@ -333,39 +363,64 @@ matrix:
 	}
 	cancel()
 	<-done
-	sched.Wait()
+	waitReconcilerIdle(t, sched)
 
 	if !strings.Contains(sseRec.String(), "event: job.updated") {
 		t.Fatalf("expected SSE output to contain job.updated event, got: %q", sseRec.String())
 	}
 }
 
-type fixedTokenBudgetRunner struct {
-	inputTokens  int
-	outputTokens int
-}
-
-func (r *fixedTokenBudgetRunner) RunTrial(ctx context.Context, _ *domain.Job, _ *domain.Trial, _ *execution.TrialControl, _ func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	return &execution.TrialRunResult{
-		Reward:       &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
-		Turns:        1,
-		InputTokens:  r.inputTokens,
-		OutputTokens: r.outputTokens,
-		CostNative:   0.01,
-		Currency:     "USD",
-		CostUSD:      0.01,
-		DurationMS:   10,
-	}, nil
+func newFixedTokenBudgetExecutor(rec *reconciler.Reconciler, inputTokens, outputTokens int) *shim.InProcessExecutor {
+	return shim.NewInProcessExecutor(shim.InProcessExecutorConfig{
+		RunFunc: func(ctx context.Context, spec shim.AttemptSpec, ctrl shim.ControlWatcher, events *shim.EventLogWriter, updateStatus func(func(*shim.AttemptStatus))) error {
+			if ctx.Err() != nil || (ctrl != nil && ctrl.Mode() == shim.ModeCancel) {
+				now := time.Now().UTC()
+				updateStatus(func(st *shim.AttemptStatus) {
+					st.State = domain.AttemptStateCancelled
+					st.TerminationReason = domain.TerminationCancelled
+					st.FinishedAt = &now
+				})
+				return nil
+			}
+			now := time.Now().UTC()
+			if events != nil {
+				_, _ = events.Append(domain.TraceEvent{
+					Stream:       domain.StreamLLM,
+					Turn:         1,
+					InputTokens:  inputTokens,
+					OutputTokens: outputTokens,
+					CostNative:   0.01,
+					Currency:     "USD",
+					CostUSD:      0.01,
+					DurationMS:   10,
+					TTFTMS:       5,
+				})
+			}
+			updateStatus(func(st *shim.AttemptStatus) {
+				st.State = domain.AttemptStateCompleted
+				st.TerminationReason = domain.TerminationNormal
+				st.Reward = &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: now}
+				st.StartedAt = &now
+				st.FinishedAt = &now
+				st.Slices = []domain.AttemptSlice{{
+					SliceID:   store.NewSliceID(spec.AttemptID, 1),
+					AttemptID: spec.AttemptID,
+					SliceNo:   1,
+					StartedAt: now,
+					EndedAt:   &now,
+				}}
+			})
+			return nil
+		},
+		OnNotify: func(string) { rec.Poke() },
+	})
 }
 
 func TestJobBudgetEnforcementCancelsRemainingTrials(t *testing.T) {
 	srv, sched, cleanup := newTestServer(t, 0)
 	defer cleanup()
-	// Deterministic 1100-token fake runner (decoupled from DryRunRunner synthetic token math).
-	sched.RegisterRunner("budget_fake", &fixedTokenBudgetRunner{inputTokens: 600, outputTokens: 500})
+	// Deterministic 1100-token fake executor.
+	sched.RegisterExecutor("budget_fake", newFixedTokenBudgetExecutor(sched, 600, 500))
 	h := srv.Handler()
 
 	// Concurrency=1 so after trial 1 consumes 1100 >= total_max_tokens=1000, remaining 3 trials cancel!
@@ -388,7 +443,7 @@ sweep:
 		ID string `json:"id"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &created)
-	sched.Wait()
+	waitReconcilerIdle(t, sched)
 
 	rec2 := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID, nil, "")
 	var detail struct {
@@ -434,15 +489,16 @@ sweep:
 		Trials []domain.Trial `json:"trials"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &created)
-	sched.Wait()
+	waitReconcilerIdle(t, sched)
 
 	// Seed deliverables on disk + SQLite for each trial
 	for _, tr := range created.Trials {
-		delivDir := filepath.Join(srv.artifacts.TrialDir(created.ID, tr.ID), "deliverables")
+		delivDir := srv.artifacts.DeliverablesDir(created.ID, tr.ActiveAttemptID)
 		_ = os.MkdirAll(delivDir, 0o755)
 		_ = os.WriteFile(filepath.Join(delivDir, "index.html"), []byte("<h1>"+tr.ID+"</h1>"), 0o644)
 		_ = srv.store.CreateDeliverable(context.Background(), &domain.Deliverable{
 			TrialID:    tr.ID,
+			AttemptID:  tr.ActiveAttemptID,
 			JobID:      created.ID,
 			Name:       "pricing_page",
 			Kind:       "web_preview",
@@ -563,12 +619,12 @@ sweep:
 }
 
 type barrierTrialRunner struct {
-	mu           sync.Mutex
-	active       int
-	maxActive    int
-	target       int
-	allReached   chan struct{}
-	closed       bool
+	mu         sync.Mutex
+	active     int
+	maxActive  int
+	target     int
+	allReached chan struct{}
+	closed     bool
 }
 
 func newBarrierTrialRunner(target int) *barrierTrialRunner {
@@ -578,32 +634,46 @@ func newBarrierTrialRunner(target int) *barrierTrialRunner {
 	}
 }
 
-func (b *barrierTrialRunner) RunTrial(ctx context.Context, _ *domain.Job, _ *domain.Trial, _ *execution.TrialControl, _ func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
-	b.mu.Lock()
-	b.active++
-	if b.active > b.maxActive {
-		b.maxActive = b.active
-	}
-	if b.active >= b.target && !b.closed {
-		b.closed = true
-		close(b.allReached)
-	}
-	b.mu.Unlock()
+func (b *barrierTrialRunner) executor(rec *reconciler.Reconciler) *shim.InProcessExecutor {
+	return shim.NewInProcessExecutor(shim.InProcessExecutorConfig{
+		RunFunc: func(ctx context.Context, spec shim.AttemptSpec, _ shim.ControlWatcher, _ *shim.EventLogWriter, updateStatus func(func(*shim.AttemptStatus))) error {
+			now := time.Now().UTC()
+			updateStatus(func(st *shim.AttemptStatus) {
+				st.State = domain.AttemptStateRunning
+				st.StartedAt = &now
+			})
+			b.mu.Lock()
+			b.active++
+			if b.active > b.maxActive {
+				b.maxActive = b.active
+			}
+			if b.active >= b.target && !b.closed {
+				b.closed = true
+				close(b.allReached)
+			}
+			b.mu.Unlock()
 
-	select {
-	case <-b.allReached:
-	case <-time.After(3 * time.Second):
-	case <-ctx.Done():
-	}
+			select {
+			case <-b.allReached:
+			case <-time.After(3 * time.Second):
+			case <-ctx.Done():
+			}
 
-	b.mu.Lock()
-	b.active--
-	b.mu.Unlock()
+			b.mu.Lock()
+			b.active--
+			b.mu.Unlock()
 
-	return &execution.TrialRunResult{
-		DurationMS: 5,
-		Reward:     &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
-	}, nil
+			fin := time.Now().UTC()
+			updateStatus(func(st *shim.AttemptStatus) {
+				st.State = domain.AttemptStateCompleted
+				st.TerminationReason = domain.TerminationNormal
+				st.Reward = &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: fin}
+				st.FinishedAt = &fin
+			})
+			return nil
+		},
+		OnNotify: func(string) { rec.Poke() },
+	})
 }
 
 func TestConcurrencyZeroRunsAllTrialsConcurrently(t *testing.T) {
@@ -613,7 +683,7 @@ func TestConcurrencyZeroRunsAllTrialsConcurrently(t *testing.T) {
 
 	// 1. Test via YAML with concurrency: 0 and 6 trials (> default 4!)
 	runnerYAML := newBarrierTrialRunner(6)
-	sched.RegisterRunner("barrier_yaml", runnerYAML)
+	sched.RegisterExecutor("barrier_yaml", runnerYAML.executor(sched))
 	yamlBody := `
 version: "0.2"
 name: "unlimited-conc-yaml"
@@ -636,14 +706,14 @@ sweep:
 	if createdYAML.Job == nil || createdYAML.Job.Manifest == nil || createdYAML.Job.Manifest.Concurrency != 0 {
 		t.Fatalf("expected compiled manifest concurrency=0 for YAML, got %+v", createdYAML.Job)
 	}
-	sched.Wait()
+	waitReconcilerIdle(t, sched)
 	if runnerYAML.maxActive != 6 {
 		t.Fatalf("expected all 6 trials to execute simultaneously under concurrency: 0, peak active=%d", runnerYAML.maxActive)
 	}
 
 	// 2. Test via JSON {"spec": {"concurrency": 0, ...}} with 5 trials (> default 4!)
 	runnerJSON := newBarrierTrialRunner(5)
-	sched.RegisterRunner("barrier_json", runnerJSON)
+	sched.RegisterExecutor("barrier_json", runnerJSON.executor(sched))
 	payloadJSON := []byte(`{
 		"mode": "barrier_json",
 		"spec": {
@@ -667,7 +737,7 @@ sweep:
 	if createdJSON.Job == nil || createdJSON.Job.Manifest == nil || createdJSON.Job.Manifest.Concurrency != 0 {
 		t.Fatalf("expected compiled manifest concurrency=0 for JSON spec, got %+v", createdJSON.Job)
 	}
-	sched.Wait()
+	waitReconcilerIdle(t, sched)
 	if runnerJSON.maxActive != 5 {
 		t.Fatalf("expected all 5 trials to execute simultaneously under JSON concurrency: 0, peak active=%d", runnerJSON.maxActive)
 	}
@@ -810,7 +880,7 @@ sweep:
 		ID string `json:"id"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &created)
-	sched.Wait()
+	waitReconcilerIdle(t, sched)
 
 	// 1. Freshly completed trials should have non-zero AvgTTFTMS & TPS persisted in SQLite
 	getRec := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID, nil, "")
@@ -833,31 +903,10 @@ sweep:
 		}
 	}
 
-	// 2. Simulate legacy DB rows where avg_ttft_ms & tps were 0 before upgrade, then verify lazy backfill on GET /jobs/{id}
-	origTTFT := detail.Trials[0].AvgTTFTMS
-	origTPS := detail.Trials[0].TPS
-	for i := range detail.Trials {
-		tr := detail.Trials[i]
-		tr.AvgTTFTMS = 0
-		tr.TPS = 0
-		if err := srv.store.UpdateTrial(context.Background(), &tr); err != nil {
-			t.Fatalf("zero out legacy trial metrics: %v", err)
-		}
-	}
-
-	// GET /api/v1/jobs/{id} should backfill from llm_trace.jsonl and persist back to SQLite!
-	backfillRec := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID, nil, "")
-	var backfilled struct {
-		Trials []domain.Trial `json:"trials"`
-	}
-	_ = json.Unmarshal(backfillRec.Body.Bytes(), &backfilled)
-	if backfilled.Trials[0].AvgTTFTMS != origTTFT || backfilled.Trials[0].TPS != origTPS {
-		t.Fatalf("expected backfilled ttft=%v tps=%v, got ttft=%v tps=%v", origTTFT, origTPS, backfilled.Trials[0].AvgTTFTMS, backfilled.Trials[0].TPS)
-	}
-	// Confirm persisted in SQLite
+	// 2. Confirm persisted in SQLite via GetTrial
 	persisted, err := srv.store.GetTrial(context.Background(), detail.Trials[0].ID)
-	if err != nil || persisted.AvgTTFTMS != origTTFT || persisted.TPS != origTPS {
-		t.Fatalf("expected backfilled metrics persisted to SQLite, got %+v (err=%v)", persisted, err)
+	if err != nil || persisted.AvgTTFTMS <= 0 || persisted.TPS <= 0 {
+		t.Fatalf("expected metrics persisted to SQLite, got %+v (err=%v)", persisted, err)
 	}
 
 	// 3. Ablation endpoint should expose AvgTTFTMS & AvgTPS on AblationGroup
@@ -896,13 +945,14 @@ sweep:
 		Trials []domain.Trial `json:"trials"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &created)
-	sched.Wait()
+	waitReconcilerIdle(t, sched)
 
 	// Add an observation, comparison, and deliverable so all JSONL files in export are populated
 	passed := true
 	score := 0.95
 	_ = srv.store.CreateObservation(context.Background(), &domain.Observation{
 		TrialID:   created.Trials[0].ID,
+		AttemptID: created.Trials[0].ActiveAttemptID,
 		JobID:     created.ID,
 		Source:    "human",
 		JudgeID:   "reviewer-1",
@@ -922,18 +972,13 @@ sweep:
 	})
 	_ = srv.store.CreateDeliverable(context.Background(), &domain.Deliverable{
 		TrialID:   created.Trials[0].ID,
+		AttemptID: created.Trials[0].ActiveAttemptID,
 		JobID:     created.ID,
 		Name:      "report",
 		Kind:      "markdown",
 		Path:      "report.md",
 		SizeBytes: 42,
 	})
-
-	// Zero out latency metrics on trial 0 to prove export triggers backfill before writing CSV/JSONL
-	tr0, _ := srv.store.GetTrial(context.Background(), created.Trials[0].ID)
-	tr0.AvgTTFTMS = 0
-	tr0.TPS = 0
-	_ = srv.store.UpdateTrial(context.Background(), tr0)
 
 	// 1. Invalid format -> 400; missing job -> 404
 	badFmt := doReq(h, http.MethodGet, "/api/v1/jobs/"+created.ID+"/export?format=xml", nil, "")
@@ -1070,13 +1115,14 @@ func TestModelCRUDYAMLAndKeepExistingAPIKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	bus := NewEventBus()
-	sched := NewScheduler(st, art, bus, NewDryRunRunner(1*time.Millisecond))
+	rec := reconciler.New(reconciler.Config{Store: st, Artifacts: art, Bus: bus, DataDir: dir})
 	srv := NewServer(ServerConfig{
 		Version:      "test",
 		WorkspaceDir: dir,
+		DataDir:      dir,
 		Store:        st,
 		Artifacts:    art,
-		Scheduler:    sched,
+		Reconciler:   rec,
 		Bus:          bus,
 	})
 	h := srv.Handler()
@@ -1283,31 +1329,55 @@ type liveCountersRunner struct {
 	unblock      chan struct{}
 }
 
-func (r *liveCountersRunner) RunTrial(_ context.Context, _ *domain.Job, trial *domain.Trial, _ *execution.TrialControl, emit func(domain.TraceEvent)) (*execution.TrialRunResult, error) {
-	emit(domain.TraceEvent{
-		Seq: 1, Stream: domain.StreamLLM, Turn: 1,
-		InputTokens: 1000, OutputTokens: 200, CachedTokens: 300,
-		CostNative: 0.05, Currency: "USD", CostUSD: 0.05,
-		TTFTMS: 120, DurationMS: 1120,
-		ToolCalls: []domain.ToolCallSummary{{ID: "tc1", Name: "bash"}},
+func (r *liveCountersRunner) executor(rec *reconciler.Reconciler) *shim.InProcessExecutor {
+	return shim.NewInProcessExecutor(shim.InProcessExecutorConfig{
+		RunFunc: func(ctx context.Context, spec shim.AttemptSpec, _ shim.ControlWatcher, events *shim.EventLogWriter, updateStatus func(func(*shim.AttemptStatus))) error {
+			now := time.Now().UTC()
+			updateStatus(func(st *shim.AttemptStatus) {
+				st.State = domain.AttemptStateRunning
+				st.StartedAt = &now
+				st.Slices = []domain.AttemptSlice{{
+					SliceID:   store.NewSliceID(spec.AttemptID, 1),
+					AttemptID: spec.AttemptID,
+					SliceNo:   1,
+					StartedAt: now,
+				}}
+			})
+			if events != nil {
+				_, _ = events.Append(domain.TraceEvent{
+					Stream: domain.StreamLLM, Turn: 1,
+					InputTokens: 1000, OutputTokens: 200, CachedTokens: 300,
+					CostNative: 0.05, Currency: "USD", CostUSD: 0.05,
+					TTFTMS: 120, DurationMS: 1120,
+					ToolCalls: []domain.ToolCallSummary{{ID: "tc1", Name: "bash"}},
+				})
+				_, _ = events.Append(domain.TraceEvent{
+					Stream: domain.StreamNet, Action: "allow", DurationMS: 20,
+				})
+				_, _ = events.Append(domain.TraceEvent{
+					Stream: domain.StreamLLM, Turn: 2,
+					InputTokens: 1500, OutputTokens: 300, CachedTokens: 500,
+					CostNative: 0.07, Currency: "USD", CostUSD: 0.07,
+					TTFTMS: 180, DurationMS: 1180,
+				})
+			}
+			updateStatus(nil)
+			close(r.emittedReady)
+			select {
+			case <-r.unblock:
+			case <-ctx.Done():
+			}
+			fin := time.Now().UTC()
+			updateStatus(func(st *shim.AttemptStatus) {
+				st.State = domain.AttemptStateCompleted
+				st.TerminationReason = domain.TerminationNormal
+				st.Reward = &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: fin}
+				st.FinishedAt = &fin
+			})
+			return nil
+		},
+		OnNotify: func(string) { rec.Poke() },
 	})
-	emit(domain.TraceEvent{
-		Seq: 2, Stream: domain.StreamNet, Action: "allow", DurationMS: 20,
-	})
-	emit(domain.TraceEvent{
-		Seq: 3, Stream: domain.StreamLLM, Turn: 2,
-		InputTokens: 1500, OutputTokens: 300, CachedTokens: 500,
-		CostNative: 0.07, Currency: "USD", CostUSD: 0.07,
-		TTFTMS: 180, DurationMS: 1180,
-	})
-	close(r.emittedReady)
-	<-r.unblock
-	return &execution.TrialRunResult{
-		Turns: 2, InputTokens: 2500, OutputTokens: 500, CachedTokens: 800,
-		CostNative: 0.12, Currency: "USD", CostUSD: 0.12,
-		DurationMS: 2500, AvgTTFTMS: 150, TPS: 250, ToolCalls: 1, NetRequests: 1,
-		Reward: &domain.Reward{Passed: true, Score: 1.0, Status: "pass", GradedAt: time.Now().UTC()},
-	}, nil
 }
 
 func TestLiveRunningTrialTelemetryCounters(t *testing.T) {
@@ -1319,7 +1389,7 @@ func TestLiveRunningTrialTelemetryCounters(t *testing.T) {
 		emittedReady: make(chan struct{}),
 		unblock:      make(chan struct{}),
 	}
-	sched.RegisterRunner("live_counters", runner)
+	sched.RegisterExecutor("live_counters", runner.executor(sched))
 
 	payload := []byte(`{"mode":"live_counters","spec":{"version":"0.2","name":"live-tally","sweep":{"model":["m1"]}}}`)
 	rec := doReq(h, http.MethodPost, "/api/v1/jobs", bytes.NewReader(payload), "application/json")
@@ -1332,15 +1402,22 @@ func TestLiveRunningTrialTelemetryCounters(t *testing.T) {
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &created)
 
-	// Wait for mid-trial events to be emitted while trial is STILL RUNNING!
+	// Wait for mid-trial events to be committed by Reconciler while trial is STILL RUNNING!
 	<-runner.emittedReady
+	sched.Poke()
 
-	liveRec := doReq(h, http.MethodGet, "/api/v1/trials/"+created.Trials[0].ID, nil, "")
-	if liveRec.Code != http.StatusOK {
-		t.Fatalf("get running trial failed: %d", liveRec.Code)
-	}
 	var liveTrial domain.Trial
-	_ = json.Unmarshal(liveRec.Body.Bytes(), &liveTrial)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		liveRec := doReq(h, http.MethodGet, "/api/v1/trials/"+created.Trials[0].ID, nil, "")
+		if liveRec.Code == http.StatusOK {
+			_ = json.Unmarshal(liveRec.Body.Bytes(), &liveTrial)
+			if liveTrial.Status == domain.StatusRunning && liveTrial.Turns == 2 {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	if liveTrial.Status != domain.StatusRunning {
 		t.Fatalf("expected trial still running, got %q", liveTrial.Status)
 	}
@@ -1349,7 +1426,7 @@ func TestLiveRunningTrialTelemetryCounters(t *testing.T) {
 	}
 
 	close(runner.unblock)
-	sched.Wait()
+	waitReconcilerIdle(t, sched)
 }
 
 func TestArenaNextPrioritizesSubjectivePendingEvaluationTasks(t *testing.T) {
@@ -1375,27 +1452,29 @@ sweep:
 		Trials []domain.Trial `json:"trials"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &created)
-	sched.Wait()
+	waitReconcilerIdle(t, sched)
 
 	// Mark "aaa-auto-graded" trials as auto-graded pass, and "zzz-subjective-ui" trials as pending_evaluation.
 	var subjTrials []domain.Trial
 	for _, tr := range created.Trials {
 		stored, _ := srv.store.GetTrial(context.Background(), tr.ID)
+		var rw *domain.Reward
 		if stored.Axes[domain.AssetKindBenchmark] == "zzz-subjective-ui" {
-			stored.Reward = &domain.Reward{
+			rw = &domain.Reward{
 				Status: "pending_evaluation",
 				Extra:  map[string]any{"subjective": true},
 			}
+			stored.Reward = rw
 			subjTrials = append(subjTrials, *stored)
 		} else {
-			stored.Reward = &domain.Reward{
+			rw = &domain.Reward{
 				Passed: true,
 				Score:  1.0,
 				Status: "pass",
 			}
 		}
-		if err := srv.store.UpdateTrial(context.Background(), stored); err != nil {
-			t.Fatalf("UpdateTrial: %v", err)
+		if err := srv.store.SetAttemptReward(context.Background(), stored.ActiveAttemptID, rw); err != nil {
+			t.Fatalf("SetAttemptReward: %v", err)
 		}
 	}
 
@@ -1472,15 +1551,17 @@ sweep:
 		Trials []domain.Trial `json:"trials"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &created)
-	sched.Wait()
+	waitReconcilerIdle(t, sched)
 
 	trialID := created.Trials[0].ID
+	attemptID := created.Trials[0].ActiveAttemptID
 	hugeText := strings.Repeat("LOSSLESS_PAYLOAD_BLOCK_0123456789_", 7000) // ~238KB single JSONL line (>64KB scanner cap!)
-	hugeResp := strings.Repeat("FULL_ASSISTANT_REPLY_", 2000)                // ~42KB
+	hugeResp := strings.Repeat("FULL_ASSISTANT_REPLY_", 2000)              // ~42KB
 	bigEvent := domain.TraceEvent{
 		Seq:             999,
 		TS:              time.Now().UTC(),
 		TrialID:         trialID,
+		AttemptID:       attemptID,
 		Stream:          domain.StreamLLM,
 		Turn:            9,
 		Model:           "m1",
@@ -1503,14 +1584,21 @@ sweep:
 			ArgumentsPreview: `{"cmd":"xxx...`,
 		}},
 	}
-	if err := srv.artifacts.AppendTraceEvent(created.ID, trialID, bigEvent); err != nil {
-		t.Fatalf("AppendTraceEvent(>200KB): %v", err)
-	}
-
-	// 1. ArtifactStore.ReadMergedTraces reads >200KB JSONL line cleanly without bufio.Scanner error
-	merged, err := srv.artifacts.ReadMergedTraces(created.ID, trialID)
+	evBytes, err := json.Marshal(bigEvent)
 	if err != nil {
-		t.Fatalf("ReadMergedTraces(>200KB): %v", err)
+		t.Fatalf("marshal bigEvent: %v", err)
+	}
+	f, err := os.OpenFile(srv.artifacts.EventsPath(created.ID, attemptID), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("open events.jsonl: %v", err)
+	}
+	_, _ = f.Write(append(evBytes, '\n'))
+	_ = f.Close()
+
+	// 1. ArtifactStore.ReadAttemptEvents reads >200KB JSONL line cleanly without bufio.Scanner error
+	merged, err := srv.artifacts.ReadAttemptEvents(created.ID, attemptID, 0)
+	if err != nil {
+		t.Fatalf("ReadAttemptEvents(>200KB): %v", err)
 	}
 	foundBig := false
 	for _, ev := range merged {
@@ -1519,7 +1607,7 @@ sweep:
 		}
 	}
 	if !foundBig {
-		t.Fatalf("expected >200KB lossless event preserved by ReadMergedTraces")
+		t.Fatalf("expected >200KB lossless event preserved by ReadAttemptEvents")
 	}
 
 	// 2. GET /traces default omits heavy request/response blobs for fast WebUI loading
@@ -1596,5 +1684,269 @@ sweep:
 	}
 	if !foundInZip {
 		t.Fatalf("ZIP export must retain verbatim >200KB lossless llm_trace.jsonl")
+	}
+}
+
+func TestTrialAttemptsHistoryAndSSELastEventIDReplay(t *testing.T) {
+	srv, rec, cleanup := newTestServer(t, 1*time.Millisecond)
+	defer cleanup()
+	h := srv.Handler()
+
+	// 1. CORS must allow Last-Event-ID header.
+	optRec := doReq(h, http.MethodOptions, "/api/v1/jobs/any/events", nil, "")
+	if !strings.Contains(optRec.Header().Get("Access-Control-Allow-Headers"), "Last-Event-ID") {
+		t.Fatalf("expected Last-Event-ID in CORS Access-Control-Allow-Headers, got %q", optRec.Header().Get("Access-Control-Allow-Headers"))
+	}
+
+	// 2. Run a 1-trial job to completion, then retry it -> 2 immutable attempts!
+	payload := []byte(`{"mode":"dry_run","spec":{"version":"0.2","name":"attempts-sse","sweep":{"model":["m1"],"benchmark":["b1"]}}}`)
+	cRec := doReq(h, http.MethodPost, "/api/v1/jobs", bytes.NewReader(payload), "application/json")
+	if cRec.Code != http.StatusCreated {
+		t.Fatalf("create job: %d %s", cRec.Code, cRec.Body.String())
+	}
+	var created struct {
+		ID     string         `json:"id"`
+		Trials []domain.Trial `json:"trials"`
+	}
+	_ = json.Unmarshal(cRec.Body.Bytes(), &created)
+	waitReconcilerIdle(t, rec)
+
+	trialID := created.Trials[0].ID
+	att1ID := created.Trials[0].ActiveAttemptID
+
+	retryRec := doReq(h, http.MethodPost, "/api/v1/trials/"+trialID+"/retry", nil, "")
+	if retryRec.Code != http.StatusOK {
+		t.Fatalf("retry trial: %d %s", retryRec.Code, retryRec.Body.String())
+	}
+	waitReconcilerIdle(t, rec)
+
+	// 3. GET /api/v1/trials/{id}/attempts returns both immutable attempts!
+	attRec := doReq(h, http.MethodGet, "/api/v1/trials/"+trialID+"/attempts", nil, "")
+	if attRec.Code != http.StatusOK {
+		t.Fatalf("GET /attempts: %d %s", attRec.Code, attRec.Body.String())
+	}
+	var attResp struct {
+		TrialID         string           `json:"trial_id"`
+		ActiveAttemptID string           `json:"active_attempt_id"`
+		Items           []domain.Attempt `json:"items"`
+		Attempts        []domain.Attempt `json:"attempts"`
+	}
+	if err := json.Unmarshal(attRec.Body.Bytes(), &attResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(attResp.Items) != 2 || len(attResp.Attempts) != 2 {
+		t.Fatalf("expected 2 immutable attempts, got items=%d attempts=%d", len(attResp.Items), len(attResp.Attempts))
+	}
+	if attResp.Items[0].ID != att1ID || attResp.Items[1].ID != attResp.ActiveAttemptID || attResp.ActiveAttemptID == att1ID {
+		t.Fatalf("unexpected attempt IDs: %+v", attResp)
+	}
+
+	// 4. Query historical attempt #1 traces with ?attempt_id= and ?after_seq=1
+	histRec := doReq(h, http.MethodGet, "/api/v1/trials/"+trialID+"/traces?attempt_id="+att1ID+"&after_seq=1", nil, "")
+	if histRec.Code != http.StatusOK {
+		t.Fatalf("GET historical traces: %d %s", histRec.Code, histRec.Body.String())
+	}
+	var histResp struct {
+		AttemptID string              `json:"attempt_id"`
+		Items     []domain.TraceEvent `json:"items"`
+	}
+	_ = json.Unmarshal(histRec.Body.Bytes(), &histResp)
+	if histResp.AttemptID != att1ID || len(histResp.Items) == 0 {
+		t.Fatalf("expected non-empty historical traces for attempt %s, got %+v", att1ID, histResp)
+	}
+	for _, ev := range histResp.Items {
+		if ev.Seq <= 1 {
+			t.Fatalf("after_seq=1 violated: got seq=%d", ev.Seq)
+		}
+	}
+
+	// 5. SSE Last-Event-ID replay: read active attempt events, pick event[1].TS as Last-Event-ID,
+	// verify SSE replays events with TS >= sinceNS with `id:` lines and zero duplicates!
+	activeEvents, err := srv.artifacts.ReadAttemptEvents(created.ID, attResp.ActiveAttemptID, 0)
+	if err != nil || len(activeEvents) < 2 {
+		t.Fatalf("ReadAttemptEvents: len=%d err=%v", len(activeEvents), err)
+	}
+	sinceID := activeEvents[1].TS.UnixNano()
+
+	sseCtx, sseCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer sseCancel()
+	sseReq := httptest.NewRequest(http.MethodGet, "/api/v1/jobs/"+created.ID+"/events", nil).WithContext(sseCtx)
+	sseReq.Header.Set("Last-Event-ID", fmtInt64(sinceID))
+	sseW := httptest.NewRecorder()
+	h.ServeHTTP(sseW, sseReq)
+
+	body := sseW.Body.String()
+	if !strings.Contains(body, "id: "+fmtInt64(sinceID)+"\nevent: trace.event") {
+		t.Fatalf("expected SSE replay trace.event frame with id: %d, got:\n%s", sinceID, body)
+	}
+	// Snapshot frames (job.updated / trial.updated) MUST NOT carry id: lines so they never advance Last-Event-ID past events.jsonl!
+	for _, frame := range strings.Split(body, "\n\n") {
+		if strings.Contains(frame, "event: job.updated") || strings.Contains(frame, "event: trial.updated") {
+			if strings.Contains(frame, "id: ") {
+				t.Fatalf("snapshot frame must omit SSE id: line, got frame:\n%s", frame)
+			}
+		}
+	}
+	if !strings.Contains(body, "event: trace.event") || !strings.Contains(body, "event: trial.updated") {
+		t.Fatalf("expected SSE replay to emit trace.event and trial.updated frames, got:\n%s", body)
+	}
+}
+
+func fmtInt64(v int64) string {
+	return json.Number(strings.TrimSpace(string(mustMarshalInt64(v)))).String()
+}
+
+func mustMarshalInt64(v int64) []byte {
+	b, _ := json.Marshal(v)
+	return b
+}
+
+func TestAttemptIDIsolationTraversalAndHistoricalPreviewURL(t *testing.T) {
+	srv, rec, cleanup := newTestServer(t, 1*time.Millisecond)
+	defer cleanup()
+	h := srv.Handler()
+	ctx := context.Background()
+
+	// Create a 2-trial job so we have both a target trial (with 2 attempts) and a sibling trial.
+	payload := []byte(`{"mode":"dry_run","spec":{"version":"0.2","name":"attempt-isolation","sweep":{"model":["m1"],"benchmark":["b1","b2"]}}}`)
+	cRec := doReq(h, http.MethodPost, "/api/v1/jobs", bytes.NewReader(payload), "application/json")
+	if cRec.Code != http.StatusCreated {
+		t.Fatalf("create job: %d %s", cRec.Code, cRec.Body.String())
+	}
+	var created struct {
+		ID     string         `json:"id"`
+		Trials []domain.Trial `json:"trials"`
+	}
+	_ = json.Unmarshal(cRec.Body.Bytes(), &created)
+	waitReconcilerIdle(t, rec)
+
+	trialA := created.Trials[0]
+	trialB := created.Trials[1]
+	attA1 := trialA.ActiveAttemptID
+	attB1 := trialB.ActiveAttemptID
+
+	// Seed Attempt #1 deliverable on disk + SQLite (with bare PreviewURL matching runtime/deliverables.go).
+	delivDir1 := srv.artifacts.DeliverablesDir(created.ID, attA1)
+	if err := os.MkdirAll(delivDir1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(delivDir1, "index.html"), []byte("ATTEMPT_1_CONTENT"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.CreateDeliverable(ctx, &domain.Deliverable{
+		TrialID:    trialA.ID,
+		AttemptID:  attA1,
+		JobID:      created.ID,
+		Name:       "index.html",
+		Kind:       "web_preview",
+		Path:       "index.html",
+		MIME:       "text/html",
+		SizeBytes:  17,
+		PreviewURL: "/previews/" + trialA.ID + "/index.html",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also seed a deliverable for sibling trial B to verify cross-trial IDOR is blocked.
+	delivDirB := srv.artifacts.DeliverablesDir(created.ID, attB1)
+	_ = os.MkdirAll(delivDirB, 0o755)
+	_ = os.WriteFile(filepath.Join(delivDirB, "secret.txt"), []byte("SIBLING_SECRET"), 0o644)
+
+	// Retry trial A -> creates Attempt #2.
+	if rRec := doReq(h, http.MethodPost, "/api/v1/trials/"+trialA.ID+"/retry", nil, ""); rRec.Code != http.StatusOK {
+		t.Fatalf("retry trialA: %d %s", rRec.Code, rRec.Body.String())
+	}
+	waitReconcilerIdle(t, rec)
+
+	updatedA, err := srv.store.GetTrial(ctx, trialA.ID)
+	if err != nil || updatedA == nil || updatedA.ActiveAttemptID == attA1 {
+		t.Fatalf("expected new active attempt for trialA, got %+v err=%v", updatedA, err)
+	}
+	attA2 := updatedA.ActiveAttemptID
+
+	// Seed Attempt #2 deliverable with different content.
+	delivDir2 := srv.artifacts.DeliverablesDir(created.ID, attA2)
+	if err := os.MkdirAll(delivDir2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(delivDir2, "index.html"), []byte("ATTEMPT_2_CONTENT"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.store.CreateDeliverable(ctx, &domain.Deliverable{
+		TrialID:    trialA.ID,
+		AttemptID:  attA2,
+		JobID:      created.ID,
+		Name:       "index.html",
+		Kind:       "web_preview",
+		Path:       "index.html",
+		MIME:       "text/html",
+		SizeBytes:  17,
+		PreviewURL: "/previews/" + trialA.ID + "/index.html",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Path traversal via ?attempt_id= MUST be rejected with 404 across all endpoints.
+	traversalID := "../../" + created.ID + "/attempts/" + attB1
+	for _, ep := range []string{
+		"/previews/" + trialA.ID + "/secret.txt?attempt_id=" + traversalID,
+		"/api/v1/trials/" + trialA.ID + "/atif?attempt_id=" + traversalID,
+		"/api/v1/trials/" + trialA.ID + "/traces?attempt_id=" + traversalID,
+		"/api/v1/trials/" + trialA.ID + "/deliverables?attempt_id=" + traversalID,
+		"/api/v1/trials/" + trialA.ID + "/observations?attempt_id=" + traversalID,
+	} {
+		rr := doReq(h, http.MethodGet, ep, nil, "")
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("traversal %s: expected 404, got %d (body=%s)", ep, rr.Code, rr.Body.String())
+		}
+	}
+
+	// 2. Cross-trial IDOR via sibling's valid attempt_id MUST be rejected with 404 across all endpoints.
+	for _, ep := range []string{
+		"/previews/" + trialA.ID + "/secret.txt?attempt_id=" + attB1,
+		"/api/v1/trials/" + trialA.ID + "/atif?attempt_id=" + attB1,
+		"/api/v1/trials/" + trialA.ID + "/traces?attempt_id=" + attB1,
+		"/api/v1/trials/" + trialA.ID + "/deliverables?attempt_id=" + attB1,
+		"/api/v1/trials/" + trialA.ID + "/observations?attempt_id=" + attB1,
+	} {
+		rr := doReq(h, http.MethodGet, ep, nil, "")
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("cross-trial IDOR %s: expected 404, got %d (body=%s)", ep, rr.Code, rr.Body.String())
+		}
+	}
+
+	// 3. Historical Attempt #1 deliverables return preview_url with ?attempt_id=<attA1>,
+	// and fetching that exact preview_url serves ATTEMPT_1_CONTENT (not Attempt #2!).
+	dRec1 := doReq(h, http.MethodGet, "/api/v1/trials/"+trialA.ID+"/deliverables?attempt_id="+attA1, nil, "")
+	if dRec1.Code != http.StatusOK {
+		t.Fatalf("GET deliverables attA1: %d %s", dRec1.Code, dRec1.Body.String())
+	}
+	var dResp1 struct {
+		Items []domain.Deliverable `json:"items"`
+	}
+	if err := json.Unmarshal(dRec1.Body.Bytes(), &dResp1); err != nil || len(dResp1.Items) != 1 {
+		t.Fatalf("expected 1 deliverable for attA1, got %+v err=%v", dResp1, err)
+	}
+	wantSuffix := "attempt_id=" + attA1
+	if !strings.Contains(dResp1.Items[0].PreviewURL, wantSuffix) {
+		t.Fatalf("expected historical preview_url to include %q, got %q", wantSuffix, dResp1.Items[0].PreviewURL)
+	}
+	pRec1 := doReq(h, http.MethodGet, dResp1.Items[0].PreviewURL, nil, "")
+	if pRec1.Code != http.StatusOK || pRec1.Body.String() != "ATTEMPT_1_CONTENT" {
+		t.Fatalf("historical preview_url %q: expected 200 ATTEMPT_1_CONTENT, got %d %q", dResp1.Items[0].PreviewURL, pRec1.Code, pRec1.Body.String())
+	}
+
+	// 4. Default (active Attempt #2) deliverables serve ATTEMPT_2_CONTENT.
+	dRec2 := doReq(h, http.MethodGet, "/api/v1/trials/"+trialA.ID+"/deliverables", nil, "")
+	var dResp2 struct {
+		Items []domain.Deliverable `json:"items"`
+	}
+	_ = json.Unmarshal(dRec2.Body.Bytes(), &dResp2)
+	if len(dResp2.Items) != 1 {
+		t.Fatalf("expected 1 active deliverable, got %+v", dResp2)
+	}
+	pRec2 := doReq(h, http.MethodGet, dResp2.Items[0].PreviewURL, nil, "")
+	if pRec2.Code != http.StatusOK || pRec2.Body.String() != "ATTEMPT_2_CONTENT" {
+		t.Fatalf("active preview_url %q: expected 200 ATTEMPT_2_CONTENT, got %d %q", dResp2.Items[0].PreviewURL, pRec2.Code, pRec2.Body.String())
 	}
 }

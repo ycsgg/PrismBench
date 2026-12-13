@@ -63,25 +63,25 @@ type Mount struct {
 
 // RunOptions configures `docker run`.
 type RunOptions struct {
-	Name           string
-	Image          string
-	Network        string
+	Name                string
+	Image               string
+	Network             string
 	NetworkAliases      []string
 	ExtraNetworks       []string // Additional networks attached BEFORE container start (via docker create + connect + start)
 	ExtraNetworkAliases []string // DNS aliases applied when connecting to ExtraNetworks (e.g. "main" for compose sidecars)
-	Entrypoint     []string
-	Cmd            []string
-	Env            []string
-	Mounts         []Mount
-	PublishPorts   []string // e.g. "127.0.0.1:0:8080"
-	ExtraHosts     []string // e.g. "host.docker.internal:host-gateway"
-	Labels         map[string]string
-	WorkDir        string
-	AutoRemove     bool
-	MemoryMB       int     // 0 = unlimited (--memory <N>m)
-	CPUs           float64 // 0 = unlimited (--cpus <F>)
-	PidsLimit      int     // 0 = unlimited (--pids-limit <P>)
-	ExtraArgs      []string
+	Entrypoint          []string
+	Cmd                 []string
+	Env                 []string
+	Mounts              []Mount
+	PublishPorts        []string // e.g. "127.0.0.1:0:8080"
+	ExtraHosts          []string // e.g. "host.docker.internal:host-gateway"
+	Labels              map[string]string
+	WorkDir             string
+	AutoRemove          bool
+	MemoryMB            int     // 0 = unlimited (--memory <N>m)
+	CPUs                float64 // 0 = unlimited (--cpus <F>)
+	PidsLimit           int     // 0 = unlimited (--pids-limit <P>)
+	ExtraArgs           []string
 }
 
 // ReapResult reports how many orphan managed resources were removed.
@@ -311,10 +311,11 @@ func (c *Client) ComposeProjectDown(ctx context.Context, projectName, composeFil
 }
 
 // CreateInternalNetwork creates a Docker bridge network with `--internal` (kernel-level zero external route)
-// and a dedicated /28 subnet from SubnetPool, automatically retrying up to 8 times on subnet overlap
-// and auto-cleaning a stale PrismBench-managed network of the same name if left behind by a crashed/retried trial.
+// and a dedicated /28 subnet from SubnetPool, automatically retrying up to 32 times on subnet overlap
+// (syncing live Docker CIDRs via ListLiveSubnets + SkipCIDRs) and auto-cleaning a stale PrismBench-managed
+// network of the same name if left behind by a crashed/retried trial.
 func (c *Client) CreateInternalNetwork(ctx context.Context, name string, labels map[string]string) error {
-	const maxAttempts = 8
+	const maxAttempts = 32
 	pool := c.SubnetPool()
 	var collidedReleases []func()
 	defer func() {
@@ -352,7 +353,7 @@ func (c *Client) CreateInternalNetwork(ctx context.Context, name string, labels 
 		if IsSubnetOverlapError(stderr) || IsSubnetOverlapError(err.Error()) {
 			// Hold collided subnet until retry loop ends so next attempt picks a distinct /28,
 			// and sync live Docker subnets to jump past contiguous pre-existing /28 blocks
-			// (e.g. surviving detached trials after a hot-reload).
+			// created by sibling prism-shim processes.
 			collidedReleases = append(collidedReleases, release)
 			if live := c.ListLiveSubnets(ctx); len(live) > 0 {
 				pool.SkipCIDRs(live)

@@ -1888,10 +1888,10 @@ func TestDiscoverModelsAndProbeProtocols(t *testing.T) {
 }
 
 func TestLosslessFullRequestResponseAndToolCallsInTrace(t *testing.T) {
-	longSystem := strings.Repeat("SYSTEM_PROMPT_SEGMENT_", 300) // ~6600 chars
+	longSystem := strings.Repeat("SYSTEM_PROMPT_SEGMENT_", 300)            // ~6600 chars
 	longToolResult := strings.Repeat("TOOL_STDOUT_LINE_0123456789\n", 160) // ~4480 chars
-	longArgsVal := strings.Repeat("ARG_PAYLOAD_", 260) // ~3120 chars
-	longAssistantText := strings.Repeat("ASSISTANT_EXPLANATION_", 120) // ~2640 chars
+	longArgsVal := strings.Repeat("ARG_PAYLOAD_", 260)                     // ~3120 chars
+	longAssistantText := strings.Repeat("ASSISTANT_EXPLANATION_", 120)     // ~2640 chars
 	fullArgsJSON, _ := json.Marshal(map[string]any{"script": longArgsVal})
 
 	mockUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

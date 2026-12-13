@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -298,7 +299,7 @@ func (s *Server) handleImportJob(w http.ResponseWriter, r *http.Request) {
 			if existingJob.Status == domain.StatusRunning ||
 				existingJob.Status == domain.StatusPending ||
 				existingJob.Status == domain.StatusPaused ||
-				(s.scheduler != nil && s.scheduler.IsJobActive(targetJobID)) {
+				(s.reconciler != nil && s.reconciler.IsJobActive(targetJobID)) {
 				writeError(w, http.StatusConflict, fmt.Sprintf("cannot replace active job %q (status=%s)", targetJobID, existingJob.Status))
 				return
 			}
@@ -368,8 +369,9 @@ func (s *Server) handleImportJob(w http.ResponseWriter, r *http.Request) {
 
 	// 7. Prepare remapped trials and trace lookup keys
 	type traceSource struct {
-		newTrialID string
-		keys       []string // priority order of traces/<key>/ prefixes in ZIP
+		newTrialID   string
+		newAttemptID string
+		keys         []string // priority order of traces/<key>/ prefixes in ZIP
 	}
 	traceSources := make([]traceSource, 0, len(trials))
 	origPairToNew := make(map[string]string, len(trials))
@@ -411,9 +413,11 @@ func (s *Server) handleImportJob(w http.ResponseWriter, r *http.Request) {
 		if origTID != "" {
 			keys = append(keys, origTID)
 		}
+		newAttemptID := store.NewAttemptID()
 		traceSources = append(traceSources, traceSource{
-			newTrialID: newTID,
-			keys:       keys,
+			newTrialID:   newTID,
+			newAttemptID: newAttemptID,
+			keys:         keys,
 		})
 
 		// Normalize non-terminal trial statuses so imported snapshots never appear running
@@ -439,8 +443,10 @@ func (s *Server) handleImportJob(w http.ResponseWriter, r *http.Request) {
 
 		tr.ID = newTID
 		tr.JobID = targetJobID
+		tr.ActiveAttemptID = newAttemptID
+		tr.AttemptNo = 1
 		if s.artifacts != nil {
-			tr.ArtifactDir = s.artifacts.TrialDir(targetJobID, newTID)
+			tr.ArtifactDir = s.artifacts.AttemptDir(targetJobID, newAttemptID)
 		} else {
 			tr.ArtifactDir = ""
 		}
@@ -472,6 +478,7 @@ func (s *Server) handleImportJob(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		o.TrialID = mappedTID
+		o.AttemptID = ""
 		o.JobID = targetJobID
 		if needRemapTrials || o.ID == "" || seenObsIDs[o.ID] {
 			o.ID = "obs_" + shortRandHex(10)
@@ -525,6 +532,7 @@ func (s *Server) handleImportJob(w http.ResponseWriter, r *http.Request) {
 			d.PreviewURL = strings.Replace(d.PreviewURL, "/previews/"+origTID+"/", "/previews/"+mappedTID+"/", 1)
 		}
 		d.TrialID = mappedTID
+		d.AttemptID = ""
 		d.JobID = targetJobID
 		if needRemapTrials || d.ID == "" || seenDlvIDs[d.ID] {
 			d.ID = "dlv_" + shortRandHex(10)
@@ -636,28 +644,62 @@ func (s *Server) handleImportJob(w http.ResponseWriter, r *http.Request) {
 			if len(matchedFiles) == 0 {
 				continue
 			}
-			trialDir := s.artifacts.TrialDir(targetJobID, src.newTrialID)
-			if err := os.MkdirAll(trialDir, 0o755); err != nil {
+			attemptDir := s.artifacts.AttemptDir(targetJobID, src.newAttemptID)
+			if err := os.MkdirAll(attemptDir, 0o755); err != nil {
 				cleanupArtifacts()
-				writeError(w, http.StatusInternalServerError, "create trial artifact dir: "+err.Error())
+				writeError(w, http.StatusInternalServerError, "create attempt artifact dir: "+err.Error())
 				return
 			}
+			hasUnifiedEvents := false
+			var legacyTraceFiles []*zip.File
 			for _, zf := range matchedFiles {
 				fname := path.Base(strings.ReplaceAll(zf.Name, "\\", "/"))
-				dstPath := filepath.Join(trialDir, fname)
-				if !isPathWithin(trialDir, dstPath) {
-					cleanupArtifacts()
-					writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid trace path %q", zf.Name))
-					return
+				switch fname {
+				case "events.jsonl":
+					hasUnifiedEvents = true
+					dstPath := filepath.Join(attemptDir, "events.jsonl")
+					written, err := copyZipEntryToFile(zf, dstPath, maxJobImportExtractedBytes-totalExtracted)
+					if err != nil {
+						cleanupArtifacts()
+						writeError(w, http.StatusBadRequest, fmt.Sprintf("extract %s: %v", fname, err))
+						return
+					}
+					totalExtracted += written
+					traceFilesImported++
+				case "reward.json":
+					dstPath := filepath.Join(attemptDir, "reward.json")
+					written, err := copyZipEntryToFile(zf, dstPath, maxJobImportExtractedBytes-totalExtracted)
+					if err != nil {
+						cleanupArtifacts()
+						writeError(w, http.StatusBadRequest, fmt.Sprintf("extract %s: %v", fname, err))
+						return
+					}
+					totalExtracted += written
+					traceFilesImported++
+				default:
+					legacyTraceFiles = append(legacyTraceFiles, zf)
 				}
-				written, err := copyZipEntryToFile(zf, dstPath, maxJobImportExtractedBytes-totalExtracted)
-				if err != nil {
+			}
+			// If the archive only contained legacy split {llm,tool,net}_trace.jsonl,
+			// merge them chronologically into unified v2 <attemptDir>/events.jsonl.
+			if !hasUnifiedEvents && len(legacyTraceFiles) > 0 {
+				merged, written, mErr := mergeLegacyZipTracesToEvents(legacyTraceFiles, src.newTrialID, src.newAttemptID, maxJobImportExtractedBytes-totalExtracted)
+				if mErr != nil {
 					cleanupArtifacts()
-					writeError(w, http.StatusBadRequest, fmt.Sprintf("extract %s: %v", fname, err))
+					writeError(w, http.StatusBadRequest, fmt.Sprintf("merge legacy traces: %v", mErr))
 					return
 				}
 				totalExtracted += written
-				traceFilesImported++
+				traceFilesImported += len(legacyTraceFiles)
+				if len(merged) > 0 {
+					if data, err := marshalJSONLines(merged); err == nil {
+						if err := os.WriteFile(filepath.Join(attemptDir, "events.jsonl"), data, 0o644); err != nil {
+							cleanupArtifacts()
+							writeError(w, http.StatusInternalServerError, "write merged events.jsonl: "+err.Error())
+							return
+						}
+					}
+				}
 			}
 		}
 	}
@@ -675,9 +717,12 @@ func (s *Server) handleImportJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	recalculated, err := s.store.RecalculateJobSummary(ctx, targetJobID)
-	if err == nil && recalculated != nil {
-		job = *recalculated
+	projected, err := s.store.GetJob(ctx, targetJobID)
+	if err == nil && projected != nil {
+		job = *projected
+	}
+	if freshTrials, tErr := s.store.ListTrialsByJob(ctx, targetJobID); tErr == nil && len(freshTrials) > 0 {
+		trials = freshTrials
 	}
 
 	// 13. Sync metadata files into data/runs/<targetJobID>/ so PrismTraj zero-copy local mount works immediately
@@ -884,11 +929,59 @@ func copyZipEntryToFile(f *zip.File, dstPath string, remainingBytes int64) (int6
 
 func isAllowedImportTraceFile(name string) bool {
 	switch name {
-	case "llm_trace.jsonl", "tool_trace.jsonl", "net_trace.jsonl", "reward.json":
+	case "events.jsonl", "llm_trace.jsonl", "tool_trace.jsonl", "net_trace.jsonl", "reward.json":
 		return true
 	default:
 		return strings.HasSuffix(name, "_trace.jsonl") && validImportIDRe.MatchString(name)
 	}
+}
+
+func mergeLegacyZipTracesToEvents(files []*zip.File, trialID, attemptID string, maxBytes int64) ([]domain.TraceEvent, int64, error) {
+	var all []domain.TraceEvent
+	var totalBytes int64
+	for _, zf := range files {
+		raw, err := readZipEntryBounded(zf, maxBytes-totalBytes)
+		if err != nil {
+			return nil, totalBytes, err
+		}
+		totalBytes += int64(len(raw))
+		fname := path.Base(strings.ReplaceAll(zf.Name, "\\", "/"))
+		defaultStream := ""
+		switch fname {
+		case "llm_trace.jsonl":
+			defaultStream = domain.StreamLLM
+		case "tool_trace.jsonl":
+			defaultStream = domain.StreamTool
+		case "net_trace.jsonl":
+			defaultStream = domain.StreamNet
+		}
+		for _, line := range bytes.Split(raw, []byte{'\n'}) {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) == 0 {
+				continue
+			}
+			var ev domain.TraceEvent
+			if uErr := json.Unmarshal(trimmed, &ev); uErr != nil {
+				continue
+			}
+			if ev.Stream == "" {
+				ev.Stream = defaultStream
+			}
+			ev.TrialID = trialID
+			ev.AttemptID = attemptID
+			all = append(all, ev)
+		}
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		if !all[i].TS.Equal(all[j].TS) {
+			return all[i].TS.Before(all[j].TS)
+		}
+		return all[i].Seq < all[j].Seq
+	})
+	for i := range all {
+		all[i].Seq = int64(i + 1)
+	}
+	return all, totalBytes, nil
 }
 
 func isTerminalStatus(st string) bool {

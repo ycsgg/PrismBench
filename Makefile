@@ -13,6 +13,7 @@ build: build-prism build-prismtraj
 build-prism:
 	@mkdir -p $(BIN_DIR)
 	go build -o $(BIN_DIR)/prismd.new ./cmd/prismd && mv $(BIN_DIR)/prismd.new $(BIN_DIR)/prismd
+	go build -o $(BIN_DIR)/prism-shim.new ./cmd/prism-shim && mv $(BIN_DIR)/prism-shim.new $(BIN_DIR)/prism-shim
 	go build -o $(BIN_DIR)/prism ./cmd/prism
 	go build -o $(BIN_DIR)/smoke-harness ./cmd/smoke-harness
 
@@ -68,10 +69,11 @@ docker-harness-layers:
 	docker build -f deploy/Dockerfile.harness-layer-codex -t prismbench/harness-layer-codex:local .
 
 test:
-	go test -race -count=1 ./internal/... ./cmd/prism/...
+	go test -race -count=1 ./internal/... ./cmd/prism/... ./cmd/prismd/...
 
 up:
 	@test -x "$(BIN_DIR)/prismd" || (echo "Missing $(BIN_DIR)/prismd — run 'make build' first"; exit 1)
+	@test -x "$(BIN_DIR)/prism-shim" || (echo "Missing $(BIN_DIR)/prism-shim — run 'make build' first"; exit 1)
 	@test -x "$(BIN_DIR)/prismtraj" || (echo "Missing $(BIN_DIR)/prismtraj — run 'make build' first"; exit 1)
 	@test -x "$(TOOLDOCK_DIR)/bin/tooldock" || (echo "Missing $(TOOLDOCK_DIR)/bin/tooldock — run 'make build-tooldock' first"; exit 1)
 	@trap 'kill 0' INT TERM EXIT; \
@@ -81,6 +83,7 @@ up:
 			--data-dir $(DATA_DIR) \
 			--workspace . \
 			--web-dist ./web/dist \
+			--shim-bin ./$(BIN_DIR)/prism-shim \
 			--tooldock-bin $(TOOLDOCK_DIR)/bin/tooldock \
 			--prismtraj-url http://$(PRISMTRAJ_HOST):$(PRISMTRAJ_PORT) & \
 		wait

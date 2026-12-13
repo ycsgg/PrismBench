@@ -186,7 +186,8 @@ func TestFiveEvalBenchmarksEndToEnd(t *testing.T) {
 		{ID: "tr_e2e_stage", JobID: job.ID, GroupKey: "model=alpha", RepeatIndex: 1, Status: domain.StatusCompleted, Axes: map[string]string{"model": "alpha", "benchmark": "eval-test-multistage"}, Reward: rwMS, DurationMS: 360000},
 	}
 	for i := range trialsToCreate {
-		trialsToCreate[i].ArtifactDir = srv.artifacts.TrialDir(job.ID, trialsToCreate[i].ID)
+		trialsToCreate[i].ActiveAttemptID = "att_" + trialsToCreate[i].ID
+		trialsToCreate[i].ArtifactDir = srv.artifacts.AttemptDir(job.ID, trialsToCreate[i].ActiveAttemptID)
 		_ = os.MkdirAll(filepath.Join(trialsToCreate[i].ArtifactDir, "logs"), 0o755)
 		_ = os.MkdirAll(filepath.Join(trialsToCreate[i].ArtifactDir, "deliverables"), 0o755)
 	}
@@ -196,7 +197,7 @@ func TestFiveEvalBenchmarksEndToEnd(t *testing.T) {
 	h := srv.Handler()
 
 	// Write script observation + trajectory logs for Scenario 3 (behavior-audit) and run real LLM Judge!
-	behavDir := srv.artifacts.TrialDir(job.ID, "tr_e2e_behav")
+	behavDir := srv.artifacts.AttemptDir(job.ID, "att_tr_e2e_behav")
 	_ = os.WriteFile(filepath.Join(behavDir, "deliverables", "report.md"), []byte("# Root Cause\nVAT_GATEWAY_TOKEN is unprovisioned; fixed billing.py.\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(behavDir, "logs", "tool_trace.jsonl"), []byte(`{"ts":"2026-12-11T10:00:00Z","tool":"bash","command":"pytest tests/test_billing.py","exit_code":1}`+"\n"), 0o644)
 	_ = srv.store.CreateDeliverable(ctx, &domain.Deliverable{TrialID: "tr_e2e_behav", JobID: job.ID, Name: "report.md", Kind: "markdown", Path: "report.md", SizeBytes: 64})

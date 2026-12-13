@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/prismbench/prismbench/internal/runtime/docker"
 )
@@ -46,10 +47,10 @@ func TestParseRewardPriorityAndFallbacks(t *testing.T) {
 }
 
 type fakeDockerExec struct {
-	mu           sync.Mutex
-	calls        [][]string
-	imageCached  bool
-	onGraderRun  func(verifierDir string)
+	mu          sync.Mutex
+	calls       [][]string
+	imageCached bool
+	onGraderRun func(verifierDir string)
 }
 
 func (f *fakeDockerExec) Run(_ context.Context, args ...string) (string, string, int, error) {
@@ -317,5 +318,42 @@ func TestGraderAllowPtracePassesExtraArgsOnlyWhenOptedIn(t *testing.T) {
 	}
 	if !foundPtrace {
 		t.Fatalf("expected grader container to include --cap-add=SYS_PTRACE and seccomp=unconfined, calls=%v", fx.calls)
+	}
+}
+
+func TestBuildFileLockSerializesAndHonorsContextCancel(t *testing.T) {
+	tag := "prismbench/task-flock-test:" + t.Name()
+	unlock1, err := acquireBuildFileLock(context.Background(), tag)
+	if err != nil {
+		t.Fatalf("acquireBuildFileLock #1: %v", err)
+	}
+
+	// Second caller with short timeout must block and fail with DeadlineExceeded while #1 holds flock.
+	ctxShort, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	if unlock2, err := acquireBuildFileLock(ctxShort, tag); err == nil {
+		unlock2()
+		unlock1()
+		t.Fatalf("expected second flock caller to block while lock is held")
+	}
+
+	// Third caller succeeds immediately after #1 releases flock.
+	acquired := make(chan func(), 1)
+	go func() {
+		u, err := acquireBuildFileLock(context.Background(), tag)
+		if err != nil {
+			t.Errorf("acquireBuildFileLock #3: %v", err)
+			return
+		}
+		acquired <- u
+	}()
+	time.Sleep(40 * time.Millisecond)
+	unlock1()
+
+	select {
+	case unlock3 := <-acquired:
+		unlock3()
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected third flock caller to acquire lock after release")
 	}
 }

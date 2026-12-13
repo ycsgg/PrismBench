@@ -9,8 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -124,9 +122,6 @@ func (s *Server) handleAggregateAnalytics(w http.ResponseWriter, r *http.Request
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
-		}
-		if len(trials) > 0 {
-			s.backfillTrialLatencyMetrics(ctx, jobID, trials)
 		}
 
 		manifest := job.Manifest
@@ -719,22 +714,6 @@ func (s *Server) streamAggregateExportZIP(
 		data = append(data, '\n')
 		return addBytes(name, data)
 	}
-	addFileStream := func(name, hostPath string) error {
-		f, err := os.Open(hostPath)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		fw, err := zw.Create(name)
-		if err != nil {
-			return err
-		}
-		if _, err := io.Copy(fw, f); err != nil {
-			return err
-		}
-		files = append(files, name)
-		return nil
-	}
 
 	// Build enriched synthetic job summary for job.json
 	exportJob := *syntheticJob
@@ -855,16 +834,12 @@ func (s *Server) streamAggregateExportZIP(
 		}
 	}
 
-	// Stream raw verbatim trace files + reward.json from each trial's real source artifact directory
-	rawNames := []string{"llm_trace.jsonl", "tool_trace.jsonl", "net_trace.jsonl", "reward.json"}
+	// Export active-attempt events.jsonl + compatibility split {llm,tool,net}_trace.jsonl + reward.json.
 	seenTraceDir := make(map[string]bool, len(trials))
 	for _, tr := range trials {
-		trialDir := tr.ArtifactDir
-		if trialDir == "" && s.artifacts != nil && tr.JobID != "" {
-			trialDir = s.artifacts.TrialDir(tr.JobID, tr.ID)
-		}
-		if trialDir == "" {
-			continue
+		attemptDir := tr.ArtifactDir
+		if attemptDir == "" && s.artifacts != nil && tr.JobID != "" && tr.ActiveAttemptID != "" {
+			attemptDir = s.artifacts.AttemptDir(tr.JobID, tr.ActiveAttemptID)
 		}
 		traceKey := tr.ID
 		if seenTraceDir[traceKey] && tr.JobID != "" {
@@ -872,28 +847,8 @@ func (s *Server) streamAggregateExportZIP(
 		}
 		seenTraceDir[traceKey] = true
 
-		for _, fname := range rawNames {
-			path := filepath.Join(trialDir, fname)
-			if _, statErr := os.Stat(path); statErr != nil {
-				if strings.HasSuffix(fname, ".jsonl") {
-					alt := filepath.Join(trialDir, "logs", fname)
-					if _, altErr := os.Stat(alt); altErr == nil {
-						path = alt
-					} else {
-						continue
-					}
-				} else {
-					alt := filepath.Join(trialDir, "verifier", fname)
-					if _, altErr := os.Stat(alt); altErr == nil {
-						path = alt
-					} else {
-						continue
-					}
-				}
-			}
-			if err := addFileStream("traces/"+traceKey+"/"+fname, path); err != nil {
-				return err
-			}
+		if err := addTrialTracesToZip(addBytes, "traces/"+traceKey, attemptDir, tr.Reward); err != nil {
+			return err
 		}
 	}
 

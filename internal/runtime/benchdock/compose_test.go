@@ -172,6 +172,26 @@ func TestPrepareComposePlanSecurityRejections(t *testing.T) {
 			yaml: "services:\n  vuln:\n    image: alpine\n    privileged: true\n",
 		},
 		{
+			name: "reserved service name model-gateway",
+			yaml: "services:\n  model-gateway:\n    image: alpine\n",
+		},
+		{
+			name: "reserved service name netdock-proxy",
+			yaml: "services:\n  netdock-proxy:\n    image: alpine\n",
+		},
+		{
+			name: "reserved hostname on sidecar",
+			yaml: "services:\n  api:\n    image: alpine\n    hostname: MODEL-GATEWAY\n",
+		},
+		{
+			name: "reserved network alias on sidecar",
+			yaml: "services:\n  api:\n    image: alpine\n    networks:\n      default:\n        aliases:\n          - netdock-proxy\n",
+		},
+		{
+			name: "reserved hostname on main",
+			yaml: "services:\n  main:\n    image: alpine\n    hostname: model-gateway\n  target:\n    image: alpine\n",
+		},
+		{
 			name: "network_mode host",
 			yaml: "services:\n  vuln:\n    image: alpine\n    network_mode: host\n",
 		},

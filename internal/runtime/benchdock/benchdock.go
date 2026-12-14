@@ -606,7 +606,11 @@ func (m *Manager) RunOracle(ctx context.Context, taskDir string) (*OracleResult,
 	// (avoiding RAM-backed /tmp tmpfs on Linux containers).
 	oracleBaseDir := ""
 	if strings.TrimSpace(m.workspaceDir) != "" {
-		oracleBaseDir = filepath.Join(m.workspaceDir, "data", ".oracle-tmp")
+		base := filepath.Join(m.workspaceDir, "data", ".oracle-tmp")
+		if absBase, absErr := filepath.Abs(base); absErr == nil {
+			base = absBase
+		}
+		oracleBaseDir = base
 		if err := os.MkdirAll(oracleBaseDir, 0o755); err != nil {
 			return nil, fmt.Errorf("mkdir oracle temp base %q: %w", oracleBaseDir, err)
 		}

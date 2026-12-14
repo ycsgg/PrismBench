@@ -52,6 +52,14 @@ var reservedMainEnvKeys = map[string]bool{
 	"REQUESTS_CA_BUNDLE":  true,
 }
 
+// reservedControlPlaneHosts are PrismBench control-plane DNS names on the trial
+// network. Task compose services must not claim them as service names, hostnames,
+// or network aliases, or they will shadow Model Gateway / NetDock Proxy DNS.
+var reservedControlPlaneHosts = map[string]bool{
+	"model-gateway": true,
+	"netdock-proxy": true,
+}
+
 var composeVarRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}`)
 
 // ComposeBuildSpec describes a local image build extracted from a compose service.
@@ -262,6 +270,9 @@ func PrepareComposePlan(handle *TaskHandle, opts ComposeOptions) (*ComposePlan, 
 		// even when `[benchpod] allow_privileged = true` opts in for sidecar services.
 		if priv, ok := mainMap["privileged"].(bool); ok && priv {
 			return nil, fmt.Errorf("compose service \"main\" sets privileged: true (disallowed: the agent container must never run privileged)")
+		}
+		if err := validateServiceDNSNames("main", mainMap); err != nil {
+			return nil, err
 		}
 		plan.MainEnv = extractSafeMainEnv(mainMap["environment"])
 		mainMounts, err := extractMainMounts(mainMap["volumes"], absEnvDir, projectName, topVolumes)
@@ -585,6 +596,12 @@ func sanitizeComposeService(
 	svc := make(map[string]any, len(orig)+4)
 	for k, v := range orig {
 		svc[k] = v
+	}
+
+	// DNS collision check: disallow PrismBench control-plane reserved names
+	// (service name, hostname, or network aliases).
+	if err := validateServiceDNSNames(svcName, svc); err != nil {
+		return nil, nil, false, err
 	}
 
 	// Security check 1: privileged: true on sidecars requires explicit `[benchpod] allow_privileged = true` in prism.toml.
@@ -990,6 +1007,45 @@ func extractSafeMainEnv(rawEnv any) []string {
 		out = append(out, k+"="+kv[k])
 	}
 	return out
+}
+
+func isReservedControlPlaneHost(raw string) bool {
+	s := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+	return reservedControlPlaneHosts[s]
+}
+
+func validateServiceDNSNames(svcName string, svc map[string]any) error {
+	if isReservedControlPlaneHost(svcName) {
+		return fmt.Errorf("compose service name %q is reserved by PrismBench control plane (disallowed to prevent DNS collision)", svcName)
+	}
+	if hn, ok := svc["hostname"].(string); ok && isReservedControlPlaneHost(hn) {
+		return fmt.Errorf("compose service %q sets reserved hostname %q (disallowed to prevent DNS collision)", svcName, strings.TrimSpace(hn))
+	}
+	if netMap, ok := asStringAnyMap(svc["networks"]); ok {
+		for netKey, cfg := range netMap {
+			cfgMap, ok := asStringAnyMap(cfg)
+			if !ok {
+				continue
+			}
+			switch av := cfgMap["aliases"].(type) {
+			case []any:
+				for _, item := range av {
+					alias := strings.TrimSpace(fmt.Sprint(item))
+					if isReservedControlPlaneHost(alias) {
+						return fmt.Errorf("compose service %q sets reserved network alias %q on network %q (disallowed to prevent DNS collision)", svcName, alias, netKey)
+					}
+				}
+			case []string:
+				for _, item := range av {
+					alias := strings.TrimSpace(item)
+					if isReservedControlPlaneHost(alias) {
+						return fmt.Errorf("compose service %q sets reserved network alias %q on network %q (disallowed to prevent DNS collision)", svcName, alias, netKey)
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // extractMainAliases collects deterministic DNS aliases for the Harness container

@@ -247,6 +247,9 @@ func (r *DockerTrialRunner) RunAttempt(
 	if err := sess.startSidecars(runCtx); err != nil {
 		return sess.handleSetupError(err)
 	}
+	if err := sess.startTrialNetPause(runCtx); err != nil {
+		return sess.handleSetupError(err)
+	}
 	if err := sess.prepareDocksAndLaunchHarness(runCtx); err != nil {
 		return sess.handleSetupError(err)
 	}

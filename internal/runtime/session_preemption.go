@@ -336,7 +336,11 @@ func (s *trialSession) handleHotFreeze(ctx context.Context, cmd shim.ControlCmd)
 		}
 	}
 
-	freezeTargets := s.runner.collectAttemptFreezeContainers(ctx, s.attemptID, s.createdContainers, s.gwName, s.ndName)
+	freezeCandidates := s.createdContainers
+	if s.harnessCreated {
+		freezeCandidates = append(append([]string(nil), s.createdContainers...), s.harnessName)
+	}
+	freezeTargets := s.runner.collectAttemptFreezeContainers(ctx, s.attemptID, freezeCandidates, s.gwName, s.ndName, s.netPauseName)
 	memCtx, memCancel := context.WithTimeout(ctx, 30*time.Second)
 	memMB, memErr := s.runner.docker.ContainersMemoryMB(memCtx, freezeTargets)
 	memCancel()

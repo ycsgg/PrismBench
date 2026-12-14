@@ -51,7 +51,7 @@ func (m *preemptionMockDocker) Run(ctx context.Context, args ...string) (string,
 		return "127.0.0.1:49001\n", "", 0, nil
 	case "ps":
 		if strings.Contains(joined, "prismbench.attempt=") {
-			return "prism-att_pre-harness\nprism-att_pre-gw\n", "", 0, nil
+			return "prism-att_pre-harness\nprism-att_pre-gw\nprism-att_pre-netpause\n", "", 0, nil
 		}
 		return "", "", 0, nil
 	case "stats":
@@ -454,17 +454,21 @@ func TestDockerTrialRunnerHotFreezeFallbackAndMemoryLimit(t *testing.T) {
 			t.Fatalf("expected 2 slices (pre-freeze + post-unfreeze), got %d", len(st.Slices))
 		}
 
-		var sawPause, sawUnpause bool
+		var sawPauseHarness, sawUnpauseHarness bool
 		for _, c := range mockExec.recorded() {
-			if strings.HasPrefix(c, "pause ") {
-				sawPause = true
+			if c == "pause prism-att_pre-harness" {
+				sawPauseHarness = true
 			}
-			if strings.HasPrefix(c, "unpause ") {
-				sawUnpause = true
+			if c == "unpause prism-att_pre-harness" {
+				sawUnpauseHarness = true
+			}
+			if (strings.HasPrefix(c, "stats ") || strings.HasPrefix(c, "pause ") || strings.HasPrefix(c, "unpause ") || strings.HasPrefix(c, "stop ")) &&
+				strings.Contains(c, "prism-att_pre-netpause") {
+				t.Fatalf("trial-net-pause must NEVER be stats-measured, paused, unpaused, or stopped during hot_freeze: %s", c)
 			}
 		}
-		if !sawPause || !sawUnpause {
-			t.Fatalf("expected both docker pause and docker unpause, cmds=%v", mockExec.recorded())
+		if !sawPauseHarness || !sawUnpauseHarness {
+			t.Fatalf("expected both docker pause and docker unpause on harness, cmds=%v", mockExec.recorded())
 		}
 	})
 

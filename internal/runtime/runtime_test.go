@@ -15,6 +15,7 @@ import (
 	"github.com/prismbench/prismbench/internal/domain"
 	"github.com/prismbench/prismbench/internal/gateway"
 	"github.com/prismbench/prismbench/internal/netdock"
+	"github.com/prismbench/prismbench/internal/runtime/benchdock"
 	"github.com/prismbench/prismbench/internal/runtime/docker"
 	"github.com/prismbench/prismbench/internal/shim"
 	"github.com/prismbench/prismbench/internal/store"
@@ -478,19 +479,41 @@ func TestDockerTrialRunnerOrchestrationAndTraceIngestion(t *testing.T) {
 	}
 
 	sawGWSecret := false
+	sawNetPauseRun := false
+	netPauseIdx := -1
+	harnessIdx := -1
 	sawHarnessRun := false
-	for _, call := range fx.calls {
+	for idx, call := range fx.calls {
 		joined := strings.Join(call, " ")
 		if strings.Contains(joined, "prism-att_01-gw") && strings.Contains(joined, "OPENAI_API_KEY=sk-host-secret-must-not-leak") {
 			sawGWSecret = true
 		}
-		if strings.Contains(joined, "prism-att_01-harness") && call[0] == "run" {
+		if strings.Contains(joined, "--name prism-att_01-netpause") && (call[0] == "run" || call[0] == "create") {
+			sawNetPauseRun = true
+			netPauseIdx = idx
+			if !strings.Contains(joined, "--network prism-att_01-net") {
+				t.Fatalf("trial-net-pause must own internal network: %s", joined)
+			}
+			if !strings.Contains(joined, "prismbench.role=trial-net-pause") || !strings.Contains(joined, "prismbench.attempt=att_01") || !strings.Contains(joined, "prismbench.managed=true") {
+				t.Fatalf("trial-net-pause missing required labels: %s", joined)
+			}
+			if !strings.Contains(joined, "--pause") {
+				t.Fatalf("trial-net-pause must run with --pause: %s", joined)
+			}
+		}
+		if strings.Contains(joined, "--name prism-att_01-harness") && call[0] == "run" {
 			sawHarnessRun = true
+			harnessIdx = idx
 			if strings.Contains(joined, "sk-host-secret-must-not-leak") {
 				t.Fatalf("SECURITY VIOLATION: host API key leaked into harness container args: %s", joined)
 			}
-			if !strings.Contains(joined, "--network prism-att_01-net") {
-				t.Fatalf("harness container must be attached to internal network: %s", joined)
+			if !strings.Contains(joined, "--network container:prism-att_01-netpause") {
+				t.Fatalf("harness container must join trial-net-pause network namespace: %s", joined)
+			}
+			for _, forbidden := range []string{"--network-alias", "--add-host", " -p ", "--hostname"} {
+				if strings.Contains(joined, forbidden) {
+					t.Fatalf("harness container must not pass conflicting option %q with container netns: %s", forbidden, joined)
+				}
 			}
 			if !strings.Contains(joined, "prismbench.attempt=att_01") {
 				t.Fatalf("harness container missing prismbench.attempt label: %s", joined)
@@ -503,8 +526,11 @@ func TestDockerTrialRunnerOrchestrationAndTraceIngestion(t *testing.T) {
 			}
 		}
 	}
-	if !sawGWSecret || !sawHarnessRun {
-		t.Fatalf("missing expected docker calls: sawGWSecret=%v sawHarnessRun=%v", sawGWSecret, sawHarnessRun)
+	if !sawGWSecret || !sawNetPauseRun || !sawHarnessRun {
+		t.Fatalf("missing expected docker calls: sawGWSecret=%v sawNetPauseRun=%v sawHarnessRun=%v", sawGWSecret, sawNetPauseRun, sawHarnessRun)
+	}
+	if netPauseIdx >= harnessIdx {
+		t.Fatalf("trial-net-pause (idx=%d) must start BEFORE harness (idx=%d)", netPauseIdx, harnessIdx)
 	}
 }
 
@@ -1451,4 +1477,393 @@ type dockerExecStub func(ctx context.Context, args ...string) (string, string, i
 
 func (f dockerExecStub) Run(ctx context.Context, args ...string) (string, string, int, error) {
 	return f(ctx, args...)
+}
+
+func TestTrialNetPauseStartupTeardownOrderAndComposeTransfer(t *testing.T) {
+	var mu sync.Mutex
+	var eventsLog []string
+	record := func(ev string) {
+		mu.Lock()
+		eventsLog = append(eventsLog, ev)
+		mu.Unlock()
+	}
+
+	fx := dockerExecStub(func(_ context.Context, args ...string) (string, string, int, error) {
+		joined := strings.Join(args, " ")
+		record(joined)
+		if len(args) > 0 && (args[0] == "run" || args[0] == "create") {
+			return "cid_stub\n", "", 0, nil
+		}
+		return "", "", 0, nil
+	})
+
+	runner := NewDockerTrialRunner(DockerRunnerConfig{
+		Docker:       docker.NewClientWithExecutor(fx),
+		WorkspaceDir: t.TempDir(),
+	})
+
+	dir := t.TempDir()
+	job := &domain.Job{ID: "job_ord"}
+	trial := &domain.Trial{
+		ID:   "tr_ord",
+		Axes: map[string]string{domain.AssetKindModel: "m1", domain.AssetKindHarness: "smoke"},
+	}
+	harnessAsset := &domain.Asset{
+		ID:   "smoke",
+		Kind: domain.AssetKindHarness,
+		Spec: map[string]any{
+			"image": "prismbench/harness-smoke:local",
+			"model_binding": map[string]any{
+				"protocol":     "openai_chat",
+				"base_url_env": "OPENAI_BASE_URL",
+				"api_key_env":  "OPENAI_API_KEY",
+				"model_env":    "OPENAI_MODEL",
+			},
+			"invoke_cmd": []any{"echo", "ok"},
+		},
+	}
+
+	sess := runner.newTrialSession(shim.AttemptSpec{
+		AttemptID:  "att_ord",
+		TrialID:    trial.ID,
+		JobID:      job.ID,
+		AttemptDir: dir,
+		Job:        job,
+		Trial:      trial,
+		Assets: map[string]domain.Asset{
+			shim.AssetKey(domain.AssetKindHarness, "smoke"): *harnessAsset,
+		},
+	}, shim.NewControlState(), nil, nil, nil)
+
+	if err := sess.resolveAssets(context.Background()); err != nil {
+		t.Fatalf("resolveAssets: %v", err)
+	}
+	sess.absAttemptDir = dir
+	sess.configsDir = filepath.Join(dir, "configs")
+	sess.logsDir = filepath.Join(dir, "logs")
+	sess.rawLogsDir = filepath.Join(dir, "raw")
+	sess.workspaceDir = filepath.Join(dir, "workspace")
+	sess.harnessStateDir = filepath.Join(dir, "harness-state")
+	for _, d := range []string{sess.configsDir, sess.logsDir, sess.rawLogsDir, sess.workspaceDir, sess.harnessStateDir} {
+		_ = os.MkdirAll(d, 0o755)
+	}
+
+	// Simulate created network, compose stack with AgentNetworks + MainAliases, and sidecars.
+	sess.networkCreated = true
+	sess.composeStack = &benchdock.ComposeStack{
+		ProjectName:   "prism-att_ord-bench",
+		RenderedPath:  filepath.Join(dir, "compose.yml"),
+		SidecarCount:  1,
+		AllNetworks:   []string{"prism-att_ord-bench-target_net"},
+		AgentNetworks: []string{"prism-att_ord-bench-target_net"},
+		MainAliases:   []string{"main", "attacker"},
+		MainEnv:       []string{"TARGET_URL=http://target:8000"},
+	}
+	sess.createdContainers = []string{sess.targetName, sess.gwName, sess.ndName}
+
+	// Start trial-net-pause and launch Harness.
+	if err := sess.startTrialNetPause(context.Background()); err != nil {
+		t.Fatalf("startTrialNetPause: %v", err)
+	}
+	if err := sess.prepareDocksAndLaunchHarness(context.Background()); err != nil {
+		t.Fatalf("prepareDocksAndLaunchHarness: %v", err)
+	}
+	// Inject a ToolDock cleanup hook to verify exact teardown order relative to harness & netpause.
+	sess.tdCleanup = func(context.Context) error {
+		record("tooldock-cleanup")
+		return nil
+	}
+
+	sess.cleanup()
+
+	indexOf := func(substr string) int {
+		for i, ev := range eventsLog {
+			if strings.Contains(ev, substr) {
+				return i
+			}
+		}
+		return -1
+	}
+
+	// Verify startup: netpause gets AgentNetworks + MainAliases; Harness joins container:<netpause> cleanly.
+	npCreate := indexOf("create --name prism-att_ord-netpause --network prism-att_ord-net")
+	npConn := indexOf("network connect --alias main --alias attacker prism-att_ord-bench-target_net prism-att_ord-netpause")
+	npStart := indexOf("start prism-att_ord-netpause")
+	hRun := indexOf("run -d --name prism-att_ord-harness --network container:prism-att_ord-netpause")
+	if npCreate < 0 || npConn < 0 || npStart < 0 || hRun < 0 {
+		t.Fatalf("missing expected startup sequence:\n%s", strings.Join(eventsLog, "\n"))
+	}
+	if !(npCreate < npConn && npConn < npStart && npStart < hRun) {
+		t.Fatalf("invalid startup order: npCreate=%d npConn=%d npStart=%d hRun=%d", npCreate, npConn, npStart, hRun)
+	}
+	// Harness must NEVER receive ExtraNetworks / ExtraNetworkAliases / ExtraHosts / PublishPorts.
+	for _, ev := range eventsLog {
+		if strings.Contains(ev, "prism-att_ord-harness") && strings.HasPrefix(ev, "network connect") {
+			t.Fatalf("harness must never be attached directly via network connect: %s", ev)
+		}
+		if strings.Contains(ev, "run -d --name prism-att_ord-harness") {
+			for _, forbidden := range []string{"--network-alias", "--add-host", " -p ", "--hostname"} {
+				if strings.Contains(ev, forbidden) {
+					t.Fatalf("harness run args contain conflicting option %q: %s", forbidden, ev)
+				}
+			}
+		}
+	}
+
+	// Verify strict reverse teardown order:
+	// harness -> tooldock -> trial-net-pause -> netdock -> gw -> target -> compose down -> internal network rm.
+	rmHarness := indexOf("rm -f prism-att_ord-harness")
+	tdClean := indexOf("tooldock-cleanup")
+	rmNetPause := indexOf("rm -f prism-att_ord-netpause")
+	rmND := indexOf("rm -f prism-att_ord-netdock")
+	rmGW := indexOf("rm -f prism-att_ord-gw")
+	rmTarget := indexOf("rm -f prism-att_ord-target")
+	composeDown := indexOf("compose -p prism-att_ord-bench")
+	rmNet := indexOf("network rm prism-att_ord-net")
+	if rmHarness < 0 || tdClean < 0 || rmNetPause < 0 || rmND < 0 || rmGW < 0 || rmTarget < 0 || composeDown < 0 || rmNet < 0 {
+		t.Fatalf("missing expected teardown step:\n%s", strings.Join(eventsLog, "\n"))
+	}
+	order := []struct {
+		name string
+		idx  int
+	}{
+		{"rmHarness", rmHarness},
+		{"tdClean", tdClean},
+		{"rmNetPause", rmNetPause},
+		{"rmND", rmND},
+		{"rmGW", rmGW},
+		{"rmTarget", rmTarget},
+		{"composeDown", composeDown},
+		{"rmNet", rmNet},
+	}
+	for i := 1; i < len(order); i++ {
+		if order[i-1].idx >= order[i].idx {
+			t.Fatalf("teardown order violated: %s (%d) must precede %s (%d)\nfull log:\n%s",
+				order[i-1].name, order[i-1].idx, order[i].name, order[i].idx, strings.Join(eventsLog, "\n"))
+		}
+	}
+}
+
+func TestTrialNetPauseModeBColdSwapAndSharedPool(t *testing.T) {
+	dir := t.TempDir()
+	art, err := store.NewArtifactStore(filepath.Join(dir, "runs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskDir := filepath.Join(dir, "tasks", "modeb-task")
+	_ = os.MkdirAll(taskDir, 0o755)
+	_ = os.WriteFile(filepath.Join(taskDir, "task.toml"), []byte("version = \"1.0\"\n[metadata]\nid = \"modeb-task\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "prism.toml"), []byte("[runtime]\nbenchpod_mode = \"inject_harness\"\n"), 0o644)
+
+	var mu sync.Mutex
+	var cmds []string
+	waitStarted := make(chan string, 4)
+	waitUnblock := make(chan struct{})
+	fx := dockerExecStub(func(ctx context.Context, args ...string) (string, string, int, error) {
+		joined := strings.Join(args, " ")
+		mu.Lock()
+		cmds = append(cmds, joined)
+		ch := waitUnblock
+		mu.Unlock()
+		switch args[0] {
+		case "port":
+			return "127.0.0.1:49200\n", "", 0, nil
+		case "image":
+			if len(args) > 1 && args[1] == "inspect" {
+				return `["PATH=/usr/local/bin:/usr/bin:/bin"]` + "\n", "", 0, nil
+			}
+		case "wait":
+			select {
+			case waitStarted <- args[1]:
+			default:
+			}
+			select {
+			case <-ch:
+				return "0\n", "", 0, nil
+			case <-ctx.Done():
+				return "", "", -1, ctx.Err()
+			}
+		case "stop":
+			mu.Lock()
+			c := waitUnblock
+			mu.Unlock()
+			select {
+			case <-c:
+			default:
+				close(c)
+			}
+		}
+		return "cid-ok\n", "", 0, nil
+	})
+
+	runner := NewDockerTrialRunner(DockerRunnerConfig{
+		RunsDir:      art.RootDir(),
+		DataDir:      dir,
+		WorkspaceDir: dir,
+		Docker:       docker.NewClientWithExecutor(fx),
+		HealthCheckClient: &http.Client{Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+		})},
+	})
+
+	assets := map[string]domain.Asset{
+		shim.AssetKey(domain.AssetKindModel, "m1"): {
+			ID:   "m1",
+			Kind: domain.AssetKindModel,
+			Spec: map[string]any{"provider": "openai", "upstream_protocol": "openai_chat", "upstream_model": "gpt-test", "api_key": "k"},
+		},
+		shim.AssetKey(domain.AssetKindHarness, "h-modeb"): {
+			ID:   "h-modeb",
+			Kind: domain.AssetKindHarness,
+			Spec: map[string]any{
+				"layer_image":      "prismbench/layer-test:local",
+				"layer_mount":      "/opt/prism-harness",
+				"layer_bin_dir":    "/opt/prism-harness/bin",
+				"layer_invoke_cmd": []any{"agent", "exec", "{{instruction}}"},
+				"layer_resume_cmd": []any{"agent", "resume", "{{resume_prompt}}"},
+				"model_binding": map[string]any{
+					"protocol":     "openai_chat",
+					"base_url_env": "OPENAI_BASE_URL",
+					"api_key_env":  "OPENAI_API_KEY",
+					"model_env":    "OPENAI_MODEL",
+				},
+			},
+		},
+		shim.AssetKey(domain.AssetKindBenchmark, "modeb-task"): {
+			ID:         "modeb-task",
+			Kind:       domain.AssetKindBenchmark,
+			SourcePath: taskDir,
+			Spec:       map[string]any{"instruction": "Solve mode B task"},
+		},
+		shim.AssetKey(domain.AssetKindToolset, "shared-tools"): {
+			ID:   "shared-tools",
+			Kind: domain.AssetKindToolset,
+			Spec: map[string]any{"project": "prismbench-shared-pool"},
+		},
+	}
+
+	job := &domain.Job{ID: "job_mb", Mode: "docker"}
+	attemptID := "att_mb"
+	attemptDir := art.AttemptDir(job.ID, attemptID)
+	trial := &domain.Trial{
+		ID:              "tr_mb",
+		JobID:           job.ID,
+		ActiveAttemptID: attemptID,
+		ArtifactDir:     attemptDir,
+		Axes: map[string]string{
+			domain.AssetKindModel:     "m1",
+			domain.AssetKindHarness:   "h-modeb",
+			domain.AssetKindBenchmark: "modeb-task",
+			domain.AssetKindToolset:   "shared-tools",
+		},
+	}
+	spec1 := shim.AttemptSpec{
+		AttemptID:          attemptID,
+		TrialID:            trial.ID,
+		JobID:              job.ID,
+		SliceNo:            1,
+		AttemptDir:         attemptDir,
+		Mode:               shim.ExecModeDocker,
+		Job:                job,
+		Trial:              trial,
+		Assets:             assets,
+		WorkspaceRetention: domain.WorkspaceRetentionKeepAll,
+	}
+	spec1.ResolvePaths()
+
+	events1, err := shim.NewEventLogWriter(spec1.EventsPath, attemptID, trial.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl1 := shim.NewControlState()
+	done1 := make(chan shim.AttemptStatus, 1)
+	go func() {
+		st, runErr := runner.RunAttempt(context.Background(), spec1, ctrl1, events1, nil, nil)
+		if runErr != nil {
+			t.Errorf("slice 1 error: %v", runErr)
+		}
+		done1 <- st
+	}()
+
+	<-waitStarted
+	ctrl1.Apply(shim.ControlCmd{Mode: shim.ModePause, PauseReason: shim.PauseReasonTimeSlice})
+	st1 := <-done1
+	_ = events1.Close()
+
+	if st1.State != domain.AttemptStatePaused || st1.SwapMode != shim.SwapModeColdSwap || st1.CheckpointImage == "" {
+		t.Fatalf("expected Mode B cold-swap paused with checkpoint image, got %+v", st1)
+	}
+
+	mu.Lock()
+	slice1Cmds := append([]string(nil), cmds...)
+	cmds = nil
+	waitUnblock = make(chan struct{})
+	mu.Unlock()
+
+	// Verify commit ran BEFORE netpause removal, and shared pool was never torn down via compose down.
+	commitIdx, rmNetPauseIdx := -1, -1
+	sawSharedPoolMount := false
+	for i, c := range slice1Cmds {
+		if strings.HasPrefix(c, "commit prism-att_mb-harness ") {
+			commitIdx = i
+		}
+		if c == "rm -f prism-att_mb-netpause" {
+			rmNetPauseIdx = i
+		}
+		if strings.Contains(c, "prismbench-shared-pool-toolbus-bus:/run/toolbus:ro") {
+			sawSharedPoolMount = true
+		}
+		if strings.Contains(c, "compose") && strings.Contains(c, "prismbench-shared-pool") {
+			t.Fatalf("shared pool must never be touched by compose commands: %s", c)
+		}
+	}
+	if !sawSharedPoolMount {
+		t.Fatalf("expected shared_pool bus mount attached to harness, cmds=%v", slice1Cmds)
+	}
+	if commitIdx < 0 || rmNetPauseIdx < 0 || commitIdx >= rmNetPauseIdx {
+		t.Fatalf("Mode B commit (%d) must complete before removing netpause (%d), cmds=%v", commitIdx, rmNetPauseIdx, slice1Cmds)
+	}
+
+	// Slice 2: cold-resume from checkpoint image joins a fresh netpause container.
+	spec2 := spec1
+	spec2.SliceNo = 2
+	spec2.Resume = true
+	spec2.ResumeCount = 1
+	spec2.CheckpointImage = st1.CheckpointImage
+	spec2.PriorSlices = st1.Slices
+	events2, err := shim.NewEventLogWriter(spec2.EventsPath, attemptID, trial.ID, st1.LastEventSeq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done2 := make(chan shim.AttemptStatus, 1)
+	go func() {
+		st, runErr := runner.RunAttempt(context.Background(), spec2, shim.NewControlState(), events2, nil, nil)
+		if runErr != nil {
+			t.Errorf("slice 2 error: %v", runErr)
+		}
+		done2 <- st
+	}()
+	<-waitStarted
+	close(waitUnblock)
+	st2 := <-done2
+	_ = events2.Close()
+	if st2.State != domain.AttemptStateCompleted {
+		t.Fatalf("expected Mode B slice 2 completed, got %+v", st2)
+	}
+	mu.Lock()
+	slice2Cmds := append([]string(nil), cmds...)
+	mu.Unlock()
+	sawFreshNetPause := false
+	sawResumedHarness := false
+	for _, c := range slice2Cmds {
+		if strings.Contains(c, "run -d --name prism-att_mb-netpause --network prism-att_mb-net") && strings.Contains(c, "--pause") {
+			sawFreshNetPause = true
+		}
+		if strings.Contains(c, "run -d --name prism-att_mb-harness --network container:prism-att_mb-netpause") && strings.Contains(c, st1.CheckpointImage) {
+			sawResumedHarness = true
+		}
+	}
+	if !sawFreshNetPause || !sawResumedHarness {
+		t.Fatalf("slice 2 expected fresh netpause (%v) and resumed Mode B harness on container netns (%v), cmds=%v", sawFreshNetPause, sawResumedHarness, slice2Cmds)
+	}
 }

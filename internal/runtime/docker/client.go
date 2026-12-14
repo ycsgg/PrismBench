@@ -794,20 +794,38 @@ func (c *Client) ReapManaged(ctx context.Context, extraLabels map[string]string)
 	containerIDs := nonEmptyLines(stdout)
 	if len(containerIDs) > 0 {
 		removed := make([]bool, len(containerIDs))
-		sem := make(chan struct{}, maxReapConcurrency)
-		var wg sync.WaitGroup
-		for i, id := range containerIDs {
-			wg.Add(1)
-			go func(idx int, cid string) {
-				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				if rmErr := c.RemoveContainer(ctx, cid, true); rmErr == nil {
-					removed[idx] = true
+		reapPass := func(indices []int) []int {
+			sem := make(chan struct{}, maxReapConcurrency)
+			var wg sync.WaitGroup
+			for _, idx := range indices {
+				wg.Add(1)
+				go func(i int, cid string) {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					if rmErr := c.RemoveContainer(ctx, cid, true); rmErr == nil {
+						removed[i] = true
+					}
+				}(idx, containerIDs[idx])
+			}
+			wg.Wait()
+			var failed []int
+			for _, idx := range indices {
+				if !removed[idx] {
+					failed = append(failed, idx)
 				}
-			}(i, id)
+			}
+			return failed
 		}
-		wg.Wait()
+		allIndices := make([]int, len(containerIDs))
+		for i := range containerIDs {
+			allIndices[i] = i
+		}
+		// Conditional 2nd pass ONLY over containers whose 1st-pass rm failed (e.g. a shared
+		// trial-net-pause container removed concurrently with its joining Harness/ToolDock pods).
+		if retryIndices := reapPass(allIndices); len(retryIndices) > 0 {
+			_ = reapPass(retryIndices)
+		}
 		for i, id := range containerIDs {
 			if removed[i] {
 				res.RemovedContainers = append(res.RemovedContainers, id)

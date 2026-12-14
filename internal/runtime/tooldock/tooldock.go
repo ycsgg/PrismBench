@@ -103,8 +103,14 @@ type PrepareOptions struct {
 	// go through NetDock proxy when enabled, and offline mode has zero escape).
 	DefaultNetInternal bool
 	// ExternalNetworks lists existing Docker networks (e.g. trial internal net with
-	// netdock-proxy + benchmark target networks) to attach every ToolDock pod to.
+	// netdock-proxy + benchmark target networks) to attach every ToolDock pod to
+	// when NetworkContainer is empty.
 	ExternalNetworks []string
+	// NetworkContainer, when non-empty, joins every ephemeral ToolDock pod (both
+	// eager compose pods and broker-spawned lazy pods, excluding tooldock-broker)
+	// into the specified container's network namespace (`network_mode: "container:<name>"`)
+	// so Harness and ToolDock pods share loopback (`127.0.0.1`) and VPN interfaces (`tun0`).
+	NetworkContainer string
 	// PodEnv lists extra environment variables injected into every ToolDock pod
 	// (e.g. HTTP_PROXY/HTTPS_PROXY/NO_PROXY/SSL_CERT_FILE, TOOLBUS_TRACE_FILE).
 	PodEnv map[string]string
@@ -725,6 +731,7 @@ func patchBrokerConfig(brokerConfigPath string, opts PrepareOptions) (bool, erro
 	}
 	doc["cleanup_on_exit"] = true
 
+	netContainer := strings.TrimSpace(opts.NetworkContainer)
 	extNets := mergeUnique(nil, opts.ExternalNetworks)
 	if pods, ok := doc["pods"].(map[string]any); ok && pods != nil {
 		for podName, rawPod := range pods {
@@ -733,7 +740,12 @@ func patchBrokerConfig(brokerConfigPath string, opts PrepareOptions) (bool, erro
 				continue
 			}
 
-			if len(extNets) > 0 {
+			if netContainer != "" {
+				pod["network_mode"] = "container:" + netContainer
+				delete(pod, "compose_network")
+				delete(pod, "extra_networks")
+				delete(pod, "extra_hosts")
+			} else if len(extNets) > 0 {
 				var existingNets []string
 				if rawNets, ok := pod["extra_networks"].([]any); ok {
 					for _, item := range rawNets {
@@ -864,10 +876,13 @@ func patchGeneratedCompose(composePath, subnet string, opts PrepareOptions) erro
 	}
 	networks["default"] = defNet
 
+	netContainer := strings.TrimSpace(opts.NetworkContainer)
 	extNets := mergeUnique(nil, opts.ExternalNetworks)
-	for _, netName := range extNets {
-		networks[netName] = map[string]any{
-			"external": true,
+	if netContainer == "" {
+		for _, netName := range extNets {
+			networks[netName] = map[string]any{
+				"external": true,
+			}
 		}
 	}
 	doc["networks"] = networks
@@ -914,7 +929,23 @@ func patchGeneratedCompose(composePath, subnet string, opts PrepareOptions) erro
 				continue
 			}
 
-			if len(extNets) > 0 {
+			if netContainer != "" {
+				svc["network_mode"] = "container:" + netContainer
+				for _, conflictKey := range []string{
+					"networks",
+					"hostname",
+					"domainname",
+					"extra_hosts",
+					"ports",
+					"mac_address",
+					"dns",
+					"dns_search",
+					"dns_opt",
+					"links",
+				} {
+					delete(svc, conflictKey)
+				}
+			} else if len(extNets) > 0 {
 				var svcNets []string
 				switch existing := svc["networks"].(type) {
 				case []any:

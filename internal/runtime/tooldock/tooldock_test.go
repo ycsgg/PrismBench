@@ -1423,3 +1423,193 @@ func TestWaitForBrokerReadyRetriesListAndNeverSilentlyPasses(t *testing.T) {
 		}
 	})
 }
+
+func TestPatchComposeAndBrokerWithNetworkContainer(t *testing.T) {
+	dir := t.TempDir()
+	composePath := filepath.Join(dir, "docker-compose.generated.yml")
+	brokerPath := filepath.Join(dir, "broker.json")
+
+	origCompose := `services:
+  pod-web:
+    image: prismbench/tool-pod-web:local
+    hostname: web-host
+    domainname: local.test
+    networks:
+      - default
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    ports:
+      - "127.0.0.1:8080:8080"
+    mac_address: "02:42:ac:11:00:02"
+    dns:
+      - 8.8.8.8
+    dns_search:
+      - corp.local
+    dns_opt:
+      - ndots:2
+    links:
+      - pod-net
+  pod-net:
+    image: prismbench/tool-pod-net:local
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    shm_size: "1g"
+    networks:
+      - default
+  tooldock-broker:
+    image: tooldock/toolbus:local
+`
+	origBroker := `{
+  "project": "prism-att1-td",
+  "pods": {
+    "browser": {
+      "pod": "browser",
+      "lazy": true,
+      "image": "prismbench/tool-pod-browser:local",
+      "compose_network": "prism-att1-td_default",
+      "extra_networks": ["old-net"],
+      "extra_hosts": ["host.docker.internal:host-gateway"],
+      "mounts": [
+        {"type": "bind", "source": "/tmp/ws", "target": "/workspace"}
+      ]
+    },
+    "sage": {
+      "pod": "sage",
+      "lazy": true,
+      "image": "prismbench/tool-pod-sage:local",
+      "compose_network": "prism-att1-td_default"
+    }
+  }
+}`
+	if err := os.WriteFile(composePath, []byte(origCompose), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(brokerPath, []byte(origBroker), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := PrepareOptions{
+		DefaultNetInternal: true,
+		NetworkContainer:   "prism-att1-netpause",
+		ExternalNetworks:   []string{"prism-att1-net", "prism-att1-bench-target_net"},
+		PodEnv: map[string]string{
+			"HTTP_PROXY":         "http://netdock-proxy:8081",
+			"NO_PROXY":           "model-gateway,localhost,127.0.0.1",
+			"SSL_CERT_FILE":      "/etc/prismbench/netdock-ca.crt",
+			"TOOLBUS_TRACE_FILE": "/logs/tool_trace.jsonl",
+		},
+		PodMounts: []docker.Mount{
+			{HostPath: "/tmp/logs", ContainerPath: "/logs", ReadOnly: false},
+			{HostPath: "/tmp/ca/netdock-ca.crt", ContainerPath: "/etc/prismbench/netdock-ca.crt", ReadOnly: true},
+		},
+		Labels: map[string]string{
+			"prismbench.managed": "true",
+			"prismbench.attempt": "att1",
+		},
+	}
+
+	if err := patchGeneratedCompose(composePath, "10.200.9.0/28", opts); err != nil {
+		t.Fatalf("patchGeneratedCompose: %v", err)
+	}
+	active, err := patchBrokerConfig(brokerPath, opts)
+	if err != nil || !active {
+		t.Fatalf("patchBrokerConfig: active=%v err=%v", active, err)
+	}
+
+	rawComp, _ := os.ReadFile(composePath)
+	var compDoc map[string]any
+	if err := yaml.Unmarshal(rawComp, &compDoc); err != nil {
+		t.Fatalf("unmarshal compose: %v", err)
+	}
+
+	// Top-level networks must keep internal default /28 for tooldock-broker and NOT declare ExternalNetworks.
+	nets := compDoc["networks"].(map[string]any)
+	defNet := nets["default"].(map[string]any)
+	if defNet["internal"] != true {
+		t.Fatalf("expected default network internal: true, got %v", defNet)
+	}
+	if _, leaked := nets["prism-att1-net"]; leaked {
+		t.Fatalf("compose top-level networks must not declare ExternalNetworks when NetworkContainer is set: %v", nets)
+	}
+
+	svcs := compDoc["services"].(map[string]any)
+	// Eager pods join container:prism-att1-netpause with ALL Docker-conflicting keys stripped.
+	conflictKeys := []string{"networks", "hostname", "domainname", "extra_hosts", "ports", "mac_address", "dns", "dns_search", "dns_opt", "links"}
+	for _, name := range []string{"pod-web", "pod-net"} {
+		svc := svcs[name].(map[string]any)
+		if svc["network_mode"] != "container:prism-att1-netpause" {
+			t.Fatalf("%s network_mode = %v, want container:prism-att1-netpause", name, svc["network_mode"])
+		}
+		for _, k := range conflictKeys {
+			if _, exists := svc[k]; exists {
+				t.Fatalf("%s still has conflicting key %q under container network_mode: %v", name, k, svc)
+			}
+		}
+		env := svc["environment"].(map[string]any)
+		if env["HTTP_PROXY"] != "http://netdock-proxy:8081" {
+			t.Fatalf("%s missing HTTP_PROXY: %v", name, env)
+		}
+	}
+	// Verify pod-net capabilities and shm_size are preserved untouched.
+	podNet := svcs["pod-net"].(map[string]any)
+	if podNet["shm_size"] != "1g" || !strings.Contains(fmt.Sprint(podNet["cap_add"]), "NET_ADMIN") {
+		t.Fatalf("pod-net lost cap_add/shm_size: %v", podNet)
+	}
+
+	// Verify tooldock-broker stays isolated (NO network_mode, NO pod env/mounts, ONLY labels).
+	brokerSvc := svcs["tooldock-broker"].(map[string]any)
+	for _, forbidden := range []string{"network_mode", "networks", "environment", "volumes"} {
+		if _, exists := brokerSvc[forbidden]; exists {
+			t.Fatalf("tooldock-broker must not receive %q: %v", forbidden, brokerSvc)
+		}
+	}
+	if brokerSvc["labels"].(map[string]any)["prismbench.attempt"] != "att1" {
+		t.Fatalf("tooldock-broker missing tracking labels: %v", brokerSvc["labels"])
+	}
+
+	// Verify broker.json lazy pods use network_mode and drop compose_network/extra_networks/extra_hosts.
+	rawBr, _ := os.ReadFile(brokerPath)
+	var brDoc map[string]any
+	if err := json.Unmarshal(rawBr, &brDoc); err != nil {
+		t.Fatalf("unmarshal broker.json: %v", err)
+	}
+	if brDoc["cleanup_on_exit"] != true {
+		t.Fatalf("expected cleanup_on_exit=true")
+	}
+	pods := brDoc["pods"].(map[string]any)
+	for _, name := range []string{"browser", "sage"} {
+		p := pods[name].(map[string]any)
+		if p["network_mode"] != "container:prism-att1-netpause" {
+			t.Fatalf("lazy pod %s network_mode = %v, want container:prism-att1-netpause", name, p["network_mode"])
+		}
+		for _, stripped := range []string{"compose_network", "extra_networks", "extra_hosts"} {
+			if _, exists := p[stripped]; exists {
+				t.Fatalf("lazy pod %s still has conflicting field %q: %v", name, stripped, p)
+			}
+		}
+		if p["env"].(map[string]any)["HTTP_PROXY"] != "http://netdock-proxy:8081" {
+			t.Fatalf("lazy pod %s missing proxy env: %v", name, p["env"])
+		}
+		if p["labels"].(map[string]any)["prismbench.attempt"] != "att1" {
+			t.Fatalf("lazy pod %s missing labels: %v", name, p["labels"])
+		}
+	}
+
+	// Verify shared_pool mode ignores NetworkContainer and never tears down the shared pool.
+	mgr := NewManager(Config{Docker: docker.NewClientWithExecutor(&fakeDockerExec{})})
+	sharedAtt, err := mgr.PrepareWithOptions(context.Background(), "att1", dir, []*domain.Asset{{
+		ID:   "shared-tools",
+		Kind: domain.AssetKindToolset,
+		Spec: map[string]any{"project": "prismbench-shared"},
+	}}, opts)
+	if err != nil {
+		t.Fatalf("PrepareWithOptions shared_pool: %v", err)
+	}
+	if sharedAtt.Mode != ModeSharedPool || sharedAtt.Project != "prismbench-shared" {
+		t.Fatalf("expected shared_pool attachment untouched, got %+v", sharedAtt)
+	}
+	if err := sharedAtt.Cleanup(context.Background()); err != nil {
+		t.Fatalf("shared_pool Cleanup must be no-op: %v", err)
+	}
+}

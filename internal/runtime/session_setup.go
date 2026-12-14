@@ -88,13 +88,14 @@ type trialSession struct {
 	wallTimeout time.Duration
 
 	// Deterministic Docker resource names & labels (attempt-scoped)
-	slug        string
-	netName     string
-	gwName      string
-	ndName      string
-	targetName  string
-	harnessName string
-	labels      map[string]string
+	slug         string
+	netName      string
+	netPauseName string
+	gwName       string
+	ndName       string
+	targetName   string
+	harnessName  string
+	labels       map[string]string
 
 	// Runtime state & Mode B tracking
 	taskHandle         *benchdock.TaskHandle
@@ -111,6 +112,8 @@ type trialSession struct {
 
 	// Live cleanup resources
 	createdContainers []string
+	netPauseCreated   bool
+	harnessCreated    bool
 	networkCreated    bool
 	tdCleanup         func(context.Context) error
 	ingester          *sliceTraceIngester
@@ -179,6 +182,7 @@ func (r *DockerTrialRunner) newTrialSession(
 		liveMilestones: initialLiveMilestones,
 		slug:           slug,
 		netName:        fmt.Sprintf("prism-%s-net", slug),
+		netPauseName:   fmt.Sprintf("prism-%s-netpause", slug),
 		gwName:         fmt.Sprintf("prism-%s-gw", slug),
 		ndName:         fmt.Sprintf("prism-%s-netdock", slug),
 		targetName:     fmt.Sprintf("prism-%s-target", slug),
@@ -349,12 +353,19 @@ func (s *trialSession) cleanup() {
 	}
 	cleanCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	// Remove in reverse order (harness -> sidecars -> single target -> tooldock pods -> benchmark compose -> internal network).
-	for i := len(s.createdContainers) - 1; i >= 0; i-- {
-		_ = s.runner.docker.RemoveContainer(cleanCtx, s.createdContainers[i], true)
+	// Remove in strict reverse dependency order:
+	// harness -> tooldock pods/broker -> trial-net-pause -> sidecars & single target -> benchmark compose -> internal network.
+	if s.harnessCreated {
+		_ = s.runner.docker.RemoveContainer(cleanCtx, s.harnessName, true)
 	}
 	if s.tdCleanup != nil {
 		_ = s.tdCleanup(cleanCtx)
+	}
+	if s.netPauseCreated {
+		_ = s.runner.docker.RemoveContainer(cleanCtx, s.netPauseName, true)
+	}
+	for i := len(s.createdContainers) - 1; i >= 0; i-- {
+		_ = s.runner.docker.RemoveContainer(cleanCtx, s.createdContainers[i], true)
 	}
 	if s.composeStack != nil {
 		_ = s.runner.benchdock.StopCompose(cleanCtx, s.composeStack)
@@ -804,6 +815,35 @@ func (s *trialSession) startSidecars(ctx context.Context) error {
 	return nil
 }
 
+// startTrialNetPause launches the lightweight per-attempt network namespace holder (`trial-net-pause`)
+// that owns the trial internal network plus any benchmark AgentNetworks (with MainAliases).
+// Harness and ephemeral ToolDock pods join `container:<netPauseName>` so they share `127.0.0.1` and `tun0`/VPN routes.
+func (s *trialSession) startTrialNetPause(ctx context.Context) error {
+	if err := s.checkPreLaunchControl(ctx); err != nil {
+		return err
+	}
+	var extraNets []string
+	var extraAliases []string
+	if s.composeStack != nil {
+		extraNets = s.composeStack.AgentNetworks
+		extraAliases = s.composeStack.MainAliases
+	}
+	pauseLabels := cloneLabels(s.labels, "prismbench.role", "trial-net-pause")
+	if _, err := s.runner.docker.RunDetached(ctx, docker.RunOptions{
+		Name:                s.netPauseName,
+		Image:               s.runner.gatewayImage,
+		Network:             s.netName,
+		ExtraNetworks:       extraNets,
+		ExtraNetworkAliases: extraAliases,
+		Labels:              pauseLabels,
+		Cmd:                 []string{"--pause"},
+	}); err != nil {
+		return fmt.Errorf("start trial-net-pause container: %w", err)
+	}
+	s.netPauseCreated = true
+	return nil
+}
+
 // waitForSidecarReady retries docker.Port lookup and HTTP /healthz polling within sidecarReadyTimeout,
 // failing fast if InspectContainerState shows the sidecar container has exited or died.
 func (s *trialSession) waitForSidecarReady(
@@ -1013,10 +1053,6 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 
 	var tdAttach *tooldock.Attachment
 	if s.runner.tooldock != nil && len(s.toolsetAssets) > 0 {
-		tdExtNets := []string{s.netName}
-		if s.composeStack != nil {
-			tdExtNets = append(tdExtNets, s.composeStack.AgentNetworks...)
-		}
 		tdPodEnv := map[string]string{
 			"TOOLBUS_TRACE_FILE": "/logs/tool_trace.jsonl",
 			"TOOLBUS_TRIAL_ID":   s.trial.ID,
@@ -1036,7 +1072,7 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 
 		tdOpts := tooldock.PrepareOptions{
 			DefaultNetInternal: true,
-			ExternalNetworks:   tdExtNets,
+			NetworkContainer:   s.netPauseName,
 			PodEnv:             tdPodEnv,
 			PodMounts:          tdPodMounts,
 			Labels:             s.labels,
@@ -1262,12 +1298,8 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 		hLabels["prismbench.benchpod_mode"] = benchdock.BenchPodModeExternal
 	}
 
-	var harnessExtraNets []string
-	var harnessExtraAliases []string
 	harnessEnv := append([]string(nil), inv.Env...)
 	if s.composeStack != nil {
-		harnessExtraNets = s.composeStack.AgentNetworks
-		harnessExtraAliases = s.composeStack.MainAliases
 		s.harnessMounts = append(s.harnessMounts, s.composeStack.MainMounts...)
 		harnessEnv = append(append([]string(nil), s.composeStack.MainEnv...), harnessEnv...)
 	}
@@ -1277,25 +1309,23 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 	}
 
 	if _, err := s.runner.docker.RunDetached(ctx, docker.RunOptions{
-		Name:                s.harnessName,
-		Image:               runImage,
-		Network:             s.netName,
-		ExtraNetworks:       harnessExtraNets,
-		ExtraNetworkAliases: harnessExtraAliases,
-		WorkDir:             inv.WorkDir,
-		Entrypoint:          runEntrypoint,
-		Cmd:                 runCmd,
-		Env:                 harnessEnv,
-		Mounts:              s.harnessMounts,
-		Labels:              hLabels,
-		AutoRemove:          false,
-		MemoryMB:            s.effectiveResources.MemoryMB,
-		CPUs:                s.effectiveResources.CPUs,
-		PidsLimit:           s.effectiveResources.PidsLimit,
+		Name:       s.harnessName,
+		Image:      runImage,
+		Network:    "container:" + s.netPauseName,
+		WorkDir:    inv.WorkDir,
+		Entrypoint: runEntrypoint,
+		Cmd:        runCmd,
+		Env:        harnessEnv,
+		Mounts:     s.harnessMounts,
+		Labels:     hLabels,
+		AutoRemove: false,
+		MemoryMB:   s.effectiveResources.MemoryMB,
+		CPUs:       s.effectiveResources.CPUs,
+		PidsLimit:  s.effectiveResources.PidsLimit,
 	}); err != nil {
 		return fmt.Errorf("start harness container: %w", err)
 	}
-	s.createdContainers = append(s.createdContainers, s.harnessName)
+	s.harnessCreated = true
 
 	// Open the execution slice and transition status to running.
 	s.openSlice(time.Now().UTC())

@@ -719,3 +719,60 @@ func TestCreateInternalNetworkSkipsLargeOccupiedBlockFromDocker(t *testing.T) {
 		t.Fatalf("chosenSubnet = %q, want 10.200.3.32/28", chosenSubnet)
 	}
 }
+
+func TestReapManagedSecondPassRetriesOnlyFailed(t *testing.T) {
+	var mu sync.Mutex
+	rmAttempts := map[string]int{}
+	var netLSSeenAfterPauseRemoved bool
+
+	fx := &fakeExecutor{
+		fn: func(args []string) (string, string, int, error) {
+			switch args[0] {
+			case "ps":
+				return "c-netpause\nc-harness\nc-pod-web\n", "", 0, nil
+			case "rm":
+				cid := args[len(args)-1]
+				mu.Lock()
+				rmAttempts[cid]++
+				attempt := rmAttempts[cid]
+				mu.Unlock()
+				// Simulate netpause failing on pass 1 while sharing containers are still removing,
+				// then succeeding on conditional pass 2.
+				if cid == "c-netpause" && attempt == 1 {
+					return "", "Error response from daemon: cannot remove container: network namespace in use", 1, errors.New("exit status 1")
+				}
+				return "", "", 0, nil
+			case "network":
+				if len(args) > 1 && args[1] == "ls" {
+					mu.Lock()
+					netLSSeenAfterPauseRemoved = rmAttempts["c-netpause"] == 2
+					mu.Unlock()
+					return "net-1\n", "", 0, nil
+				}
+				return "", "", 0, nil
+			}
+			return "", "", 0, nil
+		},
+	}
+
+	cli := NewClientWithExecutor(fx)
+	res, err := cli.ReapManaged(context.Background(), map[string]string{"prismbench.attempt": "att_1"})
+	if err != nil {
+		t.Fatalf("ReapManaged: %v", err)
+	}
+	if !reflect.DeepEqual(res.RemovedContainers, []string{"c-netpause", "c-harness", "c-pod-web"}) {
+		t.Fatalf("RemovedContainers = %v, want [c-netpause c-harness c-pod-web]", res.RemovedContainers)
+	}
+	if !reflect.DeepEqual(res.RemovedNetworks, []string{"net-1"}) {
+		t.Fatalf("RemovedNetworks = %v, want [net-1]", res.RemovedNetworks)
+	}
+	if rmAttempts["c-netpause"] != 2 {
+		t.Fatalf("c-netpause rm attempts = %d, want 2", rmAttempts["c-netpause"])
+	}
+	if rmAttempts["c-harness"] != 1 || rmAttempts["c-pod-web"] != 1 {
+		t.Fatalf("already-removed containers must not be retried on pass 2: %v", rmAttempts)
+	}
+	if !netLSSeenAfterPauseRemoved {
+		t.Fatalf("network removal must run only after pass 2 finishes removing c-netpause")
+	}
+}

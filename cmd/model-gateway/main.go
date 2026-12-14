@@ -30,8 +30,17 @@ func main() {
 		maxTokens        = flag.Int("max-tokens", 0, "Hard budget limit: max total tokens per trial (0 = unlimited)")
 		maxCostUSD       = flag.Float64("max-cost-usd", 0, "Hard budget limit: max cost in USD per trial (0 = unlimited)")
 		wallTimeoutSec   = flag.Int("wall-timeout-sec", 0, "Hard budget limit: wall-clock timeout in seconds per trial (0 = unlimited)")
+		pauseMode        = flag.Bool("pause", false, "Hold container network namespace open until SIGINT/SIGTERM (trial-net-pause)")
 	)
 	flag.Parse()
+
+	if *pauseMode {
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		log.Printf("prism-trial-net-pause ready")
+		<-sigCh
+		return
+	}
 
 	var (
 		cfg *gateway.Config

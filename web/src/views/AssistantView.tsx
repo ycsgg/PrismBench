@@ -127,6 +127,7 @@ function groupMessagesToTurns(messages: AssistantMessage[]): DisplayTurn[] {
           approxTokens: meta?.approx_tokens,
           draftCard: meta?.draft_card,
           chartCard: meta?.chart_card,
+          figures: meta?.figures,
           approval: meta?.approval
             ? {
                 approvalId: meta.approval.approval_id,
@@ -475,6 +476,7 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                           approxTokens: ev.approx_tokens,
                           draftCard: ev.draft_card ?? tool.draftCard,
                           chartCard: ev.chart_card ?? tool.chartCard,
+                          figures: ev.figures ?? tool.figures,
                         }
                       : tool
                   ),

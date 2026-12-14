@@ -17,6 +17,7 @@ import type { AssetEnvelope, DockKind, Job, NavView } from '../types/prism';
 import { DOCK_ORDER } from '../data/dockMeta';
 import { formatNativeCost, type OpenPrismTrajPayload } from '../utils/apiClient';
 import { ContainerBlock } from '../components/ContainerBlock';
+import { HostStatusPanel } from '../components/HostStatusPanel';
 import { useI18n } from '../i18n';
 
 interface OverviewViewProps {
@@ -207,6 +208,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Host Machine Health & Resource Monitor */}
+      <HostStatusPanel />
 
       {/* Live Jobs Table from prismd */}
       <section className="surface-card rounded-xl p-5 space-y-4">

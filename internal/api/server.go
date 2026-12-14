@@ -63,6 +63,7 @@ type Server struct {
 	liveSync           *liveMetadataSyncer
 	assistant          *assistantManager
 	analyticsSandbox   *AnalyticsSandbox
+	hostMetrics        *hostMetricsCollector
 	oracleRunner       OracleRunnerFunc
 	judgeOnce          sync.Once
 	judgeManager       *JudgeManager
@@ -97,6 +98,7 @@ func NewServer(cfg ServerConfig) *Server {
 		liveSync:           newLiveMetadataSyncer(cfg.Store, cfg.Artifacts),
 		assistant:          newAssistantManager(),
 		analyticsSandbox:   newAnalyticsSandbox(cfg.Store, cfg.DataDir),
+		hostMetrics:        newHostMetricsCollector(cfg.DataDir, cfg.WorkspaceDir, time.Now().UTC()),
 		oracleRunner:       cfg.OracleRunner,
 		mux:                http.NewServeMux(),
 	}
@@ -128,8 +130,9 @@ func (s *Server) Close() {
 }
 
 func (s *Server) registerRoutes() {
-	// Health
+	// Health & Host Machine Monitor
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/v1/system/metrics", s.handleSystemMetrics)
 
 	// Assets (7 docks + MCP + archive upload + harness presets)
 	s.mux.HandleFunc("GET /api/v1/assets", s.handleListAssets)
@@ -198,6 +201,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/assistant/sessions/{id}", s.handleDeleteAssistantSession)
 	s.mux.HandleFunc("POST /api/v1/assistant/sessions/{id}/chat", s.handleAssistantChat)
 	s.mux.HandleFunc("POST /api/v1/assistant/approvals/{id}", s.handleResolveAssistantApproval)
+	s.mux.HandleFunc("GET /api/v1/assistant/figures/{id}", s.handleGetAssistantFigure)
 
 	// Benchmarks Oracle self-check (Harbor solution/solve.sh + Isolated Grader)
 	s.mux.HandleFunc("POST /api/v1/benchmarks/{id}/oracle", s.handleBenchmarkOracle)

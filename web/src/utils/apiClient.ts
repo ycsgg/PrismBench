@@ -8,6 +8,7 @@ import type {
   AssetUploadResponse,
   AssistantChartCard,
   AssistantDraftCard,
+  AssistantFigure,
   AssistantMessage,
   AssistantSession,
   AssistantToolInfo,
@@ -27,6 +28,7 @@ import type {
   HarnessParamValue,
   HarnessPresetAsset,
   HarnessPresetDef,
+  HostMetricsSnapshot,
   ImportJobConflictMode,
   ImportJobResponse,
   Job,
@@ -462,6 +464,7 @@ export interface AssistantStreamEvent {
   result_preview?: string;
   draft_card?: AssistantDraftCard;
   chart_card?: AssistantChartCard;
+  figures?: AssistantFigure[];
   action_receipt?: Record<string, unknown>;
   approval_id?: string;
   impact?: string;
@@ -1729,6 +1732,10 @@ export function computeAttemptDurationMs(attempt: Attempt, nowMs?: number): numb
     }
   }
   return 0;
+}
+
+export async function fetchHostMetrics(): Promise<HostMetricsSnapshot> {
+  return apiJson<HostMetricsSnapshot>('/api/v1/system/metrics');
 }
 
 export function computeTraceOffsets(events: TraceEvent[]): TraceEvent[] {

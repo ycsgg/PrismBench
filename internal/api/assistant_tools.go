@@ -3,6 +3,8 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,14 +25,15 @@ import (
 const maxAssistantToolPayloadChars = 28000
 
 type assistantToolResult struct {
-	OK            bool           `json:"ok"`
-	Text          string         `json:"text"`
-	Summary       string         `json:"summary"`
-	ApproxTokens  int            `json:"approx_tokens"`
-	DurationMS    int64          `json:"duration_ms"`
-	DraftCard     map[string]any `json:"draft_card,omitempty"`
-	ChartCard     map[string]any `json:"chart_card,omitempty"`
-	ActionReceipt map[string]any `json:"action_receipt,omitempty"`
+	OK            bool              `json:"ok"`
+	Text          string            `json:"text"`
+	Summary       string            `json:"summary"`
+	ApproxTokens  int               `json:"approx_tokens"`
+	DurationMS    int64             `json:"duration_ms"`
+	DraftCard     map[string]any    `json:"draft_card,omitempty"`
+	ChartCard     map[string]any    `json:"chart_card,omitempty"`
+	Figures       []AssistantFigure `json:"figures,omitempty"`
+	ActionReceipt map[string]any    `json:"action_receipt,omitempty"`
 }
 
 type assistantToolSpec struct {
@@ -1451,6 +1454,41 @@ func (s *Server) toolCancelTrial(ctx context.Context, raw json.RawMessage) assis
 
 // --- Transparent PrismTraj Deep Trajectory Tool Bridge ---
 
+func (s *Server) computeJobPrismTrajSignature(bundle *jobExportBundle) string {
+	h := sha256.New()
+	if bundle == nil || bundle.Job == nil {
+		return ""
+	}
+	fmt.Fprintf(h, "job:%s|%s|%d|%d|%d|%d|%d|%d\n",
+		bundle.Job.ID, bundle.Job.Status,
+		bundle.Job.TotalTrials, bundle.Job.CompletedTrials,
+		bundle.Job.PassedTrials, bundle.Job.FailedTrials,
+		len(bundle.Observations), len(bundle.Comparisons),
+	)
+	for _, tr := range bundle.Trials {
+		attemptDir := tr.ArtifactDir
+		if attemptDir == "" && s.artifacts != nil && tr.ActiveAttemptID != "" {
+			attemptDir = s.artifacts.AttemptDir(bundle.Job.ID, tr.ActiveAttemptID)
+		}
+		var evSize, evMtime int64
+		if attemptDir != "" {
+			if st, err := os.Stat(filepath.Join(attemptDir, "events.jsonl")); err == nil {
+				evSize = st.Size()
+				evMtime = st.ModTime().UnixNano()
+			} else if st, err := os.Stat(filepath.Join(attemptDir, "llm_trace.jsonl")); err == nil {
+				evSize = st.Size()
+				evMtime = st.ModTime().UnixNano()
+			}
+		}
+		fmt.Fprintf(h, "tr:%s|%s|%s|%d|%d|%d|%s|%d|%d\n",
+			tr.ID, tr.Status, tr.ActiveAttemptID,
+			tr.Turns, tr.ToolCalls, tr.NetRequests,
+			trialRewardSignature(tr.Reward), evSize, evMtime,
+		)
+	}
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
 func (s *Server) ensureJobMountedInPrismTraj(ctx context.Context, jobID string) (internalURL string, datasetID string, trialIDs []string, err error) {
 	internalURL, _, enabled := s.prismTrajEndpoints()
 	if !enabled {
@@ -1467,28 +1505,39 @@ func (s *Server) ensureJobMountedInPrismTraj(ctx context.Context, jobID string) 
 		label = fmt.Sprintf("%s (%s)", label, jobID)
 	}
 
-	var absJobDir string
-	if s.artifacts != nil {
-		jobDir := s.artifacts.JobDir(jobID)
-		if syncErr := syncJobMetadataToDisk(jobDir, bundle); syncErr == nil {
-			if abs, absErr := filepath.Abs(jobDir); absErr == nil {
-				absJobDir = abs
-			}
+	client := s.prismTrajHTTPClient(90 * time.Second)
+	cacheKey := internalURL + "|" + jobID
+	sig := s.computeJobPrismTrajSignature(bundle)
+
+	// Fast path: reuse already-uploaded dataset if job metadata and attempt trace files
+	// haven't changed and PrismTraj still serves it (avoids re-zipping 60+ trials per tool call).
+	if cached, ok := s.assistant.getPrismTrajCache(cacheKey); ok && cached.Signature == sig && cached.DatasetID != "" {
+		if tids, fetchErr := fetchPrismTrajDatasetTrialIDs(ctx, client, internalURL, cached.DatasetID); fetchErr == nil && len(tids) > 0 {
+			return internalURL, cached.DatasetID, tids, nil
 		}
 	}
-	if absJobDir == "" {
-		return "", "", nil, fmt.Errorf("job %q has no local artifact directory to mount into PrismTraj", jobID)
-	}
 
-	client := s.prismTrajHTTPClient(30 * time.Second)
-	ds, unreachable, mountErr := mountLocalDirInPrismTraj(ctx, client, internalURL, absJobDir, label)
-	if unreachable {
-		return "", "", nil, fmt.Errorf("PrismTraj is not reachable at %s: %v", internalURL, mountErr)
+	// PrismBench v2 stores per-attempt trajectories in attempts/<attempt_id>/events.jsonl rather
+	// than v1 trials/<trial_id>/{llm,tool,net}_trace.jsonl. Upload a lossless in-memory ZIP
+	// matching handleOpenJobInPrismTraj so PrismTraj indexes all conversations & tool calls.
+	zipBytes, zipErr := s.buildJobExportZIPBytes(bundle)
+	if zipErr != nil {
+		return "", "", nil, fmt.Errorf("build export zip for PrismTraj: %w", zipErr)
 	}
-	if mountErr != nil || ds == nil {
-		return "", "", nil, fmt.Errorf("mount job %q in PrismTraj: %v", jobID, mountErr)
+	filename := sanitizeFilenameSegment(jobID) + "-export.zip"
+	ds, unreachable, uploadErr := uploadZIPToPrismTraj(ctx, client, internalURL, filename, jobID, label, zipBytes)
+	if unreachable {
+		return "", "", nil, fmt.Errorf("PrismTraj is not reachable at %s: %v", internalURL, uploadErr)
+	}
+	if uploadErr != nil || ds == nil {
+		return "", "", nil, fmt.Errorf("upload job %q to PrismTraj: %v", jobID, uploadErr)
 	}
 	tids, _ := fetchPrismTrajDatasetTrialIDs(ctx, client, internalURL, ds.ID)
+	s.assistant.setPrismTrajCache(cacheKey, prismTrajUploadCacheEntry{
+		Signature: sig,
+		DatasetID: ds.ID,
+		TrialIDs:  tids,
+	})
 	return internalURL, ds.ID, tids, nil
 }
 

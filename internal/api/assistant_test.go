@@ -247,14 +247,16 @@ func TestAssistantSessionCRUDAndToolLoopWithDraftAndApproval(t *testing.T) {
 }
 
 func TestAssistantPrismTrajBridgeAutoMountAndCall(t *testing.T) {
+	var uploadCount atomic.Int32
 	mockTraj := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/datasets":
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/datasets/upload":
+			uploadCount.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"dataset": map[string]any{"id": "ds_mock_1", "label": "Mock", "trial_count": 1},
+				"dataset": map[string]any{"id": "ds_up_mock_1", "label": "Mock", "trial_count": 1},
 			})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/datasets/ds_mock_1/trials":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/datasets/ds_up_mock_1/trials":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"trials": []map[string]any{{"id": "tr_pt_1"}},
 			})
@@ -286,6 +288,18 @@ func TestAssistantPrismTrajBridgeAutoMountAndCall(t *testing.T) {
 	res := srv.makePrismTrajTrialTool("get_trial_digest")(context.Background(), rawArgs)
 	if !res.OK || !strings.Contains(res.Text, "digest ok") {
 		t.Fatalf("expected bridged PrismTraj digest OK, got ok=%v text=%s", res.OK, res.Text)
+	}
+	if uploadCount.Load() != 1 {
+		t.Fatalf("expected 1 zip upload on first call, got %d", uploadCount.Load())
+	}
+
+	// Second call against unchanged job must reuse the cached upload without re-uploading.
+	res2 := srv.makePrismTrajTrialTool("get_trial_digest")(context.Background(), rawArgs)
+	if !res2.OK || !strings.Contains(res2.Text, "digest ok") {
+		t.Fatalf("expected cached PrismTraj digest OK, got ok=%v text=%s", res2.OK, res2.Text)
+	}
+	if uploadCount.Load() != 1 {
+		t.Fatalf("expected cached dataset reuse (uploadCount=1), got %d", uploadCount.Load())
 	}
 }
 
@@ -647,5 +661,396 @@ func TestIsSandboxContainerCompatible(t *testing.T) {
 		dataMount: "/other/path",
 	}, snap) {
 		t.Fatalf("expected mismatched mount container to be incompatible")
+	}
+}
+
+func TestAssistantRenderChartHeatmapValidation(t *testing.T) {
+	srv, _, cleanup := newTestServer(t, 0)
+	defer cleanup()
+	ctx := context.Background()
+
+	// 1. Rejects mismatched cell.row and cell.col with helpful error naming offending values and valid rows/columns
+	badSpec := map[string]any{
+		"chart_type": "heatmap",
+		"title":      "Task x Harness Matrix",
+		"rows":       []string{"task_alpha", "task_beta"},
+		"columns":    []string{"harness_1", "harness_2"},
+		"cells": []map[string]any{
+			{"row": "task_alpha", "col": "harness_1", "status": "pass"},
+			{"row": "task_typo", "col": "harness_1", "status": "fail"},
+			{"row": "task_beta", "col": "harness_wrong", "status": "error"},
+		},
+	}
+	rawBad, _ := json.Marshal(badSpec)
+	badRes := srv.toolRenderChart(ctx, rawBad)
+	if badRes.OK {
+		t.Fatalf("expected mismatched heatmap to fail, got OK")
+	}
+	for _, want := range []string{"task_typo", "harness_wrong", "task_alpha", "harness_1"} {
+		if !strings.Contains(badRes.Summary, want) {
+			t.Fatalf("expected mismatch error to mention %q, got: %s", want, badRes.Summary)
+		}
+	}
+
+	// 2. Rejects empty/missing cell row or col
+	emptyCellSpec := map[string]any{
+		"chart_type": "heatmap",
+		"title":      "Missing Row",
+		"rows":       []string{"task_alpha"},
+		"columns":    []string{"harness_1"},
+		"cells": []map[string]any{
+			{"row": "", "col": "harness_1", "status": "pass"},
+		},
+	}
+	rawEmpty, _ := json.Marshal(emptyCellSpec)
+	if r := srv.toolRenderChart(ctx, rawEmpty); r.OK {
+		t.Fatalf("expected empty cell.row to fail")
+	}
+
+	// 3. Accepts all 5 valid statuses including warn and na
+	goodSpec := map[string]any{
+		"chart_type": "heatmap",
+		"title":      "Valid Status Matrix",
+		"rows":       []string{"task_alpha", "task_beta", "task_gamma"},
+		"columns":    []string{"h1", "h2"},
+		"cells": []map[string]any{
+			{"row": "task_alpha", "col": "h1", "value": 1, "status": "pass"},
+			{"row": "task_alpha", "col": "h2", "value": 0.5, "status": "warn"},
+			{"row": "task_beta", "col": "h1", "value": 0, "status": "fail"},
+			{"row": "task_beta", "col": "h2", "status": "error"},
+			{"row": "task_gamma", "col": "h1", "status": "na"},
+		},
+	}
+	rawGood, _ := json.Marshal(goodSpec)
+	goodRes := srv.toolRenderChart(ctx, rawGood)
+	if !goodRes.OK || goodRes.ChartCard == nil {
+		t.Fatalf("expected valid heatmap with warn/na statuses to succeed, got ok=%v text=%s", goodRes.OK, goodRes.Text)
+	}
+
+	// 4. Rejects unknown status
+	badStatusSpec := map[string]any{
+		"chart_type": "heatmap",
+		"title":      "Invalid Status",
+		"rows":       []string{"task_alpha"},
+		"columns":    []string{"h1"},
+		"cells": []map[string]any{
+			{"row": "task_alpha", "col": "h1", "status": "bogus"},
+		},
+	}
+	rawBadStatus, _ := json.Marshal(badStatusSpec)
+	if r := srv.toolRenderChart(ctx, rawBadStatus); r.OK {
+		t.Fatalf("expected unknown heatmap status to fail")
+	}
+}
+
+func TestAssistantRenderChartScatterAutoPareto(t *testing.T) {
+	srv, _, cleanup := newTestServer(t, 0)
+	defer cleanup()
+	ctx := context.Background()
+
+	// LLM erroneously marks dominated point (3.39, 88.6) as pareto=true and optimal point (1.52, 93.2) as pareto=false.
+	// Default goals: x_goal="min" (lower cost better), y_goal="max" (higher pass rate better).
+	spec := map[string]any{
+		"chart_type":           "scatter",
+		"title":                "Cost vs Pass Rate",
+		"x_unit":               "$",
+		"y_unit":               "%",
+		"show_pareto_frontier": true,
+		"points": []map[string]any{
+			{"label": "expensive_worse", "x": 3.39, "y": 88.6, "pareto": true},
+			{"label": "cheap_better", "x": 1.52, "y": 93.2, "pareto": false},
+			{"label": "ultra_cheap", "x": 0.45, "y": 78.0, "pareto": false},
+			{"label": "pricey_top", "x": 4.10, "y": 96.5, "pareto": false},
+			{"label": "dominated_mid", "x": 2.00, "y": 93.2, "pareto": true},
+		},
+	}
+	raw, _ := json.Marshal(spec)
+	res := srv.toolRenderChart(ctx, raw)
+	if !res.OK || res.ChartCard == nil {
+		t.Fatalf("expected scatter chart OK, got ok=%v text=%s", res.OK, res.Text)
+	}
+	if res.ChartCard["x_goal"] != "min" || res.ChartCard["y_goal"] != "max" {
+		t.Fatalf("expected resolved x_goal=min y_goal=max, got x_goal=%v y_goal=%v", res.ChartCard["x_goal"], res.ChartCard["y_goal"])
+	}
+	if res.ChartCard["x_unit"] != "$" || res.ChartCard["y_unit"] != "%" {
+		t.Fatalf("expected x_unit/y_unit preserved, got %v / %v", res.ChartCard["x_unit"], res.ChartCard["y_unit"])
+	}
+
+	wantPareto := map[string]bool{
+		"expensive_worse": false, // dominated by cheap_better (1.52 <= 3.39, 93.2 >= 88.6)
+		"cheap_better":    true,
+		"ultra_cheap":     true,
+		"pricey_top":      true,
+		"dominated_mid":   false, // dominated by cheap_better (1.52 < 2.00, 93.2 == 93.2)
+	}
+	pts, _ := res.ChartCard["points"].([]any)
+	for _, rawP := range pts {
+		pm := rawP.(map[string]any)
+		lbl := pm["label"].(string)
+		got, _ := pm["pareto"].(bool)
+		if got != wantPareto[lbl] {
+			t.Fatalf("point %q pareto=%v, want %v", lbl, got, wantPareto[lbl])
+		}
+	}
+
+	// Custom goals: x_goal="max", y_goal="max" (e.g. throughput vs accuracy)
+	maxSpec := map[string]any{
+		"chart_type":           "scatter",
+		"title":                "Throughput vs Accuracy",
+		"x_goal":               "max",
+		"y_goal":               "max",
+		"show_pareto_frontier": true,
+		"points": []map[string]any{
+			{"label": "slow_low", "x": 10.0, "y": 80.0, "pareto": true},
+			{"label": "fast_high", "x": 50.0, "y": 90.0, "pareto": false},
+		},
+	}
+	rawMax, _ := json.Marshal(maxSpec)
+	resMax := srv.toolRenderChart(ctx, rawMax)
+	if !resMax.OK || resMax.ChartCard == nil {
+		t.Fatalf("expected max/max scatter OK, got ok=%v text=%s", resMax.OK, resMax.Text)
+	}
+	maxPts := resMax.ChartCard["points"].([]any)
+	if maxPts[0].(map[string]any)["pareto"].(bool) != false || maxPts[1].(map[string]any)["pareto"].(bool) != true {
+		t.Fatalf("unexpected max/max pareto flags: %+v", maxPts)
+	}
+
+	// Non-numeric x/y must fail validation
+	badNumSpec := map[string]any{
+		"chart_type": "scatter",
+		"title":      "Bad Coords",
+		"points": []map[string]any{
+			{"label": "bad", "x": "not-a-number", "y": 50},
+		},
+	}
+	rawBadNum, _ := json.Marshal(badNumSpec)
+	if r := srv.toolRenderChart(ctx, rawBadNum); r.OK {
+		t.Fatalf("expected non-numeric scatter point to fail")
+	}
+}
+
+func TestAssistantFigureEndpoint(t *testing.T) {
+	srv, _, cleanup := newTestServer(t, 0)
+	defer cleanup()
+
+	figDir := srv.analyticsSandbox.FiguresDir()
+	if err := os.MkdirAll(figDir, 0o755); err != nil {
+		t.Fatalf("mkdir figures dir: %v", err)
+	}
+	// Minimal PNG header + payload bytes
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d}
+	const validID = "fig_a1b2c3d4e5f6"
+	if err := os.WriteFile(filepath.Join(figDir, validID+".png"), pngBytes, 0o644); err != nil {
+		t.Fatalf("write png: %v", err)
+	}
+
+	h := srv.Handler()
+
+	// 1. Valid figure serves PNG with image/png + nosniff
+	okRR := doReq(h, http.MethodGet, "/api/v1/assistant/figures/"+validID, nil, "")
+	if okRR.Code != http.StatusOK {
+		t.Fatalf("GET valid figure status=%d body=%s", okRR.Code, okRR.Body.String())
+	}
+	if ct := okRR.Header().Get("Content-Type"); ct != "image/png" {
+		t.Fatalf("expected Content-Type image/png, got %q", ct)
+	}
+	if nosniff := okRR.Header().Get("X-Content-Type-Options"); nosniff != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options nosniff, got %q", nosniff)
+	}
+	if !bytes.Equal(okRR.Body.Bytes(), pngBytes) {
+		t.Fatalf("unexpected PNG response bytes")
+	}
+
+	// 1b. Valid Plotly spec serves JSON with application/vnd.plotly.v1+json + nosniff
+	plotlyBytes := []byte(`{"data":[{"type":"scatter","x":[1,2],"y":[3,4]}]}`)
+	const validPlotlyID = "plt_0123456789ab"
+	if err := os.WriteFile(filepath.Join(figDir, validPlotlyID+".json"), plotlyBytes, 0o644); err != nil {
+		t.Fatalf("write plotly json: %v", err)
+	}
+	pltRR := doReq(h, http.MethodGet, "/api/v1/assistant/figures/"+validPlotlyID, nil, "")
+	if pltRR.Code != http.StatusOK {
+		t.Fatalf("GET valid plotly status=%d body=%s", pltRR.Code, pltRR.Body.String())
+	}
+	if ct := pltRR.Header().Get("Content-Type"); ct != AssistantFigureMimePlotly {
+		t.Fatalf("expected Content-Type %s, got %q", AssistantFigureMimePlotly, ct)
+	}
+	if nosniff := pltRR.Header().Get("X-Content-Type-Options"); nosniff != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options nosniff, got %q", nosniff)
+	}
+	if !bytes.Equal(pltRR.Body.Bytes(), plotlyBytes) {
+		t.Fatalf("unexpected Plotly response bytes")
+	}
+
+	// 2. Missing figure with valid ID format returns 404
+	missRR := doReq(h, http.MethodGet, "/api/v1/assistant/figures/fig_deadbeef1234", nil, "")
+	if missRR.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing figure, got %d: %s", missRR.Code, missRR.Body.String())
+	}
+	missPltRR := doReq(h, http.MethodGet, "/api/v1/assistant/figures/plt_deadbeef1234", nil, "")
+	if missPltRR.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing plotly figure, got %d: %s", missPltRR.Code, missPltRR.Body.String())
+	}
+
+	// 3. Invalid / traversal IDs return 400
+	for _, badID := range []string{"bad_id", "fig_123", "plt_123", "fig_GGGGGGGG", "plt_GGGGGGGG", "..%2Fsecret", "fig_a1b2c3d4.png", "plt_a1b2c3d4.json"} {
+		badRR := doReq(h, http.MethodGet, "/api/v1/assistant/figures/"+badID, nil, "")
+		if badRR.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid id %q, got %d: %s", badID, badRR.Code, badRR.Body.String())
+		}
+	}
+	// Direct path traversal check against handler
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/assistant/figures/x", nil)
+	req.SetPathValue("id", "../../etc/passwd")
+	rec := httptest.NewRecorder()
+	srv.handleGetAssistantFigure(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for direct traversal id, got %d", rec.Code)
+	}
+}
+
+func TestAssistantRunAnalysisPythonFiguresPropagation(t *testing.T) {
+	srv, _, cleanup := newTestServer(t, 0)
+	defer cleanup()
+	ctx := context.Background()
+
+	expectedFigs := []AssistantFigure{
+		{
+			ID:        "fig_11223344aabb",
+			Title:     "Latency Distribution",
+			Subtitle:  "All completed trials",
+			URL:       assistantFigureURL("fig_11223344aabb"),
+			MimeType:  "image/png",
+			Width:     1200,
+			Height:    720,
+			SizeBytes: 24512,
+		},
+		{
+			ID:        "fig_55667788ccdd",
+			Title:     "Task x Harness Outcome",
+			URL:       assistantFigureURL("fig_55667788ccdd"),
+			MimeType:  "image/png",
+			Width:     1400,
+			Height:    900,
+			SizeBytes: 41200,
+		},
+	}
+
+	srv.analyticsSandbox.execOverride = func(_ context.Context, _, code string, _ []string, _ time.Duration) (sandboxExecOutput, error) {
+		if strings.Contains(code, "single_fig") {
+			return sandboxExecOutput{
+				ExitCode:   0,
+				Stdout:     `{"done": true}`,
+				DurationMS: 120,
+				Figures:    expectedFigs[:1],
+			}, nil
+		}
+		return sandboxExecOutput{
+			ExitCode:   0,
+			Stdout:     `{"done": true}`,
+			DurationMS: 420,
+			Figures:    expectedFigs,
+		}, nil
+	}
+
+	rawArgs, _ := json.Marshal(map[string]any{"code": "import prism\nprint('ok')"})
+	res := srv.toolRunAnalysisPython(ctx, rawArgs)
+	if !res.OK {
+		t.Fatalf("expected OK, got summary=%s text=%s", res.Summary, res.Text)
+	}
+	if len(res.Figures) != 2 || res.Figures[0].ID != "fig_11223344aabb" || res.Figures[1].ID != "fig_55667788ccdd" {
+		t.Fatalf("expected 2 propagated figures, got %+v", res.Figures)
+	}
+	if !strings.Contains(res.Summary, "2 figures") {
+		t.Fatalf("expected summary to include '2 figures', got %q", res.Summary)
+	}
+	if !strings.Contains(res.Text, `"fig_11223344aabb"`) || !strings.Contains(res.Text, `"figures"`) {
+		t.Fatalf("expected payload JSON to contain figures, got %s", res.Text)
+	}
+
+	// Singular figure count wording
+	rawSingle, _ := json.Marshal(map[string]any{"code": "# single_fig\nprint('ok')"})
+	resSingle := srv.toolRunAnalysisPython(ctx, rawSingle)
+	if !resSingle.OK || len(resSingle.Figures) != 1 || !strings.Contains(resSingle.Summary, "1 figure)") {
+		t.Fatalf("expected 1 figure summary, got ok=%v len=%d summary=%q", resSingle.OK, len(resSingle.Figures), resSingle.Summary)
+	}
+
+	// End-to-end chat SSE & message Meta persistence for figures
+	var llmStep atomic.Int32
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		step := llmStep.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		sendChunk := func(payload map[string]any) {
+			b, _ := json.Marshal(payload)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", string(b))
+			flusher.Flush()
+		}
+		if step == 1 {
+			sendChunk(map[string]any{
+				"choices": []map[string]any{{
+					"delta": map[string]any{
+						"tool_calls": []map[string]any{{
+							"index": 0,
+							"id":    "call_py_fig",
+							"function": map[string]any{
+								"name":      "run_analysis_python",
+								"arguments": `{"code":"import prism\nprint('ok')"}`,
+							},
+						}},
+					},
+				}},
+			})
+		} else {
+			sendChunk(map[string]any{
+				"choices": []map[string]any{{
+					"delta": map[string]any{"content": "Generated 2 figures."},
+				}},
+			})
+		}
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	defer mockLLM.Close()
+
+	if err := srv.store.UpsertAsset(ctx, &domain.Asset{
+		ID: "m_fig_test", Kind: domain.AssetKindModel, Name: "Fig Model",
+		Spec: map[string]any{"protocol": "openai_chat", "base_url": mockLLM.URL, "upstream_model": "mock-gpt"},
+	}); err != nil {
+		t.Fatalf("UpsertAsset: %v", err)
+	}
+
+	h := srv.Handler()
+	createBody, _ := json.Marshal(map[string]any{"model_id": "m_fig_test"})
+	createRR := doReq(h, http.MethodPost, "/api/v1/assistant/sessions", bytes.NewReader(createBody), "application/json")
+	var sess domain.AssistantSession
+	_ = json.Unmarshal(createRR.Body.Bytes(), &sess)
+
+	chatBody, _ := json.Marshal(map[string]any{"message": "Plot latency", "model_id": "m_fig_test"})
+	chatRR := doReq(h, http.MethodPost, "/api/v1/assistant/sessions/"+sess.ID+"/chat", bytes.NewReader(chatBody), "application/json")
+	if chatRR.Code != http.StatusOK {
+		t.Fatalf("chat status=%d body=%s", chatRR.Code, chatRR.Body.String())
+	}
+	sseText := chatRR.Body.String()
+	if !strings.Contains(sseText, `"figures"`) || !strings.Contains(sseText, "fig_11223344aabb") {
+		t.Fatalf("expected SSE tool_end to include figures, got:\n%s", sseText)
+	}
+
+	msgs, err := srv.store.ListAssistantMessages(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("ListAssistantMessages: %v", err)
+	}
+	foundMetaFigs := false
+	for _, m := range msgs {
+		if m.Role == "tool" && m.ToolName == "run_analysis_python" {
+			if rawFigs, ok := m.Meta["figures"]; ok && rawFigs != nil {
+				b, _ := json.Marshal(rawFigs)
+				if strings.Contains(string(b), "fig_11223344aabb") && strings.Contains(string(b), "fig_55667788ccdd") {
+					foundMetaFigs = true
+				}
+			}
+		}
+	}
+	if !foundMetaFigs {
+		t.Fatalf("expected persisted tool message Meta to contain figures, got %+v", msgs)
 	}
 }

@@ -70,6 +70,92 @@ function escapeXml(s: string): string {
     .replace(/"/g, '&quot;');
 }
 
+const LIGHT_VAR_FALLBACKS: Record<string, string> = {
+  '--pb-bg': '#f4f7fb',
+  '--pb-surface': '#ffffff',
+  '--pb-surface-2': '#f8fafc',
+  '--pb-surface-3': '#eef2f7',
+  '--pb-border': '#e2e8f0',
+  '--pb-border-strong': '#cbd5e1',
+  '--pb-text': '#0f172a',
+  '--pb-text-secondary': '#334155',
+  '--pb-text-muted': '#64748b',
+  '--pb-text-subtle': '#64748b',
+  '--pb-accent': '#2563eb',
+  '--pb-accent-soft': '#eff6ff',
+};
+
+function resolveCssVars(
+  value: string,
+  rootStyle: CSSStyleDeclaration | null,
+  isDark: boolean
+): string {
+  if (!value.includes('var(')) return value;
+  return value.replace(
+    /var\(\s*(--pb-[a-zA-Z0-9_-]+)\s*(?:,\s*([^)]+))?\)/g,
+    (_match, varName: string, fallback?: string) => {
+      // Exported SVG/PNG uses an explicit white canvas, so keep light-theme hex values when dark mode is active.
+      if (isDark && LIGHT_VAR_FALLBACKS[varName]) {
+        return LIGHT_VAR_FALLBACKS[varName];
+      }
+      const computed = rootStyle?.getPropertyValue(varName)?.trim();
+      if (computed) return computed;
+      if (LIGHT_VAR_FALLBACKS[varName]) return LIGHT_VAR_FALLBACKS[varName];
+      if (fallback?.trim()) return fallback.trim();
+      return '#334155';
+    }
+  );
+}
+
+const HEATMAP_STATUS_LABELS: Record<string, string> = {
+  pass: 'PASS',
+  warn: 'WARN',
+  fail: 'FAIL',
+  error: 'ERR',
+  na: '—',
+};
+
+const HEATMAP_STATUS_SVG_COLORS: Record<string, { fill: string; textFill: string }> = {
+  pass: { fill: '#dcfce7', textFill: '#166534' },
+  warn: { fill: '#fef3c7', textFill: '#92400e' },
+  fail: { fill: '#ffe4e6', textFill: '#9f1239' },
+  error: { fill: '#ede9fe', textFill: '#5b21b6' },
+  na: { fill: '#f1f5f9', textFill: '#64748b' },
+};
+
+const HEATMAP_STATUS_HTML_CLASSES: Record<string, string> = {
+  pass: 'bg-[#dcfce7] text-[#166534] dark:bg-emerald-950/70 dark:text-emerald-200',
+  warn: 'bg-[#fef3c7] text-[#92400e] dark:bg-amber-950/70 dark:text-amber-200',
+  fail: 'bg-[#ffe4e6] text-[#9f1239] dark:bg-rose-950/70 dark:text-rose-200',
+  error: 'bg-[#ede9fe] text-[#5b21b6] dark:bg-violet-950/70 dark:text-violet-200',
+  na: 'bg-[#f1f5f9] text-[#64748b] dark:bg-[#1e293b] dark:text-[#94a3b8]',
+};
+
+function formatHeatmapCellLabel(
+  cell: NonNullable<AssistantChartCardSpec['cells']>[number] | undefined,
+  unit?: string
+): string {
+  if (!cell) return '—';
+  if (cell.label !== undefined && cell.label !== '') return cell.label;
+  const status = cell.status?.toLowerCase();
+  const isKnownStatus = Boolean(status && status in HEATMAP_STATUS_LABELS);
+  const isAbsentOrBinary =
+    cell.value === null ||
+    cell.value === undefined ||
+    cell.value === 0 ||
+    cell.value === 1;
+  if (isKnownStatus && status && isAbsentOrBinary) {
+    return HEATMAP_STATUS_LABELS[status];
+  }
+  if (cell.value !== null && cell.value !== undefined) {
+    return formatValue(cell.value, unit);
+  }
+  if (status && HEATMAP_STATUS_LABELS[status]) {
+    return HEATMAP_STATUS_LABELS[status];
+  }
+  return '—';
+}
+
 function buildHeatmapSvg(chart: AssistantChartCardSpec): string {
   const rows = chart.rows ?? [];
   const cols = chart.columns ?? [];
@@ -78,7 +164,11 @@ function buildHeatmapSvg(chart: AssistantChartCardSpec): string {
   let maxVal = -Infinity;
   for (const c of chart.cells ?? []) {
     cellMap.set(`${c.row}__${c.col}`, c);
-    if (typeof c.value === 'number' && Number.isFinite(c.value)) {
+    if (
+      c.status?.toLowerCase() !== 'na' &&
+      typeof c.value === 'number' &&
+      Number.isFinite(c.value)
+    ) {
       minVal = Math.min(minVal, c.value);
       maxVal = Math.max(maxVal, c.value);
     }
@@ -122,32 +212,17 @@ function buildHeatmapSvg(chart: AssistantChartCardSpec): string {
       const x = pad + rowLabelW + ci * colW;
       let fill = '#f1f5f9';
       let textFill = '#64748b';
-      if (cell?.status === 'pass') {
-        fill = '#dcfce7';
-        textFill = '#166534';
-      } else if (cell?.status === 'fail') {
-        fill = '#ffe4e6';
-        textFill = '#9f1239';
-      } else if (cell?.status === 'error') {
-        fill = '#fef3c7';
-        textFill = '#92400e';
-      } else if (typeof cell?.value === 'number' && maxVal > minVal) {
+      const status = cell?.status?.toLowerCase();
+      if (status && HEATMAP_STATUS_SVG_COLORS[status]) {
+        fill = HEATMAP_STATUS_SVG_COLORS[status].fill;
+        textFill = HEATMAP_STATUS_SVG_COLORS[status].textFill;
+      } else if (typeof cell?.value === 'number' && Number.isFinite(cell.value) && maxVal > minVal) {
         const ratio = (cell.value - minVal) / (maxVal - minVal);
         const alpha = (0.15 + ratio * 0.65).toFixed(2);
         fill = `rgba(37, 99, 235, ${alpha})`;
         textFill = ratio > 0.55 ? '#ffffff' : '#1e3a8a';
       }
-      const label =
-        cell?.label ??
-        (cell?.value !== null && cell?.value !== undefined
-          ? formatValue(cell.value, chart.unit)
-          : cell?.status === 'pass'
-            ? 'PASS'
-            : cell?.status === 'fail'
-              ? 'FAIL'
-              : cell?.status === 'error'
-                ? 'ERR'
-                : '—');
+      const label = formatHeatmapCellLabel(cell, chart.unit);
       parts.push(
         `<rect x="${x + 2}" y="${y + 2}" width="${colW - 4}" height="${rowH - 4}" rx="4" fill="${fill}" stroke="#e2e8f0" stroke-width="1"/>`,
         `<text x="${x + colW / 2}" y="${y + 19}" font-size="11" font-weight="600" fill="${textFill}" text-anchor="middle">${escapeXml(label.slice(0, 16))}</text>`
@@ -177,6 +252,32 @@ function serializeChartSvg(container: HTMLElement | null, chart: AssistantChartC
   cloned.setAttribute('y', String(pad + headerH));
   cloned.setAttribute('width', String(w));
   cloned.setAttribute('height', String(h));
+
+  const rootStyle =
+    typeof window !== 'undefined' && typeof document !== 'undefined'
+      ? window.getComputedStyle(document.documentElement)
+      : null;
+  const isDark =
+    typeof document !== 'undefined' && document.documentElement.classList.contains('dark');
+
+  const elements: Element[] = [cloned, ...Array.from(cloned.querySelectorAll('*'))];
+  for (const el of elements) {
+    for (const attr of ['fill', 'stroke', 'color', 'style'] as const) {
+      const raw = el.getAttribute(attr);
+      if (raw && raw.includes('var(')) {
+        el.setAttribute(attr, resolveCssVars(raw, rootStyle, isDark));
+      }
+    }
+  }
+
+  // Inject an explicit white background inside the cloned SVG canvas
+  if (typeof document !== 'undefined') {
+    const bgRect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+    bgRect.setAttribute('width', '100%');
+    bgRect.setAttribute('height', '100%');
+    bgRect.setAttribute('fill', '#ffffff');
+    cloned.insertBefore(bgRect, cloned.firstChild);
+  }
 
   const serializer = new XMLSerializer();
   const innerSvg = serializer.serializeToString(cloned);
@@ -240,23 +341,34 @@ export const AssistantChartCard: React.FC<{ chart: AssistantChartCardSpec }> = (
     });
   }, [chart.categories, chart.series]);
 
-  // Group scatter points & compute sorted Pareto frontier
+  // Group scatter points, compute bubble size range & sorted Pareto frontier
   const scatterModel = useMemo(() => {
     const pts = chart.points ?? [];
     const grouped = new Map<string, AssistantChartPoint[]>();
+    let minSize = Infinity;
+    let maxSize = -Infinity;
     for (const p of pts) {
       const key = (p.group ?? '').trim() || 'Default';
       const arr = grouped.get(key) ?? [];
       arr.push(p);
       grouped.set(key, arr);
+      if (typeof p.size === 'number' && Number.isFinite(p.size) && p.size > 0) {
+        minSize = Math.min(minSize, p.size);
+        maxSize = Math.max(maxSize, p.size);
+      }
     }
     const paretoPts = pts
       .filter((p) => p.pareto)
       .slice()
       .sort((a, b) => a.x - b.x || a.y - b.y);
+    const hasVaryingSize = Number.isFinite(minSize) && Number.isFinite(maxSize) && maxSize > minSize;
     return {
       groups: Array.from(grouped.entries()),
       paretoPts,
+      totalPoints: pts.length,
+      minSize,
+      maxSize,
+      hasVaryingSize,
     };
   }, [chart.points]);
 
@@ -267,7 +379,11 @@ export const AssistantChartCard: React.FC<{ chart: AssistantChartCardSpec }> = (
     let maxVal = -Infinity;
     for (const c of chart.cells ?? []) {
       map.set(`${c.row}__${c.col}`, c);
-      if (typeof c.value === 'number' && Number.isFinite(c.value)) {
+      if (
+        c.status?.toLowerCase() !== 'na' &&
+        typeof c.value === 'number' &&
+        Number.isFinite(c.value)
+      ) {
         minVal = Math.min(minVal, c.value);
         maxVal = Math.max(maxVal, c.value);
       }
@@ -468,6 +584,12 @@ export const AssistantChartCard: React.FC<{ chart: AssistantChartCardSpec }> = (
     }
 
     if (chart.chart_type === 'scatter') {
+      const xUnit = chart.x_unit;
+      const yUnit = chart.y_unit ?? chart.unit;
+      const sqrtMin = scatterModel.hasVaryingSize ? Math.sqrt(scatterModel.minSize) : 0;
+      const sqrtMax = scatterModel.hasVaryingSize ? Math.sqrt(scatterModel.maxSize) : 1;
+      const sqrtSpan = Math.max(1e-9, sqrtMax - sqrtMin);
+
       return (
         <ResponsiveContainer width="100%" height={320}>
           <ScatterChart margin={{ top: 16, right: 28, left: 12, bottom: 24 }}>
@@ -477,6 +599,7 @@ export const AssistantChartCard: React.FC<{ chart: AssistantChartCardSpec }> = (
               dataKey="x"
               name={chart.x_label || 'X'}
               tick={{ fill: 'var(--pb-text-muted)', fontSize: 11 }}
+              tickFormatter={(v) => formatValue(Number(v), xUnit)}
               label={
                 chart.x_label
                   ? {
@@ -494,6 +617,7 @@ export const AssistantChartCard: React.FC<{ chart: AssistantChartCardSpec }> = (
               dataKey="y"
               name={chart.y_label || 'Y'}
               tick={{ fill: 'var(--pb-text-muted)', fontSize: 11 }}
+              tickFormatter={(v) => formatValue(Number(v), yUnit)}
               label={
                 chart.y_label
                   ? {
@@ -527,21 +651,34 @@ export const AssistantChartCard: React.FC<{ chart: AssistantChartCardSpec }> = (
                       <div className="text-[11px] text-[var(--pb-text-muted)]">{pt.group}</div>
                     )}
                     <div className="font-mono text-[11.5px]">
-                      {chart.x_label || 'X'}: <strong>{formatValue(pt.x)}</strong>
+                      {chart.x_label || 'X'}: <strong>{formatValue(pt.x, xUnit)}</strong>
                     </div>
                     <div className="font-mono text-[11.5px]">
-                      {chart.y_label || 'Y'}: <strong>{formatValue(pt.y, chart.unit)}</strong>
+                      {chart.y_label || 'Y'}: <strong>{formatValue(pt.y, yUnit)}</strong>
                     </div>
+                    {scatterModel.hasVaryingSize &&
+                      typeof pt.size === 'number' &&
+                      Number.isFinite(pt.size) && (
+                        <div className="font-mono text-[11.5px] text-[var(--pb-text-muted)]">
+                          Size: <strong>{formatValue(pt.size)}</strong>
+                        </div>
+                      )}
                   </div>
                 );
               }}
             />
-            <Legend wrapperStyle={{ fontSize: '12px', paddingTop: '6px' }} />
+            <Legend
+              wrapperStyle={{ fontSize: '12px', cursor: 'pointer', paddingTop: '6px' }}
+              onClick={(entry) => {
+                if (entry?.value) toggleSeries(String(entry.value));
+              }}
+            />
             {chart.show_pareto_frontier && scatterModel.paretoPts.length >= 2 && (
               <Scatter
                 name={t.assistant.chartParetoFrontier}
                 data={scatterModel.paretoPts}
                 fill="#10b981"
+                hide={Boolean(hiddenSeries[t.assistant.chartParetoFrontier])}
                 line={{ stroke: '#10b981', strokeWidth: 2, strokeDasharray: '6 4' }}
                 shape={() => <g />}
                 isAnimationActive={false}
@@ -553,6 +690,7 @@ export const AssistantChartCard: React.FC<{ chart: AssistantChartCardSpec }> = (
                 name={grpName}
                 data={grpPts}
                 fill={PALETTE[idx % PALETTE.length]}
+                hide={Boolean(hiddenSeries[grpName])}
                 isAnimationActive={false}
                 shape={(props: unknown) => {
                   const p = props as {
@@ -563,14 +701,32 @@ export const AssistantChartCard: React.FC<{ chart: AssistantChartCardSpec }> = (
                   };
                   const cx = p.cx ?? 0;
                   const cy = p.cy ?? 0;
-                  const isPareto = Boolean(p.payload?.pareto);
+                  const pt = p.payload;
+                  const isPareto = Boolean(pt?.pareto);
+                  let r = isPareto ? 6 : 5;
+                  if (
+                    scatterModel.hasVaryingSize &&
+                    typeof pt?.size === 'number' &&
+                    Number.isFinite(pt.size) &&
+                    pt.size > 0
+                  ) {
+                    const norm = Math.max(0, Math.min(1, (Math.sqrt(pt.size) - sqrtMin) / sqrtSpan));
+                    r = 4.5 + norm * (13 - 4.5);
+                  }
+                  const boxWidth = chartBoxRef.current?.clientWidth ?? 600;
+                  const flipLeft = cx > Math.min(420, Math.max(240, boxWidth - 140));
+                  const labelOffset = r + (isPareto ? 7 : 5);
+                  const rawLabel = pt?.label ?? '';
+                  const shortLabel =
+                    rawLabel.length > 20 ? `${rawLabel.slice(0, 19)}…` : rawLabel;
+
                   return (
                     <g>
                       {isPareto && (
                         <circle
                           cx={cx}
                           cy={cy}
-                          r={10}
+                          r={r + 4}
                           fill="none"
                           stroke="#10b981"
                           strokeWidth={2}
@@ -580,20 +736,21 @@ export const AssistantChartCard: React.FC<{ chart: AssistantChartCardSpec }> = (
                       <circle
                         cx={cx}
                         cy={cy}
-                        r={isPareto ? 6 : 5}
+                        r={r}
                         fill={p.fill || PALETTE[idx % PALETTE.length]}
                         fillOpacity={0.9}
                         stroke="#ffffff"
                         strokeWidth={1.5}
                       />
-                      {p.payload?.label && scatterModel.groups.reduce((n, [, a]) => n + a.length, 0) <= 14 && (
+                      {shortLabel && scatterModel.totalPoints <= 14 && (
                         <text
-                          x={cx + 9}
-                          y={cy + 4}
+                          x={flipLeft ? cx - labelOffset : cx + labelOffset}
+                          y={cy + 3.5}
+                          textAnchor={flipLeft ? 'end' : 'start'}
                           fontSize={10.5}
                           fill="var(--pb-text-secondary)"
                         >
-                          {p.payload.label.slice(0, 22)}
+                          {shortLabel}
                         </text>
                       )}
                     </g>
@@ -653,24 +810,61 @@ export const AssistantChartCard: React.FC<{ chart: AssistantChartCardSpec }> = (
     if (chart.chart_type === 'pie') {
       const slices = chart.slices ?? [];
       const total = slices.reduce((acc, s) => acc + (Number(s.value) || 0), 0);
+      const RADIAN = Math.PI / 180;
       return (
-        <ResponsiveContainer width="100%" height={290}>
+        <ResponsiveContainer width="100%" height={310}>
           <PieChart>
             <Pie
               data={slices}
               dataKey="value"
               nameKey="name"
               cx="50%"
-              cy="50%"
-              innerRadius={52}
-              outerRadius={96}
+              cy="45%"
+              innerRadius={48}
+              outerRadius={98}
               paddingAngle={2}
               isAnimationActive={false}
-              label={({ name, value }) => {
-                const pct = total > 0 ? ((Number(value) / total) * 100).toFixed(1) : '0';
-                return `${name} (${pct}%)`;
+              labelLine={false}
+              label={({
+                cx,
+                cy,
+                midAngle,
+                innerRadius,
+                outerRadius,
+                value,
+              }: {
+                cx?: number;
+                cy?: number;
+                midAngle?: number;
+                innerRadius?: number;
+                outerRadius?: number;
+                value?: number;
+              }) => {
+                const pct = total > 0 ? (Number(value ?? 0) / total) * 100 : 0;
+                if (pct < 5) return null;
+                const cX = Number(cx ?? 0);
+                const cY = Number(cy ?? 0);
+                const rInner = Number(innerRadius ?? 48);
+                const rOuter = Number(outerRadius ?? 98);
+                const angle = Number(midAngle ?? 0);
+                const radius = rInner + (rOuter - rInner) * 0.52;
+                const x = cX + radius * Math.cos(-angle * RADIAN);
+                const y = cY + radius * Math.sin(-angle * RADIAN);
+                const pctText = pct >= 10 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
+                return (
+                  <text
+                    x={x}
+                    y={y}
+                    fill="#ffffff"
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    fontSize={11}
+                    fontWeight={600}
+                  >
+                    {pctText}
+                  </text>
+                );
               }}
-              labelLine={{ stroke: 'var(--pb-text-muted)' }}
             >
               {slices.map((s, idx) => (
                 <Cell key={s.name} fill={PALETTE[idx % PALETTE.length]} />
@@ -678,12 +872,13 @@ export const AssistantChartCard: React.FC<{ chart: AssistantChartCardSpec }> = (
             </Pie>
             <Tooltip
               contentStyle={tooltipStyle}
-              formatter={(value: unknown, name: unknown) => [
-                formatValue(typeof value === 'number' ? value : Number(value), chart.unit),
-                String(name ?? ''),
-              ]}
+              formatter={(value: unknown, name: unknown) => {
+                const num = typeof value === 'number' ? value : Number(value);
+                const pct = total > 0 ? ` (${((num / total) * 100).toFixed(1)}%)` : '';
+                return [`${formatValue(num, chart.unit)}${pct}`, String(name ?? '')];
+              }}
             />
-            <Legend wrapperStyle={{ fontSize: '12px' }} />
+            <Legend wrapperStyle={{ fontSize: '12px', paddingTop: '8px' }} />
           </PieChart>
         </ResponsiveContainer>
       );
@@ -721,17 +916,12 @@ export const AssistantChartCard: React.FC<{ chart: AssistantChartCardSpec }> = (
                   let cellClass = 'bg-[var(--pb-surface-2)] text-[var(--pb-text-muted)]';
                   let inlineStyle: React.CSSProperties | undefined;
 
-                  if (cell?.status === 'pass') {
-                    cellClass =
-                      'bg-emerald-100/90 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-200';
-                  } else if (cell?.status === 'fail') {
-                    cellClass =
-                      'bg-rose-100/90 dark:bg-rose-950/70 text-rose-800 dark:text-rose-200';
-                  } else if (cell?.status === 'error') {
-                    cellClass =
-                      'bg-amber-100/90 dark:bg-amber-950/70 text-amber-800 dark:text-amber-200';
+                  const status = cell?.status?.toLowerCase();
+                  if (status && HEATMAP_STATUS_HTML_CLASSES[status]) {
+                    cellClass = HEATMAP_STATUS_HTML_CLASSES[status];
                   } else if (
                     typeof cell?.value === 'number' &&
+                    Number.isFinite(cell.value) &&
                     heatmapModel.maxVal > heatmapModel.minVal
                   ) {
                     const ratio =
@@ -744,17 +934,7 @@ export const AssistantChartCard: React.FC<{ chart: AssistantChartCardSpec }> = (
                     cellClass = 'text-[var(--pb-text)]';
                   }
 
-                  const displayText =
-                    cell?.label ??
-                    (cell?.value !== null && cell?.value !== undefined
-                      ? formatValue(cell.value, chart.unit)
-                      : cell?.status === 'pass'
-                        ? 'PASS'
-                        : cell?.status === 'fail'
-                          ? 'FAIL'
-                          : cell?.status === 'error'
-                            ? 'ERR'
-                            : '—');
+                  const displayText = formatHeatmapCellLabel(cell, chart.unit);
 
                   return (
                     <td
@@ -822,6 +1002,8 @@ export const AssistantChartCard: React.FC<{ chart: AssistantChartCardSpec }> = (
     }
 
     if (chart.chart_type === 'scatter') {
+      const xUnit = chart.x_unit;
+      const yUnit = chart.y_unit ?? chart.unit;
       return (
         <div className="overflow-x-auto max-h-[320px] overflow-y-auto">
           <table className="w-full text-[12px] border-collapse">
@@ -850,10 +1032,10 @@ export const AssistantChartCard: React.FC<{ chart: AssistantChartCardSpec }> = (
                   <td className="px-3 py-1.5 font-mono text-[var(--pb-text)]">{pt.label}</td>
                   <td className="px-3 py-1.5 text-[var(--pb-text-muted)]">{pt.group || '—'}</td>
                   <td className="px-3 py-1.5 text-right font-mono tabular-nums">
-                    {formatValue(pt.x)}
+                    {formatValue(pt.x, xUnit)}
                   </td>
                   <td className="px-3 py-1.5 text-right font-mono tabular-nums">
-                    {formatValue(pt.y, chart.unit)}
+                    {formatValue(pt.y, yUnit)}
                   </td>
                   <td className="px-3 py-1.5 text-center">
                     {pt.pareto ? (
@@ -913,6 +1095,8 @@ export const AssistantChartCard: React.FC<{ chart: AssistantChartCardSpec }> = (
     return renderChartBody();
   };
 
+  const exportDisabled = chart.chart_type !== 'heatmap' && viewMode === 'table';
+
   return (
     <div className="rounded-xl border border-[var(--pb-border-strong)] bg-[var(--pb-surface)] overflow-hidden shadow-xs">
       {/* Header Bar */}
@@ -955,18 +1139,28 @@ export const AssistantChartCard: React.FC<{ chart: AssistantChartCardSpec }> = (
           )}
           <button
             type="button"
+            disabled={exportDisabled}
             onClick={handleExportSvg}
-            title={t.assistant.chartExportSvg}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[var(--pb-border)] bg-[var(--pb-surface)] hover:border-blue-500 text-[11px] font-medium text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)] transition cursor-pointer"
+            title={
+              exportDisabled
+                ? `${t.assistant.chartExportSvg} (${t.assistant.chartChartBtn})`
+                : t.assistant.chartExportSvg
+            }
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[var(--pb-border)] bg-[var(--pb-surface)] hover:border-blue-500 text-[11px] font-medium text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)] disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:border-[var(--pb-border)] transition cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
             <span>SVG</span>
           </button>
           <button
             type="button"
+            disabled={exportDisabled}
             onClick={handleExportPng}
-            title={t.assistant.chartExportPng}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[var(--pb-border)] bg-[var(--pb-surface)] hover:border-blue-500 text-[11px] font-medium text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)] transition cursor-pointer"
+            title={
+              exportDisabled
+                ? `${t.assistant.chartExportPng} (${t.assistant.chartChartBtn})`
+                : t.assistant.chartExportPng
+            }
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[var(--pb-border)] bg-[var(--pb-surface)] hover:border-blue-500 text-[11px] font-medium text-[var(--pb-text-secondary)] hover:text-[var(--pb-text)] disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:border-[var(--pb-border)] transition cursor-pointer"
           >
             <ImageIcon className="w-3.5 h-3.5" />
             <span>PNG</span>

@@ -5,12 +5,30 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     MPLCONFIGDIR=/tmp/matplotlib
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+      fontconfig \
+      fonts-noto-cjk \
+      fonts-dejavu-core \
+    && (apt-get install -y --no-install-recommends fonts-inter || apt-get install -y --no-install-recommends fonts-liberation || true) \
+    && fc-cache -fv \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN pip install --no-cache-dir \
       "numpy>=2.0,<3" \
       "pandas>=2.2,<3" \
       "scipy>=1.13,<2" \
-    && useradd -m -u 10001 -s /usr/sbin/nologin sandbox
+      "matplotlib>=3.9,<4" \
+      "seaborn>=0.13,<1" \
+      "pillow>=10,<12" \
+      "plotly>=5.24,<6" \
+    && useradd -m -u 10001 -s /usr/sbin/nologin sandbox \
+    && mkdir -p /opt/mplconfig /tmp/matplotlib \
+    && chown -R sandbox:sandbox /opt/mplconfig /tmp/matplotlib
 
 USER sandbox
+ENV XDG_CACHE_HOME=/tmp/cache
+RUN mkdir -p /tmp/cache && MPLCONFIGDIR=/opt/mplconfig python3 -c "import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt; fig, ax = plt.subplots(); ax.set_title('PrismBench 预热'); fig.canvas.draw(); plt.close(fig)"
+
 WORKDIR /tmp
 CMD ["sleep", "infinity"]

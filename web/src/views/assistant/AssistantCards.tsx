@@ -13,9 +13,11 @@ import {
 import type {
   AssistantChartCard as AssistantChartCardSpec,
   AssistantDraftCard,
+  AssistantFigure,
 } from '../../types/prism';
 import { useI18n } from '../../i18n';
 import { AssistantChartCard } from './AssistantChartCard';
+import { AssistantFigureCard } from './AssistantFigureCard';
 
 export interface ToolStepViewModel {
   callId: string;
@@ -31,6 +33,7 @@ export interface ToolStepViewModel {
   approxTokens?: number;
   draftCard?: AssistantDraftCard;
   chartCard?: AssistantChartCardSpec;
+  figures?: AssistantFigure[];
   approval?: {
     approvalId: string;
     impact: string;
@@ -211,6 +214,10 @@ export const ToolStepRow: React.FC<{
       )}
 
       {step.chartCard && <AssistantChartCard chart={step.chartCard} />}
+
+      {step.figures &&
+        step.figures.length > 0 &&
+        step.figures.map((fig) => <AssistantFigureCard key={fig.id} figure={fig} />)}
     </div>
   );
 };

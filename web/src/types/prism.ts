@@ -607,12 +607,23 @@ export interface AssistantHeatmapCell {
   col: string;
   value: number | null;
   label?: string;
-  status?: 'pass' | 'fail' | 'error' | 'na' | string;
+  status?: 'pass' | 'warn' | 'fail' | 'error' | 'na' | string;
 }
 
 export interface AssistantPieSlice {
   name: string;
   value: number;
+}
+
+export interface AssistantFigure {
+  id: string;
+  title: string;
+  subtitle?: string;
+  url: string;
+  mime_type: string;
+  width?: number;
+  height?: number;
+  size_bytes?: number;
 }
 
 export interface AssistantChartCard {
@@ -622,6 +633,10 @@ export interface AssistantChartCard {
   x_label?: string;
   y_label?: string;
   unit?: string;
+  x_unit?: string;
+  y_unit?: string;
+  x_goal?: 'min' | 'max';
+  y_goal?: 'min' | 'max';
   categories?: string[];
   series?: AssistantChartSeries[];
   points?: AssistantChartPoint[];
@@ -659,6 +674,7 @@ export interface AssistantMessage {
     approx_tokens?: number;
     draft_card?: AssistantDraftCard;
     chart_card?: AssistantChartCard;
+    figures?: AssistantFigure[];
     action_receipt?: Record<string, unknown>;
     approval?: AssistantApprovalInfo;
   };
@@ -1120,4 +1136,58 @@ export interface AblationReport {
   axes_order?: string[];
   groups: AblationGroup[];
   overall: AblationSummary;
+}
+
+// =========================================================================
+// Layer 8: Host Machine Health & Resource Monitor (/api/v1/system/metrics)
+// =========================================================================
+
+export interface HostMetricAlert {
+  code: string;
+  severity: 'warning' | 'critical' | string;
+  message: string;
+}
+
+export interface HostCPUMetrics {
+  cores: number;
+  usage_percent?: number | null;
+  load_1m?: number | null;
+  load_5m?: number | null;
+  load_15m?: number | null;
+}
+
+export interface HostMemoryMetrics {
+  total_bytes: number;
+  used_bytes: number;
+  available_bytes: number;
+  used_percent: number;
+}
+
+export interface HostDiskMetrics {
+  path: string;
+  total_bytes: number;
+  used_bytes: number;
+  available_bytes: number;
+  used_percent: number;
+}
+
+export interface HostDockerMetrics {
+  available: boolean;
+  running_containers: number;
+  prism_containers: number;
+  error?: string;
+}
+
+export interface HostMetricsSnapshot {
+  collected_at: string;
+  hostname: string;
+  os: string;
+  arch: string;
+  uptime_sec: number;
+  status: 'healthy' | 'warning' | 'critical' | string;
+  alerts?: HostMetricAlert[];
+  cpu: HostCPUMetrics;
+  memory: HostMemoryMetrics;
+  disk: HostDiskMetrics;
+  docker: HostDockerMetrics;
 }

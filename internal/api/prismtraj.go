@@ -255,7 +255,7 @@ func (s *Server) handleOpenJobInPrismTraj(w http.ResponseWriter, r *http.Request
 	// PrismBench v2 stores per-attempt trajectories in attempts/<attempt_id>/events.jsonl with zero
 	// duplicate trace files on disk. Hand off to PrismTraj via lossless in-memory zip_upload
 	// synthesizing traces/<trial_id>/{llm,tool,net}_trace.jsonl + events.jsonl.
-	client := s.prismTrajHTTPClient(30 * time.Second)
+	client := s.prismTrajHTTPClient(90 * time.Second)
 	mode := "zip_upload"
 	zipBytes, zipErr := s.buildJobExportZIPBytes(bundle)
 	if zipErr != nil {

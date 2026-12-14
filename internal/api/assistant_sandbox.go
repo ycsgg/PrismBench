@@ -5,10 +5,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -33,19 +35,23 @@ const (
 	defaultAnalyticsPythonTimeout       = 45 * time.Second
 	maxAnalyticsPythonTimeout           = 120 * time.Second
 	maxSandboxStreamBytes               = 64 * 1024
+	maxSandboxFiguresPerRun             = 4
+	maxSandboxFigureFileBytes           = 4 * 1024 * 1024
+	maxSandboxPlotlyFileBytes           = 2 * 1024 * 1024
 )
 
 // sandboxExecOutput holds bounded output from a single Python sandbox execution.
 type sandboxExecOutput struct {
-	ExitCode        int    `json:"exit_code"`
-	Stdout          string `json:"stdout"`
-	Stderr          string `json:"stderr"`
-	StdoutTruncated bool   `json:"stdout_truncated,omitempty"`
-	StderrTruncated bool   `json:"stderr_truncated,omitempty"`
-	DurationMS      int64  `json:"duration_ms"`
-	TimedOut        bool   `json:"timed_out,omitempty"`
-	Image           string `json:"image,omitempty"`
-	ColdStart       bool   `json:"cold_start,omitempty"`
+	ExitCode        int               `json:"exit_code"`
+	Stdout          string            `json:"stdout"`
+	Stderr          string            `json:"stderr"`
+	StdoutTruncated bool              `json:"stdout_truncated,omitempty"`
+	StderrTruncated bool              `json:"stderr_truncated,omitempty"`
+	DurationMS      int64             `json:"duration_ms"`
+	TimedOut        bool              `json:"timed_out,omitempty"`
+	Image           string            `json:"image,omitempty"`
+	ColdStart       bool              `json:"cold_start,omitempty"`
+	Figures         []AssistantFigure `json:"figures,omitempty"`
 }
 
 // AnalyticsSandbox manages a lazy-started, idle-auto-stopped, read-only, network-isolated
@@ -53,6 +59,8 @@ type sandboxExecOutput struct {
 type AnalyticsSandbox struct {
 	store         *store.Store
 	snapshotDir   string
+	figuresDir    string
+	runsDir       string
 	ownsTempDir   bool
 	image         string
 	sandboxKey    string
@@ -93,6 +101,10 @@ func newAnalyticsSandbox(st *store.Store, dataDir string) *AnalyticsSandbox {
 		ownsTmp = true
 	}
 
+	sandboxRoot := filepath.Dir(snapDir)
+	figuresDir := filepath.Join(sandboxRoot, "figures")
+	runsDir := filepath.Join(sandboxRoot, "runs")
+
 	sum := sha256.Sum256([]byte(snapDir))
 	sandboxKey := hex.EncodeToString(sum[:4])
 	baseName := "prismbench-analytics-" + sandboxKey
@@ -105,6 +117,8 @@ func newAnalyticsSandbox(st *store.Store, dataDir string) *AnalyticsSandbox {
 	return &AnalyticsSandbox{
 		store:         st,
 		snapshotDir:   snapDir,
+		figuresDir:    figuresDir,
+		runsDir:       runsDir,
 		ownsTempDir:   ownsTmp,
 		image:         img,
 		sandboxKey:    sandboxKey,
@@ -114,6 +128,14 @@ func newAnalyticsSandbox(st *store.Store, dataDir string) *AnalyticsSandbox {
 		startTimeout:  defaultAnalyticsSandboxStartTimeout,
 		stopCh:        make(chan struct{}),
 	}
+}
+
+// FiguresDir returns the directory where persisted sandbox figure PNGs are stored.
+func (sb *AnalyticsSandbox) FiguresDir() string {
+	if sb == nil {
+		return ""
+	}
+	return sb.figuresDir
 }
 
 // Close stops and removes the sandbox container (if running) and cleans up owned temp dirs.
@@ -611,6 +633,17 @@ func (sb *AnalyticsSandbox) RunPython(ctx context.Context, code string, pinnedJo
 		sb.mu.Unlock()
 	}()
 
+	runBase := "run_" + shortRandHex(8)
+	runDir := filepath.Join(sb.runsDir, runBase)
+	if err := os.MkdirAll(runDir, 0o777); err != nil {
+		return sandboxExecOutput{}, fmt.Errorf("create sandbox run dir: %w", err)
+	}
+	if err := os.Chmod(runDir, 0o777); err != nil {
+		_ = os.RemoveAll(runDir)
+		return sandboxExecOutput{}, fmt.Errorf("chmod sandbox run dir: %w", err)
+	}
+	defer os.RemoveAll(runDir)
+
 	pinnedJSON, _ := json.Marshal(dedupeTrimmedStrings(pinnedJobIDs))
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -620,6 +653,7 @@ func (sb *AnalyticsSandbox) RunPython(ctx context.Context, code string, pinnedJo
 		"docker", "exec", "-i",
 		"-e", "PYTHONPATH=/data",
 		"-e", "PRISM_PINNED_JOB_IDS="+string(pinnedJSON),
+		"-e", "PRISM_FIGURE_DIR=/out/"+runBase,
 		containerName,
 		"python3", "-",
 	)
@@ -653,6 +687,11 @@ func (sb *AnalyticsSandbox) RunPython(ctx context.Context, code string, pinnedJo
 		out.Stderr += fmt.Sprintf("execution timed out after %s", timeout)
 		return out, nil
 	}
+	if figs, fErr := ingestSandboxFigures(runDir, sb.figuresDir); fErr != nil {
+		log.Printf("assistant analytics sandbox: ingest figures: %v", fErr)
+	} else if len(figs) > 0 {
+		out.Figures = figs
+	}
 	if runErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(runErr, &exitErr) {
@@ -679,11 +718,221 @@ func (sb *AnalyticsSandbox) RunPython(ctx context.Context, code string, pinnedJo
 	return out, nil
 }
 
+var pngMagicHeader = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+
+type sandboxFigureManifestEntry struct {
+	File     string `json:"file"`
+	Title    string `json:"title"`
+	Subtitle string `json:"subtitle,omitempty"`
+	MimeType string `json:"mime_type,omitempty"`
+	Width    int    `json:"width,omitempty"`
+	Height   int    `json:"height,omitempty"`
+}
+
+func validatePlotlySpec(data []byte) (int, int, bool) {
+	if len(data) == 0 || len(data) > maxSandboxPlotlyFileBytes {
+		return 0, 0, false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err != nil || obj == nil {
+		return 0, 0, false
+	}
+	rawData, hasData := obj["data"]
+	if !hasData {
+		return 0, 0, false
+	}
+	trimmedData := bytes.TrimSpace(rawData)
+	if len(trimmedData) == 0 || trimmedData[0] != '[' {
+		return 0, 0, false
+	}
+	var traces []json.RawMessage
+	if err := json.Unmarshal(trimmedData, &traces); err != nil || traces == nil {
+		return 0, 0, false
+	}
+	var width, height int
+	if rawLayout, ok := obj["layout"]; ok {
+		var layout struct {
+			Width  float64 `json:"width"`
+			Height float64 `json:"height"`
+		}
+		if err := json.Unmarshal(rawLayout, &layout); err == nil {
+			if layout.Width > 0 {
+				width = int(layout.Width)
+			}
+			if layout.Height > 0 {
+				height = int(layout.Height)
+			}
+		}
+	}
+	return width, height, true
+}
+
+func parsePNGDimensions(data []byte) (int, int, bool) {
+	if len(data) < 24 || !bytes.Equal(data[:8], pngMagicHeader) {
+		return 0, 0, false
+	}
+	if string(data[12:16]) != "IHDR" {
+		return 0, 0, false
+	}
+	w := int(binary.BigEndian.Uint32(data[16:20]))
+	h := int(binary.BigEndian.Uint32(data[20:24]))
+	if w <= 0 || h <= 0 {
+		return 0, 0, false
+	}
+	return w, h, true
+}
+
+func ingestSandboxFigures(runDir, figuresDir string) ([]AssistantFigure, error) {
+	manifestPath := filepath.Join(runDir, "manifest.json")
+	rawManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read figure manifest: %w", err)
+	}
+
+	var entries []sandboxFigureManifestEntry
+	trimmed := bytes.TrimSpace(rawManifest)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+	if trimmed[0] == '[' {
+		if err := json.Unmarshal(trimmed, &entries); err != nil {
+			return nil, fmt.Errorf("parse figure manifest: %w", err)
+		}
+	} else {
+		var wrapped struct {
+			Figures []sandboxFigureManifestEntry `json:"figures"`
+		}
+		if err := json.Unmarshal(trimmed, &wrapped); err != nil {
+			return nil, fmt.Errorf("parse figure manifest: %w", err)
+		}
+		entries = wrapped.Figures
+	}
+	if len(entries) == 0 {
+		return nil, nil
+	}
+
+	absRunDir, err := filepath.Abs(runDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve run dir: %w", err)
+	}
+
+	var figures []AssistantFigure
+	dirEnsured := false
+
+	for _, entry := range entries {
+		if len(figures) >= maxSandboxFiguresPerRun {
+			break
+		}
+		name := strings.TrimSpace(entry.File)
+		if name == "" || filepath.IsAbs(name) || strings.ContainsAny(name, `/\`) || name == "." || name == ".." || filepath.Base(name) != name {
+			continue
+		}
+		candidate := filepath.Join(absRunDir, name)
+		rel, err := filepath.Rel(absRunDir, candidate)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || strings.ContainsAny(rel, `/\`) {
+			continue
+		}
+
+		fi, err := os.Lstat(candidate)
+		if err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+
+		declaredMime := strings.ToLower(strings.TrimSpace(entry.MimeType))
+		if declaredMime != "" && declaredMime != AssistantFigureMimePNG && declaredMime != AssistantFigureMimePlotly {
+			continue
+		}
+		isPlotly := declaredMime == AssistantFigureMimePlotly || (declaredMime == "" && strings.HasSuffix(strings.ToLower(name), ".json"))
+
+		maxBytes := int64(maxSandboxFigureFileBytes)
+		if isPlotly {
+			maxBytes = int64(maxSandboxPlotlyFileBytes)
+		}
+		if fi.Size() <= 0 || fi.Size() > maxBytes {
+			continue
+		}
+
+		f, err := os.Open(candidate)
+		if err != nil {
+			continue
+		}
+		data, readErr := io.ReadAll(io.LimitReader(f, maxBytes+1))
+		_ = f.Close()
+		if readErr != nil || len(data) == 0 || int64(len(data)) > maxBytes {
+			continue
+		}
+
+		var (
+			id       string
+			ext      string
+			mimeType string
+			width    int
+			height   int
+			ok       bool
+		)
+		if isPlotly {
+			width, height, ok = validatePlotlySpec(data)
+			if !ok {
+				continue
+			}
+			id = "plt_" + shortRandHex(10)
+			ext = ".json"
+			mimeType = AssistantFigureMimePlotly
+		} else {
+			width, height, ok = parsePNGDimensions(data)
+			if !ok {
+				continue
+			}
+			id = "fig_" + shortRandHex(10)
+			ext = ".png"
+			mimeType = AssistantFigureMimePNG
+		}
+
+		if !dirEnsured {
+			if err := os.MkdirAll(figuresDir, 0o755); err != nil {
+				return figures, fmt.Errorf("create figures dir: %w", err)
+			}
+			dirEnsured = true
+		}
+
+		finalPath := filepath.Join(figuresDir, id+ext)
+		tmpPath := filepath.Join(figuresDir, "."+id+"."+shortRandHex(4)+".tmp")
+		if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
+			_ = os.Remove(tmpPath)
+			return figures, fmt.Errorf("write figure %s: %w", id, err)
+		}
+		if err := os.Rename(tmpPath, finalPath); err != nil {
+			_ = os.Remove(tmpPath)
+			return figures, fmt.Errorf("persist figure %s: %w", id, err)
+		}
+
+		title := strings.TrimSpace(entry.Title)
+		if title == "" {
+			title = fmt.Sprintf("Figure %d", len(figures)+1)
+		}
+		figures = append(figures, AssistantFigure{
+			ID:        id,
+			Title:     title,
+			Subtitle:  strings.TrimSpace(entry.Subtitle),
+			URL:       assistantFigureURL(id),
+			MimeType:  mimeType,
+			Width:     width,
+			Height:    height,
+			SizeBytes: int64(len(data)),
+		})
+	}
+	return figures, nil
+}
+
 type sandboxContainerInspection struct {
 	exists    bool
 	running   bool
 	image     string
 	dataMount string
+	outMount  string
 }
 
 func inspectSandboxContainer(ctx context.Context, name string) sandboxContainerInspection {
@@ -692,31 +941,41 @@ func inspectSandboxContainer(ctx context.Context, name string) sandboxContainerI
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, defaultAnalyticsSandboxInspectWait)
 	defer cancel()
-	const tpl = `{{.State.Running}}|{{.Config.Image}}|{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}`
+	const tpl = `{{.State.Running}}|{{.Config.Image}}|{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}|{{range .Mounts}}{{if eq .Destination "/out"}}{{.Source}}{{end}}{{end}}`
 	out, err := exec.CommandContext(probeCtx, "docker", "inspect", "-f", tpl, name).Output()
 	if err != nil {
 		return sandboxContainerInspection{}
 	}
-	parts := strings.SplitN(strings.TrimSpace(string(out)), "|", 3)
+	parts := strings.SplitN(strings.TrimSpace(string(out)), "|", 4)
 	if len(parts) < 3 {
 		return sandboxContainerInspection{exists: true}
+	}
+	outMount := ""
+	if len(parts) >= 4 {
+		outMount = strings.TrimSpace(parts[3])
 	}
 	return sandboxContainerInspection{
 		exists:    true,
 		running:   parts[0] == "true",
 		image:     strings.TrimSpace(parts[1]),
 		dataMount: strings.TrimSpace(parts[2]),
+		outMount:  outMount,
 	}
 }
 
-func isSandboxContainerCompatible(info sandboxContainerInspection, absSnap string) bool {
+func isSandboxContainerCompatible(info sandboxContainerInspection, absSnap string, absRuns ...string) bool {
 	if !info.exists || !info.running {
 		return false
 	}
-	if info.dataMount == "" {
+	if info.dataMount == "" || filepath.Clean(info.dataMount) != filepath.Clean(absSnap) {
 		return false
 	}
-	return filepath.Clean(info.dataMount) == filepath.Clean(absSnap)
+	if len(absRuns) > 0 && strings.TrimSpace(absRuns[0]) != "" {
+		if info.outMount == "" || filepath.Clean(info.outMount) != filepath.Clean(absRuns[0]) {
+			return false
+		}
+	}
+	return true
 }
 
 func removeSandboxContainer(ctx context.Context, name string) error {
@@ -803,11 +1062,21 @@ func (sb *AnalyticsSandbox) ensureContainerLocked(ctx context.Context) (coldStar
 	if err != nil {
 		absSnap = sb.snapshotDir
 	}
+	if err := os.MkdirAll(sb.runsDir, 0o777); err != nil {
+		return false, "", fmt.Errorf("create sandbox runs dir: %w", err)
+	}
+	if err := os.Chmod(sb.runsDir, 0o777); err != nil {
+		return false, "", fmt.Errorf("chmod sandbox runs dir: %w", err)
+	}
+	absRuns, err := filepath.Abs(sb.runsDir)
+	if err != nil {
+		absRuns = sb.runsDir
+	}
 
 	// Always probe the current container name first (even when sb.running == false, e.g.
 	// after a hot-reload or if a previous timed-out CLI call finished starting in dockerd).
 	info := inspectSandboxContainer(ctx, sb.containerName)
-	if isSandboxContainerCompatible(info, absSnap) {
+	if isSandboxContainerCompatible(info, absSnap, absRuns) {
 		sb.markRunningLocked(nonEmptyOr(info.image, sb.resolvedImage))
 		return false, sb.resolvedImage, nil
 	}
@@ -845,13 +1114,14 @@ func (sb *AnalyticsSandbox) ensureContainerLocked(ctx context.Context) (coldStar
 			"--label", "prismbench.sandbox_key=" + sb.sandboxKey,
 			"--network", "none",
 			"--read-only",
-			"--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+			"--tmpfs", "/tmp:rw,noexec,nosuid,size=128m",
 			"--cap-drop", "ALL",
 			"--security-opt", "no-new-privileges",
-			"--pids-limit", "64",
-			"--memory", "512m",
+			"--pids-limit", "128",
+			"--memory", "1024m",
 			"--cpus", "2",
 			"-v", absSnap + ":/data:ro",
+			"-v", absRuns + ":/out:rw",
 			img,
 			"sleep", "infinity",
 		}
@@ -870,7 +1140,7 @@ func (sb *AnalyticsSandbox) ensureContainerLocked(ctx context.Context) (coldStar
 		// Name conflict: check if the conflicting container actually just became healthy
 		// (adopt it!), otherwise schedule cleanup on the stuck name and retry once with a fresh name.
 		if strings.Contains(lowOut, "already in use") || strings.Contains(lowOut, "conflict") {
-			if existing := inspectSandboxContainer(ctx, targetName); isSandboxContainerCompatible(existing, absSnap) {
+			if existing := inspectSandboxContainer(ctx, targetName); isSandboxContainerCompatible(existing, absSnap, absRuns) {
 				sb.markRunningLocked(nonEmptyOr(existing.image, img))
 				return false, sb.resolvedImage, nil
 			}
@@ -1189,17 +1459,446 @@ CREATE INDEX idx_trial_observations_trial_id ON trial_observations(trial_id);
 CREATE INDEX idx_arena_comparisons_job_id ON arena_comparisons(job_id);
 `
 
-const prismSandboxHelperPy = `"""PrismBench read-only analytics snapshot helper (auto-mounted at /data/prism.py)."""
+const prismSandboxHelperPy = `"""PrismBench read-only analytics snapshot & plotting helper (auto-mounted at /data/prism.py)."""
+import glob
 import json
+import math
 import os
+import shutil
 import sqlite3
+import struct
 
 DB_PATH = "/data/analytics.db"
+
+PALETTE = [
+    "#2563eb",
+    "#7c3aed",
+    "#059669",
+    "#d97706",
+    "#e11d48",
+    "#0891b2",
+    "#4f46e5",
+    "#65a30d",
+]
+
+STATUS_COLORS = {
+    "pass": "#059669",
+    "fail": "#e11d48",
+    "warn": "#d97706",
+    "error": "#7c3aed",
+    "na": "#94a3b8",
+}
+
+_MAX_FIGURES = 4
+_MAX_PLOTLY_BYTES = 2 * 1024 * 1024
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+PLOTLY_MIME_TYPE = "application/vnd.plotly.v1+json"
+
+PLOTLY_FONT_FAMILY = (
+    "Inter, PingFang SC, Hiragino Sans GB, Microsoft YaHei, "
+    "Noto Sans CJK SC, -apple-system, sans-serif"
+)
+
+PLOTLY_TEMPLATE = {
+    "colorway": list(PALETTE),
+    "font": {
+        "family": PLOTLY_FONT_FAMILY,
+        "size": 12,
+        "color": "#334155",
+    },
+    "paper_bgcolor": "#ffffff",
+    "plot_bgcolor": "#ffffff",
+    "title": {
+        "font": {"size": 14, "color": "#0f172a"},
+        "x": 0.0,
+        "xanchor": "left",
+    },
+    "xaxis": {
+        "showgrid": True,
+        "gridcolor": "#e2e8f0",
+        "griddash": "dash",
+        "gridwidth": 1,
+        "zeroline": True,
+        "zerolinecolor": "#cbd5e1",
+        "zerolinewidth": 1,
+        "showline": True,
+        "linecolor": "#cbd5e1",
+        "linewidth": 1,
+        "ticks": "",
+        "tickfont": {"size": 11, "color": "#64748b"},
+        "title": {"font": {"size": 12, "color": "#334155"}},
+        "automargin": True,
+    },
+    "yaxis": {
+        "showgrid": True,
+        "gridcolor": "#e2e8f0",
+        "griddash": "dash",
+        "gridwidth": 1,
+        "zeroline": True,
+        "zerolinecolor": "#cbd5e1",
+        "zerolinewidth": 1,
+        "showline": True,
+        "linecolor": "#cbd5e1",
+        "linewidth": 1,
+        "ticks": "",
+        "tickfont": {"size": 11, "color": "#64748b"},
+        "title": {"font": {"size": 12, "color": "#334155"}},
+        "automargin": True,
+    },
+    "hovermode": "closest",
+    "hoverlabel": {
+        "bgcolor": "#0f172a",
+        "bordercolor": "#0f172a",
+        "font": {
+            "color": "#f8fafc",
+            "size": 12,
+            "family": PLOTLY_FONT_FAMILY,
+        },
+    },
+    "margin": {"l": 56, "r": 24, "t": 36, "b": 48},
+    "legend": {
+        "bgcolor": "rgba(0,0,0,0)",
+        "borderwidth": 0,
+        "font": {"size": 11.5, "color": "#334155"},
+    },
+    "coloraxis": {
+        "colorbar": {
+            "outlinewidth": 0,
+            "tickfont": {"size": 11, "color": "#64748b"},
+        }
+    },
+}
 
 try:
     PINNED_JOB_IDS = json.loads(os.environ.get("PRISM_PINNED_JOB_IDS", "[]"))
 except Exception:
     PINNED_JOB_IDS = []
+
+
+def _warm_mpl_cache():
+    """Copy pre-warmed matplotlib fontlist cache into writable MPLCONFIGDIR if empty."""
+    prebuilt = "/opt/mplconfig"
+    if not os.path.isdir(prebuilt):
+        return
+    mpl_dir = os.environ.get("MPLCONFIGDIR", "/tmp/matplotlib")
+    try:
+        os.makedirs(mpl_dir, exist_ok=True)
+        if glob.glob(os.path.join(mpl_dir, "fontlist-*.json")):
+            return
+        for src in glob.glob(os.path.join(prebuilt, "*")):
+            if os.path.isfile(src):
+                dst = os.path.join(mpl_dir, os.path.basename(src))
+                if not os.path.exists(dst):
+                    shutil.copy2(src, dst)
+    except Exception:
+        pass
+
+
+def apply_theme():
+    """Configure Matplotlib, Seaborn, and Plotly to match PrismBench's clean visual aesthetic."""
+    _warm_mpl_cache()
+    try:
+        import matplotlib
+        from cycler import cycler
+
+        matplotlib.use("Agg")
+        matplotlib.rcParams.update(
+            {
+                "figure.facecolor": "#ffffff",
+                "axes.facecolor": "#ffffff",
+                "savefig.facecolor": "#ffffff",
+                "figure.dpi": 150,
+                "savefig.dpi": 200,
+                "font.family": "sans-serif",
+                "font.sans-serif": [
+                    "Noto Sans CJK SC",
+                    "Noto Sans CJK JP",
+                    "WenQuanYi Zen Hei",
+                    "Inter",
+                    "DejaVu Sans",
+                ],
+                "axes.unicode_minus": False,
+                "axes.prop_cycle": cycler(color=PALETTE),
+                "axes.spines.top": False,
+                "axes.spines.right": False,
+                "axes.edgecolor": "#cbd5e1",
+                "axes.linewidth": 0.8,
+                "axes.grid": True,
+                "axes.axisbelow": True,
+                "grid.color": "#e2e8f0",
+                "grid.linestyle": "--",
+                "grid.linewidth": 0.7,
+                "grid.alpha": 0.85,
+                "text.color": "#0f172a",
+                "axes.labelcolor": "#334155",
+                "axes.titlecolor": "#0f172a",
+                "xtick.color": "#64748b",
+                "ytick.color": "#64748b",
+                "xtick.major.size": 0,
+                "ytick.major.size": 0,
+                "xtick.major.pad": 6,
+                "ytick.major.pad": 6,
+                "axes.titlesize": 11.5,
+                "axes.titleweight": "bold",
+                "axes.titlepad": 10,
+                "axes.labelsize": 10,
+                "xtick.labelsize": 9,
+                "ytick.labelsize": 9,
+                "legend.frameon": False,
+                "legend.fontsize": 9,
+                "legend.title_fontsize": 9.5,
+                "lines.linewidth": 2.0,
+                "lines.markersize": 6,
+                "patch.edgecolor": "#ffffff",
+                "patch.linewidth": 0.6,
+            }
+        )
+        try:
+            import seaborn as sns
+
+            sns.set_palette(PALETTE)
+        except ImportError:
+            pass
+    except ImportError:
+        pass
+
+    try:
+        import plotly.graph_objects as go
+        import plotly.io as pio
+
+        pio.templates["prismbench"] = go.layout.Template(layout=PLOTLY_TEMPLATE)
+        pio.templates.default = "prismbench"
+    except ImportError:
+        pass
+
+
+def _read_png_dimensions(path):
+    """Read pixel (width, height) from PNG IHDR header without external dependencies."""
+    with open(path, "rb") as fh:
+        header = fh.read(24)
+    if len(header) < 24 or header[:8] != _PNG_MAGIC or header[12:16] != b"IHDR":
+        return 0, 0
+    width, height = struct.unpack(">II", header[16:24])
+    return int(width), int(height)
+
+
+def _polish_figure(fig, title):
+    """Apply clean PrismBench styling polish to non-polar axes and legends."""
+    for ax in getattr(fig, "axes", []):
+        if getattr(ax, "name", "") == "polar":
+            continue
+        spines = getattr(ax, "spines", None)
+        if spines is not None:
+            for side in ("top", "right"):
+                if side in spines:
+                    spines[side].set_visible(False)
+            for side in ("bottom", "left"):
+                if side in spines and spines[side].get_visible():
+                    spines[side].set_color("#cbd5e1")
+                    spines[side].set_linewidth(0.8)
+        leg = ax.get_legend()
+        if leg is not None:
+            leg.set_frame_on(False)
+
+    for leg in getattr(fig, "legends", []):
+        leg.set_frame_on(False)
+
+    suptitle = getattr(fig, "_suptitle", None)
+    clean_title = str(title or "").strip()
+    if suptitle is not None and clean_title and suptitle.get_text().strip() == clean_title:
+        suptitle.set_text("")
+        suptitle.set_visible(False)
+
+
+def _load_figure_manifest(caller):
+    fig_dir = os.environ.get("PRISM_FIGURE_DIR", "").strip()
+    if not fig_dir:
+        raise RuntimeError(f"PRISM_FIGURE_DIR is not set; {caller} requires the analytics sandbox")
+    if not os.path.isdir(fig_dir):
+        os.makedirs(fig_dir, exist_ok=True)
+    manifest_path = os.path.join(fig_dir, "manifest.json")
+    manifest = []
+    if os.path.exists(manifest_path):
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            loaded = json.load(fh)
+            if isinstance(loaded, list):
+                manifest = loaded
+    if len(manifest) >= _MAX_FIGURES:
+        raise RuntimeError(f"maximum of {_MAX_FIGURES} figures per script exceeded")
+    return fig_dir, manifest_path, manifest
+
+
+def _write_figure_manifest(manifest_path, manifest):
+    tmp_manifest = manifest_path + ".tmp"
+    with open(tmp_manifest, "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp_manifest, manifest_path)
+
+
+def _sanitize_json_value(val):
+    if isinstance(val, float):
+        return None if (math.isnan(val) or math.isinf(val)) else val
+    if isinstance(val, dict):
+        return {k: _sanitize_json_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_sanitize_json_value(v) for v in val]
+    return val
+
+
+def save_figure(title, subtitle="", fig=None, dpi=200, tight=True):
+    """Polish, save a Matplotlib figure as PNG into PRISM_FIGURE_DIR, and record it in manifest.json."""
+    fig_dir, manifest_path, manifest = _load_figure_manifest("save_figure")
+
+    import matplotlib.pyplot as plt
+
+    target_fig = fig if fig is not None else plt.gcf()
+    _polish_figure(target_fig, title)
+
+    if tight:
+        constrained = False
+        get_cl = getattr(target_fig, "get_constrained_layout", None)
+        if callable(get_cl):
+            try:
+                constrained = bool(get_cl())
+            except Exception:
+                constrained = False
+        if not constrained:
+            try:
+                target_fig.tight_layout()
+            except Exception:
+                pass
+
+    filename = f"figure_{len(manifest) + 1:02d}.png"
+    out_path = os.path.join(fig_dir, filename)
+    target_fig.savefig(
+        out_path,
+        dpi=dpi,
+        bbox_inches="tight",
+        pad_inches=0.18,
+        facecolor="#ffffff",
+    )
+
+    width, height = _read_png_dimensions(out_path)
+    size_bytes = os.path.getsize(out_path)
+    entry = {
+        "file": filename,
+        "title": str(title or "").strip(),
+        "subtitle": str(subtitle or "").strip(),
+        "mime_type": "image/png",
+        "width": width,
+        "height": height,
+        "size_bytes": size_bytes,
+    }
+    manifest.append(entry)
+    _write_figure_manifest(manifest_path, manifest)
+
+    plt.close(target_fig)
+    return entry
+
+
+def save_plotly(title, subtitle="", fig=None):
+    """Serialize a Plotly figure as compact JSON into PRISM_FIGURE_DIR and record it in manifest.json."""
+    fig_dir, manifest_path, manifest = _load_figure_manifest("save_plotly")
+    if fig is None:
+        raise ValueError("save_plotly requires a Plotly Figure or spec dict via fig=")
+
+    spec = None
+    if hasattr(fig, "to_dict") or hasattr(fig, "to_plotly_json"):
+        try:
+            import plotly.io as pio
+
+            spec = json.loads(pio.to_json(fig, validate=False))
+        except ImportError:
+            raw = fig.to_dict() if hasattr(fig, "to_dict") else fig.to_plotly_json()
+            spec = _sanitize_json_value(raw)
+    elif isinstance(fig, dict):
+        try:
+            from plotly.utils import PlotlyJSONEncoder
+
+            spec = json.loads(json.dumps(fig, cls=PlotlyJSONEncoder))
+        except ImportError:
+            spec = _sanitize_json_value(fig)
+    else:
+        raise TypeError("fig must be a Plotly Figure or dict")
+
+    if not isinstance(spec, dict) or not isinstance(spec.get("data"), list):
+        raise ValueError("invalid Plotly figure: expected JSON object with 'data' array")
+
+    supported_traces = {
+        "bar", "box", "contour", "heatmap", "histogram", "histogram2d",
+        "histogram2dcontour", "image", "pie", "scatter", "scatterternary", "violin",
+    }
+    for idx, trace in enumerate(spec.get("data", [])):
+        if not isinstance(trace, dict):
+            raise ValueError(f"invalid Plotly trace at data[{idx}]: expected object")
+        ttype = str(trace.get("type") or "scatter").strip().lower()
+        if ttype not in supported_traces:
+            hint = " (tip: pass render_mode='svg' in plotly.express)" if ttype == "scattergl" else ""
+            raise ValueError(
+                f"unsupported Plotly trace type {ttype!r} at data[{idx}] "
+                f"(supported: {', '.join(sorted(supported_traces))}){hint}; "
+                f"use a supported trace type or prism.save_figure() with matplotlib"
+            )
+
+    layout = spec.get("layout")
+    if not isinstance(layout, dict):
+        layout = {}
+        spec["layout"] = layout
+
+    clean_title = str(title or "").strip()
+    if clean_title and "title" in layout:
+        ltitle = layout.get("title")
+        if isinstance(ltitle, str) and ltitle.strip() == clean_title:
+            del layout["title"]
+        elif isinstance(ltitle, dict) and str(ltitle.get("text", "")).strip() == clean_title:
+            del layout["title"]
+
+    tpl = layout.get("template")
+    if tpl is None or tpl == "prismbench":
+        layout["template"] = {"layout": PLOTLY_TEMPLATE}
+
+    compact = json.dumps(
+        _sanitize_json_value(spec),
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    encoded = compact.encode("utf-8")
+    if len(encoded) > _MAX_PLOTLY_BYTES:
+        raise RuntimeError(
+            f"plotly spec size {len(encoded)} bytes exceeds maximum of {_MAX_PLOTLY_BYTES} bytes"
+        )
+
+    filename = f"plotly_{len(manifest) + 1:02d}.json"
+    out_path = os.path.join(fig_dir, filename)
+    tmp_out = out_path + ".tmp"
+    with open(tmp_out, "wb") as fh:
+        fh.write(encoded)
+    os.replace(tmp_out, out_path)
+
+    raw_w = layout.get("width")
+    raw_h = layout.get("height")
+    width = int(raw_w) if isinstance(raw_w, (int, float)) and raw_w > 0 else 0
+    height = int(raw_h) if isinstance(raw_h, (int, float)) and raw_h > 0 else 0
+
+    entry = {
+        "file": filename,
+        "title": clean_title,
+        "subtitle": str(subtitle or "").strip(),
+        "mime_type": PLOTLY_MIME_TYPE,
+        "width": width,
+        "height": height,
+        "size_bytes": len(encoded),
+    }
+    manifest.append(entry)
+    _write_figure_manifest(manifest_path, manifest)
+    return entry
+
+
+try:
+    apply_theme()
+except ImportError:
+    pass
 
 
 def connect():

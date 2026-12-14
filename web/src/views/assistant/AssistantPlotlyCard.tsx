@@ -91,6 +91,7 @@ const PlotlyPlotCanvas: React.FC<PlotlyPlotCanvasProps> = ({
   onReadyChange,
   onRenderError,
 }) => {
+  const { t } = useI18n();
   const hostRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(false);
   const isDarkRef = useRef(isDark);
@@ -222,7 +223,7 @@ const PlotlyPlotCanvas: React.FC<PlotlyPlotCanvasProps> = ({
         <div className="absolute inset-0 flex items-center justify-center bg-[var(--pb-surface)]/80 backdrop-blur-[1px] pointer-events-none">
           <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-[var(--pb-border)] bg-[var(--pb-surface-2)] text-[12px] text-[var(--pb-text-muted)] shadow-xs">
             <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 dark:text-blue-400" />
-            <span>Rendering Plotly...</span>
+            <span>{t.assistant.renderingPlotly}</span>
           </div>
         </div>
       )}

@@ -348,7 +348,7 @@ export const AssistantChartCard: React.FC<{ chart: AssistantChartCardSpec }> = (
     let minSize = Infinity;
     let maxSize = -Infinity;
     for (const p of pts) {
-      const key = (p.group ?? '').trim() || 'Default';
+      const key = (p.group ?? '').trim() || t.assistant.chartDefaultSeries;
       const arr = grouped.get(key) ?? [];
       arr.push(p);
       grouped.set(key, arr);
@@ -370,7 +370,7 @@ export const AssistantChartCard: React.FC<{ chart: AssistantChartCardSpec }> = (
       maxSize,
       hasVaryingSize,
     };
-  }, [chart.points]);
+  }, [chart.points, t.assistant.chartDefaultSeries]);
 
   // Heatmap lookup + numeric range
   const heatmapModel = useMemo(() => {
@@ -969,7 +969,7 @@ export const AssistantChartCard: React.FC<{ chart: AssistantChartCardSpec }> = (
             <thead>
               <tr className="bg-[var(--pb-surface-2)] text-[var(--pb-text-muted)]">
                 <th className="text-left px-3 py-2 font-semibold border-b border-[var(--pb-border)]">
-                  {chart.x_label || 'Category'}
+                  {chart.x_label || t.assistant.chartCategoryCol}
                 </th>
                 {series.map((s) => (
                   <th

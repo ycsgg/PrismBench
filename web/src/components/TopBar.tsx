@@ -107,7 +107,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           {/* Light / Dark Mode Toggle */}
           <button
             onClick={onToggleTheme}
-            aria-label="Toggle color theme"
+            aria-label={t.topbar.toggleThemeAria}
             className="inline-flex items-center justify-center w-9 h-9 rounded-md border border-[var(--pb-border)] bg-[var(--pb-surface-2)] hover:border-blue-400 text-[var(--pb-text-muted)] hover:text-[var(--pb-text)] transition cursor-pointer"
             title={theme === 'dark' ? t.topbar.switchToLight : t.topbar.switchToDark}
           >

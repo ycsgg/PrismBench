@@ -187,12 +187,12 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
         setLastOutcome(winner);
         onComparisonSubmitted?.(job.id);
       } catch (err) {
-        setRoundError(err instanceof Error ? err.message : 'Vote failed');
+        setRoundError(err instanceof Error ? err.message : t.arena.voteFailed);
       } finally {
         setSubmittingVote(false);
       }
     },
-    [job, nextRound, submittingVote, revealed, rationale, onComparisonSubmitted]
+    [job, nextRound, submittingVote, revealed, rationale, onComparisonSubmitted, t.arena.voteFailed]
   );
 
   const moveRank = (blindId: string, delta: -1 | 1) => {
@@ -247,7 +247,7 @@ export const ArenaView: React.FC<ArenaViewProps> = ({
       setLastOutcome('ranking');
       onComparisonSubmitted?.(job.id);
     } catch (err) {
-      setRoundError(err instanceof Error ? err.message : 'Ranking submit failed');
+      setRoundError(err instanceof Error ? err.message : t.arena.rankingSubmitFailed);
     } finally {
       setSubmittingVote(false);
     }

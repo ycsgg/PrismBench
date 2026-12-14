@@ -215,7 +215,7 @@ export const PickerAssetDetailPane: React.FC<PickerAssetDetailPaneProps> = ({
 
         {dock === 'net_profile' && netMode && (
           <div className="flex justify-between gap-2">
-            <span className="text-[var(--pb-text-muted)]">Mode</span>
+            <span className="text-[var(--pb-text-muted)]">{t.builder.netModeLabel}</span>
             <span className="font-mono font-semibold">{netMode}</span>
           </div>
         )}

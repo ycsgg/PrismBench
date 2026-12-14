@@ -241,7 +241,7 @@ export const TaskOutcomeMatrix: React.FC<TaskOutcomeMatrixProps> = ({
             <thead>
               <tr className="border-b border-[var(--pb-border)] text-[12px] font-semibold text-[var(--pb-text-muted)]">
                 <th className="py-2.5 px-3.5">
-                  <div className="font-mono">benchmark</div>
+                  <div className="font-mono">{t.analytics.benchmarkCol}</div>
                   {colAxesTitle && (
                     <div className="text-[10.5px] font-sans font-normal text-[var(--pb-text-muted)] opacity-80 mt-0.5">
                       → {colAxesTitle}

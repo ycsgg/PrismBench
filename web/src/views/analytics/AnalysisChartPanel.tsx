@@ -342,7 +342,7 @@ export const AnalysisChartPanel: React.FC<AnalysisChartPanelProps> = ({
         {/* Chart Type Pills */}
         <div
           role="tablist"
-          aria-label="Chart Type"
+          aria-label={t.analytics.chartTypeAria}
           className="inline-flex items-center p-0.5 rounded-lg bg-[var(--pb-surface-2)] border border-[var(--pb-border)]"
         >
           {(

@@ -309,11 +309,11 @@ export const App: React.FC = () => {
       setCatalogSyncNotice(`+${res.assets_loaded} · ${res.tasks_loaded} tasks`);
       window.setTimeout(() => setCatalogSyncNotice(null), 5000);
     } catch (err) {
-      setCatalogSyncNotice(err instanceof Error ? err.message : 'Sync failed');
+      setCatalogSyncNotice(err instanceof Error ? err.message : t.common.syncFailed);
     } finally {
       setCatalogSyncing(false);
     }
-  }, [workspace.handleSyncAssets]);
+  }, [workspace.handleSyncAssets, t.common.syncFailed]);
 
   const handleOpenInPrismTraj = useCallback(
     async (jobId: string, opts?: OpenPrismTrajPayload) => {
@@ -641,6 +641,7 @@ export const App: React.FC = () => {
               onDeleteJob={workspace.handleDeleteJob}
               liveTraceEvents={liveTraceEvents}
               benchmarkAssets={workspace.catalog.benchmark}
+              modelAssets={workspace.catalog.model}
               onInspectTrial={(jobId, trialId) => {
                 handleSelectAnalyticsJob(jobId);
                 setSelectedTrialId(trialId);

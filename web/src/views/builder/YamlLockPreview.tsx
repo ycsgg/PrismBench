@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { AlertTriangle, Check, Copy, FileCode, Lock, RefreshCw } from 'lucide-react';
 import type { ManifestLock } from '../../types/prism';
-import { useI18n } from '../../i18n';
+import { localizeWarning, useI18n } from '../../i18n';
 
 export interface YamlLockPreviewProps {
   yamlText: string;
@@ -18,7 +18,7 @@ export const YamlLockPreview: React.FC<YamlLockPreviewProps> = ({
   compileSource = 'fallback',
   compileError = null,
 }) => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [outputTab, setOutputTab] = useState<'yaml' | 'lock'>('yaml');
   const [copied, setCopied] = useState(false);
 
@@ -39,7 +39,7 @@ export const YamlLockPreview: React.FC<YamlLockPreviewProps> = ({
               className="flex items-start gap-2 text-[13px] text-amber-900 dark:text-amber-200"
             >
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
-              <span>{w}</span>
+              <span>{localizeWarning(w, locale)}</span>
             </div>
           ))}
         </div>
@@ -87,7 +87,9 @@ export const YamlLockPreview: React.FC<YamlLockPreviewProps> = ({
                     : 'border-[var(--pb-border)] bg-[var(--pb-surface)] text-[var(--pb-text-muted)]'
                 }`}
               >
-                {compileSource === 'server' ? 'prismd' : 'preview'}
+                {compileSource === 'server'
+                  ? t.builder.compileBadgeServer
+                  : t.builder.compileBadgePreview}
               </span>
             )}
             {outputTab === 'lock' && (

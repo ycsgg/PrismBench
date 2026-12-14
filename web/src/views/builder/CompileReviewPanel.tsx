@@ -176,7 +176,9 @@ export const CompileReviewPanel: React.FC<CompileReviewPanelProps> = ({
                       : 'border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
                   }`}
                 >
-                  {compileSource === 'server' ? 'prismd verified' : 'local preview'}
+                  {compileSource === 'server'
+                    ? t.builder.compileSourceServer
+                    : t.builder.compileSourcePreview}
                 </span>
               </div>
               <p className="text-[12px] text-[var(--pb-text-muted)] mt-0.5">

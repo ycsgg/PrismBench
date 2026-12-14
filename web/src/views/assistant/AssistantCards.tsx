@@ -15,7 +15,7 @@ import type {
   AssistantDraftCard,
   AssistantFigure,
 } from '../../types/prism';
-import { useI18n } from '../../i18n';
+import { localizeWarning, useI18n } from '../../i18n';
 import { AssistantChartCard } from './AssistantChartCard';
 import { AssistantFigureCard } from './AssistantFigureCard';
 
@@ -226,7 +226,7 @@ export const DraftExperimentCard: React.FC<{
   draft: AssistantDraftCard;
   onLoadDraft: (draft: AssistantDraftCard) => void;
 }> = ({ draft, onLoadDraft }) => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [showYaml, setShowYaml] = useState(false);
 
   return (
@@ -287,7 +287,7 @@ export const DraftExperimentCard: React.FC<{
       {draft.warnings && draft.warnings.length > 0 && (
         <div className="text-[11.5px] text-amber-800 dark:text-amber-300 flex items-start gap-1.5">
           <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-          <span>{draft.warnings.join(' · ')}</span>
+          <span>{draft.warnings.map((w) => localizeWarning(w, locale)).join(' · ')}</span>
         </div>
       )}
 

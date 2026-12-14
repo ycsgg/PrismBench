@@ -11,7 +11,7 @@ import {
 import type { AssetUploadResponse, DockKind } from '../types/prism';
 import { DOCK_ORDER } from '../data/dockMeta';
 import { uploadAssetArchive } from '../utils/apiClient';
-import { useI18n } from '../i18n';
+import { localizeWarning, useI18n } from '../i18n';
 
 export type UploadTargetKind = 'auto' | DockKind;
 
@@ -36,7 +36,7 @@ export const AssetUploadModal: React.FC<AssetUploadModalProps> = ({
   onClose,
   onUploaded,
 }) => {
-  const { t, dockShort } = useI18n();
+  const { t, locale, dockShort } = useI18n();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [file, setFile] = useState<File | null>(null);
@@ -227,7 +227,7 @@ export const AssetUploadModal: React.FC<AssetUploadModalProps> = ({
                   </div>
                   {result.warnings.map((w, idx) => (
                     <div key={idx} className="text-[12px] text-amber-900 dark:text-amber-200">
-                      • {w}
+                      • {localizeWarning(w, locale)}
                     </div>
                   ))}
                 </div>

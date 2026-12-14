@@ -13,7 +13,7 @@ import {
 import type { Job, JobManifestComposeAxis, Trial } from '../../types/prism';
 import { formatNativeCost } from '../../utils/apiClient';
 import { formatAxisLabel } from '../../utils/trialFormat';
-import { useI18n } from '../../i18n';
+import { localizeWarning, useI18n } from '../../i18n';
 import { formatCompactTokens } from './monitorStyles';
 
 interface JobConfigPanelProps {
@@ -54,7 +54,7 @@ function formatParamValue(v: unknown): string {
 }
 
 export const JobConfigPanel: React.FC<JobConfigPanelProps> = ({ job, trials, jobCurrency }) => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const cp = t.monitor.configPanel;
   const [copiedYaml, setCopiedYaml] = useState(false);
   const [copiedDigest, setCopiedDigest] = useState(false);
@@ -247,7 +247,7 @@ export const JobConfigPanel: React.FC<JobConfigPanelProps> = ({ job, trials, job
           </div>
           <ul className="list-disc pl-5 space-y-0.5 text-[12px]">
             {warnings.map((w, idx) => (
-              <li key={idx}>{w}</li>
+              <li key={idx}>{localizeWarning(w, locale)}</li>
             ))}
           </ul>
         </div>

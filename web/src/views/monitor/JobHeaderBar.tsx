@@ -174,29 +174,48 @@ export const JobHeaderBar: React.FC<JobHeaderBarProps> = ({
     <>
       {/* Compact Model Concurrency Pool Status Strip */}
       {modelLeases.length > 0 && (
-        <div className="surface-card rounded-xl px-4 py-2.5 flex flex-wrap items-center gap-2.5 text-[12px]">
+        <div className="surface-card rounded-xl px-4 py-2 flex flex-wrap items-center gap-2 text-[12px] min-h-[42px]">
           <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-700 dark:text-indigo-300 shrink-0">
             <Cpu className="w-3.5 h-3.5" />
             {t.monitor.modelPoolTitle}:
           </span>
-          {modelLeases.map((lease) => (
-            <span
-              key={lease.model_key}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-indigo-200 dark:border-indigo-800 bg-indigo-50/60 dark:bg-indigo-950/40 font-mono text-[11.5px] tabular-nums"
-            >
-              <span className="w-1.5 h-1.5 rounded-full bg-indigo-600 animate-pulse shrink-0" />
-              <span className="font-semibold text-[var(--pb-text)]">{lease.model_key}:</span>
-              <span className="text-indigo-700 dark:text-indigo-300 font-semibold">
-                {lease.busy} / {lease.limit > 0 ? lease.limit : t.monitor.unlimitedShort}{' '}
-                {t.monitor.inFlightSuffix}
-              </span>
-              {lease.queued > 0 && (
-                <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/70 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 font-semibold text-[10.5px]">
-                  {t.monitor.queuedPrefix} {lease.queued}
+          {modelLeases.map((lease) => {
+            const isActive = lease.busy > 0 || lease.queued > 0;
+            return (
+              <span
+                key={lease.model_key}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-mono text-[11.5px] tabular-nums transition-colors ${
+                  isActive
+                    ? 'border-indigo-200 dark:border-indigo-800 bg-indigo-50/60 dark:bg-indigo-950/40'
+                    : 'border-[var(--pb-border)] bg-[var(--pb-surface-2)]'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    isActive
+                      ? 'bg-indigo-600 dark:bg-indigo-400 animate-pulse'
+                      : 'bg-slate-400 dark:bg-slate-500'
+                  }`}
+                />
+                <span className="font-semibold text-[var(--pb-text)]">{lease.model_key}:</span>
+                <span
+                  className={
+                    isActive
+                      ? 'text-indigo-700 dark:text-indigo-300 font-semibold'
+                      : 'text-[var(--pb-text-muted)] font-medium'
+                  }
+                >
+                  {lease.busy} / {lease.limit > 0 ? lease.limit : t.monitor.unlimitedShort}{' '}
+                  {t.monitor.inFlightSuffix}
                 </span>
-              )}
-            </span>
-          ))}
+                {lease.queued > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/70 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 font-semibold text-[10.5px]">
+                    {t.monitor.queuedPrefix} {lease.queued}
+                  </span>
+                )}
+              </span>
+            );
+          })}
         </div>
       )}
 

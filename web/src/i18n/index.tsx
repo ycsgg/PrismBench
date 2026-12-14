@@ -3,6 +3,7 @@ import { zh, type I18nDict } from './zh';
 import { en } from './en';
 import { DOCK_META } from '../data/dockMeta';
 import type { DockKind } from '../types/prism';
+export { localizeWarning } from './warnings';
 
 export type Locale = 'zh' | 'en';
 

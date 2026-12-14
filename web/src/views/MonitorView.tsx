@@ -1,10 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Cpu, Flag, Globe, Radio, Terminal } from 'lucide-react';
 import type {
   AssetEnvelope,
   DisplayTrialStatus,
   Job,
-  LiveTickerEvent,
   ModelLeaseStatus,
   TraceEvent,
   Trial,
@@ -23,6 +21,12 @@ import { LiveTracePane } from './monitor/LiveTracePane';
 import { JobConfigPanel } from './monitor/JobConfigPanel';
 import { TrialDeliverablesPanel } from './monitor/TrialDeliverablesPanel';
 import { useMonitorTrialDetail } from './monitor/useMonitorTrialDetail';
+import {
+  formatShortTrialId,
+  LiveActivityBar,
+  type LiveActivityItem,
+} from './monitor/LiveActivityBar';
+import { buildPinnedModelLeases } from './monitor/modelLeasePool';
 
 interface MonitorViewProps {
   jobs: Job[];
@@ -45,6 +49,7 @@ interface MonitorViewProps {
   onDeleteJob: (jobId: string, force?: boolean) => Promise<void>;
   liveTraceEvents: TraceEvent[];
   benchmarkAssets?: AssetEnvelope[];
+  modelAssets?: AssetEnvelope[];
   onInspectTrial: (jobId: string, trialId: string) => void;
   onOpenInPrismTraj?: (jobId: string, opts?: OpenPrismTrajPayload) => void;
   openingPrismTraj?: boolean;
@@ -71,6 +76,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   onDeleteJob,
   liveTraceEvents,
   benchmarkAssets = [],
+  modelAssets = [],
   onInspectTrial,
   onOpenInPrismTraj,
   openingPrismTraj,
@@ -92,7 +98,8 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   const [drawerTrialId, setDrawerTrialId] = useState<string | null>(null);
   const [traceTrialId, setTraceTrialId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const [modelLeases, setModelLeases] = useState<ModelLeaseStatus[]>([]);
+  const [liveModelLeases, setLiveModelLeases] = useState<ModelLeaseStatus[]>([]);
+  const [rememberedLeaseLimits, setRememberedLeaseLimits] = useState<Record<string, number>>({});
 
   useEffect(() => {
     setDrawerTrialId(null);
@@ -112,12 +119,32 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   );
 
   useEffect(() => {
+    if (!anyJobRunning) {
+      setRememberedLeaseLimits({});
+    }
+  }, [anyJobRunning]);
+
+  useEffect(() => {
     let cancelled = false;
     const pollLeases = async () => {
       try {
         const items = await getModelLeaseStatus();
         if (!cancelled) {
-          setModelLeases(items.filter((it) => it.busy > 0 || it.queued > 0));
+          setLiveModelLeases(items);
+          if (items.length > 0) {
+            setRememberedLeaseLimits((prev) => {
+              let changed = false;
+              const next = { ...prev };
+              for (const it of items) {
+                if (!it.model_key) continue;
+                if (next[it.model_key] !== it.limit) {
+                  next[it.model_key] = it.limit;
+                  changed = true;
+                }
+              }
+              return changed ? next : prev;
+            });
+          }
         }
       } catch {
         // ignore transient poll errors
@@ -137,6 +164,20 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
       window.clearInterval(timer);
     };
   }, [anyJobRunning, job?.id]);
+
+  const modelLeases = useMemo(
+    () =>
+      buildPinnedModelLeases({
+        liveLeases: liveModelLeases,
+        rememberedLimits: rememberedLeaseLimits,
+        jobs,
+        currentJob: job,
+        trials,
+        modelAssets,
+        anyJobRunning,
+      }),
+    [liveModelLeases, rememberedLeaseLimits, jobs, job, trials, modelAssets, anyJobRunning]
+  );
 
   const drawerTrial = useMemo(
     () => (drawerTrialId ? trials.find((tr) => tr.id === drawerTrialId) ?? null : null),
@@ -248,12 +289,18 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     [trials]
   );
 
-  const liveTickerEvents = useMemo<LiveTickerEvent[]>(() => {
+  const liveActivityItems = useMemo<LiveActivityItem[]>(() => {
     if (liveTraceEvents.length === 0) return [];
-    const trialIds = new Set(trials.map((tr) => tr.id));
-    const items: LiveTickerEvent[] = [];
+    const trialMap = new Map<string, Trial>();
+    for (const tr of trials) {
+      trialMap.set(tr.id, tr);
+    }
+    const items: LiveActivityItem[] = [];
     for (const ev of liveTraceEvents) {
-      if (trialIds.size > 0 && !trialIds.has(ev.trial_id)) continue;
+      if (trialMap.size > 0 && !trialMap.has(ev.trial_id)) continue;
+      const tr = trialMap.get(ev.trial_id);
+      const taskId = tr?.axes?.benchmark;
+      const shortTrialId = formatShortTrialId(ev.trial_id);
       const id = ev.attempt_id
         ? `${ev.attempt_id}:${ev.seq}`
         : `${ev.trial_id}:${ev.stream}:${ev.seq}`;
@@ -263,6 +310,8 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
           id,
           ts: ev.ts,
           trial_id: ev.trial_id,
+          shortTrialId,
+          taskId,
           stream: 'milestone',
           summary: info.summary,
           badge: t.monitor.streamMilestone,
@@ -275,28 +324,34 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
           id,
           ts: ev.ts,
           trial_id: ev.trial_id,
+          shortTrialId,
+          taskId,
           stream: 'llm',
           summary: `${turnPrefix}${model}`,
           badge: t.monitor.streamLlm,
           tone: ev.error ? 'danger' : 'neutral',
         });
       } else if (ev.stream === 'tool') {
-        const cmdText = `${ev.cmd ?? 'tool'} ${(ev.args ?? []).join(' ')}`.trim().slice(0, 64);
+        const cmdText = `${ev.cmd ?? 'tool'} ${(ev.args ?? []).join(' ')}`.trim().slice(0, 96);
         items.push({
           id,
           ts: ev.ts,
           trial_id: ev.trial_id,
+          shortTrialId,
+          taskId,
           stream: 'tool',
           summary: `$ ${cmdText}`,
           badge: t.monitor.streamTool,
           tone: ev.exit_code && ev.exit_code !== 0 ? 'warn' : 'neutral',
         });
       } else if (ev.stream === 'net') {
-        const target = (ev.domain || ev.url || 'egress').slice(0, 64);
+        const target = (ev.domain || ev.url || 'egress').slice(0, 96);
         items.push({
           id,
           ts: ev.ts,
           trial_id: ev.trial_id,
+          shortTrialId,
+          taskId,
           stream: 'net',
           summary: `${ev.method || 'GET'} ${target}`,
           badge: t.monitor.streamNet,
@@ -307,6 +362,8 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
           id,
           ts: ev.ts,
           trial_id: ev.trial_id,
+          shortTrialId,
+          taskId,
           stream: 'system',
           summary: ev.detail || ev.action || ev.stream,
           badge: ev.stream,
@@ -324,16 +381,6 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     t.monitor.streamTool,
     t.monitor.streamNet,
   ]);
-
-  const recentMilestoneTickers = useMemo(
-    () => liveTickerEvents.filter((ev) => ev.stream === 'milestone').slice(-4).reverse(),
-    [liveTickerEvents]
-  );
-
-  const latestLiveTicker = useMemo(
-    () => (liveTickerEvents.length > 0 ? liveTickerEvents[liveTickerEvents.length - 1] : null),
-    [liveTickerEvents]
-  );
 
   if (!job) {
     return (
@@ -486,61 +533,12 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
 
       {subTab === 'trials' && (
         <div className="space-y-4">
-          {(recentMilestoneTickers.length > 0 || (isJobActive && latestLiveTicker)) && (
-            <div className="surface-card rounded-xl px-3.5 py-2.5 flex flex-wrap items-center gap-2 text-[12px]">
-              <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--pb-text-muted)] shrink-0">
-                <Radio className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                <span>{t.monitor.liveTickerTitle}</span>
-              </span>
-              {recentMilestoneTickers.map((ev) => (
-                <button
-                  key={ev.id}
-                  type="button"
-                  onClick={() => openTrialLiveTrace(ev.trial_id)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-emerald-200 dark:border-emerald-800 bg-emerald-50/85 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-950/80 text-emerald-800 dark:text-emerald-200 transition cursor-pointer max-w-full"
-                >
-                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-600 text-white font-mono text-[10px] font-bold uppercase shrink-0">
-                    <Flag className="w-2.5 h-2.5" />
-                    {ev.badge}
-                  </span>
-                  <span className="font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 shrink-0">
-                    {ev.trial_id}
-                  </span>
-                  <span className="truncate font-medium">{ev.summary}</span>
-                </button>
-              ))}
-              {isJobActive && latestLiveTicker && latestLiveTicker.stream !== 'milestone' && (
-                <button
-                  type="button"
-                  onClick={() => openTrialLiveTrace(latestLiveTicker.trial_id)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[var(--pb-border)] bg-[var(--pb-surface-2)] hover:border-blue-400 text-[var(--pb-text-secondary)] transition cursor-pointer max-w-full ml-auto"
-                >
-                  <span
-                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-mono text-[10px] font-bold uppercase shrink-0 border ${
-                      latestLiveTicker.stream === 'llm'
-                        ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
-                        : latestLiveTicker.stream === 'tool'
-                          ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 border-violet-200 dark:border-violet-800'
-                          : latestLiveTicker.stream === 'net'
-                            ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
-                            : 'bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-muted)] border-[var(--pb-border)]'
-                    }`}
-                  >
-                    {latestLiveTicker.stream === 'llm' && <Cpu className="w-2.5 h-2.5" />}
-                    {latestLiveTicker.stream === 'tool' && <Terminal className="w-2.5 h-2.5" />}
-                    {latestLiveTicker.stream === 'net' && <Globe className="w-2.5 h-2.5" />}
-                    {latestLiveTicker.badge}
-                  </span>
-                  <span className="font-mono text-[11px] font-semibold text-[var(--pb-text)] shrink-0">
-                    {latestLiveTicker.trial_id}
-                  </span>
-                  <span className="font-mono text-[11.5px] truncate max-w-[260px]">
-                    {latestLiveTicker.summary}
-                  </span>
-                </button>
-              )}
-            </div>
-          )}
+          <LiveActivityBar
+            items={liveActivityItems}
+            isJobActive={isJobActive}
+            onSelectTrial={openTrialLiveTrace}
+            onOpenLiveTraceTab={() => setSubTab('live_trace')}
+          />
 
           <TrialsTable
             job={job}

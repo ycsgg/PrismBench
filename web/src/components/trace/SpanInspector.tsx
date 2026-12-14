@@ -48,18 +48,18 @@ export const SpanInspector: React.FC<SpanInspectorProps> = ({
 
         <div className="surface-panel rounded-lg p-3 font-mono text-[12px] space-y-1">
           <div>
-            <span className="text-[var(--pb-text-muted)]">model: </span>
+            <span className="text-[var(--pb-text-muted)]">{t.analytics.spanModel}: </span>
             <span className="font-semibold">{ev.model || '—'}</span>
           </div>
           {ev.upstream_model && (
             <div>
-              <span className="text-[var(--pb-text-muted)]">upstream_model: </span>
+              <span className="text-[var(--pb-text-muted)]">{t.analytics.spanUpstreamModel}: </span>
               <span className="break-all">{ev.upstream_model}</span>
             </div>
           )}
           {ev.stop_reason && (
             <div>
-              <span className="text-[var(--pb-text-muted)]">stop_reason: </span>
+              <span className="text-[var(--pb-text-muted)]">{t.analytics.spanStopReason}: </span>
               <span>{ev.stop_reason}</span>
             </div>
           )}
@@ -67,17 +67,23 @@ export const SpanInspector: React.FC<SpanInspectorProps> = ({
 
         <div className="grid grid-cols-3 gap-2.5 font-mono text-[12px] tabular-nums">
           <div className="surface-panel rounded-lg p-2.5">
-            <div className="text-[11px] text-[var(--pb-text-muted)]">INPUT</div>
+            <div className="text-[11px] text-[var(--pb-text-muted)]">
+              {t.analytics.spanInputTokens}
+            </div>
             <div className="font-bold mt-0.5">{(ev.input_tokens ?? 0).toLocaleString()}</div>
           </div>
           <div className="surface-panel rounded-lg p-2.5">
-            <div className="text-[11px] text-[var(--pb-text-muted)]">CACHED</div>
+            <div className="text-[11px] text-[var(--pb-text-muted)]">
+              {t.analytics.spanCachedTokens}
+            </div>
             <div className="font-bold text-emerald-700 dark:text-emerald-400 mt-0.5">
               {(ev.cached_tokens ?? 0).toLocaleString()}
             </div>
           </div>
           <div className="surface-panel rounded-lg p-2.5">
-            <div className="text-[11px] text-[var(--pb-text-muted)]">OUTPUT</div>
+            <div className="text-[11px] text-[var(--pb-text-muted)]">
+              {t.analytics.spanOutputTokens}
+            </div>
             <div className="font-bold mt-0.5">{(ev.output_tokens ?? 0).toLocaleString()}</div>
           </div>
         </div>
@@ -237,19 +243,19 @@ export const SpanInspector: React.FC<SpanInspectorProps> = ({
           <div className="font-semibold text-[var(--pb-text)]">{info.summary}</div>
           {info.milestoneId && (
             <div>
-              <span className="text-[var(--pb-text-muted)]">milestone_id: </span>
+              <span className="text-[var(--pb-text-muted)]">{t.analytics.spanMilestoneId}: </span>
               <span>{info.milestoneId}</span>
             </div>
           )}
           {info.group && (
             <div>
-              <span className="text-[var(--pb-text-muted)]">group: </span>
+              <span className="text-[var(--pb-text-muted)]">{t.analytics.spanGroup}: </span>
               <span>{info.group}</span>
             </div>
           )}
           {ev.action && (
             <div>
-              <span className="text-[var(--pb-text-muted)]">action: </span>
+              <span className="text-[var(--pb-text-muted)]">{t.analytics.spanAction}: </span>
               <span>{ev.action}</span>
             </div>
           )}
@@ -275,31 +281,31 @@ export const SpanInspector: React.FC<SpanInspectorProps> = ({
 
       <div className="surface-panel rounded-lg p-3.5 space-y-2 font-mono text-[12px]">
         <div>
-          <span className="text-[var(--pb-text-muted)]">Method / URL: </span>
+          <span className="text-[var(--pb-text-muted)]">{t.analytics.spanMethodUrl}: </span>
           <span className="break-all">
             {ev.method || 'GET'} {ev.url || ev.domain || '—'}
           </span>
         </div>
         {ev.query && (
           <div>
-            <span className="text-[var(--pb-text-muted)]">Query: </span>
+            <span className="text-[var(--pb-text-muted)]">{t.analytics.spanQuery}: </span>
             <span>{ev.query}</span>
           </div>
         )}
         {ev.reason && (
           <div>
-            <span className="text-[var(--pb-text-muted)]">Reason: </span>
+            <span className="text-[var(--pb-text-muted)]">{t.analytics.spanReason}: </span>
             <span>{ev.reason}</span>
           </div>
         )}
         {ev.detail && (
           <div>
-            <span className="text-[var(--pb-text-muted)]">Detail: </span>
+            <span className="text-[var(--pb-text-muted)]">{t.analytics.spanDetail}: </span>
             <span className="break-words">{ev.detail}</span>
           </div>
         )}
         <div>
-          <span className="text-[var(--pb-text-muted)]">Payload: </span>
+          <span className="text-[var(--pb-text-muted)]">{t.analytics.spanPayload}: </span>
           <span className="tabular-nums">
             {(ev.bytes ?? 0).toLocaleString()} bytes · {ev.duration_ms ?? 0}ms
           </span>

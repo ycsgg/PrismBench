@@ -399,7 +399,7 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
             return;
           }
           if (ev.type === 'error') {
-            setErrorMsg(ev.error || 'Assistant error');
+            setErrorMsg(ev.error || t.assistant.assistantErrorFallback);
             return;
           }
           setLiveTurn((prev) => {
@@ -814,7 +814,7 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                       ) : turn.streaming && turn.tools.length === 0 && !turn.reasoning ? (
                         <div className="inline-flex items-center gap-2 text-[12.5px] text-[var(--pb-text-muted)]">
                           <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
-                          <span>Thinking…</span>
+                          <span>{t.assistant.thinkingInProgress}</span>
                         </div>
                       ) : null}
                     </div>

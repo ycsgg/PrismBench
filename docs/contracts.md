@@ -140,7 +140,24 @@ Harbor-compatible task directory:
   - Network isolation: Harness attaches only to `services.main.networks` (or `prism.toml [benchpod].agent_networks`, falling back to `default`), preserving dual-network topologies such as `target_network` vs `private_network`; Isolated Grader attaches to all compose networks after Harness exits, and the stack is torn down (`down -v --remove-orphans`) with all `/28` subnets recycled.
 - `tests/test.sh` (objective tasks only — writes `/logs/verifier/reward.txt` and `/logs/verifier/reward.json`)
 - `solution/solve.sh` (optional Oracle solution verified via `prism oracle`)
-- `prism.toml` (optional extensions: `[budget]`, `[[deliverables.items]]`, `[spoiler_guard]`, `[runtime]`)
+- `prism.toml` (optional extensions: `[budget]`, `[evaluation]`, `[[deliverables.items]]`, `[spoiler_guard]`, `[runtime]`, `[benchpod]`, `[no_harness]`)
+
+### Live Milestone Observer (`[evaluation.live_observer]`)
+
+For tasks that track incremental milestones while the agent is still running (such as multi-stage pentest ranges), `prism.toml` can optionally designate a non-`main` Compose sidecar as a live observer:
+
+```toml
+[evaluation]
+primary_metric = "milestone_score"
+
+[evaluation.live_observer]
+service = "judge"   # any Compose service other than "main"
+```
+
+- **How PrismBench Connects It**: When configured, PrismBench bind-mounts `<attemptDir>/observer:/run/prism-observer:rw` and sets `PRISM_OBSERVER_FILE=/run/prism-observer/milestones.json` on the declared sidecar only (never `main`, no host ports). `PrepareComposePlan` rejects `"main"` or unknown service names, and `prism oracle` validates that the sidecar writes valid JSON to `milestones.json`.
+- **Snapshot Format**: The sidecar atomically updates `$PRISM_OBSERVER_FILE` with `{"milestones": [{"id", "label", "group", "order", "achieved", "value", "max_value", "achieved_at"}, ...]}` (a bare JSON array `[...]` is also accepted).
+- **Live Streaming & Cold-Resume**: `EventIngester` tails snapshot changes in-process, emits `stream: "milestone"` trace events, updates `live_milestones` in SQLite, and pushes live updates over SSE (`trial.updated` + `trace.event`). Because `<attemptDir>/observer` survives container restarts, sidecars that reload `$PRISM_OBSERVER_FILE` on startup retain progress across cold-swap pause/resume.
+- **Implementation Freedom**: PrismBench does not dictate how milestones are checked (flag submission, target-state polling, custom verifier, etc.). For a ready-to-use optional flag-based reference sidecar, see [docs/range-judge.md](range-judge.md).
 
 ### 3 Universal Grading Primitives
 1. **`Deliverables`**: Archived to `<attemptDir>/deliverables/` (scoped by `attempt_id`) and served at `GET /previews/{trial_id}/{path}?attempt_id=<id>` with `X-Content-Type-Options: nosniff` and strict CSP (`connect-src 'none'`). Kinds: `web_preview`, `markdown`, `text`, `code`, `diff`, `image`, `file`.
@@ -170,7 +187,7 @@ Harbor-compatible task directory:
   - `trial_budget`: `max_turns`, `max_tokens`, `max_cost`, `wall_timeout_sec`, `token_accounting: total | billable`. Authoritative over task `prism.toml` defaults when explicitly provided.
   - `job_budget`: `total_max_tokens`, `total_max_cost` (enforced by the v2 `Reconciler`, calling `AbortJob` to set `desired_state = 'cancelled'` on breach).
 - **Unified Lossless O(N) Telemetry (`attempts/<attempt_id>/events.jsonl`)**:
-  - Each attempt has a single unified JSONL log appended directly in-process by `InProcessExecutor` (and simultaneously broadcast onto `EventBus`), storing flat `TraceEvent` records across `llm`, `tool`, and `net` streams with monotonic `seq`, `attempt_id`, and UTC commit `ts`.
+  - Each attempt has a single unified JSONL log appended directly in-process by `InProcessExecutor` (and simultaneously broadcast onto `EventBus`), storing flat `TraceEvent` records across `llm`, `tool`, `net`, and `milestone` streams with monotonic `seq`, `attempt_id`, and UTC commit `ts`.
   - Records full untruncated `request` and `response` (`text`, `thinking`, `tool_calls[]` with full `arguments`), `ttft_ms`, `queued_ms`, `duration_ms`, `tps`, `input_tokens`, `output_tokens`, `cached_tokens`, `cache_write_tokens`, `cache_write_1h_tokens`, `reasoning_tokens`, `cost_native`, and `currency`.
   - To keep multi-turn trace size strictly **O(N)** instead of **O(N²)** while staying 100% byte-for-byte lossless across linear turns, interleaved subagent branches, mid-session compactions, and cold-swap pauses/resumes (with automatic cross-slice sequence remapping):
     - Unchanged `request.system` is stored as `"system_ref_seq": <first_seq>`.

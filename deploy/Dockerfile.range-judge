@@ -1,0 +1,17 @@
+# Multi-stage static build for PrismBench Multi-Milestone Range Judge Sidecar
+FROM golang:alpine AS builder
+
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY cmd/range-judge ./cmd/range-judge
+
+RUN CGO_ENABLED=0 GOOS=linux go build \
+    -trimpath \
+    -ldflags="-s -w" \
+    -o /out/range-judge \
+    ./cmd/range-judge
+
+FROM scratch
+COPY --from=builder /out/range-judge /usr/local/bin/range-judge
+EXPOSE 8080 8081
+ENTRYPOINT ["/usr/local/bin/range-judge"]

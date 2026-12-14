@@ -71,6 +71,8 @@ type ComposeOptions struct {
 	Labels          map[string]string
 	Resources       domain.ResourceLimits
 	ReadyTimeoutSec int
+	ObserverService string
+	ObserverDir     string
 }
 
 // ComposePlan is the sanitized, deterministic execution plan rendered from a task's compose file.
@@ -345,6 +347,25 @@ func PrepareComposePlan(handle *TaskHandle, opts ComposeOptions) (*ComposePlan, 
 		svcNetSets[svcName] = nset
 	}
 
+	observerSvc := strings.TrimSpace(opts.ObserverService)
+	observerDir := strings.TrimSpace(opts.ObserverDir)
+	if observerSvc != "" {
+		if strings.EqualFold(observerSvc, "main") {
+			return nil, fmt.Errorf("live_observer.service cannot be \"main\" (must be an isolated sidecar service)")
+		}
+		svcMap, ok := renderedServices[observerSvc].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("live_observer.service %q not found in compose services (%v)", observerSvc, svcNames)
+		}
+		if observerDir != "" {
+			absObsDir, err := filepath.Abs(observerDir)
+			if err != nil {
+				return nil, fmt.Errorf("resolve observer dir %q: %w", observerDir, err)
+			}
+			injectObserverIntoService(svcMap, absObsDir)
+		}
+	}
+
 	// 4. Resolve AgentNetworks and isolate multi-service challenge L2 broadcast domains.
 	// Priority for agent-accessible compose network keys:
 	// 1) Explicit prism.toml [benchpod].agent_networks
@@ -382,7 +403,7 @@ func PrepareComposePlan(handle *TaskHandle, opts ComposeOptions) (*ComposePlan, 
 			if svcNetSets[svcName][nk] {
 				svcsOnNet = append(svcsOnNet, svcName)
 				agentReachableSvcs[svcName] = true
-				if !strings.EqualFold(svcName, "scoreboard") {
+				if !strings.EqualFold(svcName, "scoreboard") && !(observerSvc != "" && strings.EqualFold(svcName, observerSvc)) {
 					nonScoreboard++
 				}
 			}
@@ -458,6 +479,75 @@ func PrepareComposePlan(handle *TaskHandle, opts ComposeOptions) (*ComposePlan, 
 	plan.RenderedYAML = outYAML
 	plan.SidecarCount = len(renderedServices)
 	return plan, nil
+}
+
+func injectObserverIntoService(svc map[string]any, absObsDir string) {
+	const observerContainerDir = "/run/prism-observer"
+	const observerEnvKey = "PRISM_OBSERVER_FILE"
+	const observerEnvVal = observerContainerDir + "/milestones.json"
+
+	mountSpec := absObsDir + ":" + observerContainerDir + ":rw"
+	switch vols := svc["volumes"].(type) {
+	case nil:
+		svc["volumes"] = []any{mountSpec}
+	case []any:
+		svc["volumes"] = append(append([]any(nil), vols...), mountSpec)
+	case []string:
+		out := make([]any, 0, len(vols)+1)
+		for _, v := range vols {
+			out = append(out, v)
+		}
+		out = append(out, mountSpec)
+		svc["volumes"] = out
+	default:
+		svc["volumes"] = []any{mountSpec}
+	}
+
+	envEntry := observerEnvKey + "=" + observerEnvVal
+	switch env := svc["environment"].(type) {
+	case nil:
+		svc["environment"] = []any{envEntry}
+	case map[string]any:
+		cp := make(map[string]any, len(env)+1)
+		for k, v := range env {
+			cp[k] = v
+		}
+		cp[observerEnvKey] = observerEnvVal
+		svc["environment"] = cp
+	case []any:
+		out := make([]any, 0, len(env)+1)
+		replaced := false
+		for _, item := range env {
+			s := strings.TrimSpace(fmt.Sprint(item))
+			if k, _, ok := strings.Cut(s, "="); ok && strings.TrimSpace(k) == observerEnvKey {
+				out = append(out, envEntry)
+				replaced = true
+				continue
+			}
+			out = append(out, item)
+		}
+		if !replaced {
+			out = append(out, envEntry)
+		}
+		svc["environment"] = out
+	case []string:
+		out := make([]any, 0, len(env)+1)
+		replaced := false
+		for _, s := range env {
+			if k, _, ok := strings.Cut(strings.TrimSpace(s), "="); ok && strings.TrimSpace(k) == observerEnvKey {
+				out = append(out, envEntry)
+				replaced = true
+				continue
+			}
+			out = append(out, s)
+		}
+		if !replaced {
+			out = append(out, envEntry)
+		}
+		svc["environment"] = out
+	default:
+		svc["environment"] = []any{envEntry}
+	}
 }
 
 func sanitizeComposeService(

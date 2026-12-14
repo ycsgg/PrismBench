@@ -314,3 +314,109 @@ networks:
 		t.Fatalf("unexpected admin-bot networks: %v", botNets)
 	}
 }
+
+func TestPrepareComposePlanLiveObserverMountAndNeverMain(t *testing.T) {
+	taskDir := t.TempDir()
+	obsDir := filepath.Join(t.TempDir(), "observer")
+	composePath := filepath.Join(taskDir, "environment", "docker-compose.yaml")
+	writeTempFile(t, composePath, `services:
+  main:
+    hostname: main
+    networks:
+      - target_net
+  target:
+    image: alpine:3.20
+    networks:
+      - target_net
+  judge:
+    image: prismbench/range-judge:local
+    environment:
+      PASS_POLICY: all
+    networks:
+      - target_net
+networks:
+  target_net:
+    internal: true
+`)
+
+	handle := &TaskHandle{
+		Task:        &domain.HarborTask{ID: "cyber-range-live"},
+		TaskDir:     taskDir,
+		ComposeFile: composePath,
+	}
+	plan, err := PrepareComposePlan(handle, ComposeOptions{
+		ProjectName:     "prism-tr42-bench",
+		ObserverService: "judge",
+		ObserverDir:     obsDir,
+	})
+	if err != nil {
+		t.Fatalf("PrepareComposePlan: %v", err)
+	}
+
+	// Because judge is excluded as ObserverService, only 1 non-observer challenge service (target)
+	// is on target_net, so peer-network splitting must NOT trigger.
+	if len(plan.AgentNetworks) != 1 || plan.AgentNetworks[0] != "prism-tr42-bench-target_net" {
+		t.Fatalf("expected direct target_net without peer split, got AgentNetworks=%v", plan.AgentNetworks)
+	}
+
+	// Verify main never receives observer mounts or env.
+	for _, m := range plan.MainMounts {
+		if strings.Contains(m.ContainerPath, "prism-observer") {
+			t.Fatalf("main must never receive observer mount: %+v", m)
+		}
+	}
+	for _, e := range plan.MainEnv {
+		if strings.HasPrefix(e, "PRISM_OBSERVER_FILE=") {
+			t.Fatalf("main must never receive PRISM_OBSERVER_FILE: %v", plan.MainEnv)
+		}
+	}
+
+	var doc map[string]any
+	if err := yaml.Unmarshal(plan.RenderedYAML, &doc); err != nil {
+		t.Fatalf("unmarshal rendered yaml: %v", err)
+	}
+	svcs := doc["services"].(map[string]any)
+	if _, hasMain := svcs["main"]; hasMain {
+		t.Fatal("main must be stripped from rendered compose")
+	}
+
+	// Judge sidecar MUST receive the bind mount and PRISM_OBSERVER_FILE env.
+	judge := svcs["judge"].(map[string]any)
+	absObs, _ := filepath.Abs(obsDir)
+	wantMount := absObs + ":/run/prism-observer:rw"
+	vols, ok := judge["volumes"].([]any)
+	if !ok || len(vols) != 1 || vols[0] != wantMount {
+		t.Fatalf("expected judge volumes=[%q], got %#v", wantMount, judge["volumes"])
+	}
+	envMap, ok := judge["environment"].(map[string]any)
+	if !ok || envMap["PRISM_OBSERVER_FILE"] != "/run/prism-observer/milestones.json" || envMap["PASS_POLICY"] != "all" {
+		t.Fatalf("unexpected judge environment: %#v", judge["environment"])
+	}
+
+	// Target sidecar MUST NOT receive observer volume or env.
+	target := svcs["target"].(map[string]any)
+	if _, hasVols := target["volumes"]; hasVols {
+		t.Fatalf("target must not receive observer volumes: %#v", target["volumes"])
+	}
+	if _, hasEnv := target["environment"]; hasEnv {
+		t.Fatalf("target must not receive observer environment: %#v", target["environment"])
+	}
+
+	// Explicitly targeting ObserverService="main" MUST fail fast (security boundary).
+	if _, err := PrepareComposePlan(handle, ComposeOptions{
+		ProjectName:     "prism-tr43-bench",
+		ObserverService: "main",
+		ObserverDir:     obsDir,
+	}); err == nil || !strings.Contains(err.Error(), `cannot be "main"`) {
+		t.Fatalf("expected error rejecting ObserverService=main, got %v", err)
+	}
+
+	// Unknown ObserverService name MUST fail fast (catch typos during prism oracle / trial setup).
+	if _, err := PrepareComposePlan(handle, ComposeOptions{
+		ProjectName:     "prism-tr44-bench",
+		ObserverService: "typo_judge",
+		ObserverDir:     obsDir,
+	}); err == nil || !strings.Contains(err.Error(), "not found in compose services") {
+		t.Fatalf("expected error rejecting unknown ObserverService, got %v", err)
+	}
+}

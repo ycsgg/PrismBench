@@ -1,8 +1,12 @@
 import React from 'react';
-import { Cpu, Globe, Layers, Sparkles, Terminal } from 'lucide-react';
+import { Cpu, Flag, Globe, Layers, Sparkles, Terminal } from 'lucide-react';
 import type { TraceEvent } from '../../types/prism';
 import { formatNativeCost } from '../../utils/apiClient';
-import { formatTracePreviewText } from '../../utils/trialFormat';
+import {
+  formatActiveElapsedMs,
+  formatMilestoneTraceEvent,
+  formatTracePreviewText,
+} from '../../utils/trialFormat';
 import { useI18n } from '../../i18n';
 import { NetActionBadge } from './TraceEventCard';
 
@@ -204,6 +208,52 @@ export const SpanInspector: React.FC<SpanInspectorProps> = ({
             {ev.error}
           </div>
         )}
+      </div>
+    );
+  }
+
+  if (ev.stream === 'milestone') {
+    const info = formatMilestoneTraceEvent(ev, t.monitor.milestoneAchievedPrefix);
+    return (
+      <div className="space-y-3.5 text-[13px]">
+        <div className="flex flex-wrap items-center gap-2 font-mono text-[11.5px]">
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-semibold">
+            <Flag className="w-3.5 h-3.5" />
+            {t.monitor.streamMilestone}
+          </span>
+          {info.progress && (
+            <span className="px-2.5 py-1 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 tabular-nums font-semibold">
+              {info.progress}
+            </span>
+          )}
+          {info.achievedAtMs != null && (
+            <span className="px-2.5 py-1 rounded bg-[var(--pb-surface-2)] border border-[var(--pb-border)] tabular-nums">
+              @{formatActiveElapsedMs(info.achievedAtMs)}
+            </span>
+          )}
+        </div>
+
+        <div className="surface-panel rounded-lg p-3.5 space-y-2 font-mono text-[12px]">
+          <div className="font-semibold text-[var(--pb-text)]">{info.summary}</div>
+          {info.milestoneId && (
+            <div>
+              <span className="text-[var(--pb-text-muted)]">milestone_id: </span>
+              <span>{info.milestoneId}</span>
+            </div>
+          )}
+          {info.group && (
+            <div>
+              <span className="text-[var(--pb-text-muted)]">group: </span>
+              <span>{info.group}</span>
+            </div>
+          )}
+          {ev.action && (
+            <div>
+              <span className="text-[var(--pb-text-muted)]">action: </span>
+              <span>{ev.action}</span>
+            </div>
+          )}
+        </div>
       </div>
     );
   }

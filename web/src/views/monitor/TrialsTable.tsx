@@ -9,6 +9,7 @@ import {
   ClipboardCheck,
   Clock,
   ExternalLink,
+  Flag,
   Gauge,
   History,
   MoreHorizontal,
@@ -420,6 +421,23 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
                   <td className="py-3 px-3.5 whitespace-nowrap">
                     {(() => {
                       const primaryChip = getTrialPrimaryMetricChip(tr);
+                      const liveMilestones =
+                        !tr.reward && tr.live_milestones && tr.live_milestones.length > 0
+                          ? [...tr.live_milestones].sort((a, b) => {
+                              const oa = a.order ?? 0;
+                              const ob = b.order ?? 0;
+                              if (oa !== ob) {
+                                if (oa > 0 && ob > 0) return oa - ob;
+                                if (oa > 0) return -1;
+                                if (ob > 0) return 1;
+                              }
+                              return 0;
+                            })
+                          : null;
+                      const liveTotal = liveMilestones?.length ?? 0;
+                      const liveAchieved = liveMilestones
+                        ? liveMilestones.filter((m) => m.achieved).length
+                        : 0;
                       return (
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span
@@ -454,6 +472,50 @@ export const TrialsTable: React.FC<TrialsTableProps> = ({
                               }`}
                             >
                               {primaryChip.text}
+                            </span>
+                          )}
+                          {liveMilestones && (
+                            <span
+                              title={buildTrialEvalTooltip(tr)}
+                              className={`inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold px-2 py-0.5 rounded-md border tabular-nums transition-colors ${
+                                liveAchieved > 0
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                                  : 'bg-slate-50 dark:bg-slate-900/60 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              <Flag className="w-3 h-3 shrink-0" />
+                              <span>
+                                {liveAchieved}/{liveTotal}
+                              </span>
+                              {liveTotal <= 8 ? (
+                                <span
+                                  className="inline-flex items-center gap-0.5"
+                                  aria-hidden="true"
+                                >
+                                  {liveMilestones.map((ms) => (
+                                    <span
+                                      key={ms.id}
+                                      className={`w-1.5 h-1.5 rounded-full transition-colors ${
+                                        ms.achieved
+                                          ? 'bg-emerald-500 dark:bg-emerald-400'
+                                          : 'bg-slate-300 dark:bg-slate-600'
+                                      }`}
+                                    />
+                                  ))}
+                                </span>
+                              ) : (
+                                <span
+                                  className="w-10 h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden inline-flex"
+                                  aria-hidden="true"
+                                >
+                                  <span
+                                    style={{
+                                      width: `${Math.round((liveAchieved / liveTotal) * 100)}%`,
+                                    }}
+                                    className="h-full bg-emerald-500 dark:bg-emerald-400 transition-all duration-300"
+                                  />
+                                </span>
+                              )}
                             </span>
                           )}
                         </div>

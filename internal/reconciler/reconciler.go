@@ -896,6 +896,7 @@ func (r *Reconciler) commitProbeStatus(ctx context.Context, jobMode string, att 
 			NetRequests:       st.NetRequests,
 			LastEventSeq:      lastSeq,
 			Reward:            st.Reward,
+			LiveMilestones:    st.LiveMilestones,
 			TerminationReason: st.TerminationReason,
 			Error:             st.Error,
 			StartedAt:         st.StartedAt,
@@ -937,6 +938,7 @@ func (r *Reconciler) commitProbeStatus(ctx context.Context, jobMode string, att 
 		ToolCalls:       st.ToolCalls,
 		NetRequests:     st.NetRequests,
 		LastEventSeq:    lastSeq,
+		LiveMilestones:  st.LiveMilestones,
 		StartedAt:       st.StartedAt,
 		Slices:          st.Slices,
 	}
@@ -1691,11 +1693,21 @@ func trialSignature(tr domain.Trial) string {
 		pausedReason = tr.Runtime.PausedReason
 		termReason = tr.Runtime.TerminationReason
 	}
-	return fmt.Sprintf("%s|%s|%s|%d|%d|%d|%d|%.4f|%s|%d|%d|%s|%s|%d|%d|%s|%s|%.4f|%s",
+	var msSig string
+	if len(tr.LiveMilestones) > 0 {
+		var achievedIDs []string
+		for _, m := range tr.LiveMilestones {
+			if m.Achieved {
+				achievedIDs = append(achievedIDs, m.ID)
+			}
+		}
+		msSig = fmt.Sprintf("%d:%d:%s", len(tr.LiveMilestones), len(achievedIDs), strings.Join(achievedIDs, ","))
+	}
+	return fmt.Sprintf("%s|%s|%s|%d|%d|%d|%d|%.4f|%s|%d|%d|%s|%s|%d|%d|%s|%s|%.4f|%s|%s",
 		tr.ActiveAttemptID, tr.Status, tr.DesiredState, tr.AttemptNo,
 		tr.Turns, tr.InputTokens, tr.OutputTokens, tr.CostNative, tr.Currency,
 		pauseCnt, coldCnt, swapMode, pausedReason, frozenMem, autoRetry, termReason,
-		rwStatus, rwScore, tr.Error)
+		rwStatus, rwScore, tr.Error, msSig)
 }
 
 func jobSignature(j domain.Job) string {

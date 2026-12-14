@@ -28,6 +28,7 @@ import {
   formatMetricValueDisplay,
   formatMilestoneSummary,
   formatNumericWithUnit,
+  getTrialMilestones,
 } from '../../utils/trialFormat';
 import { DeliverablePreview } from '../../components/DeliverablePreview';
 import { useI18n } from '../../i18n';
@@ -125,8 +126,15 @@ export const TrialDeliverablesPanel: React.FC<TrialDeliverablesPanelProps> = ({
     if (ga !== gb) return ga - gb;
     return a.localeCompare(b);
   });
-  const milestones = trial.reward?.milestones ?? [];
+  const milestones = getTrialMilestones(trial);
   const sortedMilestones = sortMilestones(milestones);
+  const isLiveMilestones =
+    !(trial.reward?.milestones && trial.reward.milestones.length > 0) &&
+    (trial.live_milestones?.length ?? 0) > 0 &&
+    (trial.status === 'running' ||
+      trial.status === 'starting' ||
+      trial.status === 'paused' ||
+      trial.status === 'grading');
 
   return (
     <div className={frameless ? 'space-y-5' : 'surface-card rounded-xl p-5 space-y-5'}>
@@ -159,14 +167,9 @@ export const TrialDeliverablesPanel: React.FC<TrialDeliverablesPanelProps> = ({
         </div>
       </div>
 
-      {loading ? (
-        <div className="p-6 text-center text-[13px] text-[var(--pb-text-muted)]">
-          {t.common.loading}
-        </div>
-      ) : (
-        <div className="space-y-5">
-          {/* Structured Metrics Card */}
-          {metricEntries.length > 0 && (
+      <div className="space-y-5">
+        {/* Structured Metrics Card */}
+        {metricEntries.length > 0 && (
             <div className="space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <h4 className="text-[13px] font-bold text-[var(--pb-text)] inline-flex items-center gap-1.5">
@@ -263,10 +266,28 @@ export const TrialDeliverablesPanel: React.FC<TrialDeliverablesPanelProps> = ({
             <div className="space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <h4 className="text-[13px] font-bold text-[var(--pb-text)] inline-flex items-center gap-1.5">
-                  <Flag className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                  <Flag
+                    className={`w-3.5 h-3.5 ${
+                      isLiveMilestones
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-indigo-600 dark:text-indigo-400'
+                    }`}
+                  />
                   <span>{t.monitor.milestonesCardTitle}</span>
+                  {isLiveMilestones && (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-mono text-[10px] font-bold uppercase tracking-wide bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                      {t.monitor.liveMilestonesBadge}
+                    </span>
+                  )}
                 </h4>
-                <span className="font-mono text-[11.5px] font-semibold px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 tabular-nums">
+                <span
+                  className={`font-mono text-[11.5px] font-semibold px-2 py-0.5 rounded border tabular-nums ${
+                    isLiveMilestones
+                      ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                      : 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800'
+                  }`}
+                >
                   {formatMilestoneSummary(sortedMilestones)}
                 </span>
               </div>
@@ -336,8 +357,14 @@ export const TrialDeliverablesPanel: React.FC<TrialDeliverablesPanelProps> = ({
             </div>
           )}
 
-          {/* Deliverables */}
-          <div className="space-y-2">
+          {loading ? (
+            <div className="p-6 text-center text-[13px] text-[var(--pb-text-muted)]">
+              {t.common.loading}
+            </div>
+          ) : (
+            <>
+              {/* Deliverables */}
+              <div className="space-y-2">
             <h4 className="text-[13px] font-bold text-[var(--pb-text)]">
               {t.monitor.deliverablesTitle} ({deliverables.length})
             </h4>
@@ -621,8 +648,9 @@ export const TrialDeliverablesPanel: React.FC<TrialDeliverablesPanelProps> = ({
               <div className="text-[12px] text-rose-600 dark:text-rose-400">{obsError}</div>
             )}
           </form>
-        </div>
-      )}
+            </>
+          )}
+      </div>
     </div>
   );
 };

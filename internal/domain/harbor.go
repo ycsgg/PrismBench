@@ -338,6 +338,12 @@ func normalizeEvaluationSpec(spec *EvaluationSpec) {
 			d.Aggregation = strings.ToLower(strings.TrimSpace(d.Aggregation))
 		}
 	}
+	if spec.LiveObserver != nil {
+		spec.LiveObserver.Service = strings.TrimSpace(spec.LiveObserver.Service)
+		if spec.LiveObserver.Service == "" {
+			spec.LiveObserver = nil
+		}
+	}
 }
 
 func isEvaluationSpecEmpty(spec *EvaluationSpec) bool {
@@ -348,7 +354,8 @@ func isEvaluationSpecEmpty(spec *EvaluationSpec) bool {
 		spec.PrimaryEvaluator == "" &&
 		len(spec.Aggregations) == 0 &&
 		len(spec.Metrics) == 0 &&
-		len(spec.Evaluators) == 0
+		len(spec.Evaluators) == 0 &&
+		(spec.LiveObserver == nil || spec.LiveObserver.Service == "")
 }
 
 // ToAsset converts a HarborTask into a generic PrismBench Asset of kind "benchmark".

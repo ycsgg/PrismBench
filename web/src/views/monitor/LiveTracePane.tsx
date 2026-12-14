@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ExternalLink, History, RefreshCw } from 'lucide-react';
+import { ExternalLink, Flag, History, RefreshCw } from 'lucide-react';
 import type { AssetEnvelope, Attempt, Job, TraceEvent, Trial } from '../../types/prism';
 import {
   computeAttemptDurationMs,
@@ -9,7 +9,11 @@ import {
   getTrialDisplayStatus,
   type OpenPrismTrajPayload,
 } from '../../utils/apiClient';
-import { formatTrialOptionLabel } from '../../utils/trialFormat';
+import {
+  buildTrialEvalTooltip,
+  formatTrialOptionLabel,
+  getTrialMilestones,
+} from '../../utils/trialFormat';
 import { useTrialTraces } from '../../hooks';
 import { TraceStreamList } from '../../components/trace';
 import { useI18n } from '../../i18n';
@@ -124,6 +128,7 @@ export const LiveTracePane: React.FC<LiveTracePaneProps> = ({
       tool_calls: selectedAttempt.tool_calls,
       net_requests: selectedAttempt.net_requests,
       reward: selectedAttempt.reward ?? null,
+      live_milestones: selectedAttempt.live_milestones,
       error: selectedAttempt.error,
       started_at: selectedAttempt.started_at ?? null,
       finished_at: selectedAttempt.finished_at ?? null,
@@ -179,6 +184,9 @@ export const LiveTracePane: React.FC<LiveTracePaneProps> = ({
   const totalAttempts = Math.max(declaredAttemptCount, attempts.length);
   const showAttemptSelector = totalAttempts > 1;
   const activeDisplayStatus = getTrialDisplayStatus(displayTrial);
+  const displayMilestones = getTrialMilestones(displayTrial);
+  const displayMilestonesAchieved = displayMilestones.filter((m) => m.achieved).length;
+  const showLiveMilestoneBadge = !displayTrial.reward && displayMilestones.length > 0;
 
   return (
     <div className="space-y-4">
@@ -264,6 +272,27 @@ export const LiveTracePane: React.FC<LiveTracePaneProps> = ({
               {t.monitor.statuses[activeDisplayStatus]}
             </span>
           )}
+
+          {showLiveMilestoneBadge && (
+            <span
+              title={buildTrialEvalTooltip(displayTrial)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-mono text-[11.5px] font-semibold tabular-nums ${
+                displayMilestonesAchieved > 0
+                  ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                  : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <Flag className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {displayMilestonesAchieved}/{displayMilestones.length}
+              </span>
+              {isTraceTrialActive && (
+                <span className="text-[10px] font-bold uppercase opacity-80">
+                  {t.monitor.liveMilestonesBadge}
+                </span>
+              )}
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -327,7 +356,10 @@ export const LiveTracePane: React.FC<LiveTracePaneProps> = ({
       />
 
       {/* Deliverables & Human Observation Section */}
-      {(detail.deliverables.length > 0 || detail.observations.length > 0 || !isTraceTrialActive) && (
+      {(detail.deliverables.length > 0 ||
+        detail.observations.length > 0 ||
+        displayMilestones.length > 0 ||
+        !isTraceTrialActive) && (
         <TrialDeliverablesPanel
           trial={displayTrial}
           deliverables={detail.deliverables}

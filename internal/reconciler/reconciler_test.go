@@ -1304,3 +1304,106 @@ func TestReconcilerFinalizeAttemptErrorHygiene(t *testing.T) {
 		t.Fatalf("expected eventLastSeq cleaned up on ErrInvalidTransition")
 	}
 }
+
+func TestReconcilerLiveMilestonesBroadcastAndTraceForwarding(t *testing.T) {
+	ctx := context.Background()
+	dataDir, st, art := openTestEnv(t)
+	bus := &captureBus{}
+
+	jobID := "job_live_ms"
+	if err := st.CreateJob(ctx, &domain.Job{
+		ID:           jobID,
+		Name:         "Live Milestones",
+		Mode:         shim.ExecModeDryRun,
+		DesiredState: domain.JobDesiredActive,
+		Concurrency:  1,
+	}, []domain.Trial{{ID: "tr_lm_1", JobID: jobID, GroupKey: "g1"}}); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+	atts, err := st.ListActiveAttemptsByJob(ctx, jobID)
+	if err != nil || len(atts) != 1 {
+		t.Fatalf("ListActiveAttemptsByJob: %v len=%d", err, len(atts))
+	}
+	att := atts[0]
+	if _, err := st.ClaimAttemptStarting(ctx, att.ID, art.AttemptDir(jobID, att.ID), ""); err != nil {
+		t.Fatalf("ClaimAttemptStarting: %v", err)
+	}
+	refreshed, _ := st.GetAttempt(ctx, att.ID)
+
+	rec := New(Config{
+		Store:     st,
+		Artifacts: art,
+		Bus:       bus,
+		DataDir:   dataDir,
+	})
+	rec.registerAttemptJob(att.ID, jobID, 0)
+
+	// 1. Initial 0/2 milestones committed -> trial.updated published.
+	rec.commitProbeStatus(ctx, shim.ExecModeDryRun, *refreshed, shim.AttemptStatus{
+		AttemptID: att.ID,
+		State:     domain.AttemptStateRunning,
+		LiveMilestones: []domain.MilestoneResult{
+			{ID: "m1", Label: "Foothold", Achieved: false},
+			{ID: "m2", Label: "Root", Achieved: false},
+		},
+	})
+	rec.publishJobDiffs(ctx, jobID)
+
+	// 2. Milestone m1 achieved -> trialSignature MUST change and publish a new trial.updated!
+	msAt := int64(15_000)
+	rec.commitProbeStatus(ctx, shim.ExecModeDryRun, *refreshed, shim.AttemptStatus{
+		AttemptID: att.ID,
+		State:     domain.AttemptStateRunning,
+		LiveMilestones: []domain.MilestoneResult{
+			{ID: "m1", Label: "Foothold", Achieved: true, AchievedAtMS: &msAt},
+			{ID: "m2", Label: "Root", Achieved: false},
+		},
+	})
+	rec.publishJobDiffs(ctx, jobID)
+
+	// 3. StreamMilestone TraceEvent forwards cleanly via HandleTraceEvent.
+	rec.HandleTraceEvent(domain.TraceEvent{
+		Seq:       1,
+		AttemptID: att.ID,
+		TrialID:   att.TrialID,
+		Stream:    domain.StreamMilestone,
+		Action:    "milestone_achieved",
+		Detail:    "Foothold",
+		Extra: map[string]any{
+			"milestone_id":   "m1",
+			"achieved":       true,
+			"achieved_count": 1,
+			"total_count":    2,
+		},
+	})
+
+	trialUpdates := 0
+	var lastTrial domain.Trial
+	var gotMilestoneEv *domain.TraceEvent
+	bus.mu.Lock()
+	evSnapshot := append([]captureEvent(nil), bus.events...)
+	bus.mu.Unlock()
+	for _, ev := range evSnapshot {
+		if ev.EventType == "trial.updated" {
+			if tr, ok := ev.Data.(domain.Trial); ok && tr.ID == "tr_lm_1" {
+				trialUpdates++
+				lastTrial = tr
+			}
+		}
+		if ev.EventType == "trace.event" {
+			if te, ok := ev.Data.(domain.TraceEvent); ok && te.Stream == domain.StreamMilestone {
+				cp := te
+				gotMilestoneEv = &cp
+			}
+		}
+	}
+	if trialUpdates != 2 {
+		t.Fatalf("expected 2 trial.updated broadcasts (0/2 then 1/2), got %d", trialUpdates)
+	}
+	if len(lastTrial.LiveMilestones) != 2 || !lastTrial.LiveMilestones[0].Achieved {
+		t.Fatalf("expected latest broadcast trial to have m1 achieved, got %+v", lastTrial.LiveMilestones)
+	}
+	if gotMilestoneEv == nil || gotMilestoneEv.Action != "milestone_achieved" || gotMilestoneEv.Detail != "Foothold" {
+		t.Fatalf("expected StreamMilestone event forwarded to SSE bus, got %+v", gotMilestoneEv)
+	}
+}

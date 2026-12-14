@@ -1,8 +1,12 @@
 import React from 'react';
-import { ChevronDown, ChevronRight, Cpu, Globe, Terminal, Zap } from 'lucide-react';
+import { ChevronDown, ChevronRight, Cpu, Flag, Globe, Terminal, Zap } from 'lucide-react';
 import type { TraceEvent } from '../../types/prism';
 import { formatNativeCost } from '../../utils/apiClient';
-import { formatTracePreviewText } from '../../utils/trialFormat';
+import {
+  formatActiveElapsedMs,
+  formatMilestoneTraceEvent,
+  formatTracePreviewText,
+} from '../../utils/trialFormat';
 import { useI18n } from '../../i18n';
 
 export function formatLocalTimeLabel(ts?: string): { short: string; full: string } {
@@ -83,6 +87,10 @@ export const TraceEventCard: React.FC<TraceEventCardProps> = ({
   const { t } = useI18n();
   const { short: timeLabel, full: fullTimeLabel } = formatLocalTimeLabel(ev.ts);
   const inlineSummary = ev.stream === 'llm' ? extractInlineLlmSummary(ev) : '';
+  const milestoneInfo =
+    ev.stream === 'milestone'
+      ? formatMilestoneTraceEvent(ev, t.monitor.milestoneAchievedPrefix)
+      : null;
   const isTimelineMode = typeof timelineMaxMs === 'number' && timelineMaxMs > 0;
 
   const badgeStyle =
@@ -90,7 +98,9 @@ export const TraceEventCard: React.FC<TraceEventCardProps> = ({
       ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
       : ev.stream === 'tool'
         ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 border-violet-200 dark:border-violet-800'
-        : 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800';
+        : ev.stream === 'milestone'
+          ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+          : 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800';
 
   const stdoutText = ev.stdout_preview || ev.stdout || '';
   const stderrText = ev.stderr_preview || ev.stderr || '';
@@ -104,7 +114,8 @@ export const TraceEventCard: React.FC<TraceEventCardProps> = ({
       ev.reason ||
       ev.detail ||
       ev.error ||
-      (ev.tool_calls && ev.tool_calls.length > 0)
+      (ev.tool_calls && ev.tool_calls.length > 0) ||
+      (ev.stream === 'milestone' && ev.extra && Object.keys(ev.extra).length > 0)
   );
 
   const handleHeaderClick = () => {
@@ -124,7 +135,9 @@ export const TraceEventCard: React.FC<TraceEventCardProps> = ({
       className={`rounded-lg border overflow-hidden transition ${
         selected
           ? 'border-blue-600 bg-blue-50/60 dark:bg-blue-950/35'
-          : 'border-[var(--pb-border)] bg-[var(--pb-surface-2)] hover:border-blue-400/70'
+          : ev.stream === 'milestone'
+            ? 'border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/40 dark:bg-emerald-950/25 hover:border-emerald-400'
+            : 'border-[var(--pb-border)] bg-[var(--pb-surface-2)] hover:border-blue-400/70'
       }`}
     >
       <button
@@ -151,7 +164,8 @@ export const TraceEventCard: React.FC<TraceEventCardProps> = ({
               {ev.stream === 'llm' && <Cpu className="w-3 h-3" />}
               {ev.stream === 'tool' && <Terminal className="w-3 h-3" />}
               {ev.stream === 'net' && <Globe className="w-3 h-3" />}
-              {ev.stream} #{ev.seq}
+              {ev.stream === 'milestone' && <Flag className="w-3 h-3" />}
+              {ev.stream === 'milestone' ? t.monitor.streamMilestone : ev.stream} #{ev.seq}
             </span>
 
             {ev.stream === 'llm' && (
@@ -259,10 +273,29 @@ export const TraceEventCard: React.FC<TraceEventCardProps> = ({
                 {ev.action && <NetActionBadge action={ev.action} />}
               </>
             )}
+
+            {ev.stream === 'milestone' && milestoneInfo && (
+              <>
+                <span className="font-semibold text-emerald-800 dark:text-emerald-200 truncate">
+                  {milestoneInfo.summary}
+                </span>
+                {milestoneInfo.group && (
+                  <span className="px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800 text-[10.5px]">
+                    {milestoneInfo.group}
+                  </span>
+                )}
+                {milestoneInfo.achievedAtMs != null && (
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--pb-surface)] border border-emerald-200 dark:border-emerald-800 text-[10.5px] text-emerald-700 dark:text-emerald-300 tabular-nums">
+                    @{formatActiveElapsedMs(milestoneInfo.achievedAtMs)}
+                  </span>
+                )}
+              </>
+            )}
           </div>
 
           <div className="flex items-center gap-2.5 font-mono text-[11.5px] text-[var(--pb-text-muted)] tabular-nums shrink-0">
-            {ev.duration_ms !== undefined && <span>{ev.duration_ms}ms</span>}
+            {ev.duration_ms !== undefined &&
+              (ev.stream !== 'milestone' || ev.duration_ms > 0) && <span>{ev.duration_ms}ms</span>}
             {!isTimelineMode && timeLabel && <span title={fullTimeLabel}>{timeLabel}</span>}
           </div>
         </div>
@@ -313,6 +346,13 @@ export const TraceEventCard: React.FC<TraceEventCardProps> = ({
                       ? 'bg-emerald-600'
                       : 'bg-rose-600'
                 }`}
+              />
+            )}
+
+            {ev.stream === 'milestone' && (
+              <div
+                style={{ left: `${leftPct}%`, width: `${Math.max(2, widthPct)}%` }}
+                className="absolute top-0 bottom-0 rounded bg-emerald-500 dark:bg-emerald-400"
               />
             )}
           </div>
@@ -379,6 +419,18 @@ export const TraceEventCard: React.FC<TraceEventCardProps> = ({
               {ev.url && <div className="break-all">URL: {ev.url}</div>}
               {ev.reason && <div>Reason: {ev.reason}</div>}
               {ev.detail && <div>Detail: {ev.detail}</div>}
+            </div>
+          )}
+
+          {ev.stream === 'milestone' && milestoneInfo && (
+            <div className="font-mono text-[11.5px] space-y-1 text-[var(--pb-text-secondary)]">
+              {milestoneInfo.milestoneId && <div>milestone_id: {milestoneInfo.milestoneId}</div>}
+              <div>label: {milestoneInfo.label}</div>
+              {milestoneInfo.group && <div>group: {milestoneInfo.group}</div>}
+              {milestoneInfo.progress && <div>progress: {milestoneInfo.progress}</div>}
+              {milestoneInfo.achievedAtMs != null && (
+                <div>achieved_at: {formatActiveElapsedMs(milestoneInfo.achievedAtMs)}</div>
+              )}
             </div>
           )}
 

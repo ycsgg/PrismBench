@@ -557,6 +557,11 @@ func sortedMetricKeys(m map[string]MetricValue) []string {
 	return keys
 }
 
+// CloneMilestones returns a deep copy of a MilestoneResult slice.
+func CloneMilestones(in []MilestoneResult) []MilestoneResult {
+	return cloneMilestones(in)
+}
+
 func cloneMilestones(in []MilestoneResult) []MilestoneResult {
 	if len(in) == 0 {
 		return nil

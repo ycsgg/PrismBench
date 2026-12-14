@@ -8,6 +8,7 @@ import {
   Radio,
   RefreshCw,
   RotateCcw,
+  SlidersHorizontal,
   StopCircle,
   Trash2,
 } from 'lucide-react';
@@ -16,7 +17,7 @@ import { formatNativeCost, type OpenPrismTrajPayload } from '../../utils/apiClie
 import { useI18n } from '../../i18n';
 import { formatCompactTokens, STATUS_STYLE } from './monitorStyles';
 
-export type MonitorSubTab = 'trials' | 'live_trace';
+export type MonitorSubTab = 'trials' | 'live_trace' | 'config';
 
 export interface TokenTotals {
   total: number;
@@ -425,6 +426,19 @@ export const JobHeaderBar: React.FC<JobHeaderBarProps> = ({
                 }`}
               />
             )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onChangeSubTab('config')}
+            className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-[13px] font-semibold transition cursor-pointer ${
+              subTab === 'config'
+                ? 'bg-blue-600 text-white'
+                : 'bg-[var(--pb-surface-2)] text-[var(--pb-text-secondary)] hover:border-blue-400 border border-[var(--pb-border)]'
+            }`}
+          >
+            <SlidersHorizontal className="w-4 h-4" />
+            <span>{t.monitor.tabConfig}</span>
           </button>
         </div>
 

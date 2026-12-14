@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { Cpu, Flag, Globe, Radio, Terminal } from 'lucide-react';
 import type {
   AssetEnvelope,
   DisplayTrialStatus,
   Job,
+  LiveTickerEvent,
   ModelLeaseStatus,
   TraceEvent,
   Trial,
@@ -13,11 +15,12 @@ import {
   getTrialDisplayStatus,
   type OpenPrismTrajPayload,
 } from '../utils/apiClient';
-import { formatAxisLabel } from '../utils/trialFormat';
+import { formatAxisLabel, formatMilestoneTraceEvent } from '../utils/trialFormat';
 import { useI18n } from '../i18n';
 import { JobHeaderBar, type MonitorSubTab } from './monitor/JobHeaderBar';
 import { TrialsTable } from './monitor/TrialsTable';
 import { LiveTracePane } from './monitor/LiveTracePane';
+import { JobConfigPanel } from './monitor/JobConfigPanel';
 import { TrialDeliverablesPanel } from './monitor/TrialDeliverablesPanel';
 import { useMonitorTrialDetail } from './monitor/useMonitorTrialDetail';
 
@@ -245,6 +248,93 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
     [trials]
   );
 
+  const liveTickerEvents = useMemo<LiveTickerEvent[]>(() => {
+    if (liveTraceEvents.length === 0) return [];
+    const trialIds = new Set(trials.map((tr) => tr.id));
+    const items: LiveTickerEvent[] = [];
+    for (const ev of liveTraceEvents) {
+      if (trialIds.size > 0 && !trialIds.has(ev.trial_id)) continue;
+      const id = ev.attempt_id
+        ? `${ev.attempt_id}:${ev.seq}`
+        : `${ev.trial_id}:${ev.stream}:${ev.seq}`;
+      if (ev.stream === 'milestone') {
+        const info = formatMilestoneTraceEvent(ev, t.monitor.milestoneAchievedPrefix);
+        items.push({
+          id,
+          ts: ev.ts,
+          trial_id: ev.trial_id,
+          stream: 'milestone',
+          summary: info.summary,
+          badge: t.monitor.streamMilestone,
+          tone: 'good',
+        });
+      } else if (ev.stream === 'llm') {
+        const model = ev.upstream_model || ev.model || 'llm';
+        const turnPrefix = ev.turn !== undefined ? `T${ev.turn} ` : '';
+        items.push({
+          id,
+          ts: ev.ts,
+          trial_id: ev.trial_id,
+          stream: 'llm',
+          summary: `${turnPrefix}${model}`,
+          badge: t.monitor.streamLlm,
+          tone: ev.error ? 'danger' : 'neutral',
+        });
+      } else if (ev.stream === 'tool') {
+        const cmdText = `${ev.cmd ?? 'tool'} ${(ev.args ?? []).join(' ')}`.trim().slice(0, 64);
+        items.push({
+          id,
+          ts: ev.ts,
+          trial_id: ev.trial_id,
+          stream: 'tool',
+          summary: `$ ${cmdText}`,
+          badge: t.monitor.streamTool,
+          tone: ev.exit_code && ev.exit_code !== 0 ? 'warn' : 'neutral',
+        });
+      } else if (ev.stream === 'net') {
+        const target = (ev.domain || ev.url || 'egress').slice(0, 64);
+        items.push({
+          id,
+          ts: ev.ts,
+          trial_id: ev.trial_id,
+          stream: 'net',
+          summary: `${ev.method || 'GET'} ${target}`,
+          badge: t.monitor.streamNet,
+          tone: ev.action === 'domain_blocked' ? 'danger' : 'neutral',
+        });
+      } else {
+        items.push({
+          id,
+          ts: ev.ts,
+          trial_id: ev.trial_id,
+          stream: 'system',
+          summary: ev.detail || ev.action || ev.stream,
+          badge: ev.stream,
+          tone: 'neutral',
+        });
+      }
+    }
+    return items;
+  }, [
+    liveTraceEvents,
+    trials,
+    t.monitor.milestoneAchievedPrefix,
+    t.monitor.streamMilestone,
+    t.monitor.streamLlm,
+    t.monitor.streamTool,
+    t.monitor.streamNet,
+  ]);
+
+  const recentMilestoneTickers = useMemo(
+    () => liveTickerEvents.filter((ev) => ev.stream === 'milestone').slice(-4).reverse(),
+    [liveTickerEvents]
+  );
+
+  const latestLiveTicker = useMemo(
+    () => (liveTickerEvents.length > 0 ? liveTickerEvents[liveTickerEvents.length - 1] : null),
+    [liveTickerEvents]
+  );
+
   if (!job) {
     return (
       <div className="surface-card rounded-xl p-10 text-center text-[13.5px] text-[var(--pb-text-muted)]">
@@ -396,6 +486,62 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
 
       {subTab === 'trials' && (
         <div className="space-y-4">
+          {(recentMilestoneTickers.length > 0 || (isJobActive && latestLiveTicker)) && (
+            <div className="surface-card rounded-xl px-3.5 py-2.5 flex flex-wrap items-center gap-2 text-[12px]">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--pb-text-muted)] shrink-0">
+                <Radio className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span>{t.monitor.liveTickerTitle}</span>
+              </span>
+              {recentMilestoneTickers.map((ev) => (
+                <button
+                  key={ev.id}
+                  type="button"
+                  onClick={() => openTrialLiveTrace(ev.trial_id)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-emerald-200 dark:border-emerald-800 bg-emerald-50/85 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-950/80 text-emerald-800 dark:text-emerald-200 transition cursor-pointer max-w-full"
+                >
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-600 text-white font-mono text-[10px] font-bold uppercase shrink-0">
+                    <Flag className="w-2.5 h-2.5" />
+                    {ev.badge}
+                  </span>
+                  <span className="font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 shrink-0">
+                    {ev.trial_id}
+                  </span>
+                  <span className="truncate font-medium">{ev.summary}</span>
+                </button>
+              ))}
+              {isJobActive && latestLiveTicker && latestLiveTicker.stream !== 'milestone' && (
+                <button
+                  type="button"
+                  onClick={() => openTrialLiveTrace(latestLiveTicker.trial_id)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[var(--pb-border)] bg-[var(--pb-surface-2)] hover:border-blue-400 text-[var(--pb-text-secondary)] transition cursor-pointer max-w-full ml-auto"
+                >
+                  <span
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-mono text-[10px] font-bold uppercase shrink-0 border ${
+                      latestLiveTicker.stream === 'llm'
+                        ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
+                        : latestLiveTicker.stream === 'tool'
+                          ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 border-violet-200 dark:border-violet-800'
+                          : latestLiveTicker.stream === 'net'
+                            ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                            : 'bg-slate-100 dark:bg-slate-800 text-[var(--pb-text-muted)] border-[var(--pb-border)]'
+                    }`}
+                  >
+                    {latestLiveTicker.stream === 'llm' && <Cpu className="w-2.5 h-2.5" />}
+                    {latestLiveTicker.stream === 'tool' && <Terminal className="w-2.5 h-2.5" />}
+                    {latestLiveTicker.stream === 'net' && <Globe className="w-2.5 h-2.5" />}
+                    {latestLiveTicker.badge}
+                  </span>
+                  <span className="font-mono text-[11px] font-semibold text-[var(--pb-text)] shrink-0">
+                    {latestLiveTicker.trial_id}
+                  </span>
+                  <span className="font-mono text-[11.5px] truncate max-w-[260px]">
+                    {latestLiveTicker.summary}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+
           <TrialsTable
             job={job}
             trials={filteredTrials}
@@ -481,6 +627,10 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
           onRefreshJob={onRefreshJob}
           onOpenInPrismTraj={onOpenInPrismTraj}
         />
+      )}
+
+      {subTab === 'config' && (
+        <JobConfigPanel job={job} trials={trials} jobCurrency={jobCurrency} />
       )}
     </div>
   );

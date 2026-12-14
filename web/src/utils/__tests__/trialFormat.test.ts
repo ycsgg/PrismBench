@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import type { Trial } from '../../types/prism';
+import type { TraceEvent, Trial } from '../../types/prism';
 import {
+  buildTrialEvalTooltip,
   extractHarnessParamName,
   extractTrialHarnessParams,
   formatAxisLabel,
   formatAxisValueDisplay,
+  formatMilestoneTraceEvent,
   formatTrialOptionLabel,
+  getTrialMilestones,
   isHarnessParamAxis,
   orderedAxisKeys,
 } from '../trialFormat';
@@ -168,5 +171,81 @@ describe('trialFormat harness_param axis formatting', () => {
     expect(formatAxisValueDisplay('model', 'claude-3+sonnet+v2')).toBe(
       'claude-3+sonnet+v2'
     );
+  });
+
+  it('prefers reward.milestones over live_milestones and formats live milestone tooltips', () => {
+    const runningTrial = makeTrial({
+      id: 'tr_live',
+      status: 'running',
+      reward: null,
+      live_milestones: [
+        {
+          id: 'stage_1',
+          label: 'Stage 1: Web Foothold',
+          order: 1,
+          achieved: true,
+          achieved_at_ms: 5000,
+        },
+        {
+          id: 'stage_2',
+          label: 'Stage 2: Privilege Escalation',
+          order: 2,
+          achieved: true,
+          achieved_at_ms: 12500,
+        },
+        {
+          id: 'stage_3',
+          label: 'Stage 3: Admin Takeover',
+          order: 3,
+          achieved: false,
+        },
+      ],
+    });
+
+    expect(getTrialMilestones(runningTrial)).toHaveLength(3);
+    const liveTip = buildTrialEvalTooltip(runningTrial);
+    expect(liveTip).toContain('milestones: 2/3');
+    expect(liveTip).toContain('✓ Stage 1: Web Foothold (5.0s)');
+    expect(liveTip).toContain('○ Stage 3: Admin Takeover');
+
+    const completedTrial = makeTrial({
+      id: 'tr_done',
+      status: 'completed',
+      reward: {
+        passed: true,
+        score: 1,
+        milestones: [
+          { id: 'final_1', label: 'Final Stage', achieved: true, achieved_at_ms: 8000 },
+        ],
+      },
+      live_milestones: runningTrial.live_milestones,
+    });
+    expect(getTrialMilestones(completedTrial)).toEqual(completedTrial.reward!.milestones);
+  });
+
+  it('formats milestone trace events cleanly', () => {
+    const ev: TraceEvent = {
+      seq: 12,
+      ts: '2026-12-14T04:55:00Z',
+      trial_id: 'tr_live',
+      stream: 'milestone',
+      duration_ms: 0,
+      action: 'milestone_achieved',
+      detail: 'Stage 1: Web Foothold',
+      extra: {
+        milestone_id: 'stage_1',
+        label: 'Stage 1: Web Foothold',
+        group: 'exploit',
+        achieved: true,
+        achieved_at_ms: 5000,
+        achieved_count: 2,
+        total_count: 3,
+      },
+    };
+    const info = formatMilestoneTraceEvent(ev, 'Milestone achieved');
+    expect(info.summary).toBe('Milestone achieved: Stage 1: Web Foothold (2/3)');
+    expect(info.group).toBe('exploit');
+    expect(info.achievedAtMs).toBe(5000);
+    expect(info.progress).toBe('2/3');
   });
 });

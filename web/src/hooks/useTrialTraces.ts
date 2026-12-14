@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { TraceEvent } from '../types/prism';
 import { fetchTrialTraces } from '../utils/apiClient';
 
-export type TraceStreamKind = 'llm' | 'tool' | 'net';
+export type TraceStreamKind = 'llm' | 'tool' | 'net' | 'milestone';
 export type TraceStreamFilter = 'all' | TraceStreamKind;
 
 export interface TraceStreamCounts {
@@ -10,6 +10,7 @@ export interface TraceStreamCounts {
   llm: number;
   tool: number;
   net: number;
+  milestone: number;
 }
 
 export interface UseTrialTracesOptions {
@@ -42,6 +43,7 @@ const ALL_STREAMS_ENABLED: Record<TraceStreamKind, boolean> = {
   llm: true,
   tool: true,
   net: true,
+  milestone: true,
 };
 
 function traceDedupeKey(ev: TraceEvent): string {
@@ -161,17 +163,18 @@ export function useTrialTraces({
   }, [trialId, normalizedAttemptId, fetched, liveEvents]);
 
   const streamCounts = useMemo<TraceStreamCounts>(() => {
-    const c: TraceStreamCounts = { all: traces.length, llm: 0, tool: 0, net: 0 };
+    const c: TraceStreamCounts = { all: traces.length, llm: 0, tool: 0, net: 0, milestone: 0 };
     for (const ev of traces) {
       if (ev.stream === 'llm') c.llm += 1;
       else if (ev.stream === 'tool') c.tool += 1;
       else if (ev.stream === 'net') c.net += 1;
+      else if (ev.stream === 'milestone') c.milestone += 1;
     }
     return c;
   }, [traces]);
 
   const streamFilter = useMemo<TraceStreamFilter>(() => {
-    const active = (['llm', 'tool', 'net'] as const).filter((k) => enabledStreams[k]);
+    const active = (['llm', 'tool', 'net', 'milestone'] as const).filter((k) => enabledStreams[k]);
     if (active.length === 1) return active[0];
     return 'all';
   }, [enabledStreams]);
@@ -184,6 +187,7 @@ export function useTrialTraces({
         llm: filter === 'llm',
         tool: filter === 'tool',
         net: filter === 'net',
+        milestone: filter === 'milestone',
       });
     }
   }, []);
@@ -197,6 +201,7 @@ export function useTrialTraces({
       if (ev.stream === 'llm') return enabledStreams.llm;
       if (ev.stream === 'tool') return enabledStreams.tool;
       if (ev.stream === 'net') return enabledStreams.net;
+      if (ev.stream === 'milestone') return enabledStreams.milestone;
       return true;
     });
     return newestFirst ? [...list].reverse() : list;

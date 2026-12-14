@@ -42,6 +42,7 @@ type AttemptProgress struct {
 	ToolCalls       int
 	NetRequests     int
 	LastEventSeq    int64
+	LiveMilestones  []domain.MilestoneResult
 	StartedAt       *time.Time
 	Slices          []domain.AttemptSlice
 }
@@ -63,6 +64,7 @@ type AttemptFinalization struct {
 	NetRequests       int
 	LastEventSeq      int64
 	Reward            *domain.Reward
+	LiveMilestones    []domain.MilestoneResult
 	TerminationReason string
 	Error             string
 	StartedAt         *time.Time
@@ -112,6 +114,10 @@ func insertAttemptTx(ctx context.Context, tx *sql.Tx, att *domain.Attempt) error
 	if att.Reward != nil {
 		rewardJSON = sql.NullString{String: mustJSON(att.Reward, "{}"), Valid: true}
 	}
+	liveMilestonesJSON := ""
+	if len(att.LiveMilestones) > 0 {
+		liveMilestonesJSON = mustJSON(att.LiveMilestones, "")
+	}
 
 	_, err := tx.ExecContext(ctx, `
 INSERT INTO attempts (
@@ -119,8 +125,8 @@ INSERT INTO attempts (
 	shim_pid, shim_sock, starting_since, swap_mode, paused_reason, frozen_memory_mb, checkpoint_image,
 	turns, input_tokens, output_tokens, cached_tokens, cost_native, currency, cost_usd,
 	avg_ttft_ms, tps, tool_calls, net_requests, last_event_seq,
-	reward_json, termination_reason, error, artifact_dir, created_at, started_at, finished_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	reward_json, live_milestones_json, termination_reason, error, artifact_dir, created_at, started_at, finished_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
 		att.ID, att.TrialID, att.JobID, att.AttemptNo, att.Trigger, string(att.State), att.SliceNo,
 		att.ShimPID, att.ShimSock, formatNullableTime(att.StartingSince),
@@ -128,7 +134,7 @@ INSERT INTO attempts (
 		att.Turns, att.InputTokens, att.OutputTokens, att.CachedTokens,
 		att.CostNative, att.Currency, att.CostUSD,
 		att.AvgTTFTMS, att.TPS, att.ToolCalls, att.NetRequests, att.LastEventSeq,
-		rewardJSON, att.TerminationReason, att.Error, att.ArtifactDir,
+		rewardJSON, liveMilestonesJSON, att.TerminationReason, att.Error, att.ArtifactDir,
 		att.CreatedAt.UTC().Format(time.RFC3339Nano),
 		formatNullableTime(att.StartedAt), formatNullableTime(att.FinishedAt),
 	)
@@ -575,27 +581,33 @@ func (s *Store) UpdateAttemptProgress(ctx context.Context, attemptID string, p A
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	liveMilestonesJSON := ""
+	if len(p.LiveMilestones) > 0 {
+		liveMilestonesJSON = mustJSON(p.LiveMilestones, "")
+	}
+
 	res, err := tx.ExecContext(ctx, `
 UPDATE attempts SET
-	state            = CASE WHEN ? != '' THEN ? ELSE state END,
-	shim_pid         = CASE WHEN ? > 0 THEN ? ELSE shim_pid END,
-	swap_mode        = ?,
-	paused_reason    = ?,
-	frozen_memory_mb = ?,
-	checkpoint_image = CASE WHEN ? != '' THEN ? ELSE checkpoint_image END,
-	turns            = ?,
-	input_tokens     = ?,
-	output_tokens    = ?,
-	cached_tokens    = ?,
-	cost_native      = ?,
-	currency         = ?,
-	cost_usd         = ?,
-	avg_ttft_ms      = ?,
-	tps              = ?,
-	tool_calls       = ?,
-	net_requests     = ?,
-	last_event_seq   = ?,
-	started_at       = COALESCE(started_at, ?)
+	state                = CASE WHEN ? != '' THEN ? ELSE state END,
+	shim_pid             = CASE WHEN ? > 0 THEN ? ELSE shim_pid END,
+	swap_mode            = ?,
+	paused_reason        = ?,
+	frozen_memory_mb     = ?,
+	checkpoint_image     = CASE WHEN ? != '' THEN ? ELSE checkpoint_image END,
+	turns                = ?,
+	input_tokens         = ?,
+	output_tokens        = ?,
+	cached_tokens        = ?,
+	cost_native          = ?,
+	currency             = ?,
+	cost_usd             = ?,
+	avg_ttft_ms          = ?,
+	tps                  = ?,
+	tool_calls           = ?,
+	net_requests         = ?,
+	last_event_seq       = ?,
+	live_milestones_json = CASE WHEN ? != '' THEN ? ELSE live_milestones_json END,
+	started_at           = COALESCE(started_at, ?)
 WHERE id = ? AND state NOT IN ('completed', 'failed', 'cancelled')
 `,
 		string(p.State), string(p.State),
@@ -605,6 +617,7 @@ WHERE id = ? AND state NOT IN ('completed', 'failed', 'cancelled')
 		p.Turns, p.InputTokens, p.OutputTokens, p.CachedTokens,
 		p.CostNative, p.Currency, p.CostUSD,
 		p.AvgTTFTMS, p.TPS, p.ToolCalls, p.NetRequests, p.LastEventSeq,
+		liveMilestonesJSON, liveMilestonesJSON,
 		formatNullableTime(p.StartedAt),
 		attemptID,
 	)
@@ -728,38 +741,43 @@ func (s *Store) FinalizeAttempt(ctx context.Context, attemptID string, fin Attem
 	if fin.Reward != nil {
 		rewardJSON = sql.NullString{String: mustJSON(fin.Reward, "{}"), Valid: true}
 	}
+	liveMilestonesJSON := ""
+	if len(fin.LiveMilestones) > 0 {
+		liveMilestonesJSON = mustJSON(fin.LiveMilestones, "")
+	}
 
 	_, err = tx.ExecContext(ctx, `
 UPDATE attempts SET
-	state              = ?,
-	shim_pid           = 0,
-	swap_mode          = '',
-	paused_reason      = '',
-	frozen_memory_mb   = 0,
-	turns              = ?,
-	input_tokens       = ?,
-	output_tokens      = ?,
-	cached_tokens      = ?,
-	cost_native        = ?,
-	currency           = ?,
-	cost_usd           = ?,
-	avg_ttft_ms        = ?,
-	tps                = ?,
-	tool_calls         = ?,
-	net_requests       = ?,
-	last_event_seq     = ?,
-	reward_json        = COALESCE(?, reward_json),
-	termination_reason = ?,
-	error              = ?,
-	started_at         = COALESCE(started_at, ?),
-	finished_at        = ?
+	state                = ?,
+	shim_pid             = 0,
+	swap_mode            = '',
+	paused_reason        = '',
+	frozen_memory_mb     = 0,
+	turns                = ?,
+	input_tokens         = ?,
+	output_tokens        = ?,
+	cached_tokens        = ?,
+	cost_native          = ?,
+	currency             = ?,
+	cost_usd             = ?,
+	avg_ttft_ms          = ?,
+	tps                  = ?,
+	tool_calls           = ?,
+	net_requests         = ?,
+	last_event_seq       = ?,
+	reward_json          = COALESCE(?, reward_json),
+	live_milestones_json = CASE WHEN ? != '' THEN ? ELSE live_milestones_json END,
+	termination_reason   = ?,
+	error                = ?,
+	started_at           = COALESCE(started_at, ?),
+	finished_at          = ?
 WHERE id = ?
 `,
 		string(fin.State),
 		fin.Turns, fin.InputTokens, fin.OutputTokens, fin.CachedTokens,
 		fin.CostNative, fin.Currency, fin.CostUSD,
 		fin.AvgTTFTMS, fin.TPS, fin.ToolCalls, fin.NetRequests, fin.LastEventSeq,
-		rewardJSON, fin.TerminationReason, fin.Error,
+		rewardJSON, liveMilestonesJSON, liveMilestonesJSON, fin.TerminationReason, fin.Error,
 		formatNullableTime(fin.StartedAt),
 		fin.FinishedAt.UTC().Format(time.RFC3339Nano),
 		attemptID,
@@ -884,7 +902,7 @@ SELECT a.id, a.trial_id, a.job_id, a.attempt_no, a.trigger, a.state, a.slice_no,
 	a.shim_pid, a.shim_sock, a.starting_since, a.swap_mode, a.paused_reason, a.frozen_memory_mb, a.checkpoint_image,
 	a.turns, a.input_tokens, a.output_tokens, a.cached_tokens, a.cost_native, a.currency, a.cost_usd,
 	a.avg_ttft_ms, a.tps, a.tool_calls, a.net_requests, a.last_event_seq,
-	a.reward_json, a.termination_reason, a.error, a.artifact_dir, a.created_at, a.started_at, a.finished_at
+	a.reward_json, a.live_milestones_json, a.termination_reason, a.error, a.artifact_dir, a.created_at, a.started_at, a.finished_at
 FROM attempts a
 JOIN trials t ON t.active_attempt_id = a.id
 WHERE a.state IN ('starting', 'running', 'paused', 'grading')
@@ -903,7 +921,7 @@ SELECT a.id, a.trial_id, a.job_id, a.attempt_no, a.trigger, a.state, a.slice_no,
 	a.shim_pid, a.shim_sock, a.starting_since, a.swap_mode, a.paused_reason, a.frozen_memory_mb, a.checkpoint_image,
 	a.turns, a.input_tokens, a.output_tokens, a.cached_tokens, a.cost_native, a.currency, a.cost_usd,
 	a.avg_ttft_ms, a.tps, a.tool_calls, a.net_requests, a.last_event_seq,
-	a.reward_json, a.termination_reason, a.error, a.artifact_dir, a.created_at, a.started_at, a.finished_at
+	a.reward_json, a.live_milestones_json, a.termination_reason, a.error, a.artifact_dir, a.created_at, a.started_at, a.finished_at
 FROM attempts a
 JOIN trials t ON t.active_attempt_id = a.id
 WHERE a.job_id = ?
@@ -944,7 +962,7 @@ SELECT id, trial_id, job_id, attempt_no, trigger, state, slice_no,
 	shim_pid, shim_sock, starting_since, swap_mode, paused_reason, frozen_memory_mb, checkpoint_image,
 	turns, input_tokens, output_tokens, cached_tokens, cost_native, currency, cost_usd,
 	avg_ttft_ms, tps, tool_calls, net_requests, last_event_seq,
-	reward_json, termination_reason, error, artifact_dir, created_at, started_at, finished_at`
+	reward_json, live_milestones_json, termination_reason, error, artifact_dir, created_at, started_at, finished_at`
 
 func upsertAttemptSliceTx(ctx context.Context, tx *sql.Tx, sl *domain.AttemptSlice) error {
 	_, err := tx.ExecContext(ctx, `
@@ -1087,7 +1105,7 @@ SELECT a.id, a.trial_id, a.job_id, a.attempt_no, a.trigger, a.state, a.slice_no,
 	a.shim_pid, a.shim_sock, a.starting_since, a.swap_mode, a.paused_reason, a.frozen_memory_mb, a.checkpoint_image,
 	a.turns, a.input_tokens, a.output_tokens, a.cached_tokens, a.cost_native, a.currency, a.cost_usd,
 	a.avg_ttft_ms, a.tps, a.tool_calls, a.net_requests, a.last_event_seq,
-	a.reward_json, a.termination_reason, a.error, a.artifact_dir, a.created_at, a.started_at, a.finished_at
+	a.reward_json, a.live_milestones_json, a.termination_reason, a.error, a.artifact_dir, a.created_at, a.started_at, a.finished_at
 FROM attempts a
 JOIN trials t ON t.active_attempt_id = a.id
 `)
@@ -1135,14 +1153,14 @@ SELECT COUNT(*) FROM attempts WHERE trial_id = ? AND trigger = ?
 
 func scanAttempt(r rowScanner) (*domain.Attempt, error) {
 	var att domain.Attempt
-	var stateStr, createdAt string
+	var stateStr, liveMilestonesJSON, createdAt string
 	var startingSince, rewardJSON, startedAt, finishedAt sql.NullString
 	if err := r.Scan(
 		&att.ID, &att.TrialID, &att.JobID, &att.AttemptNo, &att.Trigger, &stateStr, &att.SliceNo,
 		&att.ShimPID, &att.ShimSock, &startingSince, &att.SwapMode, &att.PausedReason, &att.FrozenMemoryMB, &att.CheckpointImage,
 		&att.Turns, &att.InputTokens, &att.OutputTokens, &att.CachedTokens, &att.CostNative, &att.Currency, &att.CostUSD,
 		&att.AvgTTFTMS, &att.TPS, &att.ToolCalls, &att.NetRequests, &att.LastEventSeq,
-		&rewardJSON, &att.TerminationReason, &att.Error, &att.ArtifactDir, &createdAt, &startedAt, &finishedAt,
+		&rewardJSON, &liveMilestonesJSON, &att.TerminationReason, &att.Error, &att.ArtifactDir, &createdAt, &startedAt, &finishedAt,
 	); err != nil {
 		return nil, err
 	}
@@ -1157,6 +1175,12 @@ func scanAttempt(r rowScanner) (*domain.Attempt, error) {
 		var rw domain.Reward
 		if err := json.Unmarshal([]byte(rewardJSON.String), &rw); err == nil {
 			att.Reward = &rw
+		}
+	}
+	if liveMilestonesJSON != "" && liveMilestonesJSON != "null" {
+		var ms []domain.MilestoneResult
+		if err := json.Unmarshal([]byte(liveMilestonesJSON), &ms); err == nil && len(ms) > 0 {
+			att.LiveMilestones = ms
 		}
 	}
 	return &att, nil

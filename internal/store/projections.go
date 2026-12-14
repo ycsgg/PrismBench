@@ -62,6 +62,9 @@ func ProjectTrial(raw domain.Trial, active *domain.Attempt, slices []domain.Atte
 	tr.ToolCalls = active.ToolCalls
 	tr.NetRequests = active.NetRequests
 	tr.Reward = active.Reward
+	if len(active.LiveMilestones) > 0 {
+		tr.LiveMilestones = domain.CloneMilestones(active.LiveMilestones)
+	}
 	tr.Error = active.Error
 	tr.ArtifactDir = active.ArtifactDir
 	tr.StartedAt = active.StartedAt

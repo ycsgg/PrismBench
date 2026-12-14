@@ -613,6 +613,12 @@ type EvaluatorSpec struct {
 	Dimensions   []EvalMetricSpec `json:"dimensions,omitempty" toml:"dimensions,omitempty"`
 }
 
+// LiveObserverSpec declares a benchmark compose sidecar service (e.g. "judge")
+// that writes real-time milestone progress to PRISM_OBSERVER_FILE (/run/prism-observer/milestones.json).
+type LiveObserverSpec struct {
+	Service string `json:"service,omitempty" toml:"service,omitempty"`
+}
+
 // EvaluationSpec captures the declarative [evaluation] block from a benchmark's prism.toml.
 type EvaluationSpec struct {
 	PrimaryMetric    string                    `json:"primary_metric,omitempty" toml:"primary_metric,omitempty"`
@@ -620,6 +626,7 @@ type EvaluationSpec struct {
 	Aggregations     []string                  `json:"aggregations,omitempty" toml:"aggregations,omitempty"`
 	Metrics          map[string]EvalMetricSpec `json:"metrics,omitempty" toml:"metrics,omitempty"`
 	Evaluators       []EvaluatorSpec           `json:"evaluators,omitempty" toml:"evaluators,omitempty"`
+	LiveObserver     *LiveObserverSpec         `json:"live_observer,omitempty" toml:"live_observer,omitempty"`
 }
 
 // MetricAgg holds group- or job-level aggregated statistics for a single named metric.
@@ -777,6 +784,7 @@ type Trial struct {
 	Budget          BudgetPolicy        `json:"budget,omitempty"`
 	Resources       ResourceLimits      `json:"resources,omitempty"`
 	Reward          *Reward             `json:"reward,omitempty"`
+	LiveMilestones  []MilestoneResult   `json:"live_milestones,omitempty"`
 	Turns           int                 `json:"turns"`
 	InputTokens     int                 `json:"input_tokens"`
 	OutputTokens    int                 `json:"output_tokens"`
@@ -810,9 +818,10 @@ func (t *Trial) EnsureRuntime() *TrialRuntimeState {
 
 // Telemetry stream identifiers.
 const (
-	StreamLLM  = "llm"
-	StreamTool = "tool"
-	StreamNet  = "net"
+	StreamLLM       = "llm"
+	StreamTool      = "tool"
+	StreamNet       = "net"
+	StreamMilestone = "milestone"
 )
 
 // ToolCallSummary is a compact preview (plus lossless full arguments) of a model-emitted tool call in llm_trace.jsonl.
@@ -884,6 +893,7 @@ type TraceEvent struct {
 	Domain        string `json:"domain,omitempty"`
 	Query         string `json:"query,omitempty"`
 	Action        string `json:"action,omitempty"`
+	Detail        string `json:"detail,omitempty"`
 	CacheHit      bool   `json:"cache_hit,omitempty"`
 	Bytes         int64  `json:"bytes,omitempty"`
 	ReviewerError string `json:"reviewer_error,omitempty"`

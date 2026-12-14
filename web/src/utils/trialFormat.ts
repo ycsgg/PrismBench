@@ -1,4 +1,4 @@
-import type { MetricValue, MilestoneResult, Trial } from '../types/prism';
+import type { MetricValue, MilestoneResult, TraceEvent, Trial } from '../types/prism';
 import { formatNativeCost, getTrialDisplayStatus } from './apiClient';
 
 export const HARNESS_PARAM_AXIS_PREFIX = 'harness_param.';
@@ -270,6 +270,75 @@ export function formatActiveElapsedMs(ms: number | undefined | null): string {
   return `${hrs}h ${remMin}m`;
 }
 
+export function getTrialMilestones(
+  trial: Pick<Trial, 'reward' | 'live_milestones'>
+): MilestoneResult[] {
+  if (trial.reward?.milestones && trial.reward.milestones.length > 0) {
+    return trial.reward.milestones;
+  }
+  return trial.live_milestones ?? [];
+}
+
+export interface MilestoneTraceInfo {
+  milestoneId?: string;
+  label: string;
+  group?: string;
+  achieved: boolean;
+  achievedAtMs?: number;
+  achievedCount?: number;
+  totalCount?: number;
+  progress?: string;
+  summary: string;
+}
+
+export function formatMilestoneTraceEvent(
+  ev: TraceEvent,
+  achievedPrefix = 'Milestone achieved'
+): MilestoneTraceInfo {
+  const extra = ev.extra ?? {};
+  const milestoneId =
+    typeof extra.milestone_id === 'string' && extra.milestone_id.trim()
+      ? extra.milestone_id.trim()
+      : undefined;
+  const label =
+    (typeof extra.label === 'string' && extra.label.trim()) ||
+    (typeof ev.detail === 'string' && ev.detail.trim()) ||
+    milestoneId ||
+    'milestone';
+  const group =
+    typeof extra.group === 'string' && extra.group.trim() ? extra.group.trim() : undefined;
+  const achieved = typeof extra.achieved === 'boolean' ? extra.achieved : true;
+  const achievedAtMs =
+    typeof extra.achieved_at_ms === 'number' && Number.isFinite(extra.achieved_at_ms)
+      ? extra.achieved_at_ms
+      : undefined;
+  const achievedCount =
+    typeof extra.achieved_count === 'number' && Number.isFinite(extra.achieved_count)
+      ? extra.achieved_count
+      : undefined;
+  const totalCount =
+    typeof extra.total_count === 'number' && Number.isFinite(extra.total_count)
+      ? extra.total_count
+      : undefined;
+  const progress =
+    achievedCount != null && totalCount != null && totalCount > 0
+      ? `${achievedCount}/${totalCount}`
+      : undefined;
+  const summary = `${achievedPrefix}: ${label}${progress ? ` (${progress})` : ''}`;
+
+  return {
+    milestoneId,
+    label,
+    group,
+    achieved,
+    achievedAtMs,
+    achievedCount,
+    totalCount,
+    progress,
+    summary,
+  };
+}
+
 export function formatMilestoneSummary(milestones: MilestoneResult[] | undefined | null): string {
   if (!milestones || milestones.length === 0) return '';
   const total = milestones.length;
@@ -355,21 +424,22 @@ export function buildTrialEvalTooltip(trial: Trial): string {
     lines.push(trial.id);
   }
   const reward = trial.reward;
-  if (!reward) return lines.join('\n');
-
-  const metrics = reward.metrics ?? {};
-  const entries = Object.entries(metrics);
-  if (entries.length > 0) {
-    for (const [k, mv] of entries) {
-      const val = formatMetricValueDisplay(mv);
-      const gateTag = mv.is_gate ? ' [gate]' : '';
-      const primaryTag = reward.primary_metric === k ? ' ★' : '';
-      lines.push(`${k}: ${val}${gateTag}${primaryTag}`);
+  if (reward) {
+    const metrics = reward.metrics ?? {};
+    const entries = Object.entries(metrics);
+    if (entries.length > 0) {
+      for (const [k, mv] of entries) {
+        const val = formatMetricValueDisplay(mv);
+        const gateTag = mv.is_gate ? ' [gate]' : '';
+        const primaryTag = reward.primary_metric === k ? ' ★' : '';
+        lines.push(`${k}: ${val}${gateTag}${primaryTag}`);
+      }
     }
   }
-  if (reward.milestones && reward.milestones.length > 0) {
-    lines.push(`milestones: ${formatMilestoneSummary(reward.milestones)}`);
-    for (const ms of reward.milestones.slice(0, 8)) {
+  const milestones = getTrialMilestones(trial);
+  if (milestones.length > 0) {
+    lines.push(`milestones: ${formatMilestoneSummary(milestones)}`);
+    for (const ms of milestones.slice(0, 8)) {
       const mark = ms.achieved ? '✓' : '○';
       const label = ms.label || ms.id;
       const valStr =
@@ -378,11 +448,14 @@ export function buildTrialEvalTooltip(trial: Trial): string {
             ? ` (${ms.value}/${ms.max_value})`
             : ` (${ms.value})`
           : '';
-      const timeStr = ms.achieved_at_ms != null ? ` @ ${formatActiveElapsedMs(ms.achieved_at_ms)}` : '';
+      const timeStr =
+        ms.achieved && ms.achieved_at_ms != null
+          ? ` (${formatActiveElapsedMs(ms.achieved_at_ms)})`
+          : '';
       lines.push(`  ${mark} ${label}${valStr}${timeStr}`);
     }
-    if (reward.milestones.length > 8) {
-      lines.push(`  … +${reward.milestones.length - 8} more`);
+    if (milestones.length > 8) {
+      lines.push(`  … +${milestones.length - 8} more`);
     }
   }
   return lines.join('\n');

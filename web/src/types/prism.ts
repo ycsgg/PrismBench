@@ -436,6 +436,7 @@ export interface Attempt {
   net_requests: number;
   last_event_seq?: number;
   reward?: Reward | null;
+  live_milestones?: MilestoneResult[];
   termination_reason?: string;
   error?: string;
   artifact_dir?: string;
@@ -482,6 +483,7 @@ export interface Trial {
   resolved_digests?: Record<string, string>;
   budget?: Partial<BudgetConfig>;
   reward?: Reward | null;
+  live_milestones?: MilestoneResult[];
   turns: number;
   input_tokens: number;
   output_tokens: number;
@@ -502,6 +504,49 @@ export interface Trial {
   extra?: Record<string, unknown>;
 }
 
+export interface JobManifestFormulaFactor {
+  axis: string;
+  mode: string;
+  label: string;
+  factor: number;
+  mounted_count?: number;
+  ablate_count?: number;
+}
+
+export interface JobManifestComposeAxis {
+  mount?: string[];
+  ablate?: string[];
+  variants?: Array<{ name: string; items: string[] }>;
+}
+
+export interface JobManifest {
+  schema_version?: string;
+  lock_digest?: string;
+  compiled_at?: string;
+  experiment_name?: string;
+  description?: string;
+  repeats?: number;
+  concurrency?: number;
+  budget?: Partial<BudgetConfig>;
+  job_budget?: Partial<JobBudgetConfig> & { currency?: string };
+  resources?: ContainerResourceLimits;
+  preemption?: PreemptionConfig;
+  workspace_retention?: string;
+  axes_order?: string[];
+  matrix?: Record<string, string[]>;
+  sweep?: Record<string, string[]>;
+  compose?: Record<string, JobManifestComposeAxis>;
+  model_slots?: Record<string, string[]>;
+  harness_params?: Record<string, Record<string, unknown[]>>;
+  default_judge_model?: string;
+  eval_judges?: Record<string, string>;
+  exclude?: Array<Record<string, string>>;
+  formula?: JobManifestFormulaFactor[];
+  warnings?: string[];
+  extra?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
 export interface Job {
   id: string;
   name: string;
@@ -512,10 +557,7 @@ export interface Job {
   abort_reason?: string;
   mode: string;
   manifest_digest: string;
-  manifest?: {
-    concurrency?: number;
-    [key: string]: unknown;
-  };
+  manifest?: JobManifest;
   experiment_yaml?: string;
   total_trials: number;
   completed_trials: number;
@@ -701,7 +743,7 @@ export interface TraceEvent {
   offset_ms?: number;
   trial_id: string;
   attempt_id?: string;
-  stream: 'llm' | 'tool' | 'net' | string;
+  stream: 'llm' | 'tool' | 'net' | 'milestone' | string;
   duration_ms: number;
 
   // LLM fields
@@ -761,7 +803,7 @@ export interface LiveTickerEvent {
   id: string;
   ts: string;
   trial_id: string;
-  stream: 'llm' | 'tool' | 'net' | 'system';
+  stream: 'llm' | 'tool' | 'net' | 'milestone' | 'system';
   summary: string;
   badge?: string;
   tone?: 'neutral' | 'good' | 'warn' | 'danger';

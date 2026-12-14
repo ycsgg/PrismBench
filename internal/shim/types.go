@@ -153,38 +153,39 @@ type AttemptHandle struct {
 
 // AttemptStatus is the slice-fenced actual state reported by AttemptExecutor.Status.
 type AttemptStatus struct {
-	AttemptID         string                `json:"attempt_id"`
-	SliceNo           int                   `json:"slice_no"`
-	PID               int                   `json:"pid,omitempty"`
-	State             domain.AttemptState   `json:"state"`
-	DesiredMode       DesiredMode           `json:"desired_mode,omitempty"`
-	SwapMode          string                `json:"swap_mode,omitempty"`
-	PausedReason      string                `json:"paused_reason,omitempty"`
-	FrozenMemoryMB    int                   `json:"frozen_memory_mb,omitempty"`
-	CheckpointImage   string                `json:"checkpoint_image,omitempty"`
-	TerminationReason string                `json:"termination_reason,omitempty"`
-	Error             string                `json:"error,omitempty"`
-	LastEventSeq      int64                 `json:"last_event_seq"`
-	SliceStartedAt    *time.Time            `json:"slice_started_at,omitempty"`
-	SliceEndedAt      *time.Time            `json:"slice_ended_at,omitempty"`
-	Slices            []domain.AttemptSlice `json:"slices,omitempty"`
-	StartedAt         *time.Time            `json:"started_at,omitempty"`
-	FinishedAt        *time.Time            `json:"finished_at,omitempty"`
-	Turns             int                   `json:"turns"`
-	InputTokens       int                   `json:"input_tokens"`
-	OutputTokens      int                   `json:"output_tokens"`
-	CachedTokens      int                   `json:"cached_tokens"`
-	CostNative        float64               `json:"cost_native"`
-	Currency          string                `json:"currency,omitempty"`
-	CostUSD           float64               `json:"cost_usd,omitempty"`
-	AvgTTFTMS         float64               `json:"avg_ttft_ms,omitempty"`
-	TPS               float64               `json:"tps,omitempty"`
-	ToolCalls         int                   `json:"tool_calls"`
-	NetRequests       int                   `json:"net_requests"`
-	Reward            *domain.Reward        `json:"reward,omitempty"`
-	Deliverables      []domain.Deliverable  `json:"deliverables,omitempty"`
-	Observations      []domain.Observation  `json:"observations,omitempty"`
-	UpdatedAt         time.Time             `json:"updated_at"`
+	AttemptID         string                   `json:"attempt_id"`
+	SliceNo           int                      `json:"slice_no"`
+	PID               int                      `json:"pid,omitempty"`
+	State             domain.AttemptState      `json:"state"`
+	DesiredMode       DesiredMode              `json:"desired_mode,omitempty"`
+	SwapMode          string                   `json:"swap_mode,omitempty"`
+	PausedReason      string                   `json:"paused_reason,omitempty"`
+	FrozenMemoryMB    int                      `json:"frozen_memory_mb,omitempty"`
+	CheckpointImage   string                   `json:"checkpoint_image,omitempty"`
+	TerminationReason string                   `json:"termination_reason,omitempty"`
+	Error             string                   `json:"error,omitempty"`
+	LastEventSeq      int64                    `json:"last_event_seq"`
+	SliceStartedAt    *time.Time               `json:"slice_started_at,omitempty"`
+	SliceEndedAt      *time.Time               `json:"slice_ended_at,omitempty"`
+	Slices            []domain.AttemptSlice    `json:"slices,omitempty"`
+	StartedAt         *time.Time               `json:"started_at,omitempty"`
+	FinishedAt        *time.Time               `json:"finished_at,omitempty"`
+	Turns             int                      `json:"turns"`
+	InputTokens       int                      `json:"input_tokens"`
+	OutputTokens      int                      `json:"output_tokens"`
+	CachedTokens      int                      `json:"cached_tokens"`
+	CostNative        float64                  `json:"cost_native"`
+	Currency          string                   `json:"currency,omitempty"`
+	CostUSD           float64                  `json:"cost_usd,omitempty"`
+	AvgTTFTMS         float64                  `json:"avg_ttft_ms,omitempty"`
+	TPS               float64                  `json:"tps,omitempty"`
+	ToolCalls         int                      `json:"tool_calls"`
+	NetRequests       int                      `json:"net_requests"`
+	Reward            *domain.Reward           `json:"reward,omitempty"`
+	LiveMilestones    []domain.MilestoneResult `json:"live_milestones,omitempty"`
+	Deliverables      []domain.Deliverable     `json:"deliverables,omitempty"`
+	Observations      []domain.Observation     `json:"observations,omitempty"`
+	UpdatedAt         time.Time                `json:"updated_at"`
 }
 
 // ApplyTelemetry copies aligned three-stream telemetry totals onto AttemptStatus.
@@ -233,6 +234,9 @@ func (s AttemptStatus) Clone() AttemptStatus {
 			}
 			cp.Slices[i] = sl
 		}
+	}
+	if len(s.LiveMilestones) > 0 {
+		cp.LiveMilestones = domain.CloneMilestones(s.LiveMilestones)
 	}
 	if len(s.Deliverables) > 0 {
 		cp.Deliverables = append([]domain.Deliverable(nil), s.Deliverables...)

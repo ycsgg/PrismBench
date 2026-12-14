@@ -203,9 +203,10 @@ CREATE TABLE IF NOT EXISTS attempts (
 	tps                REAL NOT NULL DEFAULT 0,
 	tool_calls         INTEGER NOT NULL DEFAULT 0,
 	net_requests       INTEGER NOT NULL DEFAULT 0,
-	last_event_seq     INTEGER NOT NULL DEFAULT 0,
-	reward_json        TEXT,
-	termination_reason TEXT NOT NULL DEFAULT '',
+	last_event_seq       INTEGER NOT NULL DEFAULT 0,
+	reward_json          TEXT,
+	live_milestones_json TEXT NOT NULL DEFAULT '',
+	termination_reason   TEXT NOT NULL DEFAULT '',
 	error              TEXT NOT NULL DEFAULT '',
 	artifact_dir       TEXT NOT NULL DEFAULT '',
 	created_at         TEXT NOT NULL,
@@ -303,6 +304,9 @@ func (s *Store) migrate() error {
 		if _, err := s.db.Exec(preservedTablesDDL + executionTablesV2DDL); err != nil {
 			return fmt.Errorf("verify v2 sqlite schema: %w", err)
 		}
+		if err := s.ensureTableColumn("attempts", "live_milestones_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
 		return nil
 	}
 
@@ -353,6 +357,41 @@ func (s *Store) migrate() error {
 	}
 
 	return tx.Commit()
+}
+
+// ensureTableColumn idempotently adds column to table when absent, preserving existing data.
+func (s *Store) ensureTableColumn(table, column, colDef string) error {
+	rows, err := s.db.Query(fmt.Sprintf(`PRAGMA table_info(%s);`, table))
+	if err != nil {
+		return fmt.Errorf("inspect table_info(%s): %w", table, err)
+	}
+	exists := false
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan table_info(%s): %w", table, err)
+		}
+		if strings.EqualFold(name, column) {
+			exists = true
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if exists {
+		return nil
+	}
+	if _, err := s.db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s;`, table, column, colDef)); err != nil {
+		return fmt.Errorf("add column %s.%s: %w", table, column, err)
+	}
+	return nil
 }
 
 // SchemaVersion returns the current SQLite PRAGMA user_version.
@@ -560,29 +599,30 @@ func insertTrialWithInitialAttemptTx(ctx context.Context, tx *sql.Tx, tr *domain
 		state = domain.AttemptStatePending
 	}
 	att := &domain.Attempt{
-		ID:           tr.ActiveAttemptID,
-		TrialID:      tr.ID,
-		JobID:        tr.JobID,
-		AttemptNo:    tr.AttemptNo,
-		Trigger:      trigger,
-		State:        state,
-		Turns:        tr.Turns,
-		InputTokens:  tr.InputTokens,
-		OutputTokens: tr.OutputTokens,
-		CachedTokens: tr.CachedTokens,
-		CostNative:   tr.CostNative,
-		Currency:     tr.Currency,
-		CostUSD:      tr.CostUSD,
-		AvgTTFTMS:    tr.AvgTTFTMS,
-		TPS:          tr.TPS,
-		ToolCalls:    tr.ToolCalls,
-		NetRequests:  tr.NetRequests,
-		Reward:       tr.Reward,
-		Error:        tr.Error,
-		ArtifactDir:  tr.ArtifactDir,
-		CreatedAt:    defaultNow,
-		StartedAt:    tr.StartedAt,
-		FinishedAt:   tr.FinishedAt,
+		ID:             tr.ActiveAttemptID,
+		TrialID:        tr.ID,
+		JobID:          tr.JobID,
+		AttemptNo:      tr.AttemptNo,
+		Trigger:        trigger,
+		State:          state,
+		Turns:          tr.Turns,
+		InputTokens:    tr.InputTokens,
+		OutputTokens:   tr.OutputTokens,
+		CachedTokens:   tr.CachedTokens,
+		CostNative:     tr.CostNative,
+		Currency:       tr.Currency,
+		CostUSD:        tr.CostUSD,
+		AvgTTFTMS:      tr.AvgTTFTMS,
+		TPS:            tr.TPS,
+		ToolCalls:      tr.ToolCalls,
+		NetRequests:    tr.NetRequests,
+		Reward:         tr.Reward,
+		LiveMilestones: tr.LiveMilestones,
+		Error:          tr.Error,
+		ArtifactDir:    tr.ArtifactDir,
+		CreatedAt:      defaultNow,
+		StartedAt:      tr.StartedAt,
+		FinishedAt:     tr.FinishedAt,
 	}
 	if tr.Runtime != nil {
 		att.SwapMode = tr.Runtime.SwapMode

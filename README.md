@@ -186,6 +186,7 @@ PrismBench ships with a full-featured `prism` CLI (every command supports `--jso
   - [docs/architecture-v2.md](docs/architecture-v2.md) — PrismBench v2 simplified single-process architecture: Level-Triggered Reconciler, 7-state `Attempt`/`AttemptSlice` model, direct `InProcessExecutor`, `RecoverInterrupted`, Resume vs. Retry, and 3-layer Model Gateway
   - [docs/contracts.md](docs/contracts.md) — v2 contract specification for all 7+1 layers, Attempt/Slice lifecycle, grading primitives, and `prismbench.export.v1`
   - [docs/model-gateway-design.md](docs/model-gateway-design.md) — v2 3-layer Model Gateway (Ingress Codecs → IR Middleware → 3-Family Egress Drivers)
+  - [docs/range-judge.md](docs/range-judge.md) — optional reference sidecar (`cmd/range-judge`) for flag-based multi-milestone ranges and `[evaluation.live_observer]`
 
 ### Common `prism` CLI Commands
 

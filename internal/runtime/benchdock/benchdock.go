@@ -59,6 +59,7 @@ type TaskHandle struct {
 	StatefulTarget    bool
 	GraderAllowPtrace bool
 	Resources         domain.ResourceLimits
+	EvaluationSpec    *domain.EvaluationSpec
 }
 
 // GradeOptions configures post-trial Isolated Grader execution.
@@ -280,6 +281,7 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 		StatefulTarget:    statefulTarget,
 		GraderAllowPtrace: graderAllowPtrace,
 		Resources:         taskRes,
+		EvaluationSpec:    ht.EvaluationSpec(),
 	}, nil
 }
 
@@ -657,13 +659,26 @@ func (m *Manager) RunOracle(ctx context.Context, taskDir string) (*OracleResult,
 		_ = m.docker.RemoveNetwork(cleanCtx, netName)
 	}()
 
+	var observerSvc, observerDir string
 	if handle.ComposeFile != "" {
+		if handle.EvaluationSpec != nil && handle.EvaluationSpec.LiveObserver != nil {
+			observerSvc = strings.TrimSpace(handle.EvaluationSpec.LiveObserver.Service)
+		}
+		if observerSvc != "" {
+			observerDir = filepath.Join(tmpDir, "observer")
+			if err := os.MkdirAll(observerDir, 0o777); err != nil {
+				return nil, fmt.Errorf("create oracle observer dir: %w", err)
+			}
+			_ = os.Chmod(observerDir, 0o777)
+		}
 		composeStack, err = m.StartCompose(ctx, handle, ComposeOptions{
 			ProjectName:     fmt.Sprintf("prism-%s-bench", sanitizeImageName(oracleTrialID)),
 			TrialDir:        tmpDir,
 			Labels:          labels,
 			Resources:       handle.Resources,
 			ReadyTimeoutSec: handle.ReadyTimeoutSec,
+			ObserverService: observerSvc,
+			ObserverDir:     observerDir,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("start compose stack: %w", err)
@@ -747,6 +762,20 @@ func (m *Manager) RunOracle(ctx context.Context, taskDir string) (*OracleResult,
 	}
 	if err != nil {
 		return nil, fmt.Errorf("oracle grading failed: %w", err)
+	}
+	if observerSvc != "" && observerDir != "" {
+		obsFile := filepath.Join(observerDir, "milestones.json")
+		rawObs, obsErr := os.ReadFile(obsFile)
+		if obsErr != nil {
+			return nil, fmt.Errorf("live_observer service %q did not produce %s: %w", observerSvc, obsFile, obsErr)
+		}
+		var wrapped struct {
+			Milestones []domain.MilestoneResult `json:"milestones"`
+		}
+		var plain []domain.MilestoneResult
+		if json.Unmarshal(rawObs, &wrapped) != nil && json.Unmarshal(rawObs, &plain) != nil {
+			return nil, fmt.Errorf("live_observer service %q produced invalid JSON in milestones.json", observerSvc)
+		}
 	}
 
 	return &OracleResult{

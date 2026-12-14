@@ -51,6 +51,7 @@ type trialSession struct {
 	currentSliceOpen  bool
 	currentSliceStart time.Time
 	startedAt         *time.Time
+	liveMilestones    []domain.MilestoneResult
 
 	// Resolved declarative assets
 	slotModels    map[string]*domain.Asset
@@ -73,6 +74,9 @@ type trialSession struct {
 	harnessStateDir string
 	caDir           string
 	verifierDir     string
+	observerService string
+	observerDir     string
+	observerFile    string
 
 	// Sidecar configs & env
 	gwCfg       *gateway.Config
@@ -150,29 +154,35 @@ func (r *DockerTrialRunner) newTrialSession(
 		startedAt = &t
 	}
 
+	var initialLiveMilestones []domain.MilestoneResult
+	if trial != nil && len(trial.LiveMilestones) > 0 {
+		initialLiveMilestones = domain.CloneMilestones(trial.LiveMilestones)
+	}
+
 	return &trialSession{
-		runner:       r,
-		spec:         spec,
-		job:          job,
-		trial:        trial,
-		attemptID:    attemptID,
-		sliceNo:      sliceNo,
-		ctrl:         ctrl,
-		events:       events,
-		onStatus:     onStatus,
-		onMetrics:    onMetrics,
-		startTime:    time.Now(),
-		isColdResume: isColdResume,
-		resumeCount:  resumeCount,
-		slices:       priorSlices,
-		sliceCounter: len(priorSlices),
-		startedAt:    startedAt,
-		slug:         slug,
-		netName:      fmt.Sprintf("prism-%s-net", slug),
-		gwName:       fmt.Sprintf("prism-%s-gw", slug),
-		ndName:       fmt.Sprintf("prism-%s-netdock", slug),
-		targetName:   fmt.Sprintf("prism-%s-target", slug),
-		harnessName:  fmt.Sprintf("prism-%s-harness", slug),
+		runner:         r,
+		spec:           spec,
+		job:            job,
+		trial:          trial,
+		attemptID:      attemptID,
+		sliceNo:        sliceNo,
+		ctrl:           ctrl,
+		events:         events,
+		onStatus:       onStatus,
+		onMetrics:      onMetrics,
+		startTime:      time.Now(),
+		isColdResume:   isColdResume,
+		resumeCount:    resumeCount,
+		slices:         priorSlices,
+		sliceCounter:   len(priorSlices),
+		startedAt:      startedAt,
+		liveMilestones: initialLiveMilestones,
+		slug:           slug,
+		netName:        fmt.Sprintf("prism-%s-net", slug),
+		gwName:         fmt.Sprintf("prism-%s-gw", slug),
+		ndName:         fmt.Sprintf("prism-%s-netdock", slug),
+		targetName:     fmt.Sprintf("prism-%s-target", slug),
+		harnessName:    fmt.Sprintf("prism-%s-harness", slug),
 		labels: map[string]string{
 			docker.ManagedLabelKey: "true",
 			"prismbench.job":       job.ID,
@@ -233,6 +243,7 @@ func (s *trialSession) closeSlice(endUTC time.Time, pauseReason, swapMode string
 func (s *trialSession) buildStatus(state domain.AttemptState, mutate func(*shim.AttemptStatus)) shim.AttemptStatus {
 	s.sliceMu.Lock()
 	slicesCopy := cloneAttemptSlices(s.slices)
+	liveMilestonesCopy := domain.CloneMilestones(s.liveMilestones)
 	var startedAt *time.Time
 	if s.startedAt != nil {
 		t := *s.startedAt
@@ -245,14 +256,15 @@ func (s *trialSession) buildStatus(state domain.AttemptState, mutate func(*shim.
 		desiredMode = s.ctrl.Mode()
 	}
 	st := shim.AttemptStatus{
-		AttemptID:   s.attemptID,
-		SliceNo:     s.sliceNo,
-		PID:         os.Getpid(),
-		State:       state,
-		DesiredMode: desiredMode,
-		Slices:      slicesCopy,
-		StartedAt:   startedAt,
-		UpdatedAt:   time.Now().UTC(),
+		AttemptID:      s.attemptID,
+		SliceNo:        s.sliceNo,
+		PID:            os.Getpid(),
+		State:          state,
+		DesiredMode:    desiredMode,
+		Slices:         slicesCopy,
+		LiveMilestones: liveMilestonesCopy,
+		StartedAt:      startedAt,
+		UpdatedAt:      time.Now().UTC(),
 	}
 	if n := len(slicesCopy); n > 0 {
 		last := slicesCopy[n-1]
@@ -591,6 +603,29 @@ func (s *trialSession) prepareWorkspaceAndConfigs(ctx context.Context) error {
 	return s.checkPreLaunchControl(ctx)
 }
 
+func (s *trialSession) resolveLiveObserverService() string {
+	if s.taskHandle != nil && s.taskHandle.EvaluationSpec != nil && s.taskHandle.EvaluationSpec.LiveObserver != nil {
+		if svc := strings.TrimSpace(s.taskHandle.EvaluationSpec.LiveObserver.Service); svc != "" {
+			return svc
+		}
+	}
+	if s.taskHandle != nil && s.taskHandle.Task != nil {
+		if es := s.taskHandle.Task.EvaluationSpec(); es != nil && es.LiveObserver != nil {
+			if svc := strings.TrimSpace(es.LiveObserver.Service); svc != "" {
+				return svc
+			}
+		}
+	}
+	if s.benchAsset != nil {
+		if es := domain.BenchmarkEvaluationSpec(s.benchAsset); es != nil && es.LiveObserver != nil {
+			if svc := strings.TrimSpace(es.LiveObserver.Service); svc != "" {
+				return svc
+			}
+		}
+	}
+	return ""
+}
+
 func (s *trialSession) startTargetNetworkAndBenchDock(ctx context.Context) error {
 	if err := s.checkPreLaunchControl(ctx); err != nil {
 		return err
@@ -619,12 +654,24 @@ func (s *trialSession) startTargetNetworkAndBenchDock(ctx context.Context) error
 		s.taskHandle.Resources = s.effectiveResources
 	}
 	if s.taskHandle.ComposeFile != "" {
+		if obsSvc := s.resolveLiveObserverService(); obsSvc != "" {
+			observerDir := filepath.Join(s.absAttemptDir, "observer")
+			if err := os.MkdirAll(observerDir, 0o777); err != nil {
+				return fmt.Errorf("mkdir observer dir %s: %w", observerDir, err)
+			}
+			_ = os.Chmod(observerDir, 0o777)
+			s.observerService = obsSvc
+			s.observerDir = observerDir
+			s.observerFile = filepath.Join(observerDir, "milestones.json")
+		}
 		cs, err := s.runner.benchdock.StartCompose(ctx, s.taskHandle, benchdock.ComposeOptions{
 			ProjectName:     fmt.Sprintf("prism-%s-bench", s.slug),
 			TrialDir:        s.absAttemptDir,
 			Labels:          s.labels,
 			Resources:       s.effectiveResources,
 			ReadyTimeoutSec: s.taskHandle.ReadyTimeoutSec,
+			ObserverService: s.observerService,
+			ObserverDir:     s.observerDir,
 		})
 		if err != nil {
 			return fmt.Errorf("start benchmark compose stack: %w", err)
@@ -1274,6 +1321,19 @@ func (s *trialSession) prepareDocksAndLaunchHarness(ctx context.Context) error {
 		s.emitLiveMetrics()
 	}
 	s.ingester = newSliceTraceIngester(s.rawLogsDir, s.trial.ID, s.events, onIngested)
+	if s.observerFile != "" {
+		s.ingester.SetMilestoneObserver(s.observerFile, s.toTimeIntervals, func(ms []domain.MilestoneResult) {
+			cp := domain.CloneMilestones(ms)
+			s.sliceMu.Lock()
+			s.liveMilestones = cp
+			s.sliceMu.Unlock()
+			if s.onMetrics != nil {
+				s.onMetrics(func(dst *shim.AttemptStatus) {
+					dst.LiveMilestones = domain.CloneMilestones(cp)
+				})
+			}
+		})
+	}
 	s.stopIngester = s.ingester.Start(ctx, 250*time.Millisecond)
 	return nil
 }

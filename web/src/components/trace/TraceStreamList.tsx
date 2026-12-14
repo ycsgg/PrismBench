@@ -90,6 +90,15 @@ export const TraceStreamList: React.FC<TraceStreamListProps> = ({
                     { id: 'llm' as const, label: t.monitor.streamLlm, count: streamCounts.llm },
                     { id: 'tool' as const, label: t.monitor.streamTool, count: streamCounts.tool },
                     { id: 'net' as const, label: t.monitor.streamNet, count: streamCounts.net },
+                    ...(streamCounts.milestone > 0 || streamFilter === 'milestone'
+                      ? [
+                          {
+                            id: 'milestone' as const,
+                            label: t.monitor.streamMilestone,
+                            count: streamCounts.milestone,
+                          },
+                        ]
+                      : []),
                   ]
                 ).map((chip) => (
                   <button
@@ -122,6 +131,16 @@ export const TraceStreamList: React.FC<TraceStreamListProps> = ({
                     { key: 'llm' as const, label: t.analytics.streamLlm, hex: '#4F46E5', count: streamCounts.llm },
                     { key: 'tool' as const, label: t.analytics.streamTool, hex: '#7C3AED', count: streamCounts.tool },
                     { key: 'net' as const, label: t.analytics.streamNet, hex: '#E11D48', count: streamCounts.net },
+                    ...(streamCounts.milestone > 0 || !enabledStreams.milestone
+                      ? [
+                          {
+                            key: 'milestone' as const,
+                            label: t.monitor.streamMilestone,
+                            hex: '#059669',
+                            count: streamCounts.milestone,
+                          },
+                        ]
+                      : []),
                   ]
                 ).map((s) => (
                   <button

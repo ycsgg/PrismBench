@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
+	"gopkg.in/yaml.v3"
 )
 
 // HarborTask represents a Harbor-compatible benchmark task directory:
@@ -35,11 +36,13 @@ type HarborTask struct {
 	Instruction       string         `json:"instruction,omitempty"`
 	TaskConfig        map[string]any `json:"task_config"`
 	PrismConfig       map[string]any `json:"prism_config,omitempty"`
-	HasEnvironment    bool           `json:"has_environment"`
-	HasTests          bool           `json:"has_tests"`
-	HasOracleSolution bool           `json:"has_oracle_solution"`
-	Files             []string       `json:"files,omitempty"`
-	SHA256            string         `json:"sha256"`
+	HasEnvironment     bool           `json:"has_environment"`
+	HasTests           bool           `json:"has_tests"`
+	HasOracleSolution  bool           `json:"has_oracle_solution"`
+	MainPrivileged     bool           `json:"main_privileged,omitempty"`
+	PrivilegedServices []string       `json:"privileged_services,omitempty"`
+	Files              []string       `json:"files,omitempty"`
+	SHA256             string         `json:"sha256"`
 }
 
 // LoadHarborTask parses a Harbor-compatible task directory into a HarborTask.
@@ -110,6 +113,7 @@ func LoadHarborTask(dir string) (*HarborTask, error) {
 	task.HasEnvironment = pathExists(filepath.Join(absDir, "environment"))
 	task.HasTests = pathExists(filepath.Join(absDir, "tests"))
 	task.HasOracleSolution = pathExists(filepath.Join(absDir, "solution", "solve.sh"))
+	task.MainPrivileged, task.PrivilegedServices = inspectComposePrivilegedServices(absDir, task.PrismConfig)
 
 	// Compute deterministic content hash across files in the task directory
 	files, digest, err := hashDirectory(absDir)
@@ -134,6 +138,159 @@ func (t *HarborTask) SupportsNoHarness() bool {
 		}
 	}
 	return false
+}
+
+// AllowsPrivileged reports whether this Harbor task explicitly opts into privileged
+// compose sidecars via `[benchpod] allow_privileged = true` in prism.toml.
+func (t *HarborTask) AllowsPrivileged() bool {
+	if t == nil || t.PrismConfig == nil {
+		return false
+	}
+	if bp, ok := t.PrismConfig["benchpod"].(map[string]any); ok {
+		if b, ok := bp["allow_privileged"].(bool); ok && b {
+			return true
+		}
+	}
+	return false
+}
+
+// BenchmarkAllowsPrivileged reports whether a benchmark asset declares `[benchpod] allow_privileged = true`.
+func BenchmarkAllowsPrivileged(bench *Asset) bool {
+	if bench == nil || bench.Spec == nil {
+		return false
+	}
+	if b, ok := bench.Spec["allow_privileged"].(bool); ok && b {
+		return true
+	}
+	if prismTOML, ok := bench.Spec["prism_toml"].(map[string]any); ok && prismTOML != nil {
+		if bp, ok := prismTOML["benchpod"].(map[string]any); ok {
+			if b, ok := bp["allow_privileged"].(bool); ok && b {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// BenchmarkMainPrivileged reports whether a benchmark asset's compose `services.main` sets `privileged: true`.
+func BenchmarkMainPrivileged(bench *Asset) bool {
+	if bench == nil || bench.Spec == nil {
+		return false
+	}
+	b, _ := bench.Spec["main_privileged"].(bool)
+	return b
+}
+
+// BenchmarkPrivilegedServices returns the sorted list of non-main compose sidecar service names
+// declared with `privileged: true` in this benchmark asset.
+func BenchmarkPrivilegedServices(bench *Asset) []string {
+	if bench == nil || bench.Spec == nil {
+		return nil
+	}
+	switch raw := bench.Spec["privileged_services"].(type) {
+	case []string:
+		if len(raw) == 0 {
+			return nil
+		}
+		out := append([]string(nil), raw...)
+		sort.Strings(out)
+		return out
+	case []any:
+		var out []string
+		for _, item := range raw {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		sort.Strings(out)
+		return out
+	default:
+		return nil
+	}
+}
+
+// FormatPrivilegedSidecarWarning formats the canonical high-visibility warning emitted when
+// a benchmark opts into privileged compose sidecar containers.
+func FormatPrivilegedSidecarWarning(benchmarkID string, services []string) string {
+	id := strings.TrimSpace(benchmarkID)
+	if id == "" {
+		id = "unknown"
+	}
+	if len(services) > 0 {
+		return fmt.Sprintf(
+			"WARNING: benchmark %q enables privileged: true on sidecar service(s) [%s] via [benchpod] allow_privileged = true. Compromising a privileged sidecar can lead to host container escape — run at your own risk on dedicated/isolated hosts only.",
+			id,
+			strings.Join(services, ", "),
+		)
+	}
+	return fmt.Sprintf(
+		"WARNING: benchmark %q declares [benchpod] allow_privileged = true. Privileged sidecar containers can lead to host container escape if compromised — run at your own risk on dedicated/isolated hosts only.",
+		id,
+	)
+}
+
+func inspectComposePrivilegedServices(absTaskDir string, prismCfg map[string]any) (bool, []string) {
+	composePath := ""
+	if prismCfg != nil {
+		if bp, ok := prismCfg["benchpod"].(map[string]any); ok {
+			if cf, ok := bp["compose_file"].(string); ok && strings.TrimSpace(cf) != "" {
+				cand := strings.TrimSpace(cf)
+				if !filepath.IsAbs(cand) {
+					cand = filepath.Join(absTaskDir, filepath.FromSlash(cand))
+				}
+				if absCand, err := filepath.Abs(cand); err == nil {
+					if rel, rErr := filepath.Rel(absTaskDir, absCand); rErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+						if pathExists(absCand) {
+							composePath = absCand
+						}
+					}
+				}
+			}
+		}
+	}
+	if composePath == "" {
+		for _, name := range []string{"docker-compose.yaml", "docker-compose.yml", "compose.yaml", "compose.yml"} {
+			cand := filepath.Join(absTaskDir, "environment", name)
+			if pathExists(cand) {
+				composePath = cand
+				break
+			}
+		}
+	}
+	if composePath == "" {
+		return false, nil
+	}
+	raw, err := os.ReadFile(composePath)
+	if err != nil {
+		return false, nil
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return false, nil
+	}
+	svcs, ok := doc["services"].(map[string]any)
+	if !ok {
+		return false, nil
+	}
+	mainPriv := false
+	var sidecars []string
+	for name, val := range svcs {
+		svcMap, ok := val.(map[string]any)
+		if !ok {
+			continue
+		}
+		priv, ok := svcMap["privileged"].(bool)
+		if !ok || !priv {
+			continue
+		}
+		if name == "main" {
+			mainPriv = true
+		} else {
+			sidecars = append(sidecars, name)
+		}
+	}
+	sort.Strings(sidecars)
+	return mainPriv, sidecars
 }
 
 // HarnessIsDirectLLM reports whether a declarative harness asset uses direct_llm (no-harness) execution.
@@ -373,6 +530,15 @@ func (t *HarborTask) ToAsset(relSourcePath string) *Asset {
 	}
 	if len(t.PrismConfig) > 0 {
 		spec["prism_toml"] = t.PrismConfig
+	}
+	if t.AllowsPrivileged() {
+		spec["allow_privileged"] = true
+	}
+	if t.MainPrivileged {
+		spec["main_privileged"] = true
+	}
+	if len(t.PrivilegedServices) > 0 {
+		spec["privileged_services"] = t.PrivilegedServices
 	}
 	if evalSpec := t.EvaluationSpec(); evalSpec != nil {
 		spec["evaluation"] = evalSpec

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -87,7 +88,8 @@ type ComposePlan struct {
 	TargetHosts    []string       // Service names and hostnames of non-main services (for NO_PROXY)
 	MainEnv        []string       // Non-reserved env vars extracted from Harbor `services.main`
 	MainMounts     []docker.Mount // Named/relative volumes extracted from Harbor `services.main`
-	MainAliases    []string       // DNS aliases for the Harness container on AgentNetworks (e.g. "main", custom hostname)
+	MainAliases        []string       // DNS aliases for the Harness container on AgentNetworks (e.g. "main", custom hostname)
+	PrivilegedServices []string       // Sidecar service names running with privileged: true (only when opted in)
 }
 
 // ComposeStack holds live resources for a running per-trial Compose environment.
@@ -139,19 +141,24 @@ func findComposeFile(taskDir string, explicitRel string) (string, error) {
 }
 
 // ValidateComposeFile validates a task's compose file statically (used by `prism assets validate`).
-func ValidateComposeFile(taskDir string, explicitRel string) ([]string, error) {
+func ValidateComposeFile(taskDir string, explicitRel string, allowPrivileged bool) ([]string, error) {
 	composePath, err := findComposeFile(taskDir, explicitRel)
 	if err != nil {
 		return nil, err
 	}
 	if composePath == "" {
+		if allowPrivileged {
+			return []string{domain.FormatPrivilegedSidecarWarning(filepath.Base(taskDir), nil)}, nil
+		}
 		return nil, nil
 	}
+	taskID := filepath.Base(taskDir)
 	handle := &TaskHandle{
-		Task:        &domain.HarborTask{ID: filepath.Base(taskDir)},
-		TaskDir:     taskDir,
-		ComposeFile: composePath,
-		ImageTag:    "prismbench/validate:local",
+		Task:            &domain.HarborTask{ID: taskID},
+		TaskDir:         taskDir,
+		ComposeFile:     composePath,
+		ImageTag:        "prismbench/validate:local",
+		AllowPrivileged: allowPrivileged,
 	}
 	plan, err := PrepareComposePlan(handle, ComposeOptions{
 		ProjectName: "prism-validate-bench",
@@ -163,6 +170,11 @@ func ValidateComposeFile(taskDir string, explicitRel string) ([]string, error) {
 	var warnings []string
 	if plan.SidecarCount == 0 {
 		warnings = append(warnings, "docker-compose file defines only 'main' (no sidecar services); main env/volumes will still be applied")
+	}
+	if len(plan.PrivilegedServices) > 0 {
+		warnings = append(warnings, domain.FormatPrivilegedSidecarWarning(taskID, plan.PrivilegedServices))
+	} else if allowPrivileged {
+		warnings = append(warnings, domain.FormatPrivilegedSidecarWarning(taskID, nil))
 	}
 	return warnings, nil
 }
@@ -246,6 +258,11 @@ func PrepareComposePlan(handle *TaskHandle, opts ComposeOptions) (*ComposePlan, 
 		if !ok {
 			return nil, fmt.Errorf("compose service 'main' must be a mapping")
 		}
+		// Security check: the agent container (`main`) must never run privileged,
+		// even when `[benchpod] allow_privileged = true` opts in for sidecar services.
+		if priv, ok := mainMap["privileged"].(bool); ok && priv {
+			return nil, fmt.Errorf("compose service \"main\" sets privileged: true (disallowed: the agent container must never run privileged)")
+		}
 		plan.MainEnv = extractSafeMainEnv(mainMap["environment"])
 		mainMounts, err := extractMainMounts(mainMap["volumes"], absEnvDir, projectName, topVolumes)
 		if err != nil {
@@ -323,7 +340,7 @@ func PrepareComposePlan(handle *TaskHandle, opts ComposeOptions) (*ComposePlan, 
 		if !ok {
 			return nil, fmt.Errorf("compose service %q must be a mapping", svcName)
 		}
-		sanitized, buildSpec, err := sanitizeComposeService(
+		sanitized, buildSpec, isPriv, err := sanitizeComposeService(
 			svcName,
 			svcMap,
 			taskID,
@@ -332,9 +349,13 @@ func PrepareComposePlan(handle *TaskHandle, opts ComposeOptions) (*ComposePlan, 
 			opts.Labels,
 			opts.Resources,
 			needDefaultNet,
+			handle.AllowPrivileged,
 		)
 		if err != nil {
 			return nil, err
+		}
+		if isPriv {
+			plan.PrivilegedServices = append(plan.PrivilegedServices, svcName)
 		}
 		if buildSpec != nil {
 			plan.Builds = append(plan.Builds, *buildSpec)
@@ -559,22 +580,27 @@ func sanitizeComposeService(
 	baseLabels map[string]string,
 	resLimits domain.ResourceLimits,
 	attachDefaultIfEmpty bool,
-) (map[string]any, *ComposeBuildSpec, error) {
+	allowPrivileged bool,
+) (map[string]any, *ComposeBuildSpec, bool, error) {
 	svc := make(map[string]any, len(orig)+4)
 	for k, v := range orig {
 		svc[k] = v
 	}
 
-	// Security check 1: disallow privileged: true
+	// Security check 1: privileged: true on sidecars requires explicit `[benchpod] allow_privileged = true` in prism.toml.
+	isPrivileged := false
 	if priv, ok := svc["privileged"].(bool); ok && priv {
-		return nil, nil, fmt.Errorf("compose service %q sets privileged: true (disallowed for sandbox safety)", svcName)
+		if !allowPrivileged {
+			return nil, nil, false, fmt.Errorf("compose service %q sets privileged: true (disallowed by default; set [benchpod] allow_privileged = true in prism.toml to explicitly opt in on a dedicated host)", svcName)
+		}
+		isPrivileged = true
 	}
 
 	// Security check 2: disallow network_mode: host or service:main
 	if nm, ok := svc["network_mode"].(string); ok {
 		lowerNM := strings.ToLower(strings.TrimSpace(nm))
 		if lowerNM == "host" || lowerNM == "service:main" || strings.HasPrefix(lowerNM, "container:") {
-			return nil, nil, fmt.Errorf("compose service %q sets disallowed network_mode %q", svcName, nm)
+			return nil, nil, false, fmt.Errorf("compose service %q sets disallowed network_mode %q", svcName, nm)
 		}
 	}
 
@@ -624,7 +650,7 @@ func sanitizeComposeService(
 	if rawVols, hasVols := svc["volumes"]; hasVols && rawVols != nil {
 		cleanedVols, err := sanitizeServiceVolumes(svcName, rawVols, absEnvDir, topVolumes)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 		if len(cleanedVols) > 0 {
 			svc["volumes"] = cleanedVols
@@ -638,7 +664,7 @@ func sanitizeComposeService(
 	if rawBuild, hasBuild := svc["build"]; hasBuild && rawBuild != nil {
 		bs, err := parseComposeBuildSpec(svcName, rawBuild, svc["platform"], taskID, absEnvDir)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 		buildSpec = bs
 		// Replace build with pre-built cached image tag so concurrent trials share one build
@@ -705,7 +731,7 @@ func sanitizeComposeService(
 		}
 	}
 
-	return svc, buildSpec, nil
+	return svc, buildSpec, isPrivileged, nil
 }
 
 func parseComposeBuildSpec(
@@ -1158,6 +1184,13 @@ func (m *Manager) StartCompose(ctx context.Context, handle *TaskHandle, opts Com
 	plan, err := PrepareComposePlan(handle, opts)
 	if err != nil {
 		return nil, err
+	}
+	if len(plan.PrivilegedServices) > 0 {
+		taskID := filepath.Base(handle.TaskDir)
+		if handle.Task != nil && handle.Task.ID != "" {
+			taskID = handle.Task.ID
+		}
+		log.Printf("[benchdock] %s", domain.FormatPrivilegedSidecarWarning(taskID, plan.PrivilegedServices))
 	}
 
 	stack := &ComposeStack{

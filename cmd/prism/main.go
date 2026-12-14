@@ -389,8 +389,9 @@ func runSubmitJob(args []string) error {
 	}
 	endpoint := strings.TrimRight(*serverURL, "/") + "/api/v1/jobs"
 	var out struct {
-		ID  string      `json:"id"`
-		Job *domain.Job `json:"job"`
+		ID       string      `json:"id"`
+		Job      *domain.Job `json:"job"`
+		Warnings []string    `json:"warnings"`
 	}
 	rawResp, err := doAPIJSON(http.MethodPost, endpoint, map[string]any{
 		"yaml": string(raw),
@@ -403,6 +404,9 @@ func runSubmitJob(args []string) error {
 	if *watch {
 		if !*jsonOut && out.Job != nil {
 			fmt.Fprintf(stdout, "Submitted job %s (%s) with %d trials (mode=%s) — watching progress...\n", out.ID, out.Job.Name, out.Job.TotalTrials, out.Job.Mode)
+			for _, w := range out.Warnings {
+				fmt.Fprintf(stdout, "  warning: %s\n", w)
+			}
 		}
 		return watchJobStatus(*serverURL, out.ID, *interval, *jsonOut)
 	}
@@ -415,6 +419,9 @@ func runSubmitJob(args []string) error {
 		fmt.Fprintf(stdout, "Submitted job %s (%s) with %d trials (mode=%s)\n", out.ID, out.Job.Name, out.Job.TotalTrials, out.Job.Mode)
 	} else {
 		fmt.Fprintf(stdout, "Submitted job %s\n", out.ID)
+	}
+	for _, w := range out.Warnings {
+		fmt.Fprintf(stdout, "  warning: %s\n", w)
 	}
 	fmt.Fprintf(stdout, "Inspect:  %s/api/v1/jobs/%s\n", strings.TrimRight(*serverURL, "/"), out.ID)
 	fmt.Fprintf(stdout, "Ablation: %s/api/v1/jobs/%s/ablation\n", strings.TrimRight(*serverURL, "/"), out.ID)

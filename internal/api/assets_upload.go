@@ -602,13 +602,21 @@ func (s *Server) importBenchmarkDir(
 	if name == "" {
 		name = taskID
 	}
+	warn := ""
+	if ht.MainPrivileged {
+		warn = fmt.Sprintf("WARNING: benchmark %q compose service \"main\" sets privileged: true (disallowed: the agent container must never run privileged)", taskID)
+	} else if len(ht.PrivilegedServices) > 0 && !ht.AllowsPrivileged() {
+		warn = fmt.Sprintf("WARNING: benchmark %q compose sidecar service(s) [%s] set privileged: true without [benchpod] allow_privileged = true in prism.toml (will be rejected at compile/run time)", taskID, strings.Join(ht.PrivilegedServices, ", "))
+	} else if ht.AllowsPrivileged() {
+		warn = domain.FormatPrivilegedSidecarWarning(taskID, ht.PrivilegedServices)
+	}
 	return &uploadedAssetRecord{
 		Kind:   domain.AssetKindBenchmark,
 		ID:     taskID,
 		Name:   name,
 		Path:   filepath.ToSlash(rel),
 		Action: action,
-	}, nil, "", nil
+	}, nil, warn, nil
 }
 
 func (s *Server) importContextBundle(

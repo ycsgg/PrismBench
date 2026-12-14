@@ -56,6 +56,7 @@ type TaskHandle struct {
 	ComposeFile       string
 	AgentNetworks     []string
 	ReadyTimeoutSec   int
+	AllowPrivileged   bool
 	StatefulTarget    bool
 	GraderAllowPtrace bool
 	Resources         domain.ResourceLimits
@@ -278,6 +279,7 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 		ComposeFile:       composeFile,
 		AgentNetworks:     agentNetworks,
 		ReadyTimeoutSec:   readyTimeoutSec,
+		AllowPrivileged:   ht.AllowsPrivileged(),
 		StatefulTarget:    statefulTarget,
 		GraderAllowPtrace: graderAllowPtrace,
 		Resources:         taskRes,

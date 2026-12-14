@@ -517,6 +517,7 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 	var trials []domain.TrialLock
 	excludedCount := 0
 	warnedCompat := map[string]bool{}
+	checkedPrivileged := map[string]bool{}
 	for _, combo := range combos {
 		// If explicit model_slots was swept, synthesize concise Axes["model"] label.
 		if len(slotOrder) > 0 && len(combo.ModelSlots) > 0 {
@@ -542,6 +543,21 @@ func Compile(ctx context.Context, spec *domain.ExperimentSpec, resolver AssetRes
 		// - If `trial_budget` is omitted, inherit task defaults with optional partial overrides from legacy `budget`.
 		benchAsset := resolvedFullAssets[domain.AssetKindBenchmark][combo.Axes[domain.AssetKindBenchmark]]
 		harnessAsset := resolvedFullAssets[domain.AssetKindHarness][combo.Axes[domain.AssetKindHarness]]
+
+		if benchAsset != nil && !checkedPrivileged[benchAsset.ID] {
+			checkedPrivileged[benchAsset.ID] = true
+			if domain.BenchmarkMainPrivileged(benchAsset) {
+				return nil, fmt.Errorf("benchmark %q: compose service \"main\" sets privileged: true (disallowed: the agent container must never run privileged)", benchAsset.ID)
+			}
+			privSvcs := domain.BenchmarkPrivilegedServices(benchAsset)
+			allowPriv := domain.BenchmarkAllowsPrivileged(benchAsset)
+			if len(privSvcs) > 0 && !allowPriv {
+				return nil, fmt.Errorf("benchmark %q: compose sidecar service(s) [%s] set privileged: true (disallowed by default; set [benchpod] allow_privileged = true in prism.toml to explicitly opt in on a dedicated host)", benchAsset.ID, strings.Join(privSvcs, ", "))
+			}
+			if allowPriv {
+				warnings = append(warnings, domain.FormatPrivilegedSidecarWarning(benchAsset.ID, privSvcs))
+			}
+		}
 		taskDefaultBudget := extractBenchmarkBudget(benchAsset)
 		var trialBudget domain.BudgetPolicy
 		if spec.TrialBudget != nil {

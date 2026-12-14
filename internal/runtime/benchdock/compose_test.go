@@ -420,3 +420,98 @@ networks:
 		t.Fatalf("expected error rejecting unknown ObserverService, got %v", err)
 	}
 }
+
+func TestPrepareComposePlanPrivilegedOptInAndMainBan(t *testing.T) {
+	taskDir := t.TempDir()
+	envDir := filepath.Join(taskDir, "environment")
+	if err := os.MkdirAll(envDir, 0o755); err != nil {
+		t.Fatalf("mkdir env: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(taskDir, "task.toml"), []byte("version = \"1.0\"\n[metadata]\nid = \"priv-range\"\nname = \"Priv Range\"\n"), 0o644); err != nil {
+		t.Fatalf("write task.toml: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(taskDir, "prism.toml"), []byte("[benchpod]\nallow_privileged = true\n"), 0o644); err != nil {
+		t.Fatalf("write prism.toml: %v", err)
+	}
+	composePath := filepath.Join(envDir, "docker-compose.yaml")
+	sidecarPrivYAML := `services:
+  main:
+    image: alpine:3.20
+  target_ad:
+    image: alpine:3.20
+    privileged: true
+  helper:
+    image: alpine:3.20
+`
+	if err := os.WriteFile(composePath, []byte(sidecarPrivYAML), 0o644); err != nil {
+		t.Fatalf("write compose: %v", err)
+	}
+
+	// 1. ResolveTask reads [benchpod] allow_privileged = true.
+	mgr := NewManager(nil, taskDir)
+	handle, err := mgr.ResolveTask(taskDir)
+	if err != nil {
+		t.Fatalf("ResolveTask: %v", err)
+	}
+	if !handle.AllowPrivileged {
+		t.Fatal("expected handle.AllowPrivileged=true from prism.toml")
+	}
+
+	// 2. Without opt-in, sidecar privileged: true MUST fail.
+	disallowedHandle := *handle
+	disallowedHandle.AllowPrivileged = false
+	if _, err := PrepareComposePlan(&disallowedHandle, ComposeOptions{ProjectName: "prism-priv-deny"}); err == nil || !strings.Contains(err.Error(), "allow_privileged = true") {
+		t.Fatalf("expected error requiring allow_privileged=true, got %v", err)
+	}
+
+	// 3. With opt-in, sidecar privileged: true is preserved and reported.
+	plan, err := PrepareComposePlan(handle, ComposeOptions{ProjectName: "prism-priv-allow"})
+	if err != nil {
+		t.Fatalf("PrepareComposePlan with AllowPrivileged=true: %v", err)
+	}
+	if len(plan.PrivilegedServices) != 1 || plan.PrivilegedServices[0] != "target_ad" {
+		t.Fatalf("expected PrivilegedServices=[target_ad], got %v", plan.PrivilegedServices)
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(plan.RenderedYAML, &doc); err != nil {
+		t.Fatalf("unmarshal rendered yaml: %v", err)
+	}
+	svcs := doc["services"].(map[string]any)
+	targetSvc := svcs["target_ad"].(map[string]any)
+	if priv, ok := targetSvc["privileged"].(bool); !ok || !priv {
+		t.Fatalf("expected target_ad privileged=true preserved in rendered compose, got %#v", targetSvc["privileged"])
+	}
+
+	// 4. ValidateComposeFile surfaces prominent warning naming the privileged sidecar.
+	warnings, err := ValidateComposeFile(taskDir, "", true)
+	if err != nil {
+		t.Fatalf("ValidateComposeFile(allow=true): %v", err)
+	}
+	foundWarn := false
+	for _, w := range warnings {
+		if strings.Contains(w, "WARNING:") && strings.Contains(w, "target_ad") && strings.Contains(w, "allow_privileged = true") {
+			foundWarn = true
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected privileged sidecar warning, got %v", warnings)
+	}
+	if _, err := ValidateComposeFile(taskDir, "", false); err == nil {
+		t.Fatal("expected ValidateComposeFile(allow=false) to reject privileged sidecar")
+	}
+
+	// 5. services.main setting privileged: true MUST ALWAYS be rejected even when allow_privileged = true.
+	mainPrivYAML := `services:
+  main:
+    image: alpine:3.20
+    privileged: true
+  target_ad:
+    image: alpine:3.20
+`
+	if err := os.WriteFile(composePath, []byte(mainPrivYAML), 0o644); err != nil {
+		t.Fatalf("write main priv compose: %v", err)
+	}
+	if _, err := PrepareComposePlan(handle, ComposeOptions{ProjectName: "prism-priv-main"}); err == nil || !strings.Contains(err.Error(), `service "main" sets privileged: true`) {
+		t.Fatalf("expected error rejecting privileged main even with allow_privileged=true, got %v", err)
+	}
+}

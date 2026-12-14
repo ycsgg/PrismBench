@@ -97,7 +97,7 @@ supports_no_harness = false            # true: opts into direct-LLM `no-harness`
 
 PrismBench follows Harbor's `services.main` convention:
 - Non-reserved `environment`, `volumes`, and `networks` from `services.main` are merged onto the Harness/BenchPod container; all other services start with `--wait`.
-- Host `ports:` and `container_name:` are stripped automatically; all networks are forced `internal: true` on isolated `/28` subnets; `privileged: true`, `network_mode: host`, and `..` bind-mount escapes are rejected.
+- Host `ports:` and `container_name:` are stripped automatically; all networks are forced `internal: true` on isolated `/28` subnets; `network_mode: host`, `..` bind-mount escapes, and `privileged: true` on `services.main` are rejected. Non-`main` sidecars reject `privileged: true` by default, or can explicitly opt in with `[benchpod] allow_privileged = true` in `prism.toml` (surfacing prominent warnings at validate/compile/job creation; use on dedicated/isolated hosts only).
 - **Dual-Network Isolation**: The Harness attaches only to `services.main.networks` (or `[benchpod].agent_networks`), while the isolated Grader attaches to **all** compose networks after the Harness exits:
 
 ```yaml

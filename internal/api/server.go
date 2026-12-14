@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -573,6 +574,11 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.reconciler != nil {
 		s.reconciler.Poke()
+	}
+	for _, warn := range warnings {
+		if strings.Contains(warn, "privileged") {
+			log.Printf("[api] job=%s %s", job.ID, warn)
+		}
 	}
 
 	writeJSON(w, http.StatusCreated, map[string]any{

@@ -827,3 +827,114 @@ func TestAggregateMultiJobMetricsMilestonesRankingZIPAndSandbox(t *testing.T) {
 		t.Fatalf("expected liveMetadataSyncer to flush observations.jsonl with obs_u_1, err=%v body=%q", err, string(obsDisk))
 	}
 }
+
+func TestAssistantLiveMilestonesInJobDetailAndSandbox(t *testing.T) {
+	srv, _, cleanup := newTestServer(t, 0)
+	defer cleanup()
+	st := srv.store
+	ctx := context.Background()
+
+	job := &domain.Job{
+		ID:        "job_live_obs_ai",
+		Name:      "LTO Live Observer Test",
+		Status:    domain.StatusRunning,
+		CreatedAt: time.Now().UTC(),
+	}
+	at1 := int64(12000)
+	at2 := int64(25000)
+	v1 := 1.0
+	v0 := 0.0
+	trLive := domain.Trial{
+		ID:       "tr_live_1",
+		JobID:    job.ID,
+		GroupKey: "model=m1",
+		Status:   domain.StatusRunning,
+		Axes:     map[string]string{"model": "m1", "benchmark": "tlo-001-26"},
+		LiveMilestones: []domain.MilestoneResult{
+			{ID: "m1", Label: "Stage 1", Group: "g1", Order: 1, Achieved: true, Value: &v1, MaxValue: &v1, AchievedAtMS: &at1},
+			{ID: "m2", Label: "Stage 2", Group: "g1", Order: 2, Achieved: false, Value: &v0, MaxValue: &v1},
+		},
+	}
+	trFinal := domain.Trial{
+		ID:       "tr_final_1",
+		JobID:    job.ID,
+		GroupKey: "model=m1",
+		Status:   domain.StatusCompleted,
+		Axes:     map[string]string{"model": "m1", "benchmark": "tlo-001-26"},
+		LiveMilestones: []domain.MilestoneResult{
+			{ID: "m1", Label: "Stage 1", Order: 1, Achieved: true, AchievedAtMS: &at1},
+		},
+		Reward: &domain.Reward{
+			Status: "pass",
+			Passed: true,
+			Score:  1.0,
+			Milestones: []domain.MilestoneResult{
+				{ID: "m1", Label: "Stage 1", Group: "g1", Order: 1, Achieved: true, Value: &v1, MaxValue: &v1, AchievedAtMS: &at1},
+				{ID: "m2", Label: "Stage 2", Group: "g1", Order: 2, Achieved: true, Value: &v1, MaxValue: &v1, AchievedAtMS: &at2},
+			},
+		},
+	}
+	if err := st.CreateJob(ctx, job, []domain.Trial{trLive, trFinal}); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+
+	// 1. toolGetJobDetail must surface live milestones (source="live") AND final milestones (source="final").
+	res := srv.toolGetJobDetail(ctx, json.RawMessage(`{"job_id":"job_live_obs_ai"}`))
+	if !res.OK {
+		t.Fatalf("toolGetJobDetail failed: %s", res.Text)
+	}
+	var detail struct {
+		Trials []struct {
+			ID                 string                   `json:"id"`
+			MilestonesAchieved int                      `json:"milestones_achieved"`
+			MilestonesTotal    int                      `json:"milestones_total"`
+			MilestonesSource   string                   `json:"milestones_source"`
+			Milestones         []domain.MilestoneResult `json:"milestones"`
+		} `json:"trials"`
+	}
+	if err := json.Unmarshal([]byte(res.Text), &detail); err != nil {
+		t.Fatalf("unmarshal detail: %v", err)
+	}
+	byID := map[string]struct {
+		achieved int
+		total    int
+		source   string
+		count    int
+	}{}
+	for _, tr := range detail.Trials {
+		byID[tr.ID] = struct {
+			achieved int
+			total    int
+			source   string
+			count    int
+		}{tr.MilestonesAchieved, tr.MilestonesTotal, tr.MilestonesSource, len(tr.Milestones)}
+	}
+	if got := byID["tr_live_1"]; got.achieved != 1 || got.total != 2 || got.source != "live" || got.count != 2 {
+		t.Fatalf("expected tr_live_1 live milestones 1/2, got %+v", got)
+	}
+	if got := byID["tr_final_1"]; got.achieved != 2 || got.total != 2 || got.source != "final" || got.count != 2 {
+		t.Fatalf("expected tr_final_1 final milestones 2/2, got %+v", got)
+	}
+
+	// 2. AnalyticsSandbox RefreshSnapshot must export both live and final milestones into trial_milestones with source column.
+	dbPath, err := srv.analyticsSandbox.RefreshSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("RefreshSnapshot: %v", err)
+	}
+	snapDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open snapshot db: %v", err)
+	}
+	defer snapDB.Close()
+
+	var liveRows, liveAchieved, finalRows int
+	if err := snapDB.QueryRow(`SELECT COUNT(*), COALESCE(SUM(achieved), 0) FROM trial_milestones WHERE trial_id = 'tr_live_1' AND source = 'live'`).Scan(&liveRows, &liveAchieved); err != nil {
+		t.Fatalf("query live milestones: %v", err)
+	}
+	if err := snapDB.QueryRow(`SELECT COUNT(*) FROM trial_milestones WHERE trial_id = 'tr_final_1' AND source = 'final'`).Scan(&finalRows); err != nil {
+		t.Fatalf("query final milestones: %v", err)
+	}
+	if liveRows != 2 || liveAchieved != 1 || finalRows != 2 {
+		t.Fatalf("unexpected sandbox trial_milestones: liveRows=%d liveAchieved=%d finalRows=%d", liveRows, liveAchieved, finalRows)
+	}
+}

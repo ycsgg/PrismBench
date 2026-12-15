@@ -313,8 +313,8 @@ func (sb *AnalyticsSandbox) RefreshSnapshot(ctx context.Context) (string, error)
 		milestoneStmt, err := tx.PrepareContext(ctx, `
 			INSERT INTO trial_milestones (
 				trial_id, job_id, milestone_id, label, grp, ord,
-				achieved, value, max_value, achieved_at_ms
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				achieved, value, max_value, achieved_at_ms, source
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`)
 		if err != nil {
 			return err
@@ -494,8 +494,14 @@ func (sb *AnalyticsSandbox) RefreshSnapshot(ctx context.Context) (string, error)
 							}
 						}
 					}
+				}
 
-					for _, ms := range tr.Reward.Milestones {
+				if msList, isLive := tr.EffectiveMilestones(); len(msList) > 0 {
+					msSource := "final"
+					if isLive {
+						msSource = "live"
+					}
+					for _, ms := range msList {
 						achievedInt := 0
 						if ms.Achieved {
 							achievedInt = 1
@@ -512,7 +518,7 @@ func (sb *AnalyticsSandbox) RefreshSnapshot(ctx context.Context) (string, error)
 						}
 						if _, err := milestoneStmt.ExecContext(ctx,
 							tr.ID, tr.JobID, ms.ID, ms.Label, ms.Group, ms.Order,
-							achievedInt, valAny, maxAny, atMSAny,
+							achievedInt, valAny, maxAny, atMSAny, msSource,
 						); err != nil {
 							return err
 						}
@@ -1414,7 +1420,8 @@ CREATE TABLE trial_milestones (
 	achieved INTEGER,
 	value REAL,
 	max_value REAL,
-	achieved_at_ms INTEGER
+	achieved_at_ms INTEGER,
+	source TEXT NOT NULL DEFAULT 'final'
 );
 
 CREATE TABLE trial_observations (
@@ -1975,7 +1982,7 @@ def load_metrics(job_ids=None):
 
 
 def load_milestones(job_ids=None):
-    """Load normalized trial_milestones table (milestone_id, label, grp, ord, achieved, value, max_value, achieved_at_ms)."""
+    """Load normalized trial_milestones table (milestone_id, label, grp, ord, achieved, value, max_value, achieved_at_ms, source='final'|'live'). Includes live_observer progress for in-progress or ungraded trials."""
     if job_ids:
         placeholders = ",".join("?" for _ in job_ids)
         df = query_sql(f"SELECT * FROM trial_milestones WHERE job_id IN ({placeholders})", tuple(job_ids))

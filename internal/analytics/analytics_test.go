@@ -429,3 +429,43 @@ func TestComputeAblationDenominatorExcludesFailedAndPending(t *testing.T) {
 		t.Fatalf("unexpected overall summary: %+v", report.Overall)
 	}
 }
+
+func TestComputeAblationIncludesLiveMilestonesWithoutSkewingEvaluated(t *testing.T) {
+	job := &domain.Job{ID: "job_live_ms", Name: "lto-live", Status: domain.StatusRunning}
+	trials := []domain.Trial{
+		{
+			ID: "t_run", GroupKey: "m=1", Status: domain.StatusRunning,
+			Axes: map[string]string{"model": "1", "benchmark": "tlo-001-26"},
+			LiveMilestones: []domain.MilestoneResult{
+				{ID: "m1", Label: "Stage 1", Order: 1, Achieved: true, Value: float64Ptr(1), MaxValue: float64Ptr(1), AchievedAtMS: int64Ptr(5000)},
+				{ID: "m2", Label: "Stage 2", Order: 2, Achieved: false, Value: float64Ptr(0), MaxValue: float64Ptr(1)},
+			},
+		},
+		{
+			ID: "t_cancel", GroupKey: "m=1", Status: domain.StatusCancelled,
+			Axes: map[string]string{"model": "1", "benchmark": "tlo-001-26"},
+			LiveMilestones: []domain.MilestoneResult{
+				{ID: "m1", Label: "Stage 1", Order: 1, Achieved: true, Value: float64Ptr(1), MaxValue: float64Ptr(1), AchievedAtMS: int64Ptr(8000)},
+				{ID: "m2", Label: "Stage 2", Order: 2, Achieved: true, Value: float64Ptr(1), MaxValue: float64Ptr(1), AchievedAtMS: int64Ptr(15000)},
+			},
+		},
+	}
+
+	report := ComputeAblation(job, trials, nil, nil)
+	g := report.Groups[0]
+	if g.EvaluatedTrials != 0 || g.BinaryTrials != 0 || g.PassedTrials != 0 {
+		t.Fatalf("live milestones must not inflate evaluated/binary/passed counts, got eval=%d bin=%d pass=%d", g.EvaluatedTrials, g.BinaryTrials, g.PassedTrials)
+	}
+	if len(g.MilestoneAggs) != 2 || len(report.Overall.MilestoneAggs) != 2 {
+		t.Fatalf("expected 2 live milestone aggs, got group=%+v overall=%+v", g.MilestoneAggs, report.Overall.MilestoneAggs)
+	}
+	if g.MilestoneAggs[0].ID != "m1" || g.MilestoneAggs[0].AchievedN != 2 || g.MilestoneAggs[0].TotalN != 2 {
+		t.Fatalf("unexpected m1 agg: %+v", g.MilestoneAggs[0])
+	}
+	if g.MilestoneAggs[1].ID != "m2" || g.MilestoneAggs[1].AchievedN != 1 || g.MilestoneAggs[1].TotalN != 2 {
+		t.Fatalf("unexpected m2 agg: %+v", g.MilestoneAggs[1])
+	}
+	if len(g.MilestoneCurve) != 3 {
+		t.Fatalf("expected 3 milestone curve points from live timestamps, got %+v", g.MilestoneCurve)
+	}
+}

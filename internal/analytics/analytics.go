@@ -52,8 +52,9 @@ func ComputeAblation(job *domain.Job, trials []domain.Trial, comparisons []domai
 		netSum        int
 		taskCells     map[string]*cellStat
 		byRepeat      map[int]*cellStat
-		maxRepeat     int
-		evalEntries   []evalTrialEntry
+		maxRepeat        int
+		evalEntries      []evalTrialEntry
+		milestoneEntries []evalTrialEntry
 	}
 
 	buckets := map[string]*acc{}
@@ -62,6 +63,7 @@ func ComputeAblation(job *domain.Job, trials []domain.Trial, comparisons []domai
 	overallTaskCells := map[string]*cellStat{}
 	overallByRepeat := map[int]*cellStat{}
 	var overallEvalEntries []evalTrialEntry
+	var overallMilestoneEntries []evalTrialEntry
 	configuredRepeats := 1
 	if job.Manifest != nil && job.Manifest.Repeats > 1 {
 		configuredRepeats = job.Manifest.Repeats
@@ -138,6 +140,18 @@ func ComputeAblation(job *domain.Job, trials []domain.Trial, comparisons []domai
 			entry := buildEvalTrialEntry(tr, cellKey, repIdx)
 			b.evalEntries = append(b.evalEntries, entry)
 			overallEvalEntries = append(overallEvalEntries, entry)
+			if len(entry.milestones) > 0 {
+				b.milestoneEntries = append(b.milestoneEntries, entry)
+				overallMilestoneEntries = append(overallMilestoneEntries, entry)
+			}
+		} else if liveMS, _ := tr.EffectiveMilestones(); len(liveMS) > 0 {
+			liveEntry := evalTrialEntry{
+				cellKey:    cellKey,
+				repeatIdx:  repIdx,
+				milestones: liveMS,
+			}
+			b.milestoneEntries = append(b.milestoneEntries, liveEntry)
+			overallMilestoneEntries = append(overallMilestoneEntries, liveEntry)
 		}
 		if isBin {
 			b.binary++
@@ -272,7 +286,7 @@ func ComputeAblation(job *domain.Job, trials []domain.Trial, comparisons []domai
 		}
 
 		metricAggs := computeMetricAggs(b.evalEntries)
-		msAggs, msCurve := computeMilestoneStats(b.evalEntries)
+		msAggs, msCurve := computeMilestoneStats(b.milestoneEntries)
 
 		groups = append(groups, domain.AblationGroup{
 			GroupKey:         b.groupKey,
@@ -326,7 +340,7 @@ func ComputeAblation(job *domain.Job, trials []domain.Trial, comparisons []domai
 	overall.TotalCostNative = round4(overall.TotalCostNative)
 	overall.TotalCostUSD = round4(overall.TotalCostUSD)
 	overall.MetricAggs = computeMetricAggs(overallEvalEntries)
-	overall.MilestoneAggs, overall.MilestoneCurve = computeMilestoneStats(overallEvalEntries)
+	overall.MilestoneAggs, overall.MilestoneCurve = computeMilestoneStats(overallMilestoneEntries)
 
 	// Populate Arena Elo / WinRate / ArenaMatches on AblationGroup across ANY groupByAxes.
 	if len(comparisons) > 0 {
@@ -544,10 +558,7 @@ func buildEvalTrialEntry(tr domain.Trial, cellKey string, repIdx int) evalTrialE
 			}
 		}
 	}
-	var milestones []domain.MilestoneResult
-	if tr.Reward != nil && len(tr.Reward.Milestones) > 0 {
-		milestones = tr.Reward.Milestones
-	}
+	milestones, _ := tr.EffectiveMilestones()
 	return evalTrialEntry{
 		cellKey:    cellKey,
 		repeatIdx:  repIdx,

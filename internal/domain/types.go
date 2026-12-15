@@ -816,6 +816,18 @@ func (t *Trial) EnsureRuntime() *TrialRuntimeState {
 	return t.Runtime
 }
 
+// EffectiveMilestones returns final graded milestones when present, falling back
+// to live observer milestones for in-progress, paused, cancelled, or ungraded trials.
+func (t Trial) EffectiveMilestones() (milestones []MilestoneResult, isLive bool) {
+	if t.Reward != nil && len(t.Reward.Milestones) > 0 {
+		return t.Reward.Milestones, false
+	}
+	if len(t.LiveMilestones) > 0 {
+		return t.LiveMilestones, true
+	}
+	return nil, false
+}
+
 // Telemetry stream identifiers.
 const (
 	StreamLLM       = "llm"

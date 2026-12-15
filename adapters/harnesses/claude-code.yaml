@@ -120,6 +120,16 @@ spec:
       max: 10000
       omit_when_zero: true
       cli_args: ["--max-turns", "{{value}}"]
+    bash_max_timeout_ms:
+      label: "Bash Max Timeout (ms)"
+      description: "Maximum Bash tool / background command timeout in milliseconds (0 = Claude Code default 600000ms / 10m; set e.g. 3600000 for 1h long-running proxies or listeners)"
+      type: int
+      default: 0
+      min: 0
+      max: 86400000
+      omit_when_zero: true
+      env:
+        BASH_MAX_TIMEOUT_MS: "{{value}}"
   presets:
     - id: reactive-1m
       name: "Reactive 1M"

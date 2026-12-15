@@ -767,23 +767,27 @@ func (s *Server) toolGetJobDetail(ctx context.Context, raw json.RawMessage) assi
 	}
 
 	type trialSummary struct {
-		ID              string            `json:"id"`
-		Status          string            `json:"status"`
-		Passed          *bool             `json:"passed,omitempty"`
-		Score           *float64          `json:"score,omitempty"`
-		RewardStatus    string            `json:"reward_status,omitempty"`
-		Axes            map[string]string `json:"axes"`
-		Turns           int               `json:"turns"`
-		ToolCalls       int               `json:"tool_calls"`
-		NetRequests     int               `json:"net_requests"`
-		InputTokens     int               `json:"input_tokens"`
-		OutputTokens    int               `json:"output_tokens"`
-		CostNative      float64           `json:"cost_native"`
-		Currency        string            `json:"currency,omitempty"`
-		DurationMS      int64             `json:"duration_ms"`
-		Error           string            `json:"error,omitempty"`
-		LastTraceAgeSec *int64            `json:"last_trace_age_sec,omitempty"`
-		HarnessLogTail  string            `json:"harness_log_tail,omitempty"`
+		ID                 string                   `json:"id"`
+		Status             string                   `json:"status"`
+		Passed             *bool                    `json:"passed,omitempty"`
+		Score              *float64                 `json:"score,omitempty"`
+		RewardStatus       string                   `json:"reward_status,omitempty"`
+		MilestonesAchieved int                      `json:"milestones_achieved,omitempty"`
+		MilestonesTotal    int                      `json:"milestones_total,omitempty"`
+		MilestonesSource   string                   `json:"milestones_source,omitempty"`
+		Milestones         []domain.MilestoneResult `json:"milestones,omitempty"`
+		Axes               map[string]string        `json:"axes"`
+		Turns              int                      `json:"turns"`
+		ToolCalls          int                      `json:"tool_calls"`
+		NetRequests        int                      `json:"net_requests"`
+		InputTokens        int                      `json:"input_tokens"`
+		OutputTokens       int                      `json:"output_tokens"`
+		CostNative         float64                  `json:"cost_native"`
+		Currency           string                   `json:"currency,omitempty"`
+		DurationMS         int64                    `json:"duration_ms"`
+		Error              string                   `json:"error,omitempty"`
+		LastTraceAgeSec    *int64                   `json:"last_trace_age_sec,omitempty"`
+		HarnessLogTail     string                   `json:"harness_log_tail,omitempty"`
 	}
 	rows := make([]trialSummary, 0, len(trials))
 	now := time.Now()
@@ -812,6 +816,22 @@ func (s *Server) toolGetJobDetail(ctx context.Context, raw json.RawMessage) assi
 				row.Score = &sc
 			}
 			row.RewardStatus = tr.Reward.Status
+		}
+		if msList, isLive := tr.EffectiveMilestones(); len(msList) > 0 {
+			achieved := 0
+			for _, ms := range msList {
+				if ms.Achieved {
+					achieved++
+				}
+			}
+			row.MilestonesAchieved = achieved
+			row.MilestonesTotal = len(msList)
+			row.Milestones = msList
+			if isLive {
+				row.MilestonesSource = "live"
+			} else {
+				row.MilestonesSource = "final"
+			}
 		}
 		// For running or failed trials, surface recent trace file mtime and harness/shim log tail
 		if tr.Status == domain.StatusRunning || tr.Status == domain.StatusFailed || tr.Status == domain.StatusGrading {

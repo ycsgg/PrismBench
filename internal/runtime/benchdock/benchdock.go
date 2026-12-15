@@ -206,6 +206,9 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 			}
 		}
 		if bp, ok := ht.PrismConfig["benchpod"].(map[string]any); ok {
+			if nr, ok := bp["needs_rootfs"].(bool); ok && nr {
+				benchPodMode = BenchPodModeInjectHarness
+			}
 			if modeStr, ok := bp["mode"].(string); ok && strings.TrimSpace(modeStr) != "" {
 				switch strings.ToLower(strings.TrimSpace(modeStr)) {
 				case BenchPodModeInjectHarness:

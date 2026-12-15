@@ -1289,20 +1289,8 @@ func benchmarkRequiresRootfs(bench *domain.Asset) bool {
 	if !ok || prismTOML == nil {
 		return false
 	}
-	if rt, ok := prismTOML["runtime"].(map[string]any); ok {
-		if nr, ok := rt["needs_rootfs"].(bool); ok && nr {
-			return true
-		}
-		if mode, ok := rt["mode"].(string); ok && strings.EqualFold(strings.TrimSpace(mode), "inject_harness") {
-			return true
-		}
-	}
-	if bp, ok := prismTOML["benchpod"].(map[string]any); ok {
-		if mode, ok := bp["mode"].(string); ok && strings.EqualFold(strings.TrimSpace(mode), "inject_harness") {
-			return true
-		}
-	}
-	return false
+	needs, _ := domain.PrismConfigNeedsRootfs(prismTOML)
+	return needs
 }
 
 func harnessHasLayerImage(h *domain.Asset) bool {

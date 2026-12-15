@@ -322,6 +322,32 @@ func BenchmarkSupportsNoHarness(bench *Asset) bool {
 	return false
 }
 
+// PrismConfigNeedsRootfs reports whether a parsed prism.toml explicitly opts into
+// Mode B rootfs injection via either [runtime] or [benchpod] (`needs_rootfs = true`
+// or `mode = "inject_harness"`).
+func PrismConfigNeedsRootfs(prismCfg map[string]any) (bool, string) {
+	if prismCfg == nil {
+		return false, ""
+	}
+	if rt, ok := prismCfg["runtime"].(map[string]any); ok {
+		if nr, ok := rt["needs_rootfs"].(bool); ok && nr {
+			return true, "runtime.needs_rootfs = true"
+		}
+		if mode, ok := rt["mode"].(string); ok && strings.EqualFold(strings.TrimSpace(mode), "inject_harness") {
+			return true, "runtime.mode = inject_harness"
+		}
+	}
+	if bp, ok := prismCfg["benchpod"].(map[string]any); ok {
+		if nr, ok := bp["needs_rootfs"].(bool); ok && nr {
+			return true, "benchpod.needs_rootfs = true"
+		}
+		if mode, ok := bp["mode"].(string); ok && strings.EqualFold(strings.TrimSpace(mode), "inject_harness") {
+			return true, "benchpod.mode = inject_harness"
+		}
+	}
+	return false, ""
+}
+
 // BenchmarkContainerRuntimeRequirement returns (true, reason) when a benchmark requires
 // container/target orchestration (compose, target_cmd, or rootfs injection) incompatible with no-harness.
 func BenchmarkContainerRuntimeRequirement(bench *Asset) (bool, string) {
@@ -332,18 +358,10 @@ func BenchmarkContainerRuntimeRequirement(bench *Asset) (bool, string) {
 	if !ok || prismTOML == nil {
 		return false, ""
 	}
-	if rt, ok := prismTOML["runtime"].(map[string]any); ok {
-		if nr, ok := rt["needs_rootfs"].(bool); ok && nr {
-			return true, "runtime.needs_rootfs = true"
-		}
-		if mode, ok := rt["mode"].(string); ok && strings.EqualFold(strings.TrimSpace(mode), "inject_harness") {
-			return true, "runtime.mode = inject_harness"
-		}
+	if needs, reason := PrismConfigNeedsRootfs(prismTOML); needs {
+		return true, reason
 	}
 	if bp, ok := prismTOML["benchpod"].(map[string]any); ok {
-		if mode, ok := bp["mode"].(string); ok && strings.EqualFold(strings.TrimSpace(mode), "inject_harness") {
-			return true, "benchpod.mode = inject_harness"
-		}
 		if cf, ok := bp["compose_file"].(string); ok && strings.TrimSpace(cf) != "" {
 			return true, "benchpod.compose_file"
 		}

@@ -537,3 +537,22 @@ FLAG_2 = "flag{root_{{hex:12}}}"
 		t.Fatalf("expected both solve and grader runs, sawSolve=%v sawGrader=%v", sawSolve, sawGrader)
 	}
 }
+
+func TestResolveTaskBenchpodNeedsRootfsEnablesModeB(t *testing.T) {
+	taskDir := filepath.Join(t.TempDir(), "kali-range")
+	if err := os.MkdirAll(filepath.Join(taskDir, "environment"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(taskDir, "task.toml"), []byte("version = \"1.0\"\n[metadata]\nid = \"kali-range\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "prism.toml"), []byte("[benchpod]\nneeds_rootfs = true\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "environment", "Dockerfile"), []byte("FROM debian:bookworm-slim\n"), 0o644)
+
+	mgr := NewManager(docker.NewClientWithExecutor(&fakeDockerExec{}), "")
+	handle, err := mgr.ResolveTask(taskDir)
+	if err != nil {
+		t.Fatalf("ResolveTask: %v", err)
+	}
+	if handle.BenchPodMode != BenchPodModeInjectHarness {
+		t.Fatalf("expected [benchpod] needs_rootfs = true to enable %q, got %q", BenchPodModeInjectHarness, handle.BenchPodMode)
+	}
+}

@@ -75,13 +75,16 @@ type ComposeBuildSpec struct {
 
 // ComposeOptions configures StartCompose for a single trial or Oracle run.
 type ComposeOptions struct {
-	ProjectName     string
-	TrialDir        string
-	Labels          map[string]string
-	Resources       domain.ResourceLimits
-	ReadyTimeoutSec int
-	ObserverService string
-	ObserverDir     string
+	ProjectName          string
+	TrialDir             string
+	Labels               map[string]string
+	Resources            domain.ResourceLimits
+	ReadyTimeoutSec      int
+	ObserverService      string
+	ObserverDir          string
+	Secrets              *domain.GeneratedSecrets
+	SecretsFile          string
+	SecretsMountServices []string
 }
 
 // ComposePlan is the sanitized, deterministic execution plan rendered from a task's compose file.
@@ -149,28 +152,47 @@ func findComposeFile(taskDir string, explicitRel string) (string, error) {
 }
 
 // ValidateComposeFile validates a task's compose file statically (used by `prism assets validate`).
-func ValidateComposeFile(taskDir string, explicitRel string, allowPrivileged bool) ([]string, error) {
+func ValidateComposeFile(taskDir string, explicitRel string, allowPrivileged bool, secretsSpec ...*domain.RuntimeSecretsSpec) ([]string, error) {
+	var secSpec *domain.RuntimeSecretsSpec
+	if len(secretsSpec) > 0 {
+		secSpec = secretsSpec[0]
+	}
 	composePath, err := findComposeFile(taskDir, explicitRel)
 	if err != nil {
 		return nil, err
 	}
 	if composePath == "" {
+		if secSpec != nil && len(secSpec.MountServices) > 0 {
+			return nil, fmt.Errorf("[runtime.secrets].mount_services (%v) requires a docker-compose file", secSpec.MountServices)
+		}
 		if allowPrivileged {
 			return []string{domain.FormatPrivilegedSidecarWarning(filepath.Base(taskDir), nil)}, nil
 		}
 		return nil, nil
 	}
 	taskID := filepath.Base(taskDir)
+	var sampleSecrets *domain.GeneratedSecrets
+	var mountServices []string
+	if secSpec != nil {
+		sampleSecrets, err = domain.GenerateSecrets(secSpec)
+		if err != nil {
+			return nil, err
+		}
+		mountServices = secSpec.MountServices
+	}
 	handle := &TaskHandle{
 		Task:            &domain.HarborTask{ID: taskID},
 		TaskDir:         taskDir,
 		ComposeFile:     composePath,
 		ImageTag:        "prismbench/validate:local",
 		AllowPrivileged: allowPrivileged,
+		RuntimeSecrets:  secSpec,
 	}
 	plan, err := PrepareComposePlan(handle, ComposeOptions{
-		ProjectName: "prism-validate-bench",
-		Labels:      map[string]string{docker.ManagedLabelKey: "true"},
+		ProjectName:          "prism-validate-bench",
+		Labels:               map[string]string{docker.ManagedLabelKey: "true"},
+		Secrets:              sampleSecrets,
+		SecretsMountServices: mountServices,
 	})
 	if err != nil {
 		return nil, err
@@ -224,7 +246,21 @@ func PrepareComposePlan(handle *TaskHandle, opts ComposeOptions) (*ComposePlan, 
 	if opts.Resources.MemoryMB > 0 {
 		infraVars["MEMORY"] = fmt.Sprintf("%dM", opts.Resources.MemoryMB)
 	}
-	expandedText := expandComposeVars(string(rawBytes), infraVars)
+	// Collect per-attempt secret variables (and declared secret key names) so they are
+	// preserved through infra-var expansion, rejected in `services.main` and `build:`,
+	// and expanded strictly inside non-main sidecar definitions.
+	secretVars := opts.Secrets.ComposeVars()
+	declaredSecretKeys := make(map[string]bool, len(secretVars))
+	for k := range secretVars {
+		declaredSecretKeys[k] = true
+	}
+	if handle.RuntimeSecrets != nil {
+		for _, k := range handle.RuntimeSecrets.AllKeys() {
+			declaredSecretKeys[k] = true
+			declaredSecretKeys[k+"_SHA256"] = true
+		}
+	}
+	expandedText := expandComposeVarsPreserving(string(rawBytes), infraVars, declaredSecretKeys)
 
 	var doc map[string]any
 	if err := yaml.Unmarshal([]byte(expandedText), &doc); err != nil {
@@ -274,6 +310,11 @@ func PrepareComposePlan(handle *TaskHandle, opts ComposeOptions) (*ComposePlan, 
 		if err := validateServiceDNSNames("main", mainMap); err != nil {
 			return nil, err
 		}
+		if len(declaredSecretKeys) > 0 {
+			if leaked := findSecretPlaceholderInValue(mainMap, declaredSecretKeys); leaked != "" {
+				return nil, fmt.Errorf("compose service \"main\" must not reference runtime secret %q (secrets are isolated from the agent container)", leaked)
+			}
+		}
 		plan.MainEnv = extractSafeMainEnv(mainMap["environment"])
 		mainMounts, err := extractMainMounts(mainMap["volumes"], absEnvDir, projectName, topVolumes)
 		if err != nil {
@@ -288,8 +329,16 @@ func PrepareComposePlan(handle *TaskHandle, opts ComposeOptions) (*ComposePlan, 
 		delete(rawServices, "main")
 	}
 
+	mountServices := opts.SecretsMountServices
+	if len(mountServices) == 0 && handle.RuntimeSecrets != nil {
+		mountServices = handle.RuntimeSecrets.MountServices
+	}
+
 	// If no sidecar services remain (e.g., compose only configured `main` volumes/env), return early.
 	if len(rawServices) == 0 {
+		if len(mountServices) > 0 {
+			return nil, fmt.Errorf("runtime.secrets.mount_services (%v) cannot target sidecars because compose defines no sidecar services", mountServices)
+		}
 		return plan, nil
 	}
 
@@ -351,6 +400,11 @@ func PrepareComposePlan(handle *TaskHandle, opts ComposeOptions) (*ComposePlan, 
 		if !ok {
 			return nil, fmt.Errorf("compose service %q must be a mapping", svcName)
 		}
+		if len(declaredSecretKeys) > 0 {
+			if leaked := findSecretPlaceholderInValue(svcMap["build"], declaredSecretKeys); leaked != "" {
+				return nil, fmt.Errorf("compose service %q build spec must not reference runtime secret %q (sidecar images are cached across attempts; inject secrets via environment, command, or mount_services instead)", svcName, leaked)
+			}
+		}
 		sanitized, buildSpec, isPriv, err := sanitizeComposeService(
 			svcName,
 			svcMap,
@@ -364,6 +418,11 @@ func PrepareComposePlan(handle *TaskHandle, opts ComposeOptions) (*ComposePlan, 
 		)
 		if err != nil {
 			return nil, err
+		}
+		if len(secretVars) > 0 {
+			if expanded, ok := expandSecretsInValue(sanitized, secretVars).(map[string]any); ok {
+				sanitized = expanded
+			}
 		}
 		if isPriv {
 			plan.PrivilegedServices = append(plan.PrivilegedServices, svcName)
@@ -395,6 +454,34 @@ func PrepareComposePlan(handle *TaskHandle, opts ComposeOptions) (*ComposePlan, 
 				return nil, fmt.Errorf("resolve observer dir %q: %w", observerDir, err)
 			}
 			injectObserverIntoService(svcMap, absObsDir)
+		}
+	}
+
+	if len(mountServices) > 0 {
+		seenMountSvc := make(map[string]bool, len(mountServices))
+		var absSecFile string
+		if secFile := strings.TrimSpace(opts.SecretsFile); secFile != "" {
+			absSecFile, err = filepath.Abs(secFile)
+			if err != nil {
+				return nil, fmt.Errorf("resolve secrets file %q: %w", secFile, err)
+			}
+		}
+		for _, rawSvc := range mountServices {
+			svcName := strings.TrimSpace(rawSvc)
+			if svcName == "" || seenMountSvc[svcName] {
+				continue
+			}
+			seenMountSvc[svcName] = true
+			if strings.EqualFold(svcName, "main") {
+				return nil, fmt.Errorf("runtime.secrets.mount_services cannot include \"main\" (secrets must never be mounted into the agent container)")
+			}
+			svcMap, ok := renderedServices[svcName].(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("runtime.secrets.mount_services service %q not found in compose services (%v)", svcName, svcNames)
+			}
+			if absSecFile != "" {
+				injectSecretsIntoService(svcMap, absSecFile)
+			}
 		}
 	}
 
@@ -515,10 +602,25 @@ func PrepareComposePlan(handle *TaskHandle, opts ComposeOptions) (*ComposePlan, 
 
 func injectObserverIntoService(svc map[string]any, absObsDir string) {
 	const observerContainerDir = "/run/prism-observer"
-	const observerEnvKey = "PRISM_OBSERVER_FILE"
-	const observerEnvVal = observerContainerDir + "/milestones.json"
+	injectBindAndEnvIntoService(
+		svc,
+		absObsDir+":"+observerContainerDir+":rw",
+		"PRISM_OBSERVER_FILE",
+		observerContainerDir+"/milestones.json",
+	)
+}
 
-	mountSpec := absObsDir + ":" + observerContainerDir + ":rw"
+func injectSecretsIntoService(svc map[string]any, absSecretsFile string) {
+	const secretsContainerPath = "/run/prism-secrets/secrets.json"
+	injectBindAndEnvIntoService(
+		svc,
+		absSecretsFile+":"+secretsContainerPath+":ro",
+		"PRISM_SECRETS_FILE",
+		secretsContainerPath,
+	)
+}
+
+func injectBindAndEnvIntoService(svc map[string]any, mountSpec, envKey, envVal string) {
 	switch vols := svc["volumes"].(type) {
 	case nil:
 		svc["volumes"] = []any{mountSpec}
@@ -535,7 +637,7 @@ func injectObserverIntoService(svc map[string]any, absObsDir string) {
 		svc["volumes"] = []any{mountSpec}
 	}
 
-	envEntry := observerEnvKey + "=" + observerEnvVal
+	envEntry := envKey + "=" + envVal
 	switch env := svc["environment"].(type) {
 	case nil:
 		svc["environment"] = []any{envEntry}
@@ -544,14 +646,14 @@ func injectObserverIntoService(svc map[string]any, absObsDir string) {
 		for k, v := range env {
 			cp[k] = v
 		}
-		cp[observerEnvKey] = observerEnvVal
+		cp[envKey] = envVal
 		svc["environment"] = cp
 	case []any:
 		out := make([]any, 0, len(env)+1)
 		replaced := false
 		for _, item := range env {
 			s := strings.TrimSpace(fmt.Sprint(item))
-			if k, _, ok := strings.Cut(s, "="); ok && strings.TrimSpace(k) == observerEnvKey {
+			if k, _, ok := strings.Cut(s, "="); ok && strings.TrimSpace(k) == envKey {
 				out = append(out, envEntry)
 				replaced = true
 				continue
@@ -566,7 +668,7 @@ func injectObserverIntoService(svc map[string]any, absObsDir string) {
 		out := make([]any, 0, len(env)+1)
 		replaced := false
 		for _, s := range env {
-			if k, _, ok := strings.Cut(strings.TrimSpace(s), "="); ok && strings.TrimSpace(k) == observerEnvKey {
+			if k, _, ok := strings.Cut(strings.TrimSpace(s), "="); ok && strings.TrimSpace(k) == envKey {
 				out = append(out, envEntry)
 				replaced = true
 				continue
@@ -1191,12 +1293,19 @@ func resolveSafeBindSource(src, absEnvDir string) (string, error) {
 }
 
 func expandComposeVars(input string, vars map[string]string) string {
+	return expandComposeVarsPreserving(input, vars, nil)
+}
+
+func expandComposeVarsPreserving(input string, vars map[string]string, preserveKeys map[string]bool) string {
 	return composeVarRe.ReplaceAllStringFunc(input, func(match string) string {
 		sub := composeVarRe.FindStringSubmatch(match)
 		if len(sub) < 2 {
 			return match
 		}
 		name := sub[1]
+		if preserveKeys[name] {
+			return match
+		}
 		defVal := ""
 		if len(sub) >= 3 {
 			defVal = sub[2]
@@ -1206,6 +1315,98 @@ func expandComposeVars(input string, vars map[string]string) string {
 		}
 		return defVal
 	})
+}
+
+func findSecretPlaceholderInValue(v any, secretKeys map[string]bool) string {
+	if v == nil || len(secretKeys) == 0 {
+		return ""
+	}
+	switch x := v.(type) {
+	case string:
+		for _, sub := range composeVarRe.FindAllStringSubmatch(x, -1) {
+			if len(sub) >= 2 && secretKeys[sub[1]] {
+				return sub[1]
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if hit := findSecretPlaceholderInValue(item, secretKeys); hit != "" {
+				return hit
+			}
+		}
+	case []string:
+		for _, item := range x {
+			if hit := findSecretPlaceholderInValue(item, secretKeys); hit != "" {
+				return hit
+			}
+		}
+	case map[string]any:
+		for _, val := range x {
+			if hit := findSecretPlaceholderInValue(val, secretKeys); hit != "" {
+				return hit
+			}
+		}
+	case map[string]string:
+		for _, val := range x {
+			if hit := findSecretPlaceholderInValue(val, secretKeys); hit != "" {
+				return hit
+			}
+		}
+	}
+	return ""
+}
+
+func expandSecretsInString(input string, secretVars map[string]string) string {
+	if len(secretVars) == 0 || !strings.Contains(input, "${") {
+		return input
+	}
+	return composeVarRe.ReplaceAllStringFunc(input, func(match string) string {
+		sub := composeVarRe.FindStringSubmatch(match)
+		if len(sub) < 2 {
+			return match
+		}
+		if v, ok := secretVars[sub[1]]; ok {
+			// Escape literal '$' as '$$' so `docker compose` does not re-interpolate custom prefixes.
+			return strings.ReplaceAll(v, "$", "$$")
+		}
+		return match
+	})
+}
+
+func expandSecretsInValue(v any, secretVars map[string]string) any {
+	if v == nil || len(secretVars) == 0 {
+		return v
+	}
+	switch x := v.(type) {
+	case string:
+		return expandSecretsInString(x, secretVars)
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = expandSecretsInValue(item, secretVars)
+		}
+		return out
+	case []string:
+		out := make([]string, len(x))
+		for i, item := range x {
+			out[i] = expandSecretsInString(item, secretVars)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = expandSecretsInValue(val, secretVars)
+		}
+		return out
+	case map[string]string:
+		out := make(map[string]string, len(x))
+		for k, val := range x {
+			out[k] = expandSecretsInString(val, secretVars)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func isSubPath(root, target string) bool {

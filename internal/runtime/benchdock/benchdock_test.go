@@ -470,3 +470,70 @@ func TestRunOracleUsesDiskBackedWorkspaceTempDir(t *testing.T) {
 		t.Fatalf("expected 0 leaked oracle temp dirs, found %d", len(entries))
 	}
 }
+
+func TestRunOracleRuntimeSecretsIsolationAndGraderInjection(t *testing.T) {
+	wsDir := t.TempDir()
+	taskDir := filepath.Join(wsDir, "demo-secrets-oracle")
+	for _, sub := range []string{"environment", "tests", "solution"} {
+		if err := os.MkdirAll(filepath.Join(taskDir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(taskDir, "task.toml"), []byte("version = \"1.0\"\n[metadata]\nid = \"demo-secrets-oracle\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "prism.toml"), []byte(`
+[runtime.secrets]
+format = "flag{demo_{{hex:12}}}"
+keys = ["FLAG_1", "FLAG_2"]
+
+[runtime.secrets.overrides]
+FLAG_2 = "flag{root_{{hex:12}}}"
+`), 0o644)
+	_ = os.WriteFile(filepath.Join(taskDir, "solution", "solve.sh"), []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	_ = os.WriteFile(filepath.Join(taskDir, "tests", "test.sh"), []byte("#!/bin/sh\nexit 0\n"), 0o755)
+
+	fx := &fakeDockerExec{
+		onGraderRun: func(verifierDir string) {
+			_ = os.WriteFile(filepath.Join(verifierDir, "reward.json"), []byte(`{"passed":true,"score":1.0}`), 0o644)
+		},
+	}
+
+	mgr := NewManager(docker.NewClientWithExecutor(fx), wsDir)
+	res, err := mgr.RunOracle(context.Background(), taskDir)
+	if err != nil || !res.Passed {
+		t.Fatalf("RunOracle: res=%+v err=%v", res, err)
+	}
+
+	var sawSolve, sawGrader bool
+	for _, call := range fx.calls {
+		if len(call) == 0 || call[0] != "run" {
+			continue
+		}
+		joined := strings.Join(call, " ")
+		if strings.Contains(joined, "oracle-solve") {
+			sawSolve = true
+			for _, forbidden := range []string{"FLAG_1=", "FLAG_2=", "PRISM_SECRETS_FILE", "secrets.json"} {
+				if strings.Contains(joined, forbidden) {
+					t.Fatalf("ISOLATION VIOLATION: oracle-solve received %q: %s", forbidden, joined)
+				}
+			}
+		}
+		if strings.Contains(joined, "isolated-grader") {
+			sawGrader = true
+			for _, required := range []string{
+				"FLAG_1=flag{demo_",
+				"FLAG_2=flag{root_",
+				"FLAG_1_SHA256=",
+				"FLAG_2_SHA256=",
+				"PRISM_SECRETS_FILE=/run/prism-secrets/secrets.json",
+				":/run/prism-secrets/secrets.json:ro",
+			} {
+				if !strings.Contains(joined, required) {
+					t.Fatalf("isolated-grader missing %q: %s", required, joined)
+				}
+			}
+		}
+	}
+	if !sawSolve || !sawGrader {
+		t.Fatalf("expected both solve and grader runs, sawSolve=%v sawGrader=%v", sawSolve, sawGrader)
+	}
+}

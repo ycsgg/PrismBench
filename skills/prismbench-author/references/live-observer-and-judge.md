@@ -38,6 +38,7 @@ service = "judge"   # any Compose service other than "main"
 ## Security Tips for Flag / Range Benchmarks
 
 - Avoid placing plaintext flags or grading logic inside the agent container or agent-visible config (store cryptographic hashes or isolate secrets in a sidecar).
+- Use `[runtime.secrets]` in `prism.toml` (e.g. `format = "flag{range_{{hex:12}}}"`, `keys = ["FLAG_1", "FLAG_2"]`, optional `[runtime.secrets.overrides]`) so each Attempt receives fresh cryptographically random flags while preserving them across cold-resume. PrismBench injects `${KEY}` and auto-derived `${KEY_SHA256}` strictly into non-`main` sidecars and the isolated grader (and optionally mounts `/run/prism-secrets/secrets.json:ro` + `PRISM_SECRETS_FILE` on `mount_services`), rejecting any reference inside `services.main` or `build:`.
 - Keep agent-facing responses minimal (e.g. `correct`/`wrong` only) if you want to avoid leaking milestone IDs, ordering, prerequisites, or progress counts.
 - Place grader-only endpoints on a separate Compose network excluded from `services.main.networks` so only the isolated grader reaches them after the agent exits.
 

@@ -77,6 +77,8 @@ type trialSession struct {
 	observerService string
 	observerDir     string
 	observerFile    string
+	attemptSecrets  *domain.GeneratedSecrets
+	secretsFile     string
 
 	// Sidecar configs & env
 	gwCfg       *gateway.Config
@@ -664,6 +666,15 @@ func (s *trialSession) startTargetNetworkAndBenchDock(ctx context.Context) error
 	if !s.effectiveResources.IsZero() {
 		s.taskHandle.Resources = s.effectiveResources
 	}
+	if s.taskHandle.RuntimeSecrets != nil {
+		secPath := filepath.Join(s.absAttemptDir, "secrets.json")
+		genSec, err := domain.LoadOrGenerateSecrets(secPath, s.taskHandle.RuntimeSecrets)
+		if err != nil {
+			return fmt.Errorf("prepare attempt runtime secrets: %w", err)
+		}
+		s.attemptSecrets = genSec
+		s.secretsFile = secPath
+	}
 	if s.taskHandle.ComposeFile != "" {
 		if obsSvc := s.resolveLiveObserverService(); obsSvc != "" {
 			observerDir := filepath.Join(s.absAttemptDir, "observer")
@@ -675,14 +686,21 @@ func (s *trialSession) startTargetNetworkAndBenchDock(ctx context.Context) error
 			s.observerDir = observerDir
 			s.observerFile = filepath.Join(observerDir, "milestones.json")
 		}
+		var secMountSvcs []string
+		if s.taskHandle.RuntimeSecrets != nil {
+			secMountSvcs = s.taskHandle.RuntimeSecrets.MountServices
+		}
 		cs, err := s.runner.benchdock.StartCompose(ctx, s.taskHandle, benchdock.ComposeOptions{
-			ProjectName:     fmt.Sprintf("prism-%s-bench", s.slug),
-			TrialDir:        s.absAttemptDir,
-			Labels:          s.labels,
-			Resources:       s.effectiveResources,
-			ReadyTimeoutSec: s.taskHandle.ReadyTimeoutSec,
-			ObserverService: s.observerService,
-			ObserverDir:     s.observerDir,
+			ProjectName:          fmt.Sprintf("prism-%s-bench", s.slug),
+			TrialDir:             s.absAttemptDir,
+			Labels:               s.labels,
+			Resources:            s.effectiveResources,
+			ReadyTimeoutSec:      s.taskHandle.ReadyTimeoutSec,
+			ObserverService:      s.observerService,
+			ObserverDir:          s.observerDir,
+			Secrets:              s.attemptSecrets,
+			SecretsFile:          s.secretsFile,
+			SecretsMountServices: secMountSvcs,
 		})
 		if err != nil {
 			return fmt.Errorf("start benchmark compose stack: %w", err)
@@ -690,7 +708,11 @@ func (s *trialSession) startTargetNetworkAndBenchDock(ctx context.Context) error
 		s.composeStack = cs
 		return nil
 	}
-	started, err := s.runner.benchdock.StartTarget(ctx, s.taskHandle, s.netName, s.targetName, s.labels)
+	var targetEnv []string
+	if s.attemptSecrets != nil {
+		targetEnv = s.attemptSecrets.GraderEnv()
+	}
+	started, err := s.runner.benchdock.StartTarget(ctx, s.taskHandle, s.netName, s.targetName, s.labels, targetEnv...)
 	if err != nil {
 		return err
 	}

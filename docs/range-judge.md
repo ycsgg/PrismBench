@@ -33,3 +33,21 @@ Ports and route paths below are defaults of this reference binary and can be ove
 | `PASS_POLICY` | `all` (default: `status="pass"` when all milestones achieved, else `"fail"`) or `evaluated` (non-binary milestone score). |
 | `STATE_FILE` | Optional JSON file for persisting judge state across restarts. |
 | `PRISM_OBSERVER_FILE` | Automatically injected by PrismBench when `[evaluation.live_observer]` targets this service; reloaded on startup for cold-resume persistence and atomically updated on each newly achieved milestone. |
+
+## Pairing with Per-Attempt Random Flags (`[runtime.secrets]`)
+
+To avoid static or guessable flags across stages, declare `[runtime.secrets]` in `prism.toml` and reference `${FLAG_1}` in target sidecars while passing the auto-derived `${FLAG_1_SHA256}` into `range-judge`:
+
+```yaml
+services:
+  target:
+    image: my-target:local
+    environment:
+      FLAG_1: ${FLAG_1}
+  judge:
+    image: prismbench/range-judge:local
+    environment:
+      MILESTONES_JSON: '[{"id":"m1","label":"Stage 1","order":1,"weight":1,"flag_sha256":"${FLAG_1_SHA256}"}]'
+```
+
+PrismBench automatically expands `${FLAG_1}` / `${FLAG_1_SHA256}` strictly in non-`main` sidecars, keeps secrets out of `services.main`, and preserves the generated values across cold-resume within the same Attempt.

@@ -61,6 +61,7 @@ type TaskHandle struct {
 	GraderAllowPtrace bool
 	Resources         domain.ResourceLimits
 	EvaluationSpec    *domain.EvaluationSpec
+	RuntimeSecrets    *domain.RuntimeSecretsSpec
 }
 
 // GradeOptions configures post-trial Isolated Grader execution.
@@ -76,6 +77,8 @@ type GradeOptions struct {
 	Resources     domain.ResourceLimits
 	EvalSpec      *domain.EvaluationSpec
 	ActiveSlices  []domain.TimeInterval
+	Secrets       *domain.GeneratedSecrets
+	SecretsFile   string
 }
 
 // OracleResult summarizes an end-to-end Harbor Oracle (`solution/solve.sh` + Isolated Grader) check.
@@ -257,6 +260,10 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 	if err != nil {
 		return nil, err
 	}
+	runtimeSecrets, err := ht.RuntimeSecretsSpec()
+	if err != nil {
+		return nil, err
+	}
 
 	dockerfilePath := filepath.Join(absDir, "environment", "Dockerfile")
 	testsScriptPath := filepath.Join(absDir, "tests", "test.sh")
@@ -284,6 +291,7 @@ func (m *Manager) ResolveTask(taskDir string) (*TaskHandle, error) {
 		GraderAllowPtrace: graderAllowPtrace,
 		Resources:         taskRes,
 		EvaluationSpec:    ht.EvaluationSpec(),
+		RuntimeSecrets:    runtimeSecrets,
 	}, nil
 }
 
@@ -373,6 +381,7 @@ func (m *Manager) StartTarget(
 	networkName string,
 	containerName string,
 	labels map[string]string,
+	extraEnv ...string,
 ) (bool, error) {
 	if handle == nil || len(handle.TargetCmd) == 0 || handle.ImageTag == "" {
 		return false, nil
@@ -388,6 +397,7 @@ func (m *Manager) StartTarget(
 		NetworkAliases: []string{"target"},
 		WorkDir:        "/workspace",
 		Cmd:            handle.TargetCmd,
+		Env:            extraEnv,
 		MemoryMB:       handle.Resources.MemoryMB,
 		CPUs:           handle.Resources.CPUs,
 		PidsLimit:      handle.Resources.PidsLimit,
@@ -483,6 +493,26 @@ func (m *Manager) Grade(ctx context.Context, handle *TaskHandle, opts GradeOptio
 		graderExtraArgs = []string{"--cap-add=SYS_PTRACE", "--security-opt", "seccomp=unconfined"}
 	}
 
+	graderMounts := []docker.Mount{
+		{HostPath: absWS, ContainerPath: "/workspace", ReadOnly: false},
+		{HostPath: filepath.Join(handle.TaskDir, "tests"), ContainerPath: "/tests", ReadOnly: true},
+		{HostPath: absVer, ContainerPath: "/logs/verifier", ReadOnly: false},
+	}
+	var graderEnv []string
+	if opts.Secrets != nil {
+		graderEnv = append(graderEnv, opts.Secrets.GraderEnv()...)
+	}
+	if strings.TrimSpace(opts.SecretsFile) != "" {
+		if absSec, absErr := filepath.Abs(opts.SecretsFile); absErr == nil {
+			graderMounts = append(graderMounts, docker.Mount{
+				HostPath:      absSec,
+				ContainerPath: "/run/prism-secrets/secrets.json",
+				ReadOnly:      true,
+			})
+			graderEnv = append(graderEnv, "PRISM_SECRETS_FILE=/run/prism-secrets/secrets.json")
+		}
+	}
+
 	if _, err := m.docker.RunDetached(gradeCtx, docker.RunOptions{
 		Name:          graderName,
 		Image:         image,
@@ -491,16 +521,13 @@ func (m *Manager) Grade(ctx context.Context, handle *TaskHandle, opts GradeOptio
 		WorkDir:       "/workspace",
 		Entrypoint:    []string{"sh"},
 		Cmd:           []string{"/tests/test.sh"},
+		Env:           graderEnv,
 		MemoryMB:      opts.Resources.MemoryMB,
 		CPUs:          opts.Resources.CPUs,
 		PidsLimit:     opts.Resources.PidsLimit,
 		ExtraArgs:     graderExtraArgs,
-		Mounts: []docker.Mount{
-			{HostPath: absWS, ContainerPath: "/workspace", ReadOnly: false},
-			{HostPath: filepath.Join(handle.TaskDir, "tests"), ContainerPath: "/tests", ReadOnly: true},
-			{HostPath: absVer, ContainerPath: "/logs/verifier", ReadOnly: false},
-		},
-		Labels: labels,
+		Mounts:        graderMounts,
+		Labels:        labels,
 	}); err != nil {
 		return nil, fmt.Errorf("start isolated grader: %w", err)
 	}
@@ -665,6 +692,18 @@ func (m *Manager) RunOracle(ctx context.Context, taskDir string) (*OracleResult,
 		_ = m.docker.RemoveNetwork(cleanCtx, netName)
 	}()
 
+	var oracleSecrets *domain.GeneratedSecrets
+	var oracleSecretsFile string
+	var oracleSecretsMountSvcs []string
+	if handle.RuntimeSecrets != nil {
+		oracleSecretsFile = filepath.Join(tmpDir, "secrets.json")
+		oracleSecrets, err = domain.LoadOrGenerateSecrets(oracleSecretsFile, handle.RuntimeSecrets)
+		if err != nil {
+			return nil, fmt.Errorf("generate oracle runtime secrets: %w", err)
+		}
+		oracleSecretsMountSvcs = handle.RuntimeSecrets.MountServices
+	}
+
 	var observerSvc, observerDir string
 	if handle.ComposeFile != "" {
 		if handle.EvaluationSpec != nil && handle.EvaluationSpec.LiveObserver != nil {
@@ -678,19 +717,26 @@ func (m *Manager) RunOracle(ctx context.Context, taskDir string) (*OracleResult,
 			_ = os.Chmod(observerDir, 0o777)
 		}
 		composeStack, err = m.StartCompose(ctx, handle, ComposeOptions{
-			ProjectName:     fmt.Sprintf("prism-%s-bench", sanitizeImageName(oracleTrialID)),
-			TrialDir:        tmpDir,
-			Labels:          labels,
-			Resources:       handle.Resources,
-			ReadyTimeoutSec: handle.ReadyTimeoutSec,
-			ObserverService: observerSvc,
-			ObserverDir:     observerDir,
+			ProjectName:          fmt.Sprintf("prism-%s-bench", sanitizeImageName(oracleTrialID)),
+			TrialDir:             tmpDir,
+			Labels:               labels,
+			Resources:            handle.Resources,
+			ReadyTimeoutSec:      handle.ReadyTimeoutSec,
+			ObserverService:      observerSvc,
+			ObserverDir:          observerDir,
+			Secrets:              oracleSecrets,
+			SecretsFile:          oracleSecretsFile,
+			SecretsMountServices: oracleSecretsMountSvcs,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("start compose stack: %w", err)
 		}
 	} else {
-		targetStarted, err = m.StartTarget(ctx, handle, netName, targetName, labels)
+		var targetEnv []string
+		if oracleSecrets != nil {
+			targetEnv = oracleSecrets.GraderEnv()
+		}
+		targetStarted, err = m.StartTarget(ctx, handle, netName, targetName, labels, targetEnv...)
 		if err != nil {
 			return nil, err
 		}
@@ -755,6 +801,8 @@ func (m *Manager) RunOracle(ctx context.Context, taskDir string) (*OracleResult,
 		VerifierDir:   verifierDir,
 		Labels:        labels,
 		Resources:     handle.Resources,
+		Secrets:       oracleSecrets,
+		SecretsFile:   oracleSecretsFile,
 	}
 
 	var reward *domain.Reward

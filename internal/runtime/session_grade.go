@@ -276,6 +276,8 @@ func (s *trialSession) gradeObjective(ctx context.Context, outcome sessionWaitRe
 			Resources:     s.effectiveResources,
 			EvalSpec:      evalSpec,
 			ActiveSlices:  activeSlices,
+			Secrets:       s.attemptSecrets,
+			SecretsFile:   s.secretsFile,
 		}
 		var reward *domain.Reward
 		var gradeErr error

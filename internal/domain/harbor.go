@@ -388,6 +388,14 @@ func (t *HarborTask) EvaluationSpec() *EvaluationSpec {
 	return ParseEvaluationSpec(t.PrismConfig["evaluation"])
 }
 
+// RuntimeSecretsSpec parses and validates the optional `[runtime.secrets]` section of prism.toml.
+func (t *HarborTask) RuntimeSecretsSpec() (*RuntimeSecretsSpec, error) {
+	if t == nil || t.PrismConfig == nil {
+		return nil, nil
+	}
+	return ParseRuntimeSecretsSpec(t.PrismConfig)
+}
+
 // BenchmarkEvaluationSpec extracts the *EvaluationSpec from a stored benchmark Asset
 // (checking `spec["evaluation"]` first and falling back to `spec["prism_toml"]["evaluation"]`).
 func BenchmarkEvaluationSpec(bench *Asset) *EvaluationSpec {

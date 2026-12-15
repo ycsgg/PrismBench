@@ -737,7 +737,11 @@ func validateBenchmarkDir(dir string) validationReport {
 			}
 		}
 	}
-	if warnings, cerr := benchdock.ValidateComposeFile(dir, composeRel, ht.AllowsPrivileged()); cerr != nil {
+	secSpec, secErr := ht.RuntimeSecretsSpec()
+	if secErr != nil {
+		rep.Errors = append(rep.Errors, "runtime.secrets: "+secErr.Error())
+	}
+	if warnings, cerr := benchdock.ValidateComposeFile(dir, composeRel, ht.AllowsPrivileged(), secSpec); cerr != nil {
 		rep.Errors = append(rep.Errors, "docker-compose: "+cerr.Error())
 	} else if len(warnings) > 0 {
 		rep.Warnings = append(rep.Warnings, warnings...)

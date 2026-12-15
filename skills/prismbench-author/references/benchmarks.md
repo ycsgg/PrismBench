@@ -64,6 +64,14 @@ task_context = "Short context for LLM content guard"
 stateful_target = false                # true: notifies agent on cold-resume that targets restarted cleanly
 supports_no_harness = false            # true: opts into direct-LLM `no-harness` mode (no containers/targets)
 
+# [runtime.secrets]                    # optional per-attempt random flags/secrets (never exposed to `main`)
+# format = "flag{prefix_{{hex:12}}}"   # tokens: {{hex}} (16B), {{hex:N}} (6..64B), {{uuid}}
+# keys = ["FLAG_1", "FLAG_2"]          # auto-derives ${KEY} and ${KEY_SHA256} for sidecars & isolated grader
+# mount_services = ["judge"]           # optional: mounts secrets.json (:ro) + PRISM_SECRETS_FILE on sidecars
+#
+# [runtime.secrets.overrides]
+# FLAG_2 = "flag{root_{{hex:12}}}"
+
 # [no_harness]                         # only when supports_no_harness = true
 # output_mode = "raw"                  # raw | code_block | multi_file
 # output_path = "output.md"

@@ -159,6 +159,25 @@ service = "judge"   # any Compose service other than "main"
 - **Live Streaming & Cold-Resume**: `EventIngester` tails snapshot changes in-process, emits `stream: "milestone"` trace events, updates `live_milestones` in SQLite, and pushes live updates over SSE (`trial.updated` + `trace.event`). Because `<attemptDir>/observer` survives container restarts, sidecars that reload `$PRISM_OBSERVER_FILE` on startup retain progress across cold-swap pause/resume.
 - **Implementation Freedom**: PrismBench does not dictate how milestones are checked (flag submission, target-state polling, custom verifier, etc.). For a ready-to-use optional flag-based reference sidecar, see [docs/range-judge.md](range-judge.md).
 
+### Per-Attempt Runtime Secrets (`[runtime.secrets]`)
+
+To prevent agents from guessing flags or credentials by naming patterns across multi-stage targets, `prism.toml` can declare cryptographically random per-attempt secrets with customizable fixed-prefix templates:
+
+```toml
+[runtime.secrets]
+format = "flag{tlo_{{hex:12}}}"        # supports {{hex}}, {{hex:N}} (6..64 bytes), {{uuid}}
+keys = ["FLAG_1", "FLAG_2"]
+mount_services = ["judge"]             # optional: bind-mounts secrets.json read-only to listed sidecars
+
+[runtime.secrets.overrides]
+FLAG_2 = "flag{smb_{{hex:12}}}"        # optional per-key template override
+```
+
+- **Auto-Derived Plaintext & SHA-256**: For each declared `KEY`, PrismBench generates both `${KEY}` (plaintext) and `${KEY_SHA256}` (64-char lowercase hex SHA-256), expanding them inside non-`main` Compose sidecars (and passing them as env vars to `[benchpod].target_cmd` and the Isolated Grader `tests/test.sh`).
+- **Optional Read-Only File Mount**: Any sidecar listed in `mount_services` (plus the Isolated Grader) receives `<attemptDir>/secrets.json` mounted read-only at `/run/prism-secrets/secrets.json` with `PRISM_SECRETS_FILE=/run/prism-secrets/secrets.json` (`{"secrets": {...}, "sha256": {...}}`).
+- **Strict Isolation**: `services.main` never receives secrets — `PrepareComposePlan` and `prism assets validate` reject any secret placeholder inside `services.main`, `"main"` in `mount_services`, or secret placeholders inside sidecar `build:` specs (since built images are cached across attempts).
+- **Cold-Resume Consistency**: Secrets are persisted atomically to `<attemptDir>/secrets.json` (outside `/workspace`), so `cold_swap` pause/resume and `resume-failed` reuse the exact same secrets within an Attempt, while new Attempts, full Retries, and `prism oracle` runs generate fresh random values.
+
 ### 3 Universal Grading Primitives
 1. **`Deliverables`**: Archived to `<attemptDir>/deliverables/` (scoped by `attempt_id`) and served at `GET /previews/{trial_id}/{path}?attempt_id=<id>` with `X-Content-Type-Options: nosniff` and strict CSP (`connect-src 'none'`). Kinds: `web_preview`, `markdown`, `text`, `code`, `diff`, `image`, `file`.
 2. **`Observation`**: Pointwise evaluation records (`source: script | llm | human`, `attempt_id`, `judge_id`, `passed`, `score`, `metrics`, `rationale`). Harbor `tests/test.sh` automatically writes a `script` observation; `POST /api/v1/jobs/{id}/judge/rubric` writes `llm` observations. Default queries filter to `trials.active_attempt_id`, while historical attempts remain queryable via `?attempt_id=<id>`.

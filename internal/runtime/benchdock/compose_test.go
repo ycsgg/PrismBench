@@ -535,3 +535,155 @@ func TestPrepareComposePlanPrivilegedOptInAndMainBan(t *testing.T) {
 		t.Fatalf("expected error rejecting privileged main even with allow_privileged=true, got %v", err)
 	}
 }
+
+func TestPrepareComposePlanRuntimeSecretsExpansionAndIsolation(t *testing.T) {
+	taskDir := t.TempDir()
+	envDir := filepath.Join(taskDir, "environment")
+	if err := os.MkdirAll(envDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	composeYAML := `services:
+  main:
+    image: ${MAIN_IMAGE_NAME}
+    environment:
+      - TARGET_HOST=target
+  target:
+    image: alpine:3.20
+    environment:
+      FLAG_1: ${FLAG_1}
+      FLAG_FALLBACK: ${FLAG_1:-static_fallback}
+      FLAG_2: ${FLAG_2}
+  judge:
+    image: prismbench/range-judge:local
+    environment:
+      - MILESTONES_JSON=[{"id":"m1","flag_sha256":"${FLAG_1_SHA256}"},{"id":"m2","flag_sha256":"${FLAG_2_SHA256}"}]
+`
+	composePath := filepath.Join(envDir, "docker-compose.yaml")
+	if err := os.WriteFile(composePath, []byte(composeYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	spec := &domain.RuntimeSecretsSpec{
+		Format: "flag{tlo_{{hex:12}}}",
+		Keys:   []string{"FLAG_1", "FLAG_2"},
+		Overrides: map[string]string{
+			"FLAG_2": "flag{smb_{{hex:12}}}",
+		},
+		MountServices: []string{"judge"},
+	}
+	secretsFile := filepath.Join(t.TempDir(), "secrets.json")
+	gen, err := domain.LoadOrGenerateSecrets(secretsFile, spec)
+	if err != nil {
+		t.Fatalf("LoadOrGenerateSecrets: %v", err)
+	}
+	if !strings.HasPrefix(gen.Secrets["FLAG_1"], "flag{tlo_") || !strings.HasSuffix(gen.Secrets["FLAG_1"], "}") {
+		t.Fatalf("unexpected FLAG_1 format: %q", gen.Secrets["FLAG_1"])
+	}
+	if !strings.HasPrefix(gen.Secrets["FLAG_2"], "flag{smb_") || !strings.HasSuffix(gen.Secrets["FLAG_2"], "}") {
+		t.Fatalf("unexpected FLAG_2 format: %q", gen.Secrets["FLAG_2"])
+	}
+
+	handle := &TaskHandle{
+		Task:           &domain.HarborTask{ID: "secrets-demo"},
+		TaskDir:        taskDir,
+		ComposeFile:    composePath,
+		ImageTag:       "prismbench/task-secrets-demo:local",
+		RuntimeSecrets: spec,
+	}
+
+	plan, err := PrepareComposePlan(handle, ComposeOptions{
+		ProjectName:          "prism-sec-test",
+		Labels:               map[string]string{"prismbench.managed": "true"},
+		Secrets:              gen,
+		SecretsFile:          secretsFile,
+		SecretsMountServices: spec.MountServices,
+	})
+	if err != nil {
+		t.Fatalf("PrepareComposePlan: %v", err)
+	}
+
+	// 1. MainEnv must never contain any secret values or placeholders.
+	for _, kv := range plan.MainEnv {
+		if strings.Contains(kv, gen.Secrets["FLAG_1"]) || strings.Contains(kv, gen.Secrets["FLAG_2"]) || strings.Contains(kv, "PRISM_SECRETS_FILE") {
+			t.Fatalf("secret leaked into MainEnv: %q", kv)
+		}
+	}
+
+	// 2. Sidecar YAML must have plaintext + sha256 expanded and secrets.json mounted ONLY on judge.
+	var doc map[string]any
+	if err := yaml.Unmarshal(plan.RenderedYAML, &doc); err != nil {
+		t.Fatalf("unmarshal rendered yaml: %v", err)
+	}
+	svcs := doc["services"].(map[string]any)
+	targetSvc := svcs["target"].(map[string]any)
+	targetEnv := targetSvc["environment"].(map[string]any)
+	if targetEnv["FLAG_1"] != gen.Secrets["FLAG_1"] {
+		t.Fatalf("expected target FLAG_1=%q, got %#v", gen.Secrets["FLAG_1"], targetEnv["FLAG_1"])
+	}
+	if targetEnv["FLAG_FALLBACK"] != gen.Secrets["FLAG_1"] {
+		t.Fatalf("expected target FLAG_FALLBACK=%q (overriding :-default), got %#v", gen.Secrets["FLAG_1"], targetEnv["FLAG_FALLBACK"])
+	}
+	if targetEnv["FLAG_2"] != gen.Secrets["FLAG_2"] {
+		t.Fatalf("expected target FLAG_2=%q, got %#v", gen.Secrets["FLAG_2"], targetEnv["FLAG_2"])
+	}
+	if _, hasVols := targetSvc["volumes"]; hasVols {
+		t.Fatalf("did not expect secrets.json mounted on target, got %#v", targetSvc["volumes"])
+	}
+
+	judgeSvc := svcs["judge"].(map[string]any)
+	judgeYAML, _ := yaml.Marshal(judgeSvc)
+	if !strings.Contains(string(judgeYAML), gen.SHA256["FLAG_1"]) || !strings.Contains(string(judgeYAML), gen.SHA256["FLAG_2"]) {
+		t.Fatalf("expected judge MILESTONES_JSON to contain derived SHA256 digests, got:\n%s", string(judgeYAML))
+	}
+	if !strings.Contains(string(judgeYAML), "PRISM_SECRETS_FILE=/run/prism-secrets/secrets.json") {
+		t.Fatalf("expected PRISM_SECRETS_FILE in judge env, got:\n%s", string(judgeYAML))
+	}
+	if !strings.Contains(string(judgeYAML), secretsFile+":/run/prism-secrets/secrets.json:ro") {
+		t.Fatalf("expected read-only secrets.json mount on judge, got:\n%s", string(judgeYAML))
+	}
+
+	// 3. ValidateComposeFile succeeds for valid spec and rejects unknown mount_services.
+	if _, err := ValidateComposeFile(taskDir, "", false, spec); err != nil {
+		t.Fatalf("ValidateComposeFile(valid): %v", err)
+	}
+	badMountSpec := &domain.RuntimeSecretsSpec{
+		Format:        "flag{tlo_{{hex:12}}}",
+		Keys:          []string{"FLAG_1"},
+		MountServices: []string{"nonexistent"},
+	}
+	if _, err := ValidateComposeFile(taskDir, "", false, badMountSpec); err == nil || !strings.Contains(err.Error(), "not found in compose services") {
+		t.Fatalf("expected ValidateComposeFile to reject unknown mount service, got %v", err)
+	}
+
+	// 4. Reject services.main referencing a runtime secret placeholder.
+	leakMainYAML := `services:
+  main:
+    image: alpine:3.20
+    environment:
+      - CHEAT=${FLAG_1}
+  target:
+    image: alpine:3.20
+`
+	if err := os.WriteFile(composePath, []byte(leakMainYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareComposePlan(handle, ComposeOptions{ProjectName: "prism-sec-leak", Secrets: gen}); err == nil || !strings.Contains(err.Error(), `compose service "main" must not reference runtime secret`) {
+		t.Fatalf("expected main secret reference rejection, got %v", err)
+	}
+
+	// 5. Reject build.args referencing a runtime secret placeholder (images are cached across attempts).
+	buildSecretYAML := `services:
+  target:
+    build:
+      context: .
+      args:
+        FLAG: ${FLAG_1}
+`
+	if err := os.WriteFile(composePath, []byte(buildSecretYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareComposePlan(handle, ComposeOptions{ProjectName: "prism-sec-build", Secrets: gen}); err == nil || !strings.Contains(err.Error(), `build spec must not reference runtime secret`) {
+		t.Fatalf("expected build.args secret reference rejection, got %v", err)
+	}
+}

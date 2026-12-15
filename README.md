@@ -8,7 +8,7 @@
   Orthogonal evaluation, multi-metric grading, and ablation platform for AI Agents, Harnesses, Models, Prompts, Contexts, Tools/MCP, and Network Egress policies.
 </p>
 
-Each trial runs inside an isolated Docker environment (`internal: true` network + dedicated `/28` subnet pool) routed through PrismBench's **Model Gateway** (3×3 protocol translation, native-currency billing, cloud tool stripping, per-model FIFO concurrency queues, and lossless turn-by-turn telemetry), with optional **ToolDock** isolated tool pods (including lazy cold-start & idle auto-stop), **MCPDock** multi-harness MCP projection, **NetDock** MITM anti-contamination egress filtering, **BenchDock** Harbor-compatible universal evaluation, **PrismTraj** real-time trajectory auditing, and an embedded **AI Analysis & Operations Assistant** backed by a read-only Python analytics sandbox.
+PrismBench runs every trial inside an isolated Docker environment (`internal: true` network + dedicated `/28` subnet pool) routed through a **3-layer Model Gateway** (3×3 protocol translation, native-currency billing, server-tool stripping, FIFO concurrency queues, and lossless O(N) telemetry), paired with **ToolDock** isolated tool pods (sharing the trial's agent NetNS), **MCPDock** multi-harness MCP projection, **NetDock** MITM anti-contamination egress filtering, **BenchDock** Harbor-compatible universal evaluation, **PrismTraj** real-time trajectory forensics, and an embedded **AI Analysis & Operations Assistant** backed by an isolated Python analytics sandbox.
 
 ---
 
@@ -17,44 +17,47 @@ Each trial runs inside an isolated Docker environment (`internal: true` network 
 ![PrismBench Architecture](docs/architecture.svg)
 
 ### 7 + 1 Orthogonal Layers
-1. **`MODEL`**: Upstream endpoint, wire protocol (`openai_chat` / `openai_responses` / `anthropic_messages`), native-currency pricing (`input`, `output`, `cache_read`, `cache_write`, `cache_write_1h`), `max_concurrency` (cross-trial FIFO queue, `0` = unlimited), `max_output_tokens`, `strip_server_tools` (glob patterns to strip cloud-side tools like `web_search*` / `code_interpreter*`), and multi-role `model_slots` (`primary`, `subagent`, `review`, etc.).
-2. **`HARNESS`**: Declarative adapter (`adapters/harnesses/*.yaml`) supporting read-only OCI `layer_image` injection (`/opt/prism-harness:ro`), monolithic `image` fallback, or **`no-harness` Direct LLM mode** (`supports_no_harness = true`) without container overhead. Supports declarative configurable **Harness Parameters** (`harness_params` sweep) and reusable **`harness_preset`** assets, with writable host-mounted runtime state (`/run/prism-harness-home:rw`).
-3. **`PROMPT`**: Gateway-level system prompt mutations (`append` / `prepend` / `patch` / `replace`) with auxiliary-request filtering and KV-cache protection.
-4. **`CONTEXT`**: Composable filesystem-level context projection (**ContextDock**) — mounts `SKILL.md` skill bundles (`~/.claude/skills`, `~/.codex/skills`), ToolDock `catalog.json` tool-discovery hints, read-only reference corpora (`/workspace/docs:ro`), and `AGENTS.md` / `CLAUDE.md` instruction appends.
-5. **`TOOLS`** *(via [ToolDock](https://github.com/ycsgg/ToolDock))*: Composable container tool pods mounted over Unix socket `/run/toolbus` + `/opt/tool-shims/bin`, with optional **lazy cold-start & idle auto-stop** to minimize memory footprint.
-6. **`MCP`**: Composable declarative MCP servers (`adapters/mcp/*.yaml`: `stdio`, `streamable_http`, or standalone ToolDock `toolbus-mcp`), automatically projected into each Harness's native config (`claude_json`, `codex_toml`, or custom config templates).
-7. **`NETWORK`**: `offline`, `full`, or `filtered_egress` (MITM HTTPS inspection with host/IP anti-bypass hardening) with 3 toggleable modules (`domain_url_filter`, `time_cutoff [rule|llm]`, `content_guard [rule|llm]`) and configurable `reviewer_llm`.
-8. **`BENCH` & Universal Evaluation Model**: Harbor-compatible task directories (`task.toml`, `instruction.md`, `environment/Dockerfile`, optional multi-container `environment/docker-compose.yaml` with forced `internal: true` `/28` networks, `tests/test.sh`, `solution/solve.sh`, optional `prism.toml`) evaluated through **3 composable primitives** (zero hard-coded mode lock-in; 100% backward compatible with legacy binary `reward.txt` / `reward.json`):
-   - **Typed Named `metrics`**: Arbitrary `bool`, `number`, `category`, and `text` metrics per trial with `unit`, `direction` (`higher` / `lower` / `none`), `baseline`, `is_gate` (multi-gate conjunction), `pass_threshold`, `aggregation` (`mean` / `median` / `geomean` / `sum`), and optional `fail_penalty`. Supports pure optimization (no pass/fail threshold → `evaluated` status), gated performance benchmarks, utility × safety trade-offs, and rubric dimensions.
-   - **Timestamped `milestones`**: Sub-goals, multi-target range challenges, ordered multi-stage checkpoints, or test suites (`id`, `group`, `order`, `achieved`, `value`/`max_value`, wall-clock `achieved_at` automatically projected into active elapsed `achieved_at_ms` across time-slice pauses).
-   - **Composable `observations` + `comparisons`**: Immutable append-only evaluation ledger (`script` verifiers, **trajectory-aware `llm_judge`** with async `trigger = "auto"`, multi-dimension `human` rubrics, and single-blind `arena` pairwise/ranking comparisons → Elo), materialized deterministically into `Trial.Reward` via `MaterializeReward()` alongside CSP-sandboxed `Deliverables` previews.
+
+| Layer | Asset / Config | Responsibility |
+|---|---|---|
+| **1. MODEL** | `adapters/models/*.yaml` | Upstream endpoint, wire protocol (`openai_chat` / `openai_responses` / `anthropic_messages`), native-currency pricing (`input`, `output`, `cache_read`, `cache_write`, `cache_write_1h`), global FIFO `max_concurrency`, `max_output_tokens`, `strip_server_tools`, and multi-role `model_slots`. |
+| **2. HARNESS** | `adapters/harnesses/*.yaml` | Agent runtime adapter supporting read-only OCI `layer_image` injection (`/opt/prism-harness:ro`, Mode B), monolithic `image` (Mode A), or **`no-harness` Direct LLM mode** (`supports_no_harness = true`), with sweepable `harness_params`, reusable `harness_preset` assets, and persistent `/run/prism-harness-home:rw`. |
+| **3. PROMPT** | `adapters/prompts/*.yaml` | Gateway-level system prompt mutations (`append` / `prepend` / `patch` / `replace`) with auxiliary-request filtering and KV-cache prefix protection (ships built-in `default` and `no-container-escape`). |
+| **4. CONTEXT** | `adapters/contexts/*.yaml` | Composable filesystem context projection (**ContextDock**): `SKILL.md` skill bundles (`~/.claude/skills`, `~/.codex/skills`), ToolDock `catalog.json` discovery hints, read-only reference corpora (`/workspace/docs:ro`), and `AGENTS.md` / `CLAUDE.md` appends. |
+| **5. TOOLS** | `adapters/toolsets/*.yaml` | Composable container tool pods via [ToolDock](https://github.com/ycsgg/ToolDock) over `/run/toolbus` + `/opt/tool-shims/bin`, sharing the trial's **Agent Pod NetNS (`trial-net-pause`)** with optional lazy cold-start & idle auto-stop. |
+| **6. MCP** | `adapters/mcp/*.yaml` | Declarative MCP servers (`stdio`, `streamable_http`, or ToolDock `toolbus-mcp`), automatically projected into each Harness's native config (`claude_json`, `codex_toml`, or custom templates). |
+| **7. NETWORK** | `adapters/net-profiles/*.yaml` | `offline`, `full`, or `filtered_egress` (MITM HTTPS inspection with anti-bypass hardening) with 4 toggleable modules (`domain_url_filter`, `time_cutoff [rule\|llm]`, `content_guard [rule\|llm]`, `snapshot_cache`) and configurable `reviewer_llm`. |
+| **8. BENCH** | `benchmarks/<id>/` | Harbor-compatible task (`task.toml`, `instruction.md`, `environment/Dockerfile`, optional `docker-compose.yaml`, `tests/test.sh`, `solution/solve.sh`, optional `prism.toml`) graded via typed `metrics`, timestamped `milestones`, and composable `observations` / `comparisons`. |
 
 ---
 
-## Key Platform Capabilities
+## Core Platform Capabilities
 
-- **Simplified Single-Process v2 Architecture, Level-Triggered Reconciler & Immutable Attempts**:
-  - **Single-Binary Control Plane & Executor (`prismd`)**: One `prismd` binary runs both the desired/actual `Reconciler` and the direct in-process `InProcessExecutor` (for both `docker` and `dry_run` modes) — zero external supervisor processes and zero Unix domain socket IPC.
-  - **Desired/Actual Reconciliation & Pure SQLite Projections (`user_version = 5`)**: `jobs` and `trials` persist pure desired intent (`desired_state`, live-mutable `concurrency`, `abort_reason`), while `prismd`'s single-actor `Reconciler` derives job/trial status, counters, and exact billable `duration_ms` deterministically from immutable `Attempt` + `AttemptSlice` records across a clean **7-state Attempt model** (`pending` → `running` ↔ `paused` → `grading` → `completed` | `failed` | `cancelled`).
-  - **Immutable Attempt History (`attempts/<attempt_id>/`)**: Every full retry creates a brand-new `Attempt` (`att_<8hex>`) with its own unified `events.jsonl`, `deliverables/`, `observations`, `workspace/`, and `harness-state/` — preserving full retry trajectories (`GET /api/v1/trials/{id}/attempts`) without overwriting prior runs. `InProcessExecutor` appends `events.jsonl` directly in-process and broadcasts `trace.event` onto `EventBus` (`id: <ts_nano>` on `trace.event` frames only, supporting lossless SSE reconnect via `Last-Event-ID` or `?last_event_id=`).
-  - **Startup Recovery (`RecoverInterrupted`)**: When `prismd` starts after an unexpected shutdown or restart, `RecoverInterrupted` marks any interrupted `running`/`grading` attempts as `failed` (`interrupted`) and reaps leftover Docker resources in parallel.
-  - **Resume Failed/Cancelled vs. Full Retry**: Supports both **in-place cold-resume** (`POST /api/v1/trials/{id}/resume` and `POST /api/v1/jobs/{id}/resume-failed`, which continue from preserved `workspace/` + `harness-state/` on the same `Attempt` with `SliceNo++`) and **full retry** (`POST /api/v1/trials/{id}/retry` and `POST /api/v1/jobs/{id}/retry-failed`, which start a brand-new immutable `Attempt #N+1` from turn 0).
-  - **Preemption & Resource Safety**: Fair slice-based round-robin preemption with **Cold-Swap** (0 RAM held, cross-slice trace reference remapping) and **Hot-Freeze** (serialized `max_paused_memory_mb` enforcement), cross-process Docker image build locks & subnet overlap retry, configurable workspace artifact retention, and **billable wall-clock alignment** tracked strictly via `attempt_slices`.
-  - Full Docker Compose `services.main` hostname & network alias projection (`main`, custom `hostname`, and `aliases` forwarded via `--alias` on shared internal target networks so target-side admin bots can reach agent-hosted callback servers).
-  - Clean separation of **execution validity** (`normal`, `wall_timeout`, `budget_tripped`, `harness_crash`, `interrupted`, `grader_error`, `setup_error`, `hot_freeze_oom`, `cancelled`) from **grading outcome** (`passed`, `failed`, `evaluated`, `pending_evaluation`).
-- **3-Layer Model Gateway**:
-  - Stateless **Ingress Codecs** (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`) → protocol-agnostic **IR Middleware** (`BudgetGuard.PreCheck` → `ConcurrencySemaphore` FIFO queues → unified `TraceRecorder` → `BudgetGuard.BeginTurn` → `RequestMutator` with raw pass-through preservation → `RetryPolicy`) → 3-family **Egress Drivers** (`AnthropicDriver`, `OpenAIResponsesDriver`, `OpenAIChatDriver`) with native KV-cache, thinking/reasoning, and tool-calling fidelity.
-- **Backend-Unified Single- & Multi-Experiment Analytics**:
-  - Single-source-of-truth backend aggregation (`GET /api/v1/jobs/{id}/ablation` and `POST /api/v1/analytics/aggregate`) with composable multi-axis rows & columns (e.g. `harness × model`, `harness_param.*`), union/intersection benchmark alignment, split columns per metric (with explicit unit/direction conflict guards), `Pass@k`, `Pass^k`, `Best@k`, `GeoMean`, `Gate Pass Rate`, `Elo`, **Milestone Funnel & Active-Time Progression Curves**, Table/Chart toggle, and lossless **Experiment ZIP Export & Import**.
-- **Embedded AI Analysis & Operations Assistant (`AI 分析`)**:
-  - Streaming multi-step chat powered by any registered Model asset, featuring:
-    - **Isolated Python Analytics Sandbox (`run_analysis_python`)**: Lazy-started, read-only, `--network none` Docker container (`deploy/Dockerfile.analytics-sandbox`) with pre-installed `pandas`, `numpy`, `scipy`, `sqlite3`, and a fresh sanitized `/data/analytics.db` (`trials`, `jobs`, `benchmarks`, `trial_metrics`, `trial_milestones`, `trial_observations`, `arena_comparisons`) via `import prism`.
-    - **Interactive Chart Cards (`render_chart`)**: 7 chart types (`bar`, `stacked_bar`, `line`, `scatter` with Pareto frontier, `radar`, `heatmap`, `pie`) with hover tooltips, legend toggle, Data Table view, and SVG/2x PNG export.
-    - **PrismTraj Forensics Bridge**: Direct access to `traj_get_trial_digest`, `traj_search_trajectories`, `traj_compare_trial_pair`, `traj_analyze_funnel` (with Shell AST command breakdown), and turn/diff drill-down.
-    - **Read-Only Asset File Inspection (`list_asset_files`, `read_asset_file`)**: Workspace-contained, symlink-safe, binary-aware inspection of any non-model asset's backing files (task instructions/tests/solutions, context corpora/skills, adapter YAML).
-    - **Draft-Only Orchestration & Risk-Gated Control**: Compiler-validated `draft_experiment` cards (`Load into Builder`), reversible control actions (`pause`/`resume`/`retry`), and explicit user approval cards for `cancel_job`/`cancel_trial`.
-- **Real-Time PrismTraj Integration**:
-  - Live syncing of `job.json`, `trials.jsonl`, and `observations.jsonl`, automatic remote host URL resolution when `prismd` binds `0.0.0.0`, and one-click deep links into [PrismTraj](https://github.com/ycsgg/PrismTraj).
+### 1. Single-Process Control Plane & Attempt Lifecycle
+- **Single Binary (`prismd`)**: Runs the HTTP/SSE API, SQLite sole-writer store, global `LeaseManager`, single-actor level-triggered `Reconciler`, and direct `InProcessExecutor` (`docker` & `dry_run`) in one process — zero external supervisor processes or UDS IPC.
+- **Clean 7-State Attempt Model**: `pending` → `running` ↔ `paused` (`cold_swap` | `hot_freeze`) → `grading` → `completed` | `failed` | `cancelled`, with exact billable `duration_ms` summed strictly from `attempt_slices` and clean separation of execution validity (`termination_reason`) from grading outcome (`passed` / `failed` / `evaluated` / `pending_evaluation`).
+- **Immutable Attempts & Recovery**: Full retries create a new immutable `Attempt #N+1` (`attempts/<attempt_id>/`) preserving prior trajectories, deliverables, and observations; **Resume Failed/Cancelled** continues in-place on the same Attempt (`SliceNo++`) from preserved `workspace/` + `harness-state/`. On unexpected restarts, `RecoverInterrupted` marks active attempts `interrupted` and reaps leftover Docker resources in parallel.
+- **Fair Preemption**: Deterministic round-robin time-slice preemption with **Cold-Swap** (0 RAM held, cross-slice trace reference remapping) and **Hot-Freeze** (serialized `max_paused_memory_mb` enforcement).
+
+### 2. Isolated Trial Sandbox, Shared Agent NetNS & Runtime Secrets
+- **Shared Agent Pod NetNS (`trial-net-pause`)**: Harness and all ephemeral ToolDock tool pods (eager and lazy broker-mounted) share one per-trial network namespace, so `127.0.0.1` listeners and SSH tunnels (`ssh -L` / `ssh -D`) work seamlessly across tools while control-plane sidecars (`model-gateway`, `netdock-proxy`) stay strictly isolated.
+- **Hardened Multi-Container Compose**: Auto-strips `ports:` / `container_name:`, forces all Compose networks `internal: true` on isolated `/28` subnets, isolates multi-service backend L2 domains, forwards `services.main` hostnames & aliases, blocks reserved control-plane DNS names (`model-gateway`, `netdock-proxy`), and forbids `privileged: true` on `services.main` (non-`main` sidecars require explicit `[benchpod] allow_privileged = true` with prominent warnings).
+- **Per-Attempt Random Secrets (`[runtime.secrets]`)**: Generates `crypto/rand` secrets from customizable fixed-prefix templates (e.g. `flag{prefix_{{hex:12}}}`, `{{hex}}`, `{{hex:N}}`, `{{uuid}}`, plus per-key `overrides`). Auto-derives `${KEY}` and `${KEY_SHA256}` strictly in non-`main` sidecars and the Isolated Grader (plus optional read-only `/run/prism-secrets/secrets.json` mount via `mount_services`), rejects any secret reference in `services.main` or sidecar `build:`, and persists per Attempt for cold-resume consistency.
+
+### 3. Three-Layer Model Gateway
+- **Layer A (Ingress Codecs)**: Stateless `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` codecs.
+- **Layer B (IR Middleware)**: Fixed pipeline — `BudgetGuard.PreCheck` → global FIFO `ConcurrencySemaphore` → unified `TraceRecorder` → `BudgetGuard.BeginTurn` → `RequestMutator` (tool stripping, prompt rewrite, budget notices, fault injection, raw pass-through preservation) → `RetryPolicy`.
+- **Layer C (Egress Drivers)**: Family-specific `AnthropicDriver`, `OpenAIResponsesDriver`, and `OpenAIChatDriver` preserving native KV-cache breakpoints / `prompt_cache_key`, reasoning/thinking blocks, and tool-call fidelity.
+
+### 4. Universal Evaluation, Live Milestones & Pentest Ranges
+- **3 Composable Primitives**: Typed named `metrics` (`bool`, `number`, `category`, `text` with gates, thresholds, directions, aggregations), timestamped `milestones` (active-time `achieved_at_ms` aligned across pauses), and append-only `observations` + `comparisons` (`script`, trajectory-aware `llm_judge`, `human` rubrics, and single-blind `arena` pairwise/ranking → Elo), alongside CSP-sandboxed `Deliverables` previews.
+- **Live Milestone Observer (`[evaluation.live_observer]`)**: Bind-mounts `<attemptDir>/observer:/run/prism-observer:rw` onto any declared non-`main` sidecar and streams real-time milestone updates into `events.jsonl` (`stream: "milestone"`), SQLite, and Monitor UI with cold-resume persistence.
+- **Optional Reference Range Judge (`prismbench/range-judge:local`)**: Ready-to-use constant-time SHA-256 flag-verification sidecar (`cmd/range-judge`) that pairs directly with `[runtime.secrets]` (`${FLAG_SHA256}`) and `[evaluation.live_observer]`.
+
+### 5. Unified Analytics, PrismTraj & Embedded AI Assistant
+- **Backend-Unified Analytics**: Single- & multi-experiment aggregation (`GET /api/v1/jobs/{id}/ablation`, `POST /api/v1/analytics/aggregate`) with composable multi-axis rows/columns, split per-metric columns (`Pass@k`, `Pass^k`, `Best@k`, `GeoMean`, `Gate Pass Rate`, `Elo`, Wall Clock, Native Cost, Tokens/Cache%, TTFT/TPS), Milestone Funnel & Active-Time curves, and lossless `.zip` / `.csv` / `.json` export & import.
+- **Real-Time PrismTraj Integration**: Live syncing of `job.json`, `trials.jsonl`, and `observations.jsonl`, automatic remote host resolution, and one-click deep links into [PrismTraj](https://github.com/ycsgg/PrismTraj).
+- **Embedded AI Assistant (`AI 分析`)**: Streaming multi-step chat backed by a lazy-started, read-only, `--network none` Python sandbox (`deploy/Dockerfile.analytics-sandbox` with `pandas`, `numpy`, `scipy`, `plotly`, `matplotlib`, `seaborn`, CJK fonts, and `/data/analytics.db` via `import prism`), producing built-in `render_chart` cards, interactive **Plotly** cards (`prism.save_plotly()`), high-DPI **Matplotlib** figures (`prism.save_figure()`), PrismTraj forensics, read-only asset file inspection, and compiler-validated `draft_experiment` cards.
 
 ---
 
@@ -63,57 +66,58 @@ Each trial runs inside an isolated Docker environment (`internal: true` network 
 ### Prerequisites
 - Go 1.24+
 - Node.js 20+ & npm (for WebUI)
-- Docker Engine 26+ (Docker Desktop / OrbStack / Linux Docker; Docker 28+ recommended for Mode B OCI layer mounts)
-- [ToolDock](https://github.com/ycsgg/ToolDock) — standalone container tool bus dependency (provides isolated Layer 5 CLI tool pods and `toolbus-mcp`)
-- [PrismTraj](https://github.com/ycsgg/PrismTraj) — standalone real-time trajectory auditing, search, Pareto analytics, and A/B diff workbench
+- Docker Engine 26+ (Docker 28+ recommended for Mode B OCI layer mounts)
+- [ToolDock](https://github.com/ycsgg/ToolDock) — standalone container tool bus (`../ToolDock`)
+- [PrismTraj](https://github.com/ycsgg/PrismTraj) — standalone trajectory auditing workbench (`../PrismTraj`)
 
-### 1. Clone Required Dependencies (`ToolDock` & `PrismTraj`)
+### 1. Clone Dependencies & Build Binaries
 
 ```bash
 git clone https://github.com/ycsgg/ToolDock.git ../ToolDock
 git clone https://github.com/ycsgg/PrismTraj.git ../PrismTraj
+
+# Build ToolDock CLI + tooldock/toolbus:local image
 make build-tooldock
-```
 
-### 2. Build PrismBench, PrismTraj, WebUI, and Sidecar / Harness Images
-
-```bash
 # Build PrismBench binaries (bin/prismd, bin/prism, bin/smoke-harness) + PrismTraj (bin/prismtraj)
 make build
 
-# Or build PrismBench binaries directly:
-go build -o bin/prismd ./cmd/prismd
-go build -o bin/prism ./cmd/prism
-go build -o bin/smoke-harness ./cmd/smoke-harness
-
-# Build WebUI static bundle
+# Build WebUI production bundle
 make build-web
+```
 
-# Build core sidecar images (Model Gateway + NetDock Proxy)
+### 2. Build Sidecar & Harness Images
+
+```bash
+# Core sidecars (required for docker mode)
 docker build -f deploy/Dockerfile.model-gateway -t prismbench/model-gateway:local .
 docker build -f deploy/Dockerfile.netdock-proxy -t prismbench/netdock-proxy:local .
 
-# (Optional) Build the read-only Python analytics sandbox image for the AI Assistant
-docker build -f deploy/Dockerfile.analytics-sandbox -t prismbench/analytics-sandbox:local .
-
-# Build built-in Harness images (100% standalone)
+# Built-in Harness images
 docker build -f deploy/Dockerfile.harness-claude-code -t prismbench/harness-claude-code:v0 .
 docker build -f deploy/Dockerfile.harness-codex-cli -t prismbench/harness-codex-cli:v0 .
 docker build -f deploy/Dockerfile.harness-layer-codex -t prismbench/harness-layer-codex:local .
 
-# (Optional) Build images for the 8 example ToolDock diamond-DAG toolsets (sage, qemu, blockchain, pwntools, crypto-libs, reverse, web-pentest, chromium-misc)
+# Optional: AI Assistant Python analytics sandbox (Plotly + Matplotlib + CJK fonts)
+docker build -f deploy/Dockerfile.analytics-sandbox -t prismbench/analytics-sandbox:local .
+
+# Optional: Reference multi-milestone flag judge sidecar for pentest/range tasks
+docker build -f deploy/Dockerfile.range-judge -t prismbench/range-judge:local .
+
+# Optional: Example ToolDock diamond-DAG toolsets
 ./deploy/tooldock/build.sh
 ```
-*(Tip: behind a corporate or China network proxy/mirror, pass `--build-arg NPM_REGISTRY=https://registry.npmmirror.com` / `--build-arg GOPROXY=https://goproxy.cn,direct`, and set `PRISM_BUILD_HTTP_PROXY` / `PRISM_BUILD_HTTPS_PROXY` / `PRISM_BUILD_NO_PROXY` when running `prismd` so benchmark Docker builds forward proxy build-args without affecting isolated runtime containers.)*
 
-### 3. Start `prismd` + `prismtraj`
+*(Behind a corporate or China proxy/mirror, pass `--build-arg NPM_REGISTRY=https://registry.npmmirror.com` / `--build-arg GOPROXY=https://goproxy.cn,direct`, and set `PRISM_BUILD_HTTP_PROXY` / `PRISM_BUILD_HTTPS_PROXY` / `PRISM_BUILD_NO_PROXY` when running `prismd` so benchmark image builds inherit proxy build-args without affecting isolated runtime containers.)*
+
+### 3. Launch `prismd` + `prismtraj`
 
 ```bash
-# Launches both ./bin/prismtraj (:8430) and ./bin/prismd (:8420) together
 make up
 ```
 
-Or run `prismd` directly (it auto-starts `./bin/prismtraj` if `--prismtraj-url` is configured and not already listening):
+Or launch `prismd` directly (auto-starts `./bin/prismtraj` when `--prismtraj-url` is not already listening):
+
 ```bash
 ./bin/prismd \
   --addr 127.0.0.1:8420 \
@@ -124,88 +128,81 @@ Or run `prismd` directly (it auto-starts `./bin/prismtraj` if `--prismtraj-url` 
   --prismtraj-url http://127.0.0.1:8430
 ```
 
-Out of the box, `adapters/` ships minimal built-in defaults (`claude-code`, `codex-cli`, `no-harness`, `default` prompt, `tooldock-hint` / `skill-tooldock` contexts, and `offline` / `filtered-vcr` / `full-audit` network profiles). Additional example adapters and ToolDock diamond-DAG toolsets live under `examples/adapters/` and can be imported anytime via WebUI upload or copied into `adapters/`.
+Out of the box, `adapters/` includes built-in defaults (`claude-code`, `codex-cli`, `no-harness`, `default` & `no-container-escape` prompts, `tooldock-hint` / `skill-tooldock` contexts, and `offline` / `filtered-vcr` / `full-audit` network profiles). Extra example adapters and toolsets live under `examples/adapters/`.
 
-Open `http://127.0.0.1:8420` in your browser (all subpages support direct URL routing):
-- **Overview (`总览`)**: Global KPI cards (binary Pass Rate separated cleanly from non-binary evaluated jobs), active jobs, and quick experiment ZIP import.
-- **Catalog (`资产库`)**: Add models with one-click `/models` discovery, 3-protocol auto-detection & TTFT probe, `strip_server_tools`, `max_concurrency` / `max_output_tokens` / native pricing; create/edit all declarative adapters & `harness_preset` assets directly in the browser; drag-and-drop upload `.zip` / `.tar` / `.tar.gz` / `.tgz` packages; manage Benchmark Groups; and hot-sync workspace assets.
-- **Experiment Builder (`实验编排`)**: Two-step workflow (**Compile → Inspect Assembly & Parameters → Run**) with required name/repeats/concurrency validation, `sweep` / `compose` (`mount` / `ablate` / `variants`) matrices, `harness_params` sweeps, multi-role `model_slots`, dual-tier budgets, and time-slice preemption policies.
-- **Monitor (`运行监控`)**: Live per-model concurrency pool bar (`busy / limit · queued`), real-time per-trial status & primary metric chips, live trace viewer with lossless SSE `Last-Event-ID` resume and immutable **Attempt History** switcher for retried trials, slide-over Deliverables / Metrics / Milestones / Multi-Evaluator Observations & Human Grading drawer, single-trial pause/resume/cancel/retry, job-level resume-failed & retry-failed, and one-click jump into live [PrismTraj](https://github.com/ycsgg/PrismTraj).
-- **Human & AI Evaluation (`人工测评`)**: Single-blind 1v1 & listwise ranking Arena with **Deliverables + Blind-Safe Trajectory Digest** preview tabs, Elo leaderboard, dynamic task rubric forms, and trajectory-aware multi-dimension LLM-as-a-Judge.
-- **Results Analysis (`结果分析`)**: Backend-unified single- & multi-experiment analysis with composable row/column axes, split per-metric columns (`Pass@k`, `Pass^k`, `Best@k`, `GeoMean`, `Gate Pass Rate`, `Elo`, Wall Clock, Native Cost, Tokens/Cache%, TTFT/TPS), Table/Chart toggle, Milestone Funnel & Active-Time Curves, side-by-side Trial Diff, Execution Trace, lossless `.zip` / `.csv` / `.json` export, and one-click deep-link jump to PrismTraj.
-- **AI Analysis (`AI 分析`)**: Conversational analytics, custom Python sandbox execution, interactive chart generation, trajectory forensics, read-only asset file inspection, and compiler-validated experiment drafting.
+### WebUI Pages (`http://127.0.0.1:8420`)
+- **Overview (`总览`)**: Global KPI cards (binary Pass Rate separated from non-binary evaluated jobs), cross-platform host resource monitor (RAM, CPU, Docker containers, disk usage), active jobs, and ZIP import.
+- **Catalog (`资产库`)**: Model discovery & 3-protocol TTFT probe, inline YAML CRUD for all asset types and `harness_preset`, drag-and-drop `.zip`/`.tar.gz` archive upload, Benchmark Groups, and workspace hot-sync.
+- **Experiment Builder (`实验编排`)**: Two-step **Compile → Review & Run** workflow with localized compile warnings, `sweep` / `compose` matrices, `harness_params` sweeps, multi-role `model_slots`, dual-tier budgets, and preemption policies.
+- **Monitor (`运行监控`)**: Live per-model concurrency pool bar (pinning active `0/N` pools), real-time status & live milestone chips, compact single-line live trace stream with SSE `Last-Event-ID` reconnect, immutable **Attempt History** switcher, **Experiment Status (`实验状态`)** config tab, Deliverables / Observations / Human Grading drawer, pause/resume/retry controls, and PrismTraj deep links.
+- **Human & AI Evaluation (`人工测评`)**: Single-blind 1v1 & listwise ranking Arena with Deliverables + blind-safe Trajectory Digest tabs, Elo leaderboard, dynamic rubrics, and trajectory-aware LLM-as-a-Judge.
+- **Results Analysis (`结果分析`)**: Single- & multi-experiment comparison tables/charts, Milestone Funnel & Active-Time curves, side-by-side Trial Diff, execution traces, and lossless export.
+- **AI Analysis (`AI 分析`)**: Conversational analytics with isolated Python execution, Plotly/Matplotlib charts, PrismTraj forensics, asset file inspection, and experiment drafting.
 
 ---
 
 ## Integrating Any Harness
 
-PrismBench is agnostic to how a Harness image or OCI layer is built — it only requires the resulting package and `adapters/harnesses/<name>.yaml` to satisfy the Layer 2 contract:
+PrismBench is agnostic to how a Harness image or OCI layer is built — only `adapters/harnesses/<name>.yaml` must satisfy the Layer 2 contract:
 
-1. **Single-shot CLI Harnesses** (e.g., `codex-cli`, `claude-code`):
-   - Package a lean container image (or read-only OCI `layer_image` at `/opt/prism-harness`).
-   - Declare `adapters/harnesses/<name>.yaml` mapping `model_binding` (`protocol`, `base_url_env`, `api_key_env`, `model_slots`, optional `config_path` + `config_template`), `context_projection` (`instruction_file`, `skills_dir`, `mcp_config_path`, `mcp_config_format`), optional `params` / `presets`, and `invoke_cmd`.
-2. **Daemon / SDK-Based Orchestrators**:
-   - Provide a headless entrypoint that reads `config_path`, runs the task in `/workspace`, writes internal runtime state under `/run/prism-harness-home` (host-mounted `harness-state/`), waits for completion, and exits.
-3. **No Harness (Direct LLM)**:
-   - Use the built-in `no-harness` adapter for benchmarks that declare `[runtime] supports_no_harness = true` in `prism.toml`.
+1. **CLI Harnesses** (e.g. `codex-cli`, `claude-code`): Package a container image (or read-only OCI `layer_image` at `/opt/prism-harness`) and declare `model_binding`, `context_projection`, optional `params` / `presets`, `invoke_cmd`, and optional `resume_cmd` / `layer_resume_cmd` for Cold-Swap & Resume.
+2. **Daemon / SDK Orchestrators**: Provide a headless entrypoint that reads `config_path`, operates in `/workspace`, stores mutable runtime state under `/run/prism-harness-home`, and exits upon completion.
+3. **No Harness (Direct LLM)**: Use the built-in `no-harness` adapter for benchmarks declaring `[runtime] supports_no_harness = true`.
 
 ---
 
 ## External Benchmark Converters
 
-Core `prism` / `prismd` stays strictly decoupled from third-party benchmark formats. Standalone converter scripts live under [scripts/converters/](scripts/converters/README.md):
+Standalone converter scripts live under [scripts/converters/](scripts/converters/README.md) so core `prism` / `prismd` stays decoupled from third-party dataset schemas:
 
-- `scripts/converters/jsonl_to_prism.py` — converts JSONL prompt lists (UI / writing / coding) into Harbor task directories with `[deliverables]`.
-- `scripts/converters/swebench_to_prism.py` — converts SWE-bench JSONL rows into Harbor task directories (`task.toml`, `instruction.md`, `environment/Dockerfile`, `tests/test.sh`, `solution/solve.sh`).
+- `scripts/converters/jsonl_to_prism.py` — converts JSONL prompt lists into Harbor task directories with `[deliverables]`.
+- `scripts/converters/swebench_to_prism.py` — converts SWE-bench JSONL rows into Harbor task directories.
 
-Place converted tasks in `./benchmarks/<task-id>/` and click **Sync Assets** (`POST /api/v1/assets/sync`).
-
----
-
-## Lossless Export & Import Format (`prismbench.export.v1`)
-
-`GET /api/v1/jobs/{id}/export?format=zip` (and `POST /api/v1/analytics/aggregate/export` for multi-job aggregates) produces a self-contained archive for external analytics (DuckDB / Pandas / Jupyter) or re-importing into another PrismBench instance (`POST /api/v1/jobs/import`):
-
-- `schema.json` — export schema metadata & file inventory
-- `job.json`, `manifest.lock.json`, `experiment.yaml` — immutable experiment specification & asset SHA-256 digests
-- `trials.csv`, `trials.jsonl` — flat & structured per-trial metrics (`axis.*`, `metric.*`, `duration_ms`, `avg_ttft_ms`, `tps`, token & cache breakdown, native currency cost, materialized reward)
-- `ablation.json`, `arena_leaderboard.json` — backend-aggregated group metrics, milestones & Elo ratings
-- `observations.jsonl`, `comparisons.jsonl`, `deliverables.jsonl` — all script / trajectory-aware LLM / human / Arena evaluations
-- `traces/<trial_id>/events.jsonl` (+ synthesized `{llm,tool,net}_trace.jsonl` for compatibility), `reward.json` — verbatim turn-by-turn lossless telemetry (`ttft_ms`, `queued_ms`, `duration_ms`, `tps`, token & cache breakdown, `cost_native`, full tool calls & responses, plus O(N) lossless deduplicated requests via `system_ref_seq`, `tools_ref_seq`, and `messages_prefix_ref` + `messages_delta`)
+Place converted tasks in `./benchmarks/<task-id>/` and run `prism assets sync` (or click **Sync Assets** in WebUI).
 
 ---
 
-## CLI & Agent Skills
+## Lossless Export & Import (`prismbench.export.v1`)
 
-PrismBench ships with a full-featured `prism` CLI (every command supports `--json`) and portable `SKILL.md` guides so AI Agents can author assets, orchestrate experiments, monitor runs, run LLM Judge, and export datasets directly:
+`GET /api/v1/jobs/{id}/export?format=zip` (and `POST /api/v1/analytics/aggregate/export`) outputs a self-contained archive re-importable via `POST /api/v1/jobs/import`:
 
-- **Agent Skills**:
-  - [skills/prismbench-author/SKILL.md](skills/prismbench-author/SKILL.md) — authoring, validating, and hot-syncing all asset types (`model`, `harness`, `harness_preset`, `prompt`, `context`, `toolset`, `mcp`, `net_profile`, `benchmark`)
-  - [skills/prismbench-operator/SKILL.md](skills/prismbench-operator/SKILL.md) — writing `experiment.yaml`, compiling, launching, monitoring, pausing/resuming, retrying failed trials, running LLM-as-a-Judge, and exporting datasets
-- **Reference Docs**:
-  - [docs/architecture-v2.md](docs/architecture-v2.md) — PrismBench v2 simplified single-process architecture: Level-Triggered Reconciler, 7-state `Attempt`/`AttemptSlice` model, direct `InProcessExecutor`, `RecoverInterrupted`, Resume vs. Retry, and 3-layer Model Gateway
-  - [docs/contracts.md](docs/contracts.md) — v2 contract specification for all 7+1 layers, Attempt/Slice lifecycle, grading primitives, and `prismbench.export.v1`
-  - [docs/model-gateway-design.md](docs/model-gateway-design.md) — v2 3-layer Model Gateway (Ingress Codecs → IR Middleware → 3-Family Egress Drivers)
-  - [docs/range-judge.md](docs/range-judge.md) — optional reference sidecar (`cmd/range-judge`) for flag-based multi-milestone ranges and `[evaluation.live_observer]`
+- `schema.json`, `job.json`, `manifest.lock.json`, `experiment.yaml`
+- `trials.csv`, `trials.jsonl`, `ablation.json`, `arena_leaderboard.json`
+- `observations.jsonl`, `comparisons.jsonl`, `deliverables.jsonl`
+- `traces/<trial_id>/events.jsonl` (+ synthesized `{llm,tool,net}_trace.jsonl` compatibility views), `reward.json` — O(N) lossless deduplicated telemetry (`system_ref_seq`, `tools_ref_seq`, `messages_prefix_ref` + `messages_delta`)
 
-### Common `prism` CLI Commands
+---
+
+## CLI, Agent Skills & Reference Docs
+
+- **Portable Agent Skills** (self-contained `SKILL.md` + `references/`):
+  - [skills/prismbench-author/SKILL.md](skills/prismbench-author/SKILL.md) — authoring, validating, oracle-testing, and syncing assets & benchmarks
+  - [skills/prismbench-operator/SKILL.md](skills/prismbench-operator/SKILL.md) — compiling, launching, monitoring, resuming/retrying, judging, and exporting experiments
+- **Technical Reference Docs**:
+  - [docs/architecture-v2.md](docs/architecture-v2.md) — single-process Reconciler, 7-state `Attempt`/`AttemptSlice` model, `InProcessExecutor`, shared NetNS, and Resume vs. Retry
+  - [docs/contracts.md](docs/contracts.md) — authoritative 7+1 layer contract, `[runtime.secrets]`, `[evaluation.live_observer]`, grading primitives, and `prismbench.export.v1`
+  - [docs/model-gateway-design.md](docs/model-gateway-design.md) — 3-layer Model Gateway (Ingress Codecs → IR Middleware → 3-Family Egress Drivers)
+  - [docs/range-judge.md](docs/range-judge.md) — optional reference sidecar (`cmd/range-judge`) for flag-based multi-milestone ranges
+
+### Common `prism` CLI Commands *(all commands support `--json`)*
 
 ```bash
-# Scaffold, validate, upload (.zip/.tar.gz/.yaml), or hot-sync assets into running prismd
+# Scaffold, validate, oracle-test, upload, or hot-sync assets
 ./bin/prism assets init model my-model --base-url https://api.example.com/v1 --upstream-model my-model-id
 ./bin/prism assets init benchmark my-task --grading objective
 ./bin/prism assets validate benchmarks/my-task
+./bin/prism oracle benchmarks/my-task
 ./bin/prism assets upload ./my-task.zip --overwrite
 ./bin/prism assets sync
 
-# Discover models & auto-detect protocols
+# Discover models & probe protocols
 ./bin/prism models discover --base-url https://api.example.com/v1 --api-key "$API_KEY"
 ./bin/prism models probe --base-url https://api.example.com/v1 --model my-model-id --api-key "$API_KEY"
 
-# Manage custom benchmark groups
+# Manage benchmark groups
 ./bin/prism groups create "core-suite" --tasks task-01,task-02
 
-# Compile, run with live progress, monitor, recover, judge & export
+# Compile, run, monitor, recover, judge & export
 ./bin/prism compile experiment.yaml
 ./bin/prism run experiment.yaml --mode docker --watch
 ./bin/prism jobs status <job_id> --watch

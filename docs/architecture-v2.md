@@ -59,13 +59,15 @@ Every trial execution (initial run, manual retry, auto-retry, or archive import)
 <runsDir>/<job_id>/attempts/<attempt_id>/
 ├── events.jsonl            # Single unified flat TraceEvent stream (monotonic seq, attempt_id, UTC commit ts)
 ├── reward.json             # Materialized reward snapshot
+├── secrets.json            # Optional per-attempt [runtime.secrets] (outside /workspace, never exposed to main)
+├── observer/milestones.json# Optional [evaluation.live_observer] snapshot (persisted across cold-swap slices)
 ├── deliverables/           # Archived deliverables scoped to this attempt_id
 ├── workspace/              # Bind-mounted /workspace (preserved across cold-swap slices & cold-resume)
 ├── harness-state/          # Bind-mounted /run/prism-harness-home (preserved across cold-swap slices & cold-resume)
 └── raw/slice_<N>/          # Ephemeral sidecar logs, merged into events.jsonl and pruned on slice close
 ```
 
-- **Flat `events.jsonl` & Direct Broadcast**: Stores `domain.TraceEvent` lines directly (`seq` monotonically increasing across `llm`/`tool`/`net` streams within the attempt, `attempt_id`, UTC commit `ts`). Across cold-swap slices and cold-resumed attempts, sidecar-local `system_ref_seq`, `tools_ref_seq`, and `messages_prefix_ref.seq` are remapped onto the unified `seq` space so lossless O(N) request reconstruction works seamlessly across pauses and resumes.
+- **Flat `events.jsonl` & Direct Broadcast**: Stores `domain.TraceEvent` lines directly (`seq` monotonically increasing across `llm`/`tool`/`net`/`milestone` streams within the attempt, `attempt_id`, UTC commit `ts`). Across cold-swap slices and cold-resumed attempts, sidecar-local `system_ref_seq`, `tools_ref_seq`, and `messages_prefix_ref.seq` are remapped onto the unified `seq` space so lossless O(N) request reconstruction works seamlessly across pauses and resumes.
 - **Exact Billable Duration**: `duration_ms = SUM(COALESCE(ended_at, now) - started_at)` across `attempt_slices` (open slice ticks live only while `state == 'running'`).
 - **Active-Attempt Filtering**: `deliverables` and `observations` carry `attempt_id`. Default job/trial queries filter to `trials.active_attempt_id`, while historical attempts remain queryable via `?attempt_id=<id>`.
 
@@ -92,6 +94,7 @@ prismd
 
 ### Key Execution & Reliability Properties
 
+- **Shared Trial Agent Pod NetNS (`trial-net-pause`)**: Before starting the Harness or ToolDock pods, each trial launches a tiny pause holder (`prismbench/model-gateway:local --pause`) that owns the trial network attachments and DNS aliases. Both the Harness container and all ephemeral ToolDock pods (eager and lazy broker-mounted) attach via `network_mode: container:<trial-net-pause>`, so `127.0.0.1` tunnels (`ssh -L`/`-D`, local servers) work transparently across tools while `model-gateway` and `netdock-proxy` keep independent network namespaces.
 - **Cold-Swap vs. Hot-Freeze**:
   - **Cold-Swap** (harnesses declaring `resume_cmd` / `layer_resume_cmd`): Commits optional Mode B checkpoint image, tears down containers/networks while preserving `workspace/` and `harness-state/`, closes the active slice (`state = "paused"`, `swap_mode = "cold_swap"`), and holds zero container RAM. Resume dispatches a fresh slice (`SliceNo++`) on the same `attempt_id`.
   - **Hot-Freeze** (harnesses without `resume_cmd`): Checks container memory against `max_freeze_budget_mb`, runs `docker pause`, closes the active slice, reports `frozen_memory_mb`, and stays paused until unfreeze is requested.
@@ -143,3 +146,5 @@ All existing v1 endpoints remain intact and backward-compatible:
 | `GET /api/v1/jobs/{id}/events` | Emits `id: <unix_nano>` exclusively on `trace.event` frames; supports `Last-Event-ID` header & `?last_event_id=` replay |
 | `Job` / `Trial` JSON | Additive fields: `Job.{desired_state, concurrency, abort_reason}`, `Trial.{desired_state, active_attempt_id, attempt_no}` |
 | `GET /api/v1/jobs/{id}/export` / PrismTraj handoff | Exports `events.jsonl` plus compatibility split `{llm,tool,net}_trace.jsonl` synthesized on the fly (zero duplicate files on disk) |
+| `GET /api/v1/system/metrics` | Cross-platform host resource telemetry (RAM, CPU, Docker container count, disk usage) for the Overview monitor |
+| `GET /api/v1/assistant/figures/{id}` | Serves AI Assistant Python-sandbox generated Plotly specs (`plt_*`) and Matplotlib PNG figures (`fig_*`) |
